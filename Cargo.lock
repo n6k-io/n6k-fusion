@@ -2071,6 +2071,7 @@ dependencies = [
  "n6k-fusion-core",
  "pyo3",
  "pyo3-async-runtimes",
+ "rmpv",
  "tokio",
 ]
 

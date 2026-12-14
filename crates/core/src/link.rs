@@ -26,7 +26,7 @@ pub const CONTROL_STREAM: i64 = 0;
 const STREAM_DATA_MAX_BODY: usize = 512 * 1024;
 /// DuckDB's STANDARD_VECTOR_SIZE: the client refuses a row frame larger than this
 /// (`n6k_link.cpp`, "rows in one frame"). Not in the protocol doc.
-const MAX_FRAME_ROWS: usize = 2048;
+pub const MAX_FRAME_ROWS: usize = 2048;
 const PLAN_PREFIX: &str = "PLAN\n";
 pub const CROSSING_COMMIT: &str = "COMMIT";
 pub const CROSSING_ROLLBACK: &str = "ROLLBACK";

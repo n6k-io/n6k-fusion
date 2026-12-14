@@ -143,6 +143,35 @@ async def test_has_function_refuses_empty_name(served: Server, server_url: str) 
         assert header["t"] == 5 and header["exception_type"] == "InvalidInputException"
 
 
+async def test_cancel_running_rpc_ends_it_cancelled(server: Server, server_url: str) -> None:
+    release = threading.Event()
+
+    def slow(n: int) -> pa.Table:
+        release.wait(RECV_TIMEOUT_S * 2)
+        return ITEMS
+
+    server.rpc("main", "slow", slow, returns=ITEMS.schema)
+    try:
+        async with websockets.connect(f"ws://{server_url}/ws") as ws:
+            await hello(ws)
+            await open_ns(ws)
+            await ws.send(pack_frame({"t": 1, "id": 5, "op": 8, "ns": 1, "function": "slow", "args": [1]}))
+            await ws.send(pack_frame({"t": 6, "id": 5, "ns": 1}))
+            assert (await recv(ws))[0] == {"t": 4, "id": 5, "ns": 1, "cancelled": True}
+    finally:
+        release.set()
+
+
+async def test_cancel_id_zero_closes_session(served: Server, server_url: str) -> None:
+    async with websockets.connect(f"ws://{server_url}/ws") as ws:
+        await hello(ws)
+        await open_ns(ws)
+        await ws.send(pack_frame({"t": 6, "id": 0, "ns": 1}))
+        await ws.send(pack_frame({"t": 1, "id": 1, "op": 1, "ns": 1}))
+        header, _ = await recv(ws)
+        assert header["t"] == 5 and "not open" in header["exception_message"]
+
+
 async def test_ping_gets_pong(served: Server, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)

@@ -22,12 +22,53 @@ pub struct Table {
     pub source: Arc<dyn Source>,
 }
 
+/// Called once per request with the arguments the client passed, by parameter name; blocking.
+/// Omitted arguments are absent, so the function's own defaults apply.
+pub trait RpcFunction: Send + Sync {
+    fn call(&self, args: Vec<(String, rmpv::Value)>) -> Result<Vec<RecordBatch>, String>;
+}
+
+pub struct Param {
+    pub name: String,
+    /// DuckDB's spelling, e.g. `BIGINT`.
+    pub type_name: String,
+    /// SQL text of the default, as `duckdb_functions()` shows it; `None` when required.
+    pub default: Option<String>,
+}
+
+pub struct Rpc {
+    pub params: Vec<Param>,
+    pub returns: SchemaRef,
+    pub function: Arc<dyn RpcFunction>,
+}
+
 #[derive(Default)]
 pub struct Catalog {
     tables: BTreeMap<(String, String), Table>,
+    rpcs: BTreeMap<(String, String), Rpc>,
 }
 
 impl Catalog {
+    pub fn add_rpc(&mut self, schema: &str, name: &str, rpc: Rpc) -> Result<(), CatalogError> {
+        let key = (schema.to_owned(), name.to_owned());
+        if self.rpcs.contains_key(&key) {
+            return Err(CatalogError::Duplicate {
+                schema: schema.to_owned(),
+                name: name.to_owned(),
+            });
+        }
+        self.rpcs.insert(key, rpc);
+        Ok(())
+    }
+
+    pub fn rpc(&self, schema: &str, name: &str) -> Option<&Rpc> {
+        self.rpcs.get(&(schema.to_owned(), name.to_owned()))
+    }
+
+    pub fn rpcs(&self) -> impl Iterator<Item = (&str, &str, &Rpc)> {
+        self.rpcs.iter().map(|((s, n), r)| (s.as_str(), n.as_str(), r))
+    }
+
     pub fn add_table(&mut self, schema: &str, name: &str, table: Table) -> Result<(), CatalogError> {
         let key = (schema.to_owned(), name.to_owned());
         if self.tables.contains_key(&key) {
@@ -49,7 +90,8 @@ impl Catalog {
     }
 
     pub fn schemas(&self) -> Vec<&str> {
-        let mut schemas: Vec<&str> = self.tables.keys().map(|(s, _)| s.as_str()).collect();
+        let mut schemas: Vec<&str> = self.tables.keys().chain(self.rpcs.keys()).map(|(s, _)| s.as_str()).collect();
+        schemas.sort_unstable();
         schemas.dedup();
         if schemas.is_empty() {
             schemas.push("main");

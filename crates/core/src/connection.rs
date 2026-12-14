@@ -6,7 +6,8 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Rpc};
+use crate::rpc::{Call, bind_arguments};
 use crate::frame::*;
 use crate::functions::has_function;
 use crate::link::{
@@ -15,7 +16,7 @@ use crate::link::{
 };
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
-const SERVER_OPEN_CAPS: &[&str] = &["has_function"];
+const SERVER_OPEN_CAPS: &[&str] = &["has_function", "rpc_signatures"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -62,6 +63,12 @@ pub struct Connection {
     greeted: bool,
     sessions: BTreeMap<i64, String>,
     links: HashMap<(i64, i64), LinkState>,
+    requests: HashMap<(i64, i64), InFlight>,
+}
+
+struct InFlight {
+    credits: Arc<Semaphore>,
+    task: JoinHandle<()>,
 }
 
 impl Drop for Connection {
@@ -70,6 +77,9 @@ impl Drop for Connection {
             if let Phase::Running(task) = &state.phase {
                 task.abort();
             }
+        }
+        for request in self.requests.values() {
+            request.task.abort();
         }
     }
 }
@@ -109,6 +119,55 @@ fn control_header(payload: &[u8]) -> Result<&str, LinkError> {
     std::str::from_utf8(payload.get(4..4 + length).ok_or_else(bad)?).map_err(|_| bad())
 }
 
+/// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
+fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
+    map(vec![
+        ("schema", schema.into()),
+        ("name", name.into()),
+        ("type", "table".into()),
+        ("description", Value::Nil),
+        ("comment", Value::Nil),
+        ("parameters", strings(&rpc.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())),
+        (
+            "parameter_types",
+            strings(&rpc.params.iter().map(|p| p.type_name.as_str()).collect::<Vec<_>>()),
+        ),
+        ("return_type", Value::Nil),
+        ("examples", Value::Array(Vec::new())),
+    ])
+}
+
+/// A `TABLES_LIST` `table_functions` row: one overload, every parameter positional-or-named.
+fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
+    let params = rpc
+        .params
+        .iter()
+        .map(|p| {
+            map(vec![
+                ("name", p.name.as_str().into()),
+                ("kind", "standard".into()),
+                ("type", p.type_name.as_str().into()),
+                ("default", p.default.as_deref().map_or(Value::Nil, Value::from)),
+            ])
+        })
+        .collect();
+    map(vec![
+        ("schema", schema.into()),
+        ("name", name.into()),
+        ("type", "table".into()),
+        ("comment", Value::Nil),
+        ("description", Value::Nil),
+        ("examples", Value::Array(Vec::new())),
+        (
+            "overloads",
+            Value::Array(vec![map(vec![
+                ("params", Value::Array(params)),
+                ("options", Value::Array(Vec::new())),
+            ])]),
+        ),
+    ])
+}
+
 fn resp_end(id: i64, ns: i64) -> Vec<u8> {
     encode(vec![("t", FT_RESP_END.into()), ("id", id.into()), ("ns", ns.into())], &[])
 }
@@ -122,7 +181,47 @@ impl Connection {
             greeted: false,
             sessions: BTreeMap::new(),
             links: HashMap::new(),
+            requests: HashMap::new(),
         }
+    }
+
+    fn cancel_request(&mut self, key: (i64, i64)) {
+        let Some(request) = self.requests.remove(&key) else {
+            return;
+        };
+        if request.task.is_finished() {
+            return;
+        }
+        request.task.abort();
+        let (ns, id) = key;
+        let _ = self.outbound.send(encode(
+            vec![
+                ("t", FT_RESP_END.into()),
+                ("id", id.into()),
+                ("ns", ns.into()),
+                ("cancelled", true.into()),
+            ],
+            &[],
+        ));
+    }
+
+    /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.
+    fn close_session(&mut self, ns: i64) {
+        self.sessions.remove(&ns);
+        self.requests.retain(|&(request_ns, _), request| {
+            if request_ns == ns {
+                request.task.abort();
+            }
+            request_ns != ns
+        });
+        self.links.retain(|&(link_ns, _), state| {
+            if link_ns == ns
+                && let Phase::Running(task) = &state.phase
+            {
+                task.abort();
+            }
+            link_ns != ns
+        });
     }
 
     pub fn receive(&mut self, raw: &[u8]) -> Reply {
@@ -145,8 +244,22 @@ impl Connection {
                 vec![encode(pong, &[])]
             }
             FT_REQ => self.request(&header),
-            // Every response is complete when sent, so there is nothing to cancel or pace.
-            FT_CANCEL | FT_CREDIT | FT_PONG => Vec::new(),
+            FT_CREDIT => {
+                let key = (header.int("ns").unwrap_or(0), header.int("id").unwrap_or(0));
+                if let Some(request) = self.requests.get(&key) {
+                    request.credits.add_permits(header.int("n").unwrap_or(0).max(0) as usize);
+                }
+                Vec::new()
+            }
+            FT_CANCEL => {
+                let ns = header.int("ns").unwrap_or(0);
+                match header.int("id").unwrap_or(0) {
+                    0 => self.close_session(ns),
+                    id => self.cancel_request((ns, id)),
+                }
+                Vec::new()
+            }
+            FT_PONG => Vec::new(),
             FT_LINK_OPEN | FT_LINK_CANCEL | FT_LINK_CLOSE | FT_STREAM_DATA | FT_STREAM_END | FT_STREAM_CREDIT => {
                 self.link_frame(&header, body).map_err(|e| (Vec::new(), e))?;
                 Vec::new()
@@ -342,11 +455,61 @@ impl Connection {
         )
     }
 
-    fn request(&self, header: &Header) -> Vec<Vec<u8>> {
+    fn call_rpc(&mut self, header: &Header, id: i64, ns: i64) -> Vec<Vec<u8>> {
+        self.requests.retain(|_, request| !request.task.is_finished());
+        if self.requests.contains_key(&(ns, id)) {
+            return vec![err(id, ns, "InvalidInputException", &format!("request {id} is still running"))];
+        }
+        let Some(function_name) = header.str("function") else {
+            return vec![err(id, ns, "InvalidInputException", "RPC_SCALAR needs a function")];
+        };
+        let schema = header.str("schema").unwrap_or("main");
+        let args = match header.get("args") {
+            Some(Value::Array(args)) => args.as_slice(),
+            _ => &[],
+        };
+        let named = match header.get("named") {
+            Some(Value::Map(named)) => named.as_slice(),
+            _ => &[],
+        };
+        let call = {
+            let catalog = self.catalog.read().expect("catalog lock poisoned");
+            let Some(rpc) = catalog.rpc(schema, function_name) else {
+                return vec![err(
+                    id,
+                    ns,
+                    "CatalogException",
+                    &format!("Table Function with name {schema}.{function_name} does not exist!"),
+                )];
+            };
+            match bind_arguments(function_name, rpc, args, named) {
+                Ok(bound) => Call {
+                    ns,
+                    id,
+                    function_name: function_name.to_owned(),
+                    function: Arc::clone(&rpc.function),
+                    returns: Arc::clone(&rpc.returns),
+                    args: bound,
+                    credits: Arc::new(Semaphore::new(DEFAULT_BATCH_CREDITS as usize)),
+                    outbound: self.outbound.clone(),
+                },
+                Err(error) => return vec![err(id, ns, error.exception_type, &error.message)],
+            }
+        };
+        let credits = Arc::clone(&call.credits);
+        let task = self.runtime.spawn(call.run());
+        self.requests.insert((ns, id), InFlight { credits, task });
+        Vec::new()
+    }
+
+    fn request(&mut self, header: &Header) -> Vec<Vec<u8>> {
         let id = header.int("id").unwrap_or(0);
         let ns = header.int("ns").unwrap_or(0);
         if !self.sessions.contains_key(&ns) {
             return vec![err(id, ns, "IOException", &format!("ns {ns} is not open"))];
+        }
+        if header.int("op") == Some(OP_RPC_SCALAR) {
+            return self.call_rpc(header, id, ns);
         }
         let catalog = self.catalog.read().expect("catalog lock poisoned");
         match header.int("op") {
@@ -393,16 +556,19 @@ impl Connection {
                         ])
                     })
                     .collect();
+                let rpcs: Vec<(&str, &str, &Rpc)> =
+                    catalog.rpcs().filter(|(schema, _, _)| only.is_none_or(|o| o == *schema)).collect();
                 let mut chunk = vec![
                     ("t", FT_RESP_CHUNK.into()),
                     ("id", id.into()),
                     ("ns", ns.into()),
                     ("tables", Value::Array(tables)),
                     ("schemas", Value::Array(schemas)),
-                    ("functions", Value::Array(Vec::new())),
+                    ("functions", Value::Array(rpcs.iter().map(|(s, n, r)| function_row(s, n, r)).collect())),
                 ];
                 if header.bool("table_functions") == Some(true) {
-                    chunk.push(("table_functions", Value::Array(Vec::new())));
+                    let rows = rpcs.iter().map(|(s, n, r)| table_function_row(s, n, r)).collect();
+                    chunk.push(("table_functions", Value::Array(rows)));
                 }
                 vec![encode(chunk, &[]), resp_end(id, ns)]
             }

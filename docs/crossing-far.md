@@ -39,6 +39,20 @@ Near then sends `STREAM_CREDIT` and `LINK_CLOSE`.
 With `ends_transaction = 0`, far replies `DONE` (or `ERROR\n<type>\n<message>`) on control and waits for
 `COMMIT`/`ROLLBACK`, answered with `DONE` before control closes.
 
+## RPC (`REQ_RPC_SCALAR`, op 8)
+
+Not a link: a plain request. The client lists RPCs from `TABLES_LIST`'s `functions` and, with
+`table_functions: true`, `table_functions` (one overload; each param `{name, kind: "standard", type, default}`,
+`default` as SQL text or null). With `rpc_signatures` open, the client turns named arguments into positions,
+so `args` is positional and omitted trailing arguments take the server's defaults.
+
+Reply: `RESP_SCHEMA` (schema message), `RESP_CHUNK {arrow: true}` per batch, each taking one `CREDIT`, a final
+`RESP_CHUNK {arrow: true}` holding the end-of-stream marker (no credit), then `RESP_END {rowcount: null}`.
+`WHERE` on an RPC's result runs on the client.
+
+`CANCEL {id}` gets `RESP_END {cancelled: true}` unless the request already ended; `CANCEL {ns, id: 0}` closes the
+session without a reply.
+
 ## Limits not in the protocol doc
 
 - At most 2048 rows (DuckDB's `STANDARD_VECTOR_SIZE`) per row frame; the client fails the link otherwise

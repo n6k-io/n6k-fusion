@@ -4,37 +4,84 @@ use std::sync::{Arc, RwLock};
 use arrow::ffi_stream::{RecordBatchStreamReader, FFI_ArrowArrayStream};
 use n6k_fusion_core::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use n6k_fusion_core::arrow::record_batch::RecordBatch;
-use n6k_fusion_core::catalog::{Catalog, Source, Table};
+use n6k_fusion_core::catalog::{Catalog, Param, Rpc, RpcFunction, Source, Table};
 use n6k_fusion_core::connection::Connection;
 use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyCapsule};
+use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString};
+use rmpv::Value;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+/// Batches of anything with `__arrow_c_stream__` (a `pa.Table`).
+fn batches_of(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+    let capsule = table.call_method0("__arrow_c_stream__")?;
+    let capsule = capsule.cast::<PyCapsule>()?;
+    let stream = capsule.pointer_checked(Some(c"arrow_array_stream"))?.as_ptr() as *mut FFI_ArrowArrayStream;
+    // SAFETY: the capsule holds a live ArrowArrayStream; from_raw moves it out and leaves a released one behind.
+    let reader =
+        unsafe { RecordBatchStreamReader::from_raw(stream) }.map_err(|e| PyValueError::new_err(e.to_string()))?;
+    reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+fn to_python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match value {
+        Value::Nil => py.None().into_bound(py),
+        Value::Boolean(b) => PyBool::new(py, *b).to_owned().into_any(),
+        Value::Integer(i) => match (i.as_i64(), i.as_u64()) {
+            (Some(i), _) => i.into_pyobject(py)?.into_any(),
+            (None, Some(u)) => u.into_pyobject(py)?.into_any(),
+            (None, None) => return Err(PyValueError::new_err("integer out of range")),
+        },
+        Value::F32(f) => f.into_pyobject(py)?.into_any(),
+        Value::F64(f) => f.into_pyobject(py)?.into_any(),
+        Value::String(s) => match s.as_str() {
+            Some(s) => PyString::new(py, s).into_any(),
+            None => return Err(PyValueError::new_err("string argument is not UTF-8")),
+        },
+        Value::Binary(b) => PyBytes::new(py, b).into_any(),
+        Value::Array(items) => {
+            PyList::new(py, items.iter().map(|v| to_python(py, v)).collect::<PyResult<Vec<_>>>()?)?.into_any()
+        }
+        Value::Map(entries) => {
+            let dict = PyDict::new(py);
+            for (k, v) in entries {
+                dict.set_item(to_python(py, k)?, to_python(py, v)?)?;
+            }
+            dict.into_any()
+        }
+        Value::Ext(..) => return Err(PyValueError::new_err("msgpack extension values are not arguments")),
+    })
+}
 
 struct PySource {
     function: Py<PyAny>,
 }
 
-impl PySource {
-    fn call(&self, py: Python<'_>) -> PyResult<Vec<RecordBatch>> {
-        let table = self.function.call0(py)?;
-        let capsule = table.call_method0(py, "__arrow_c_stream__")?;
-        let capsule = capsule.bind(py).cast::<PyCapsule>()?;
-        let stream = capsule.pointer_checked(Some(c"arrow_array_stream"))?.as_ptr() as *mut FFI_ArrowArrayStream;
-        // SAFETY: the capsule holds a live ArrowArrayStream; from_raw moves it out and leaves a released one behind.
-        let reader = unsafe { RecordBatchStreamReader::from_raw(stream) }
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        reader
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+impl Source for PySource {
+    fn batches(&self) -> Result<Vec<RecordBatch>, String> {
+        Python::attach(|py| batches_of(self.function.bind(py).call0()?.as_ref())).map_err(|e| e.to_string())
     }
 }
 
-impl Source for PySource {
-    fn batches(&self) -> Result<Vec<RecordBatch>, String> {
-        Python::attach(|py| self.call(py).map_err(|e| e.to_string()))
+/// `function(kwargs: dict) -> pa.Table`.
+struct PyRpc {
+    function: Py<PyAny>,
+}
+
+impl RpcFunction for PyRpc {
+    fn call(&self, args: Vec<(String, Value)>) -> Result<Vec<RecordBatch>, String> {
+        Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
+            let kwargs = PyDict::new(py);
+            for (name, value) in &args {
+                kwargs.set_item(name, to_python(py, value)?)?;
+            }
+            batches_of(self.function.bind(py).call1((kwargs,))?.as_ref())
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -71,6 +118,35 @@ impl PyCatalog {
             .write()
             .expect("catalog lock poisoned")
             .add_table(schema, name, table)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// `params`: `(name, DuckDB type, default SQL text or None)`.
+    fn add_rpc(
+        &self,
+        schema: &str,
+        name: &str,
+        params: Vec<(String, String, Option<String>)>,
+        returns_ipc: Vec<u8>,
+        function: Py<PyAny>,
+    ) -> PyResult<()> {
+        let returns = try_schema_from_ipc_buffer(&returns_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let rpc = Rpc {
+            params: params
+                .into_iter()
+                .map(|(name, type_name, default)| Param {
+                    name,
+                    type_name,
+                    default,
+                })
+                .collect(),
+            returns: Arc::new(returns),
+            function: Arc::new(PyRpc { function }),
+        };
+        self.inner
+            .write()
+            .expect("catalog lock poisoned")
+            .add_rpc(schema, name, rpc)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
