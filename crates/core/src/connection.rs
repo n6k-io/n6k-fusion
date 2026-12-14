@@ -15,6 +15,10 @@ pub enum ProtocolError {
     Frame(#[from] FrameError),
     #[error("handshake rejected")]
     HandshakeRejected,
+    #[error("frame type {0} is not one a client sends")]
+    UnexpectedFrame(i64),
+    #[error("frame for link {link} on ns {ns}, which was never opened")]
+    UnknownLink { ns: i64, link: i64 },
 }
 
 /// On `Err`, send the frames and then close the socket.
@@ -24,6 +28,7 @@ pub struct Connection {
     catalog: Arc<RwLock<Catalog>>,
     greeted: bool,
     sessions: BTreeSet<i64>,
+    refused_links: BTreeSet<(i64, i64)>,
 }
 
 fn intersect(offered: &[String], ours: &[&str]) -> Vec<String> {
@@ -64,6 +69,7 @@ impl Connection {
             catalog,
             greeted: false,
             sessions: BTreeSet::new(),
+            refused_links: BTreeSet::new(),
         }
     }
 
@@ -87,8 +93,37 @@ impl Connection {
                 vec![encode(pong, &[])]
             }
             FT_REQ => self.request(&header),
-            _ => Vec::new(),
+            // Every response is complete when sent, so there is nothing to cancel or pace.
+            FT_CANCEL | FT_CREDIT | FT_PONG => Vec::new(),
+            FT_LINK_OPEN => vec![self.refuse_link(&header)],
+            FT_LINK_CANCEL | FT_LINK_CLOSE | FT_STREAM_DATA | FT_STREAM_END | FT_STREAM_CREDIT => {
+                let key = (header.int("ns").unwrap_or(0), header.int("link").unwrap_or(0));
+                if !self.refused_links.contains(&key) {
+                    return Err((Vec::new(), ProtocolError::UnknownLink { ns: key.0, link: key.1 }));
+                }
+                if header.frame_type() == FT_LINK_CLOSE {
+                    self.refused_links.remove(&key);
+                }
+                Vec::new()
+            }
+            t => return Err((Vec::new(), ProtocolError::UnexpectedFrame(t))),
         })
+    }
+
+    fn refuse_link(&mut self, header: &Header) -> Vec<u8> {
+        let ns = header.int("ns").unwrap_or(0);
+        let link = header.int("link").unwrap_or(0);
+        self.refused_links.insert((ns, link));
+        encode(
+            vec![
+                ("t", FT_LINK_END.into()),
+                ("ns", ns.into()),
+                ("link", link.into()),
+                ("exception_type", "Not implemented".into()),
+                ("exception_message", "n6k-fusion: reads are not served yet".into()),
+            ],
+            &[],
+        )
     }
 
     fn hello(&mut self, header: &Header) -> Reply {

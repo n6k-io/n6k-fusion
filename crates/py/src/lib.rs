@@ -2,7 +2,8 @@ use std::sync::{Arc, RwLock};
 
 use n6k_fusion_core::catalog::{Catalog, Table};
 use n6k_fusion_core::connection::Connection;
-use n6k_fusion_core::frame::PROTOCOL_VERSION;
+use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
+use std::collections::HashMap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -59,5 +60,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCatalog>()?;
     m.add_class::<PyConnection>()?;
     m.add("PROTOCOL_VERSION", PROTOCOL_VERSION)?;
+    m.add("FRAME_TYPES", FRAME_TYPES.iter().copied().collect::<HashMap<_, _>>())?;
+    m.add("OPS", OPS.iter().copied().collect::<HashMap<_, _>>())?;
     Ok(())
 }

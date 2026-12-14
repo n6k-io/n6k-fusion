@@ -1,18 +1,22 @@
+import asyncio
 from typing import Any
 
 import pyarrow as pa
 import pytest
 import websockets
-from n6k_protocol import pack_frame, unpack_frame, validate_header
+from n6k_protocol import pack_frame, protocol, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 
-from n6k_fusion import Server
+from n6k_fusion import Server, _core
 
 ITEMS = pa.table({"id": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
 
 
+RECV_TIMEOUT_S = 5
+
+
 async def recv(ws: Any) -> tuple[dict[str, Any], bytes]:
-    header, body = unpack_frame(await ws.recv())
+    header, body = unpack_frame(await asyncio.wait_for(ws.recv(), RECV_TIMEOUT_S))
     validate_header(header)
     return header, bytes(body)
 
@@ -27,6 +31,14 @@ async def open_ns(ws: Any) -> None:
     await ws.send(pack_frame({"t": 15, "ns": 1, "catalog": "db", "capabilities": ["has_function"]}))
     header, _ = await recv(ws)
     assert header["t"] == 16 and header["ns"] == 1 and header["capabilities"] == []
+
+
+def test_constants_match_protocol() -> None:
+    assert _core.PROTOCOL_VERSION == N6K_PROTOCOL_VERSION
+    for name, value in _core.FRAME_TYPES.items():
+        assert value == getattr(protocol, f"FT_{name}"), name
+    for name, value in _core.OPS.items():
+        assert value == getattr(protocol, f"OP_{name}"), name
 
 
 @pytest.fixture
@@ -115,7 +127,7 @@ async def test_link_is_refused_and_its_frames_dropped(served: Server, server_url
         await ws.send(pack_frame({"t": 20, "ns": 1, "link": 1}))
         header, _ = await recv(ws)
         assert header["t"] == 23 and header["ns"] == 1 and header["link"] == 1
-        assert header["exception_type"] == "NotImplementedException"
+        assert header["exception_type"] == "Not implemented"
         await ws.send(pack_frame({"t": 24, "ns": 1, "link": 1, "stream": 0, "fin": True}, b"x"))
         await ws.send(pack_frame({"t": 22, "ns": 1, "link": 1}))
         await ws.send(pack_frame({"t": 9, "id": 2}))
@@ -127,5 +139,5 @@ async def test_server_frame_from_client_closes_socket(served: Server, server_url
         await hello(ws)
         await ws.send(pack_frame({"t": 4, "id": 1, "ns": 1}))
         with pytest.raises(websockets.ConnectionClosed) as closed:
-            await ws.recv()
+            await asyncio.wait_for(ws.recv(), RECV_TIMEOUT_S)
         assert closed.value.rcvd is not None and closed.value.rcvd.code == 1002

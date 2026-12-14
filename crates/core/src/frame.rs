@@ -9,18 +9,58 @@ pub const FT_RESP_SCHEMA: i64 = 2;
 pub const FT_RESP_CHUNK: i64 = 3;
 pub const FT_RESP_END: i64 = 4;
 pub const FT_ERR: i64 = 5;
-pub const FT_PING: i64 = 6;
-pub const FT_PONG: i64 = 7;
+pub const FT_CANCEL: i64 = 6;
+pub const FT_CREDIT: i64 = 7;
+pub const FT_PING: i64 = 9;
+pub const FT_PONG: i64 = 10;
 pub const FT_HELLO: i64 = 11;
 pub const FT_HELLO_ACK: i64 = 12;
 pub const FT_HELLO_ERR: i64 = 13;
 pub const FT_OPEN: i64 = 15;
 pub const FT_OPEN_ACK: i64 = 16;
 pub const FT_OPEN_ERR: i64 = 17;
+pub const FT_LINK_OPEN: i64 = 20;
+pub const FT_LINK_CANCEL: i64 = 21;
+pub const FT_LINK_CLOSE: i64 = 22;
+pub const FT_LINK_END: i64 = 23;
+pub const FT_STREAM_DATA: i64 = 24;
+pub const FT_STREAM_END: i64 = 25;
+pub const FT_STREAM_CREDIT: i64 = 26;
+
+pub const FRAME_TYPES: &[(&str, i64)] = &[
+    ("REQ", FT_REQ),
+    ("RESP_SCHEMA", FT_RESP_SCHEMA),
+    ("RESP_CHUNK", FT_RESP_CHUNK),
+    ("RESP_END", FT_RESP_END),
+    ("ERR", FT_ERR),
+    ("CANCEL", FT_CANCEL),
+    ("CREDIT", FT_CREDIT),
+    ("PING", FT_PING),
+    ("PONG", FT_PONG),
+    ("HELLO", FT_HELLO),
+    ("HELLO_ACK", FT_HELLO_ACK),
+    ("HELLO_ERR", FT_HELLO_ERR),
+    ("OPEN", FT_OPEN),
+    ("OPEN_ACK", FT_OPEN_ACK),
+    ("OPEN_ERR", FT_OPEN_ERR),
+    ("LINK_OPEN", FT_LINK_OPEN),
+    ("LINK_CANCEL", FT_LINK_CANCEL),
+    ("LINK_CLOSE", FT_LINK_CLOSE),
+    ("LINK_END", FT_LINK_END),
+    ("STREAM_DATA", FT_STREAM_DATA),
+    ("STREAM_END", FT_STREAM_END),
+    ("STREAM_CREDIT", FT_STREAM_CREDIT),
+];
 
 pub const OP_SCHEMA_LIST: i64 = 1;
 pub const OP_TABLES_LIST: i64 = 2;
 pub const OP_TABLE_SCHEMA: i64 = 3;
+
+pub const OPS: &[(&str, i64)] = &[
+    ("SCHEMA_LIST", OP_SCHEMA_LIST),
+    ("TABLES_LIST", OP_TABLES_LIST),
+    ("TABLE_SCHEMA", OP_TABLE_SCHEMA),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
