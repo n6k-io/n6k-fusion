@@ -5,13 +5,14 @@ description = "n6k server on DataFusion"
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "pyarrow>=26",
+    "pyarrow>=23",
     "starlette>=0.48",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.2",
+    "pytest-asyncio>=1.4",
     "uvicorn[standard]>=0.54",
     "duckdb==2.0.0",
     "n6k-duckdb>=0.13.5",
@@ -28,3 +29,13 @@ module-name = "n6k_fusion._core"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "crates/**/Cargo.toml" },
+    { file = "crates/**/*.rs" },
+]

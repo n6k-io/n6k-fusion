@@ -20,8 +20,12 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-def server_url() -> Iterator[str]:
-    server = Server()
+def server() -> Server:
+    return Server()
+
+
+@pytest.fixture
+def server_url(server: Server) -> Iterator[str]:
     app = Starlette(routes=[WebSocketRoute("/ws", server.serve)])
     port = _free_port()
     uv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
@@ -32,7 +36,7 @@ def server_url() -> Iterator[str]:
         if time.monotonic() > deadline:
             raise RuntimeError("uvicorn did not start")
         time.sleep(0.05)
-    yield f"n6k://127.0.0.1:{port}"
+    yield f"127.0.0.1:{port}"
     uv.should_exit = True
     thread.join(timeout=10)
 
