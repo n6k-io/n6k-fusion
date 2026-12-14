@@ -10,6 +10,14 @@ DataFusion's answer can differ from what the same SQL gives in DuckDB. Each is p
 | `lower` | `lower('İstanbul')` = `istanbul` | `i̇stanbul` (`i` + U+0307) | Same: full case mapping keeps the dot as a combining character. |
 | `LIKE` | `\` is an ordinary character | `\` escapes the next character | DataFusion's LIKE has `\` as its default escape; DuckDB has no default escape. |
 
+## Transactions
+
+Inserts are held until `COMMIT` and dropped on `ROLLBACK` or a disconnect. Pinned in `tests/test_transactions.py`:
+
+- A commit is not atomic: each insert is handed to its table's `on_insert` in turn, so one that raises leaves the
+  ones before it applied.
+- A transaction does not read its own inserts: reads call the table's Python function, which has not seen them.
+
 ## Not pushed
 
 These stay on the client, so they always give DuckDB's answer:
