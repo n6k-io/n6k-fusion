@@ -28,6 +28,9 @@ const STREAM_DATA_MAX_BODY: usize = 512 * 1024;
 /// (`n6k_link.cpp`, "rows in one frame"). Not in the protocol doc.
 const MAX_FRAME_ROWS: usize = 2048;
 const PLAN_PREFIX: &str = "PLAN\n";
+pub const CROSSING_COMMIT: &str = "COMMIT";
+pub const CROSSING_ROLLBACK: &str = "ROLLBACK";
+pub const CROSSING_DONE: &str = "DONE";
 const SLICE_TYPE: &str = "type.googleapis.com/crossing.Slice";
 
 pub type Outbound = UnboundedSender<Vec<u8>>;
@@ -133,15 +136,14 @@ pub fn slice_stream(slice: i64, into_far: bool, stream: i64) -> i64 {
     1 + ((((slice << 1) | i64::from(into_far)) << 16) | stream)
 }
 
-#[derive(Debug)]
 struct SourceTable {
     schema: SchemaRef,
     source: Arc<dyn Source>,
 }
 
-impl std::fmt::Debug for dyn Source {
+impl std::fmt::Debug for SourceTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Source")
+        f.debug_struct("SourceTable").field("schema", &self.schema).finish_non_exhaustive()
     }
 }
 

@@ -55,11 +55,13 @@ pub const FRAME_TYPES: &[(&str, i64)] = &[
 pub const OP_SCHEMA_LIST: i64 = 1;
 pub const OP_TABLES_LIST: i64 = 2;
 pub const OP_TABLE_SCHEMA: i64 = 3;
+pub const OP_HAS_FUNCTION: i64 = 23;
 
 pub const OPS: &[(&str, i64)] = &[
     ("SCHEMA_LIST", OP_SCHEMA_LIST),
     ("TABLES_LIST", OP_TABLES_LIST),
     ("TABLE_SCHEMA", OP_TABLE_SCHEMA),
+    ("HAS_FUNCTION", OP_HAS_FUNCTION),
 ];
 
 #[derive(Debug, thiserror::Error)]

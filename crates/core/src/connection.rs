@@ -8,12 +8,14 @@ use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
 use crate::frame::*;
+use crate::functions::has_function;
 use crate::link::{
-    CONTROL_STREAM, LinkError, Outbound, Statement, TableSnapshot, link_end, parse_plan_frame, slice_stream,
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, LinkError, Outbound, Statement,
+    TableSnapshot, link_end, parse_plan_frame, slice_stream, stream_data_frames, stream_end, stream_payload,
 };
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
-const SERVER_OPEN_CAPS: &[&str] = &[];
+const SERVER_OPEN_CAPS: &[&str] = &["has_function"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -35,11 +37,20 @@ pub enum ProtocolError {
 pub type Reply = Result<Vec<Vec<u8>>, (Vec<Vec<u8>>, ProtocolError)>;
 
 #[derive(Default)]
+enum Phase {
+    #[default]
+    Open,
+    /// The statement's task sends the link's `LINK_END`.
+    Running(JoinHandle<()>),
+    /// `LINK_END` has been sent.
+    Ended,
+}
+
+#[derive(Default)]
 struct LinkState {
     partial: HashMap<i64, Vec<u8>>,
     credits: HashMap<i64, Arc<Semaphore>>,
-    task: Option<JoinHandle<()>>,
-    ended: bool,
+    phase: Phase,
 }
 
 /// Synchronous replies come back from `receive`; everything a link sends goes to
@@ -56,7 +67,7 @@ pub struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         for state in self.links.values() {
-            if let Some(task) = &state.task {
+            if let Phase::Running(task) = &state.phase {
                 task.abort();
             }
         }
@@ -163,20 +174,23 @@ impl Connection {
         };
         match header.frame_type() {
             FT_LINK_CLOSE => {
-                if let Some(task) = self.links.remove(&key).and_then(|s| s.task) {
+                if let Some(LinkState {
+                    phase: Phase::Running(task),
+                    ..
+                }) = self.links.remove(&key)
+                {
                     task.abort();
                 }
             }
-            FT_LINK_CANCEL => {
-                if let Some(task) = state.task.take() {
-                    if task.is_finished() {
-                        return Ok(());
-                    }
+            FT_LINK_CANCEL => match std::mem::take(&mut state.phase) {
+                Phase::Running(task) if task.is_finished() => state.phase = Phase::Ended,
+                Phase::Running(task) => {
                     task.abort();
-                    state.ended = false;
+                    self.end_link(key, LinkError::interrupted("cancelled"));
                 }
-                self.end_link(key, LinkError::interrupted("cancelled"));
-            }
+                Phase::Open => self.end_link(key, LinkError::interrupted("cancelled")),
+                Phase::Ended => state.phase = Phase::Ended,
+            },
             FT_STREAM_CREDIT => {
                 let stream = header.int("stream").unwrap_or(0);
                 let n = header.int("n").unwrap_or(0).max(0) as usize;
@@ -193,7 +207,7 @@ impl Connection {
                     return Ok(());
                 }
                 let payload = state.partial.remove(&stream).unwrap_or_default();
-                if state.ended {
+                if !matches!(state.phase, Phase::Open) {
                     return Ok(());
                 }
                 if stream != CONTROL_STREAM {
@@ -209,9 +223,9 @@ impl Connection {
 
     fn end_link(&mut self, key: (i64, i64), error: LinkError) {
         if let Some(state) = self.links.get_mut(&key)
-            && !state.ended
+            && matches!(state.phase, Phase::Open)
         {
-            state.ended = true;
+            state.phase = Phase::Ended;
             let _ = self.outbound.send(link_end(key.0, key.1, Some(&error)));
         }
     }
@@ -221,6 +235,19 @@ impl Connection {
             Ok(header) => header,
             Err(error) => return self.end_link(key, error),
         };
+        if header == CROSSING_COMMIT || header == CROSSING_ROLLBACK {
+            // Nothing was written on this link, so both end the same way.
+            if let Some(state) = self.links.get_mut(&key) {
+                state.phase = Phase::Ended;
+            }
+            let (ns, link) = key;
+            for frame in stream_data_frames(ns, link, CONTROL_STREAM, &stream_payload(CROSSING_DONE, &[])) {
+                let _ = self.outbound.send(frame);
+            }
+            let _ = self.outbound.send(stream_end(ns, link, CONTROL_STREAM));
+            let _ = self.outbound.send(link_end(ns, link, None));
+            return;
+        }
         let frame = match parse_plan_frame(header) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
@@ -254,8 +281,7 @@ impl Connection {
             credits,
             outbound: self.outbound.clone(),
         };
-        state.ended = true;
-        state.task = Some(self.runtime.spawn(statement.run()));
+        state.phase = Phase::Running(self.runtime.spawn(statement.run()));
     }
 
     fn hello(&mut self, header: &Header) -> Reply {
@@ -400,6 +426,18 @@ impl Connection {
                     )],
                 }
             }
+            Some(OP_HAS_FUNCTION) => match header.str("name") {
+                Some(name) if !name.is_empty() => vec![encode(
+                    vec![
+                        ("t", FT_RESP_END.into()),
+                        ("id", id.into()),
+                        ("ns", ns.into()),
+                        ("exists", has_function(name, &header.strings("args")).into()),
+                    ],
+                    &[],
+                )],
+                _ => vec![err(id, ns, "InvalidInputException", "HAS_FUNCTION needs a function name")],
+            },
             op => vec![err(
                 id,
                 ns,
