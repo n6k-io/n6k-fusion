@@ -4,7 +4,7 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use rmpv::Value;
 use tokio::sync::Semaphore;
 
-use crate::catalog::{Rpc, RpcFunction};
+use crate::database::{Rpc, RpcFunction};
 use crate::frame::*;
 use crate::link::{MAX_FRAME_ROWS, Outbound};
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::logical_expr::LogicalPlan;
 use serde_json::Value as Json;
 

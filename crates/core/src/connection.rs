@@ -1,18 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use rmpv::Value;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::catalog::{Catalog, Rpc};
-use crate::rpc::{Call, bind_arguments};
+use crate::database::{Database, Databases, Rpc};
 use crate::frame::*;
-use crate::functions::has_function;
+use crate::rpc::{Call, bind_arguments};
 use crate::link::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkError, Outbound, Pending,
-    Statement, TableSnapshot, apply, control_error, into_far, link_end, parse_plan_frame, slice_stream,
+    Statement, apply, control_error, into_far, link_end, parse_plan_frame, slice_stream,
     stream_data_frames, stream_end, stream_payload,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,11 +80,11 @@ impl LinkState {
 /// Synchronous replies come back from `receive`; everything a link sends goes to
 /// `outbound`, in order, from the link's own task.
 pub struct Connection {
-    catalog: Arc<RwLock<Catalog>>,
+    databases: Databases,
     runtime: Handle,
     outbound: Outbound,
     greeted: bool,
-    sessions: BTreeMap<i64, String>,
+    sessions: BTreeMap<i64, Session>,
     links: HashMap<(i64, i64), LinkState>,
     requests: HashMap<(i64, i64), InFlight>,
 }
@@ -93,6 +92,12 @@ pub struct Connection {
 struct InFlight {
     credits: Arc<Semaphore>,
     task: JoinHandle<()>,
+}
+
+/// An `OPEN`ed `ns`: the database its catalog name named.
+struct Session {
+    name: String,
+    database: Arc<dyn Database>,
 }
 
 impl Drop for Connection {
@@ -197,9 +202,9 @@ fn resp_end(id: i64, ns: i64) -> Vec<u8> {
 }
 
 impl Connection {
-    pub fn new(catalog: Arc<RwLock<Catalog>>, runtime: Handle, outbound: Outbound) -> Self {
+    pub fn new(databases: Databases, runtime: Handle, outbound: Outbound) -> Self {
         Self {
-            catalog,
+            databases,
             runtime,
             outbound,
             greeted: false,
@@ -421,10 +426,8 @@ impl Connection {
             Err(error) => return self.end_link(key, error),
         };
         let (ns, link) = key;
-        let tables = {
-            let catalog = self.catalog.read().expect("catalog lock poisoned");
-            catalog.tables().map(|(s, n, t)| TableSnapshot::of(s, n, t)).collect()
-        };
+        let session = &self.sessions[&ns];
+        let (catalog, database) = (session.name.clone(), Arc::clone(&session.database));
         let mut credits = Vec::new();
         let state = self.links.get_mut(&key).expect("checked by link_frame");
         for &slice in &frame.slices {
@@ -441,9 +444,9 @@ impl Connection {
         let statement = Statement {
             ns,
             link,
-            catalog: self.sessions[&ns].clone(),
+            catalog,
+            database,
             frame,
-            tables,
             credits,
             incoming: incoming_rx,
             pending: Arc::clone(&state.pending),
@@ -497,7 +500,16 @@ impl Connection {
         if self.sessions.contains_key(&ns) {
             return open_err("ns is already open");
         }
-        self.sessions.insert(ns, catalog.to_owned());
+        let Some(database) = self.databases.read().expect("databases lock poisoned").get(catalog).cloned() else {
+            return open_err(&format!("this server has no database named {catalog}"));
+        };
+        self.sessions.insert(
+            ns,
+            Session {
+                name: catalog.to_owned(),
+                database,
+            },
+        );
         let caps = intersect(&header.strings("capabilities"), SERVER_OPEN_CAPS);
         encode(
             vec![
@@ -529,8 +541,7 @@ impl Connection {
             _ => &[],
         };
         let call = {
-            let catalog = self.catalog.read().expect("catalog lock poisoned");
-            let Some(rpc) = catalog.rpc(schema, function_name) else {
+            let Some(rpc) = self.sessions[&ns].database.rpc(schema, function_name) else {
                 return vec![err(
                     id,
                     ns,
@@ -538,7 +549,7 @@ impl Connection {
                     &format!("Table Function with name {schema}.{function_name} does not exist!"),
                 )];
             };
-            match bind_arguments(function_name, rpc, args, named) {
+            match bind_arguments(function_name, &rpc, args, named) {
                 Ok(bound) => Call {
                     ns,
                     id,
@@ -560,6 +571,16 @@ impl Connection {
 
     fn request(&mut self, header: &Header) -> Vec<Vec<u8>> {
         let id = header.int("id").unwrap_or(0);
+        if header.int("op") == Some(OP_CATALOG_LIST) {
+            let names: Vec<String> = self.databases.read().expect("databases lock poisoned").keys().cloned().collect();
+            return vec![
+                encode(
+                    vec![("t", FT_RESP_CHUNK.into()), ("id", id.into()), ("catalogs", strings(&names))],
+                    &[],
+                ),
+                encode(vec![("t", FT_RESP_END.into()), ("id", id.into())], &[]),
+            ];
+        }
         let ns = header.int("ns").unwrap_or(0);
         if !self.sessions.contains_key(&ns) {
             return vec![err(id, ns, "IOException", &format!("ns {ns} is not open"))];
@@ -567,7 +588,7 @@ impl Connection {
         if header.int("op") == Some(OP_RPC_SCALAR) {
             return self.call_rpc(header, id, ns);
         }
-        let catalog = self.catalog.read().expect("catalog lock poisoned");
+        let catalog = Arc::clone(&self.sessions[&ns].database);
         match header.int("op") {
             Some(OP_SCHEMA_LIST) => vec![
                 encode(
@@ -585,15 +606,13 @@ impl Connection {
                 let only = header.str("schema");
                 let tables: Vec<Value> = catalog
                     .tables()
-                    .filter(|(schema, _, _)| only.is_none_or(|o| o == *schema))
-                    .map(|(schema, name, table)| {
+                    .into_iter()
+                    .filter(|table| only.is_none_or(|o| o == table.schema))
+                    .map(|table| {
                         map(vec![
-                            ("schema", schema.into()),
-                            ("name", name.into()),
-                            (
-                                "verbs",
-                                strings(if table.inserter.is_some() { &["select", "insert"][..] } else { &["select"] }),
-                            ),
+                            ("schema", table.schema.as_str().into()),
+                            ("name", table.name.as_str().into()),
+                            ("verbs", strings(&table.verbs)),
                             ("primary_keys", strings(&table.primary_keys)),
                             ("not_null", Value::Array(Vec::new())),
                             ("row_ids", false.into()),
@@ -606,7 +625,7 @@ impl Connection {
                 let schemas: Vec<Value> = catalog
                     .schemas()
                     .into_iter()
-                    .filter(|schema| only.is_none_or(|o| o == *schema))
+                    .filter(|schema| only.is_none_or(|o| o == schema))
                     .map(|schema| {
                         map(vec![
                             ("name", schema.into()),
@@ -615,8 +634,11 @@ impl Connection {
                         ])
                     })
                     .collect();
-                let rpcs: Vec<(&str, &str, &Rpc)> =
-                    catalog.rpcs().filter(|(schema, _, _)| only.is_none_or(|o| o == *schema)).collect();
+                let rpcs: Vec<(String, String, Arc<Rpc>)> = catalog
+                    .rpcs()
+                    .into_iter()
+                    .filter(|(schema, _, _)| only.is_none_or(|o| o == schema))
+                    .collect();
                 let mut chunk = vec![
                     ("t", FT_RESP_CHUNK.into()),
                     ("id", id.into()),
@@ -657,7 +679,7 @@ impl Connection {
                         ("t", FT_RESP_END.into()),
                         ("id", id.into()),
                         ("ns", ns.into()),
-                        ("exists", has_function(name, &header.strings("args")).into()),
+                        ("exists", catalog.has_function(name, &header.strings("args")).into()),
                     ],
                     &[],
                 )],

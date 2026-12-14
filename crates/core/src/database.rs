@@ -55,6 +55,9 @@ pub struct Rpc {
     pub function: Arc<dyn RpcFunction>,
 }
 
+/// The server's databases by the name a client's `OPEN` names.
+pub type Databases = Arc<RwLock<BTreeMap<String, Arc<dyn Database>>>>;
+
 pub trait Database: Send + Sync {
     fn tables(&self) -> Vec<TableInfo>;
 

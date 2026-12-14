@@ -2,19 +2,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use datafusion::arrow::array::{Int64Array, new_null_array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion::catalog::memory::{MemTable, MemorySchemaProvider};
-use datafusion::catalog::{Session, TableProvider};
-use datafusion::datasource::TableType;
+use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::Expr;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::substrait::proto::Plan;
@@ -24,7 +19,7 @@ use serde_json::Value as Json;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::catalog::{Inserter, Source, Table};
+use crate::database::{Database, Inserter};
 use crate::security::{Reachable, check_logical, check_plan};
 use crate::frame::*;
 
@@ -371,7 +366,7 @@ pub struct Statement {
     pub link: i64,
     pub catalog: String,
     pub frame: PlanFrame,
-    pub tables: Vec<TableSnapshot>,
+    pub database: Arc<dyn Database>,
     /// One per result stream, indexed by the slice's own stream number.
     pub credits: Vec<Arc<Semaphore>>,
     pub incoming: UnboundedReceiver<Incoming>,

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use std::sync::Mutex as StdMutex;
 
@@ -8,7 +8,9 @@ use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow::record_batch::RecordBatchIterator;
 use n6k_fusion_core::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use n6k_fusion_core::arrow::record_batch::RecordBatch;
-use n6k_fusion_core::catalog::{Catalog, Inserter, Param, Rpc, RpcFunction, Source, Table};
+use n6k_fusion_core::database::{
+    Database, Databases, FunctionDatabase, FunctionTable, Inserter, Param, Rpc, RpcFunction, TableFunction,
+};
 use n6k_fusion_core::connection::Connection;
 use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use pyo3::exceptions::PyValueError;
@@ -61,11 +63,11 @@ fn to_python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>>
     })
 }
 
-struct PySource {
+struct PyTableFunction {
     function: Py<PyAny>,
 }
 
-impl Source for PySource {
+impl TableFunction for PyTableFunction {
     fn batches(&self) -> Result<Vec<RecordBatch>, String> {
         Python::attach(|py| batches_of(self.function.bind(py).call0()?.as_ref())).map_err(|e| e.to_string())
     }
@@ -137,13 +139,37 @@ impl RpcFunction for PyRpc {
     }
 }
 
-#[pyclass(name = "Catalog")]
-struct PyCatalog {
-    inner: Arc<RwLock<Catalog>>,
+#[pyclass(name = "Server")]
+struct PyServer {
+    databases: Databases,
 }
 
 #[pymethods]
-impl PyCatalog {
+impl PyServer {
+    #[new]
+    fn new() -> Self {
+        Self {
+            databases: Arc::default(),
+        }
+    }
+
+    fn add(&self, name: &str, database: &PyFunctionDatabase) -> PyResult<()> {
+        let mut databases = self.databases.write().expect("databases lock poisoned");
+        if databases.contains_key(name) {
+            return Err(PyValueError::new_err(format!("a database named {name} is already added")));
+        }
+        databases.insert(name.to_owned(), Arc::clone(&database.inner) as Arc<dyn Database>);
+        Ok(())
+    }
+}
+
+#[pyclass(name = "FunctionDatabase")]
+struct PyFunctionDatabase {
+    inner: Arc<FunctionDatabase>,
+}
+
+#[pymethods]
+impl PyFunctionDatabase {
     #[new]
     fn new() -> Self {
         Self {
@@ -162,16 +188,14 @@ impl PyCatalog {
         on_insert: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         let arrow_schema = try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let table = Table {
+        let table = FunctionTable {
             schema_ipc,
             schema: Arc::new(arrow_schema),
             primary_keys,
-            source: Arc::new(PySource { function }),
+            function: Arc::new(PyTableFunction { function }),
             inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
         };
         self.inner
-            .write()
-            .expect("catalog lock poisoned")
             .add_table(schema, name, table)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
@@ -199,8 +223,6 @@ impl PyCatalog {
             function: Arc::new(PyRpc { function }),
         };
         self.inner
-            .write()
-            .expect("catalog lock poisoned")
             .add_rpc(schema, name, rpc)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
@@ -215,11 +237,11 @@ struct PyConnection {
 #[pymethods]
 impl PyConnection {
     #[new]
-    fn new(catalog: &PyCatalog) -> Self {
+    fn new(server: &PyServer) -> Self {
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         Self {
-            inner: Some(Connection::new(Arc::clone(&catalog.inner), runtime, sender)),
+            inner: Some(Connection::new(Arc::clone(&server.databases), runtime, sender)),
             outbound: Arc::new(Mutex::new(receiver)),
         }
     }
@@ -251,7 +273,8 @@ impl PyConnection {
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyCatalog>()?;
+    m.add_class::<PyServer>()?;
+    m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PyConnection>()?;
     m.add("PROTOCOL_VERSION", PROTOCOL_VERSION)?;
     m.add("FRAME_TYPES", FRAME_TYPES.iter().copied().collect::<HashMap<_, _>>())?;

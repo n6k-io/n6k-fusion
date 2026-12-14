@@ -1,5 +1,5 @@
-pub mod catalog;
 pub mod connection;
+pub mod database;
 pub mod frame;
 pub mod functions;
 pub mod link;
