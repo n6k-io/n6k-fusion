@@ -1,4 +1,5 @@
 import asyncio
+import struct
 from typing import Any
 
 import pyarrow as pa
@@ -120,18 +121,35 @@ async def test_cancel_and_credit_get_no_reply(served: Server, server_url: str) -
         assert (await recv(ws))[0] == {"t": 10, "id": 1}
 
 
-async def test_link_is_refused_and_its_frames_dropped(served: Server, server_url: str) -> None:
+def control_frame(header: str) -> bytes:
+    encoded = header.encode()
+    return struct.pack("<I", len(encoded)) + encoded
+
+
+async def test_bad_plan_ends_link_with_error(served: Server, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
         await ws.send(pack_frame({"t": 20, "ns": 1, "link": 1}))
+        plan = control_frame("PLAN\n1\n1\n0\n{not json")
+        await ws.send(pack_frame({"t": 24, "ns": 1, "link": 1, "stream": 0, "fin": True}, plan))
         header, _ = await recv(ws)
-        assert header["t"] == 23 and header["ns"] == 1 and header["link"] == 1
-        assert header["exception_type"] == "Not implemented"
-        await ws.send(pack_frame({"t": 24, "ns": 1, "link": 1, "stream": 0, "fin": True}, b"x"))
+        while header["t"] != 23:
+            header, _ = await recv(ws)
+        assert header["ns"] == 1 and header["link"] == 1 and "exception_message" in header
         await ws.send(pack_frame({"t": 22, "ns": 1, "link": 1}))
         await ws.send(pack_frame({"t": 9, "id": 2}))
         assert (await recv(ws))[0] == {"t": 10, "id": 2}
+
+
+async def test_frame_for_unopened_link_closes_socket(served: Server, server_url: str) -> None:
+    async with websockets.connect(f"ws://{server_url}/ws") as ws:
+        await hello(ws)
+        await open_ns(ws)
+        await ws.send(pack_frame({"t": 22, "ns": 1, "link": 9}))
+        with pytest.raises(websockets.ConnectionClosed) as closed:
+            await asyncio.wait_for(ws.recv(), RECV_TIMEOUT_S)
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 1002
 
 
 async def test_server_frame_from_client_closes_socket(served: Server, server_url: str) -> None:

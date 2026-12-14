@@ -1,10 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use rmpv::Value;
+use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
 use crate::frame::*;
+use crate::link::{
+    CONTROL_STREAM, LinkError, Outbound, Statement, TableSnapshot, link_end, parse_plan_frame, slice_stream,
+};
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
 const SERVER_OPEN_CAPS: &[&str] = &[];
@@ -19,16 +25,42 @@ pub enum ProtocolError {
     UnexpectedFrame(i64),
     #[error("frame for link {link} on ns {ns}, which was never opened")]
     UnknownLink { ns: i64, link: i64 },
+    #[error("link {link} on ns {ns} is already open")]
+    DuplicateLink { ns: i64, link: i64 },
+    #[error("link frame on ns {0}, which is not open")]
+    UnknownSession(i64),
 }
 
 /// On `Err`, send the frames and then close the socket.
 pub type Reply = Result<Vec<Vec<u8>>, (Vec<Vec<u8>>, ProtocolError)>;
 
+#[derive(Default)]
+struct LinkState {
+    partial: HashMap<i64, Vec<u8>>,
+    credits: HashMap<i64, Arc<Semaphore>>,
+    task: Option<JoinHandle<()>>,
+    ended: bool,
+}
+
+/// Synchronous replies come back from `receive`; everything a link sends goes to
+/// `outbound`, in order, from the link's own task.
 pub struct Connection {
     catalog: Arc<RwLock<Catalog>>,
+    runtime: Handle,
+    outbound: Outbound,
     greeted: bool,
-    sessions: BTreeSet<i64>,
-    refused_links: BTreeSet<(i64, i64)>,
+    sessions: BTreeMap<i64, String>,
+    links: HashMap<(i64, i64), LinkState>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        for state in self.links.values() {
+            if let Some(task) = &state.task {
+                task.abort();
+            }
+        }
+    }
 }
 
 fn intersect(offered: &[String], ours: &[&str]) -> Vec<String> {
@@ -59,22 +91,31 @@ fn err(id: i64, ns: i64, exception_type: &str, message: &str) -> Vec<u8> {
     )
 }
 
+/// A stream frame is `[u32 little-endian header length][header][Arrow IPC]`; control frames have no Arrow.
+fn control_header(payload: &[u8]) -> Result<&str, LinkError> {
+    let bad = || LinkError::invalid_input("malformed control frame");
+    let length = u32::from_le_bytes(payload.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
+    std::str::from_utf8(payload.get(4..4 + length).ok_or_else(bad)?).map_err(|_| bad())
+}
+
 fn resp_end(id: i64, ns: i64) -> Vec<u8> {
     encode(vec![("t", FT_RESP_END.into()), ("id", id.into()), ("ns", ns.into())], &[])
 }
 
 impl Connection {
-    pub fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
+    pub fn new(catalog: Arc<RwLock<Catalog>>, runtime: Handle, outbound: Outbound) -> Self {
         Self {
             catalog,
+            runtime,
+            outbound,
             greeted: false,
-            sessions: BTreeSet::new(),
-            refused_links: BTreeSet::new(),
+            sessions: BTreeMap::new(),
+            links: HashMap::new(),
         }
     }
 
     pub fn receive(&mut self, raw: &[u8]) -> Reply {
-        let (header, _body) = match decode(raw) {
+        let (header, body) = match decode(raw) {
             Ok(decoded) => decoded,
             Err(e) if !self.greeted => return Err((vec![hello_err(&e.to_string())], e.into())),
             Err(e) => return Err((Vec::new(), e.into())),
@@ -95,35 +136,126 @@ impl Connection {
             FT_REQ => self.request(&header),
             // Every response is complete when sent, so there is nothing to cancel or pace.
             FT_CANCEL | FT_CREDIT | FT_PONG => Vec::new(),
-            FT_LINK_OPEN => vec![self.refuse_link(&header)],
-            FT_LINK_CANCEL | FT_LINK_CLOSE | FT_STREAM_DATA | FT_STREAM_END | FT_STREAM_CREDIT => {
-                let key = (header.int("ns").unwrap_or(0), header.int("link").unwrap_or(0));
-                if !self.refused_links.contains(&key) {
-                    return Err((Vec::new(), ProtocolError::UnknownLink { ns: key.0, link: key.1 }));
-                }
-                if header.frame_type() == FT_LINK_CLOSE {
-                    self.refused_links.remove(&key);
-                }
+            FT_LINK_OPEN | FT_LINK_CANCEL | FT_LINK_CLOSE | FT_STREAM_DATA | FT_STREAM_END | FT_STREAM_CREDIT => {
+                self.link_frame(&header, body).map_err(|e| (Vec::new(), e))?;
                 Vec::new()
             }
             t => return Err((Vec::new(), ProtocolError::UnexpectedFrame(t))),
         })
     }
 
-    fn refuse_link(&mut self, header: &Header) -> Vec<u8> {
+    fn link_frame(&mut self, header: &Header, body: &[u8]) -> Result<(), ProtocolError> {
         let ns = header.int("ns").unwrap_or(0);
         let link = header.int("link").unwrap_or(0);
-        self.refused_links.insert((ns, link));
-        encode(
-            vec![
-                ("t", FT_LINK_END.into()),
-                ("ns", ns.into()),
-                ("link", link.into()),
-                ("exception_type", "Not implemented".into()),
-                ("exception_message", "n6k-fusion: reads are not served yet".into()),
-            ],
-            &[],
-        )
+        if !self.sessions.contains_key(&ns) {
+            return Err(ProtocolError::UnknownSession(ns));
+        }
+        let key = (ns, link);
+        if header.frame_type() == FT_LINK_OPEN {
+            if self.links.contains_key(&key) {
+                return Err(ProtocolError::DuplicateLink { ns, link });
+            }
+            self.links.insert(key, LinkState::default());
+            return Ok(());
+        }
+        let Some(state) = self.links.get_mut(&key) else {
+            return Err(ProtocolError::UnknownLink { ns, link });
+        };
+        match header.frame_type() {
+            FT_LINK_CLOSE => {
+                if let Some(task) = self.links.remove(&key).and_then(|s| s.task) {
+                    task.abort();
+                }
+            }
+            FT_LINK_CANCEL => {
+                if let Some(task) = state.task.take() {
+                    if task.is_finished() {
+                        return Ok(());
+                    }
+                    task.abort();
+                    state.ended = false;
+                }
+                self.end_link(key, LinkError::interrupted("cancelled"));
+            }
+            FT_STREAM_CREDIT => {
+                let stream = header.int("stream").unwrap_or(0);
+                let n = header.int("n").unwrap_or(0).max(0) as usize;
+                if let Some(credits) = state.credits.get(&stream) {
+                    credits.add_permits(n);
+                }
+            }
+            FT_STREAM_END => {}
+            FT_STREAM_DATA => {
+                let stream = header.int("stream").unwrap_or(0);
+                let partial = state.partial.entry(stream).or_default();
+                partial.extend_from_slice(body);
+                if header.bool("fin") != Some(true) {
+                    return Ok(());
+                }
+                let payload = state.partial.remove(&stream).unwrap_or_default();
+                if state.ended {
+                    return Ok(());
+                }
+                if stream != CONTROL_STREAM {
+                    self.end_link(key, LinkError::not_implemented("n6k-fusion does not read rows from the client yet"));
+                    return Ok(());
+                }
+                self.control(key, &payload);
+            }
+            _ => unreachable!("dispatched by receive"),
+        }
+        Ok(())
+    }
+
+    fn end_link(&mut self, key: (i64, i64), error: LinkError) {
+        if let Some(state) = self.links.get_mut(&key)
+            && !state.ended
+        {
+            state.ended = true;
+            let _ = self.outbound.send(link_end(key.0, key.1, Some(&error)));
+        }
+    }
+
+    fn control(&mut self, key: (i64, i64), payload: &[u8]) {
+        let header = match control_header(payload) {
+            Ok(header) => header,
+            Err(error) => return self.end_link(key, error),
+        };
+        let frame = match parse_plan_frame(header) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                let first = header.lines().next().unwrap_or_default();
+                return self.end_link(key, LinkError::not_implemented(format!("n6k-fusion does not serve {first} yet")));
+            }
+            Err(error) => return self.end_link(key, error),
+        };
+        let (ns, link) = key;
+        let tables = {
+            let catalog = self.catalog.read().expect("catalog lock poisoned");
+            catalog.tables().map(|(s, n, t)| TableSnapshot::of(s, n, t)).collect()
+        };
+        let mut credits = Vec::new();
+        let state = self.links.get_mut(&key).expect("checked by link_frame");
+        for &slice in &frame.slices {
+            for k in 0..frame.streams {
+                let semaphore = Arc::new(Semaphore::new(DEFAULT_BATCH_CREDITS as usize));
+                state.credits.insert(slice_stream(slice, false, k), Arc::clone(&semaphore));
+                if k == 0 {
+                    credits.push(semaphore);
+                }
+            }
+        }
+        let statement = Statement {
+            ns,
+            link,
+            catalog: self.sessions[&ns].clone(),
+            frame,
+            tables,
+            credits,
+            outbound: self.outbound.clone(),
+        };
+        state.ended = true;
+        state.task = Some(self.runtime.spawn(statement.run()));
     }
 
     fn hello(&mut self, header: &Header) -> Reply {
@@ -164,12 +296,13 @@ impl Connection {
         if ns == 0 {
             return open_err("ns 0 is reserved");
         }
-        if header.str("catalog").is_none() {
+        let Some(catalog) = header.str("catalog") else {
             return open_err("FT_OPEN has no catalog");
-        }
-        if !self.sessions.insert(ns) {
+        };
+        if self.sessions.contains_key(&ns) {
             return open_err("ns is already open");
         }
+        self.sessions.insert(ns, catalog.to_owned());
         let caps = intersect(&header.strings("capabilities"), SERVER_OPEN_CAPS);
         encode(
             vec![
@@ -186,7 +319,7 @@ impl Connection {
     fn request(&self, header: &Header) -> Vec<Vec<u8>> {
         let id = header.int("id").unwrap_or(0);
         let ns = header.int("ns").unwrap_or(0);
-        if !self.sessions.contains(&ns) {
+        if !self.sessions.contains_key(&ns) {
             return vec![err(id, ns, "IOException", &format!("ns {ns} is not open"))];
         }
         let catalog = self.catalog.read().expect("catalog lock poisoned");

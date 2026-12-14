@@ -18,25 +18,63 @@ def test_show_tables(server: Server, server_url: str, client: duckdb.DuckDBPyCon
     assert [(c[0], c[1], c[3]) for c in columns] == [("id", "BIGINT", "PRI"), ("name", "VARCHAR", None)]
 
 
-def test_select_fails_fast_until_reads_are_served(
-    server: Server, server_url: str, client: duckdb.DuckDBPyConnection
-) -> None:
-    server.table("main", "items", lambda: ITEMS, primary_keys=["id"])
-    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
-    outcome: list[BaseException] = []
+def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10) -> list[tuple[object, ...]]:
+    """The query's rows; a hang fails the test instead of the run."""
+    outcome: list[object] = []
 
-    def select() -> None:
+    def run() -> None:
         try:
-            client.execute("SELECT * FROM db.main.items").fetchall()
+            outcome.append(client.execute(sql).fetchall())
         except BaseException as exc:
             outcome.append(exc)
 
-    thread = threading.Thread(target=select)
+    thread = threading.Thread(target=run)
     thread.start()
-    thread.join(timeout=10)
+    thread.join(timeout=seconds)
     if thread.is_alive():
         client.interrupt()
-        thread.join(timeout=10)
-        pytest.fail("SELECT did not finish within 10s")
-    assert len(outcome) == 1 and isinstance(outcome[0], duckdb.Error)
-    assert "reads are not served yet" in str(outcome[0])
+        thread.join(timeout=seconds)
+        pytest.fail(f"{sql!r} did not finish within {seconds}s")
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0]  # type: ignore[return-value]
+
+
+def test_select_star(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    server.table("main", "items", lambda: ITEMS, primary_keys=["id"])
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert run_within(client, "SELECT * FROM db.main.items") == [(1, "a"), (2, "b")]
+
+
+def test_select_calls_python_per_query(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    rows = [ITEMS]
+    server.table("main", "items", lambda: rows[0], arrow_schema=ITEMS.schema)
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert run_within(client, "SELECT * FROM db.main.items") == [(1, "a"), (2, "b")]
+    rows[0] = ITEMS.slice(1)
+    assert run_within(client, "SELECT * FROM db.main.items") == [(2, "b")]
+
+
+def test_select_from_second_schema(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    server.table("main", "items", lambda: ITEMS)
+    server.table("other", "items", lambda: ITEMS.slice(0, 1))
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert run_within(client, "SELECT * FROM db.other.items") == [(1, "a")]
+
+
+def test_python_error_reaches_client(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    def broken() -> pa.Table:
+        raise RuntimeError("source exploded")
+
+    server.table("main", "items", broken, arrow_schema=ITEMS.schema)
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    with pytest.raises(duckdb.Error, match="source exploded"):
+        run_within(client, "SELECT * FROM db.main.items")
+
+
+def test_large_result_respects_credits(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    n = 200_000
+    big = pa.table({"id": pa.array(range(n), pa.int64()), "name": [f"n{i}" for i in range(n)]})
+    server.table("main", "big", lambda: big)
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert run_within(client, "SELECT count(*), sum(id) FROM db.main.big", seconds=30) == [(n, n * (n - 1) // 2)]

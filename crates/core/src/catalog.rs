@@ -1,4 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
@@ -6,9 +10,16 @@ pub enum CatalogError {
     Duplicate { schema: String, name: String },
 }
 
+/// Called once per query that reads the table; blocking.
+pub trait Source: Send + Sync {
+    fn batches(&self) -> Result<Vec<RecordBatch>, String>;
+}
+
 pub struct Table {
     pub schema_ipc: Vec<u8>,
+    pub schema: SchemaRef,
     pub primary_keys: Vec<String>,
+    pub source: Arc<dyn Source>,
 }
 
 #[derive(Default)]
