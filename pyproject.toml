@@ -1,0 +1,30 @@
+[project]
+name = "n6k-fusion"
+version = "0.0.1"
+description = "n6k server on DataFusion"
+license = "MIT"
+requires-python = ">=3.14"
+dependencies = [
+    "pyarrow>=26",
+    "starlette>=0.48",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2",
+    "uvicorn[standard]>=0.54",
+    "duckdb==2.0.0",
+    "n6k-duckdb>=0.13.5",
+]
+
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+manifest-path = "crates/py/Cargo.toml"
+python-source = "python"
+module-name = "n6k_fusion._core"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
