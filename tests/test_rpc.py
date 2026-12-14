@@ -2,7 +2,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 
-from n6k_fusion import Server
+from n6k_fusion import Database
 
 from test_attach import run_within
 
@@ -19,9 +19,9 @@ def hello(name: str) -> pa.Table:
 
 
 @pytest.fixture
-def db(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
-    server.rpc("main", "scaled", scaled, returns=SCALED)
-    server.rpc("main", "hello", hello, returns=GREETING)
+def db(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+    database.rpc("main.scaled", scaled, returns=SCALED)
+    database.rpc("main.hello", hello, returns=GREETING)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     return client
 
@@ -54,32 +54,32 @@ def test_large_result_respects_credits(db: duckdb.DuckDBPyConnection) -> None:
     assert run_within(db, f"SELECT count(*), sum(i) FROM db.scaled({n})", seconds=30) == [(n, n * (n - 1) // 2)]
 
 
-def test_python_error_reaches_client(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_python_error_reaches_client(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     def broken(n: int) -> pa.Table:
         raise RuntimeError(f"rpc exploded on {n}")
 
-    server.rpc("main", "broken", broken, returns=SCALED)
+    database.rpc("main.broken", broken, returns=SCALED)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     with pytest.raises(duckdb.Error, match="rpc exploded on 7"):
         run_within(client, "SELECT * FROM db.broken(7)")
 
 
-def test_wrong_result_schema_is_an_error(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_wrong_result_schema_is_an_error(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     def liar(n: int) -> pa.Table:
         return hello("x")
 
-    server.rpc("main", "liar", liar, returns=SCALED)
+    database.rpc("main.liar", liar, returns=SCALED)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     with pytest.raises(duckdb.Error, match="liar"):
         run_within(client, "SELECT * FROM db.liar(1)")
 
 
-def test_unannotated_parameter_is_refused(server: Server) -> None:
+def test_unannotated_parameter_is_refused(database: Database) -> None:
     with pytest.raises(ValueError, match="parameter 'n' has no type annotation"):
-        server.rpc("main", "untyped", lambda n: hello("x"), returns=GREETING)
+        database.rpc("main.untyped", lambda n: hello("x"), returns=GREETING)
 
 
-def test_duplicate_name_is_refused(server: Server) -> None:
-    server.rpc("main", "hello", hello, returns=GREETING)
+def test_duplicate_name_is_refused(database: Database) -> None:
+    database.rpc("main.hello", hello, returns=GREETING)
     with pytest.raises(ValueError, match="already registered"):
-        server.rpc("main", "hello", hello, returns=GREETING)
+        database.rpc("main.hello", hello, returns=GREETING)

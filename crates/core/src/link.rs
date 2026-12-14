@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::catalog::{Inserter, Source, Table};
+use crate::security::{Reachable, check_logical, check_plan};
 use crate::frame::*;
 
 pub const CONTROL_STREAM: i64 = 0;
@@ -148,100 +149,36 @@ pub fn slice_stream(slice: i64, into_far: bool, stream: i64) -> i64 {
     1 + ((((slice << 1) | i64::from(into_far)) << 16) | stream)
 }
 
-struct SourceTable {
-    schema: SchemaRef,
-    source: Arc<dyn Source>,
-}
-
-impl std::fmt::Debug for SourceTable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SourceTable").field("schema", &self.schema).finish_non_exhaustive()
-    }
-}
-
-#[async_trait]
-impl TableProvider for SourceTable {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let source = Arc::clone(&self.source);
-        let batches = tokio::task::spawn_blocking(move || source.batches())
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .map_err(DataFusionError::Execution)?;
-        MemTable::try_new(Arc::clone(&self.schema), vec![batches])?
-            .scan(state, projection, filters, limit)
-            .await
-    }
-}
-
-pub struct TableSnapshot {
-    pub schema: String,
-    pub name: String,
-    pub arrow_schema: SchemaRef,
-    pub source: Arc<dyn Source>,
-    pub inserter: Option<Arc<dyn Inserter>>,
-}
-
-impl TableSnapshot {
-    pub fn of(schema: &str, name: &str, table: &Table) -> Self {
-        Self {
-            schema: schema.to_owned(),
-            name: name.to_owned(),
-            arrow_schema: Arc::clone(&table.schema),
-            source: Arc::clone(&table.source),
-            inserter: table.inserter.clone(),
-        }
-    }
-
-    fn clone_ref(&self) -> Self {
-        Self {
-            schema: self.schema.clone(),
-            name: self.name.clone(),
-            arrow_schema: Arc::clone(&self.arrow_schema),
-            source: Arc::clone(&self.source),
-            inserter: self.inserter.clone(),
-        }
-    }
-}
-
-fn session(catalog: &str, tables: Vec<TableSnapshot>) -> Result<SessionContext, LinkError> {
+/// A DataFusion session holding `databases`, each under its name; the first is the default catalog.
+fn session(databases: &[(String, Arc<dyn Database>)]) -> Result<SessionContext, LinkError> {
+    let default = &databases[0].0;
     let ctx = SessionContext::new_with_config(
         SessionConfig::new()
-            .with_default_catalog_and_schema(catalog, "main")
+            .with_default_catalog_and_schema(default, "main")
             .with_batch_size(MAX_FRAME_ROWS),
     );
-    let df_catalog = ctx
-        .catalog(catalog)
-        .ok_or_else(|| LinkError::invalid_input(format!("catalog {catalog} was not created")))?;
-    for table in tables {
-        let schema = match df_catalog.schema(&table.schema) {
-            Some(schema) => schema,
+    for (name, database) in databases {
+        let catalog = match ctx.catalog(name) {
+            Some(catalog) => catalog,
             None => {
-                let schema = Arc::new(MemorySchemaProvider::new());
-                df_catalog.register_schema(&table.schema, schema.clone())?;
-                schema
+                let catalog = Arc::new(MemoryCatalogProvider::new());
+                ctx.register_catalog(name, catalog.clone());
+                catalog
             }
         };
-        schema.register_table(
-            table.name,
-            Arc::new(SourceTable {
-                schema: table.arrow_schema,
-                source: table.source,
-            }),
-        )?;
+        for table in database.tables() {
+            let schema = match catalog.schema(&table.schema) {
+                Some(schema) => schema,
+                None => {
+                    let schema = Arc::new(MemorySchemaProvider::new());
+                    catalog.register_schema(&table.schema, schema.clone())?;
+                    schema
+                }
+            };
+            if let Some(provider) = database.table_provider(&table.schema, &table.name) {
+                schema.register_table(table.name, provider)?;
+            }
+        }
     }
     Ok(ctx)
 }
@@ -459,12 +396,20 @@ impl Statement {
         self.outbound.send(frame).map_err(|_| LinkError::invalid_input("socket closed"))
     }
 
+    fn reachable(&self) -> Reachable<'_> {
+        Reachable {
+            catalog: &self.catalog,
+            tables: self.database.tables().into_iter().map(|t| (t.schema, t.name)).collect(),
+        }
+    }
+
     async fn execute(mut self) -> Result<(), LinkError> {
         let [slice] = self.frame.slices[..] else {
             return Err(LinkError::not_implemented("n6k-fusion serves one slice per statement"));
         };
         let json: Json =
             serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
+        check_plan(&json, &self.reachable())?;
         for k in 1..self.frame.streams {
             self.send(stream_end(self.ns, self.link, slice_stream(slice, false, k)))?;
         }
@@ -478,9 +423,9 @@ impl Statement {
     async fn read(&self, slice: i64, json: Json) -> Result<(), LinkError> {
         let plan: Plan = serde_json::from_value(unwrap_slices(json)?)
             .map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-        let tables = self.tables.iter().map(TableSnapshot::clone_ref).collect();
-        let ctx = session(&self.catalog, tables)?;
+        let ctx = session(&[(self.catalog.clone(), Arc::clone(&self.database))])?;
         let logical = from_substrait_plan(&ctx.state(), &plan).await?;
+        check_logical(&logical, &self.reachable())?;
         let mut batches = ctx.execute_logical_plan(logical).await?.execute_stream().await?;
         let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {
@@ -491,14 +436,13 @@ impl Statement {
 
     async fn insert(&mut self, slice: i64, write: WriteSpec) -> Result<(), LinkError> {
         let table = self
-            .tables
-            .iter()
-            .find(|t| t.schema == write.schema && t.name == write.table)
+            .database
+            .table(&write.schema, &write.table)
             .ok_or_else(|| LinkError::invalid_input(format!("no table {}.{}", write.schema, write.table)))?;
-        let inserter = table.inserter.clone().ok_or_else(|| {
+        let inserter = self.database.inserter(&write.schema, &write.table).ok_or_else(|| {
             LinkError::permission(format!("{}.{} does not take inserts", write.schema, write.table))
         })?;
-        let target = Arc::clone(&table.arrow_schema);
+        let target = table.arrow_schema;
         let mut arrow: HashMap<i64, Vec<u8>> = HashMap::new();
         let mut open: usize = self.frame.streams as usize;
         while open > 0 {

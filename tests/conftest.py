@@ -10,7 +10,7 @@ from n6k_server.extension import load_n6k
 from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
 
-from n6k_fusion import Server
+from n6k_fusion import Database, Server
 
 
 def _free_port() -> int:
@@ -20,8 +20,16 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-def server() -> Server:
-    return Server()
+def database() -> Database:
+    return Database()
+
+
+@pytest.fixture
+def server(database: Database) -> Server:
+    """Serves ``database`` as ``db``."""
+    server = Server()
+    server.add("db", database)
+    return server
 
 
 @pytest.fixture

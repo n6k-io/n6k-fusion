@@ -2,17 +2,17 @@ import duckdb
 import pyarrow as pa
 import pytest
 
-from n6k_fusion import Server
+from n6k_fusion import Database
 
 from test_attach import run_within
 from test_writes import ITEMS, Recorder
 
 
 @pytest.fixture
-def tables(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> tuple[Recorder, Recorder]:
+def tables(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> tuple[Recorder, Recorder]:
     a, b = Recorder(), Recorder()
-    server.table("main", "a", lambda: ITEMS.empty_table(), on_insert=a)
-    server.table("main", "b", lambda: ITEMS.empty_table(), on_insert=b)
+    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
+    database.table("main.b", lambda: ITEMS.empty_table(), on_insert=b)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     return a, b
 
@@ -42,8 +42,8 @@ def test_commit_applies_each_statement_in_order(
     assert [[r["name"] for r in call] for call in b.calls] == [["second"]]
 
 
-def test_read_inside_transaction(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    server.table("main", "items", lambda: pa.table({"id": pa.array([7], pa.int64())}))
+def test_read_inside_transaction(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    database.table("main.items", lambda: pa.table({"id": pa.array([7], pa.int64())}))
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
     assert run_within(client, "SELECT * FROM db.main.items") == [(7,)]
@@ -51,11 +51,11 @@ def test_read_inside_transaction(server: Server, server_url: str, client: duckdb
     run_within(client, "COMMIT")
 
 
-def test_commit_failure_reaches_client(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_commit_failure_reaches_client(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     def refuse(rows: pa.Table) -> None:
         raise ValueError("ledger is closed")
 
-    server.table("main", "a", lambda: ITEMS.empty_table(), on_insert=refuse)
+    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=refuse)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
@@ -64,15 +64,15 @@ def test_commit_failure_reaches_client(server: Server, server_url: str, client: 
 
 
 def test_failed_statement_discards_transaction(
-    server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+    database: Database, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     a = Recorder()
 
     def broken() -> pa.Table:
         raise RuntimeError("source down")
 
-    server.table("main", "a", lambda: ITEMS.empty_table(), on_insert=a)
-    server.table("main", "broken", broken, arrow_schema=ITEMS)
+    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
+    database.table("main.broken", broken, arrow_schema=ITEMS)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
@@ -84,10 +84,10 @@ def test_failed_statement_discards_transaction(
 
 
 def test_disconnect_mid_transaction_applies_nothing(
-    server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+    database: Database, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     a = Recorder()
-    server.table("main", "a", lambda: ITEMS.empty_table(), on_insert=a)
+    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
@@ -95,15 +95,15 @@ def test_disconnect_mid_transaction_applies_nothing(
     assert a.calls == []
 
 
-def test_commit_is_not_atomic_across_tables(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_commit_is_not_atomic_across_tables(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     """Limit, pinned: each insert is applied in turn, so one that fails leaves earlier ones applied."""
     a = Recorder()
 
     def refuse(rows: pa.Table) -> None:
         raise ValueError("b refuses")
 
-    server.table("main", "a", lambda: ITEMS.empty_table(), on_insert=a)
-    server.table("main", "b", lambda: ITEMS.empty_table(), on_insert=refuse)
+    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
+    database.table("main.b", lambda: ITEMS.empty_table(), on_insert=refuse)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
@@ -114,10 +114,10 @@ def test_commit_is_not_atomic_across_tables(server: Server, server_url: str, cli
 
 
 def test_transaction_does_not_read_its_own_inserts(
-    server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+    database: Database, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     """Limit, pinned: reads come from the table's Python function, which has not seen uncommitted rows."""
-    server.table("main", "a", lambda: ITEMS.empty_table(), on_insert=Recorder())
+    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=Recorder())
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")

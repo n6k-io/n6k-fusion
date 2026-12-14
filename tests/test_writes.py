@@ -2,7 +2,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 
-from n6k_fusion import Server
+from n6k_fusion import Database
 
 from test_attach import run_within
 
@@ -26,9 +26,9 @@ class Recorder:
 
 
 @pytest.fixture
-def inserted(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Recorder:
+def inserted(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> Recorder:
     recorder = Recorder()
-    server.table("main", "items", lambda: ITEMS.empty_table(), primary_keys=["id"], on_insert=recorder)
+    database.table("main.items", lambda: ITEMS.empty_table(), primary_keys=["id"], on_insert=recorder)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     return recorder
 
@@ -69,18 +69,18 @@ def test_insert_listed_as_verb(client: duckdb.DuckDBPyConnection, inserted: Reco
     assert verbs == [(["select", "insert"],)]
 
 
-def test_insert_without_hook_is_refused(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    server.table("main", "items", lambda: ITEMS.empty_table())
+def test_insert_without_hook_is_refused(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    database.table("main.items", lambda: ITEMS.empty_table())
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     with pytest.raises(duckdb.Error):
         run_within(client, "INSERT INTO db.main.items VALUES (9, 'z', 9.0, 'x')")
 
 
-def test_python_error_fails_the_insert(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_python_error_fails_the_insert(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     def refuse(rows: pa.Table) -> None:
         raise ValueError("no room for row 9")
 
-    server.table("main", "items", lambda: ITEMS.empty_table(), on_insert=refuse)
+    database.table("main.items", lambda: ITEMS.empty_table(), on_insert=refuse)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     with pytest.raises(duckdb.Error, match="no room for row 9"):
         run_within(client, "INSERT INTO db.main.items VALUES (9, 'z', 9.0, 'x')")

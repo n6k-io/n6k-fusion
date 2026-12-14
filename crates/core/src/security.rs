@@ -1,0 +1,152 @@
+//! What a client's plan may reach. Fails closed: anything not recognised is refused.
+
+use std::collections::HashSet;
+
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::LogicalPlan;
+use serde_json::Value as Json;
+
+use crate::link::LinkError;
+
+/// Substrait relation kinds that read outside the registered tables or change state.
+const FORBIDDEN_RELATIONS: &[&str] = &[
+    "localFiles",
+    "extensionTable",
+    "write",
+    "ddl",
+    "update",
+    "exchange",
+    "expand",
+    "reference",
+];
+const EXTENSION_RELATIONS: &[&str] = &["extensionSingle", "extensionMulti", "extensionLeaf"];
+const CROSSING_PREFIX: &str = "type.googleapis.com/crossing.";
+/// Crossing's relations n6k-fusion serves; other crossing relations are not served yet.
+const SERVED_CROSSING: &[&str] = &["Slice", "Seam", "Write"];
+
+/// The `(schema, table)`s a session may name.
+pub struct Reachable<'a> {
+    pub catalog: &'a str,
+    pub tables: HashSet<(String, String)>,
+}
+
+fn refuse(message: String) -> LinkError {
+    LinkError::permission(format!("n6k-fusion refuses {message}"))
+}
+
+/// The plan's JSON, before anything runs.
+pub fn check_plan(plan: &Json, reachable: &Reachable<'_>) -> Result<(), LinkError> {
+    match plan {
+        Json::Object(map) => {
+            for (key, value) in map {
+                if FORBIDDEN_RELATIONS.contains(&key.as_str()) {
+                    return Err(refuse(format!("a {key} relation")));
+                }
+                if EXTENSION_RELATIONS.contains(&key.as_str()) {
+                    check_extension(value)?;
+                }
+                if key == "namedTable" {
+                    check_named_table(value, reachable)?;
+                }
+                check_plan(value, reachable)?;
+            }
+            Ok(())
+        }
+        Json::Array(items) => items.iter().try_for_each(|item| check_plan(item, reachable)),
+        _ => Ok(()),
+    }
+}
+
+fn check_extension(relation: &Json) -> Result<(), LinkError> {
+    let kind = relation.get("detail").and_then(|d| d.get("@type")).and_then(Json::as_str).unwrap_or_default();
+    match kind.strip_prefix(CROSSING_PREFIX) {
+        Some(name) if SERVED_CROSSING.contains(&name) => Ok(()),
+        Some(name) => Err(LinkError::not_implemented(format!("n6k-fusion does not serve crossing.{name} yet"))),
+        None => Err(refuse(format!("the extension relation {kind:?}"))),
+    }
+}
+
+fn check_named_table(named: &Json, reachable: &Reachable<'_>) -> Result<(), LinkError> {
+    let names: Vec<&str> = named
+        .get("names")
+        .and_then(Json::as_array)
+        .map(|names| names.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    let (schema, table) = match names[..] {
+        [catalog, schema, table] if catalog == reachable.catalog => (schema, table),
+        [schema, table] => (schema, table),
+        _ => return Err(refuse(format!("the table {names:?}"))),
+    };
+    if reachable.tables.contains(&(schema.to_owned(), table.to_owned())) {
+        Ok(())
+    } else {
+        Err(refuse(format!("the table {names:?}")))
+    }
+}
+
+/// The plan DataFusion built from it: only plain relational nodes, scanning only registered tables.
+pub fn check_logical(plan: &LogicalPlan, reachable: &Reachable<'_>) -> Result<(), LinkError> {
+    let mut refusal = None;
+    plan.apply_with_subqueries(|node| {
+        let problem = match node {
+            LogicalPlan::TableScan(scan) => {
+                let name = &scan.table_name;
+                let catalog_ok = name.catalog().is_none_or(|c| c == reachable.catalog);
+                let schema = name.schema().unwrap_or("main");
+                (!catalog_ok || !reachable.tables.contains(&(schema.to_owned(), name.table().to_owned())))
+                    .then(|| format!("a scan of {name}"))
+            }
+            LogicalPlan::Projection(_)
+            | LogicalPlan::Filter(_)
+            | LogicalPlan::Window(_)
+            | LogicalPlan::Aggregate(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Join(_)
+            | LogicalPlan::Repartition(_)
+            | LogicalPlan::Union(_)
+            | LogicalPlan::EmptyRelation(_)
+            | LogicalPlan::Subquery(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::Values(_)
+            | LogicalPlan::Distinct(_)
+            | LogicalPlan::Unnest(_) => None,
+            other => Some(format!("a {} node", other.display())),
+        };
+        match problem {
+            Some(problem) => {
+                refusal = Some(refuse(problem));
+                Ok(TreeNodeRecursion::Stop)
+            }
+            None => Ok(TreeNodeRecursion::Continue),
+        }
+    })?;
+    refusal.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reachable() -> Reachable<'static> {
+        Reachable {
+            catalog: "db",
+            tables: [("main".to_owned(), "items".to_owned())].into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn every_captured_read_plan_passes() {
+        for name in ["scan", "project_filter", "limit_sort", "agg", "in_like_case", "window", "near_join"] {
+            let path = format!("{}/../../tests/fixtures/plans/{name}.json", env!("CARGO_MANIFEST_DIR"));
+            let json: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            check_plan(&json, &reachable()).unwrap_or_else(|e| panic!("{name}: {}", e.message));
+        }
+    }
+
+    #[test]
+    fn refuses_forbidden_relation_anywhere() {
+        let json = serde_json::json!({"a": [{"b": {"localFiles": {}}}]});
+        assert_eq!(check_plan(&json, &reachable()).unwrap_err().exception_type, "Permission");
+    }
+}

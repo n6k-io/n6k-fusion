@@ -10,7 +10,7 @@ import websockets
 from n6k_protocol import pack_frame, protocol, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 
-from n6k_fusion import Server, _core
+from n6k_fusion import Database, _core
 
 ITEMS = pa.table({"id": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
 
@@ -45,12 +45,12 @@ def test_constants_match_protocol() -> None:
 
 
 @pytest.fixture
-def served(server: Server) -> Server:
-    server.table("main", "items", lambda: ITEMS, primary_keys=["id"])
-    return server
+def served(database: Database) -> Database:
+    database.table("main.items", lambda: ITEMS, primary_keys=["id"])
+    return database
 
 
-async def test_catalog_ops(served: Server, server_url: str) -> None:
+async def test_catalog_ops(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -74,7 +74,7 @@ async def test_catalog_ops(served: Server, server_url: str) -> None:
         assert (await recv(ws))[0] == {"t": 4, "id": 3, "ns": 1}
 
 
-async def test_unknown_table_is_catalog_error(served: Server, server_url: str) -> None:
+async def test_unknown_table_is_catalog_error(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -83,7 +83,7 @@ async def test_unknown_table_is_catalog_error(served: Server, server_url: str) -
         assert header["t"] == 5 and header["id"] == 1 and header["exception_type"] == "CatalogException"
 
 
-async def test_unsupported_op_is_err(served: Server, server_url: str) -> None:
+async def test_unsupported_op_is_err(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -92,14 +92,14 @@ async def test_unsupported_op_is_err(served: Server, server_url: str) -> None:
         assert header["t"] == 5 and header["id"] == 7 and header["ns"] == 1
 
 
-async def test_first_frame_must_be_hello(served: Server, server_url: str) -> None:
+async def test_first_frame_must_be_hello(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await ws.send(pack_frame({"t": 15, "ns": 1, "catalog": "db"}))
         header, _ = await recv(ws)
         assert header["t"] == 13
 
 
-async def test_protocol_version_mismatch(served: Server, server_url: str) -> None:
+async def test_protocol_version_mismatch(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await ws.send(pack_frame({"t": 11, "token": "", "protocol_version": N6K_PROTOCOL_VERSION + 1}))
         header, _ = await recv(ws)
@@ -124,7 +124,7 @@ async def test_protocol_version_mismatch(served: Server, server_url: str) -> Non
         ("no_such_function", [], False),
     ],
 )
-async def test_has_function(served: Server, server_url: str, name: str, args: list[str], exists: bool) -> None:
+async def test_has_function(served: Database, server_url: str, name: str, args: list[str], exists: bool) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await ws.send(pack_frame({"t": 15, "ns": 1, "catalog": "db", "capabilities": ["has_function"]}))
@@ -134,7 +134,7 @@ async def test_has_function(served: Server, server_url: str, name: str, args: li
         assert (await recv(ws))[0] == {"t": 4, "id": 1, "ns": 1, "exists": exists}
 
 
-async def test_has_function_refuses_empty_name(served: Server, server_url: str) -> None:
+async def test_has_function_refuses_empty_name(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -143,14 +143,14 @@ async def test_has_function_refuses_empty_name(served: Server, server_url: str) 
         assert header["t"] == 5 and header["exception_type"] == "InvalidInputException"
 
 
-async def test_cancel_running_rpc_ends_it_cancelled(server: Server, server_url: str) -> None:
+async def test_cancel_running_rpc_ends_it_cancelled(database: Database, server_url: str) -> None:
     release = threading.Event()
 
     def slow(n: int) -> pa.Table:
         release.wait(RECV_TIMEOUT_S * 2)
         return ITEMS
 
-    server.rpc("main", "slow", slow, returns=ITEMS.schema)
+    database.rpc("main.slow", slow, returns=ITEMS.schema)
     try:
         async with websockets.connect(f"ws://{server_url}/ws") as ws:
             await hello(ws)
@@ -162,7 +162,7 @@ async def test_cancel_running_rpc_ends_it_cancelled(server: Server, server_url: 
         release.set()
 
 
-async def test_cancel_id_zero_closes_session(served: Server, server_url: str) -> None:
+async def test_cancel_id_zero_closes_session(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -172,14 +172,14 @@ async def test_cancel_id_zero_closes_session(served: Server, server_url: str) ->
         assert header["t"] == 5 and "not open" in header["exception_message"]
 
 
-async def test_ping_gets_pong(served: Server, server_url: str) -> None:
+async def test_ping_gets_pong(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await ws.send(pack_frame({"t": 9, "id": 4}))
         assert (await recv(ws))[0] == {"t": 10, "id": 4}
 
 
-async def test_cancel_and_credit_get_no_reply(served: Server, server_url: str) -> None:
+async def test_cancel_and_credit_get_no_reply(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -194,7 +194,7 @@ def control_frame(header: str) -> bytes:
     return struct.pack("<I", len(encoded)) + encoded
 
 
-async def test_bad_plan_ends_link_with_error(served: Server, server_url: str) -> None:
+async def test_bad_plan_ends_link_with_error(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -216,14 +216,14 @@ SCAN_ITEMS = pa.table(
 )
 
 
-async def test_link_cancel_interrupts_running_statement(server: Server, server_url: str) -> None:
+async def test_link_cancel_interrupts_running_statement(database: Database, server_url: str) -> None:
     release = threading.Event()
 
     def slow() -> pa.Table:
         release.wait(RECV_TIMEOUT_S * 2)
         return SCAN_ITEMS
 
-    server.table("main", "items", slow, arrow_schema=SCAN_ITEMS.schema)
+    database.table("main.items", slow, arrow_schema=SCAN_ITEMS.schema)
     try:
         async with websockets.connect(f"ws://{server_url}/ws") as ws:
             await hello(ws)
@@ -241,7 +241,7 @@ async def test_link_cancel_interrupts_running_statement(server: Server, server_u
 
 
 @pytest.mark.parametrize("verb", ["COMMIT", "ROLLBACK"])
-async def test_bare_transaction_end_is_done(served: Server, server_url: str, verb: str) -> None:
+async def test_bare_transaction_end_is_done(served: Database, server_url: str, verb: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -254,7 +254,7 @@ async def test_bare_transaction_end_is_done(served: Server, server_url: str, ver
         assert (await recv(ws))[0] == {"t": 23, "ns": 1, "link": 1}
 
 
-async def test_frame_for_unopened_link_closes_socket(served: Server, server_url: str) -> None:
+async def test_frame_for_unopened_link_closes_socket(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await open_ns(ws)
@@ -264,7 +264,7 @@ async def test_frame_for_unopened_link_closes_socket(served: Server, server_url:
         assert closed.value.rcvd is not None and closed.value.rcvd.code == 1002
 
 
-async def test_server_frame_from_client_closes_socket(served: Server, server_url: str) -> None:
+async def test_server_frame_from_client_closes_socket(served: Database, server_url: str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         await ws.send(pack_frame({"t": 4, "id": 1, "ns": 1}))
