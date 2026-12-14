@@ -15,11 +15,18 @@ pub trait Source: Send + Sync {
     fn batches(&self) -> Result<Vec<RecordBatch>, String>;
 }
 
+/// Called at COMMIT with every row a transaction inserted into the table, in the table's
+/// schema; blocking. An error fails the commit.
+pub trait Inserter: Send + Sync {
+    fn insert(&self, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
+}
+
 pub struct Table {
     pub schema_ipc: Vec<u8>,
     pub schema: SchemaRef,
     pub primary_keys: Vec<String>,
     pub source: Arc<dyn Source>,
+    pub inserter: Option<Arc<dyn Inserter>>,
 }
 
 /// Called once per request with the arguments the client passed, by parameter name; blocking.

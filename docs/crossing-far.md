@@ -39,6 +39,24 @@ Near then sends `STREAM_CREDIT` and `LINK_CLOSE`.
 With `ends_transaction = 0`, far replies `DONE` (or `ERROR\n<type>\n<message>`) on control and waits for
 `COMMIT`/`ROLLBACK`, answered with `DONE` before control closes.
 
+## An insert
+
+`INSERT` (autocommit too) sends `PLAN` with `ends_transaction = 0`. The root `Slice` wraps a `crossing.Write`
+`extensionSingle` (`verb` 1, `schema`, `table`, `setColumns`) over a `crossing.Seam` `extensionLeaf`.
+
+1. Near sends the rows on the slice's near → far streams (65537.. for slice 0): row frames carry Arrow with
+   columns `c0..` in `setColumns` order; frames with no Arrow (`"<seq> 9999999999999 …"`) carry none. Then
+   `STREAM_END` on every one of those streams.
+2. Far sends `STREAM_CREDIT {n: 1}` for each frame it takes.
+3. Far sends the affected count as one row, one `BIGINT` column, on stream 1; `STREAM_END` on stream 1 and
+   on the near → far streams; then `DONE` on control.
+4. Near may send a report frame and `STREAM_END`s on far → near streams; far ignores them.
+5. `COMMIT` (or `ROLLBACK`) on control; far replies `DONE` (or `ERROR\n<type>\n<message>`), closes control,
+   `LINK_END`.
+
+pykit's server calls its insert hook during step 1–3, so a rolled-back insert still reaches Python. n6k-fusion
+holds the rows until `COMMIT`.
+
 ## RPC (`REQ_RPC_SCALAR`, op 8)
 
 Not a link: a plain request. The client lists RPCs from `TABLES_LIST`'s `functions` and, with

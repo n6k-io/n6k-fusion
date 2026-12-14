@@ -11,9 +11,12 @@ use crate::rpc::{Call, bind_arguments};
 use crate::frame::*;
 use crate::functions::has_function;
 use crate::link::{
-    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, LinkError, Outbound, Statement,
-    TableSnapshot, link_end, parse_plan_frame, slice_stream, stream_data_frames, stream_end, stream_payload,
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkError, Outbound, Pending,
+    Statement, TableSnapshot, apply, control_error, into_far, link_end, parse_plan_frame, slice_stream,
+    stream_data_frames, stream_end, stream_payload,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
 const SERVER_OPEN_CAPS: &[&str] = &["has_function", "rpc_signatures"];
@@ -39,9 +42,10 @@ pub type Reply = Result<Vec<Vec<u8>>, (Vec<Vec<u8>>, ProtocolError)>;
 
 #[derive(Default)]
 enum Phase {
+    /// Waiting for the next control frame.
     #[default]
     Open,
-    /// The statement's task sends the link's `LINK_END`.
+    /// A statement or commit runs; it may send the link's `LINK_END` (`link_ended`).
     Running(JoinHandle<()>),
     /// `LINK_END` has been sent.
     Ended,
@@ -52,6 +56,26 @@ struct LinkState {
     partial: HashMap<i64, Vec<u8>>,
     credits: HashMap<i64, Arc<Semaphore>>,
     phase: Phase,
+    /// The running statement's near → far rows.
+    incoming: Option<UnboundedSender<Incoming>>,
+    pending: Pending,
+    link_ended: Arc<AtomicBool>,
+}
+
+impl LinkState {
+    /// A finished task leaves the link open for its next statement, unless it ended the link.
+    fn settle(&mut self) {
+        if let Phase::Running(task) = &self.phase
+            && task.is_finished()
+        {
+            self.incoming = None;
+            self.phase = if self.link_ended.load(Ordering::SeqCst) {
+                Phase::Ended
+            } else {
+                Phase::Open
+            };
+        }
+    }
 }
 
 /// Synchronous replies come back from `receive`; everything a link sends goes to
@@ -285,6 +309,7 @@ impl Connection {
         let Some(state) = self.links.get_mut(&key) else {
             return Err(ProtocolError::UnknownLink { ns, link });
         };
+        state.settle();
         match header.frame_type() {
             FT_LINK_CLOSE => {
                 if let Some(LinkState {
@@ -311,7 +336,14 @@ impl Connection {
                     credits.add_permits(n);
                 }
             }
-            FT_STREAM_END => {}
+            FT_STREAM_END => {
+                let stream = header.int("stream").unwrap_or(0);
+                if into_far(stream)
+                    && let Some(incoming) = &state.incoming
+                {
+                    let _ = incoming.send(Incoming::End { stream });
+                }
+            }
             FT_STREAM_DATA => {
                 let stream = header.int("stream").unwrap_or(0);
                 let partial = state.partial.entry(stream).or_default();
@@ -320,14 +352,26 @@ impl Connection {
                     return Ok(());
                 }
                 let payload = state.partial.remove(&stream).unwrap_or_default();
-                if !matches!(state.phase, Phase::Open) {
+                if into_far(stream) {
+                    if let Some(incoming) = &state.incoming {
+                        let _ = incoming.send(Incoming::Data { stream, payload });
+                    }
                     return Ok(());
                 }
+                // Near's reports on far → near streams carry nothing far needs.
                 if stream != CONTROL_STREAM {
-                    self.end_link(key, LinkError::not_implemented("n6k-fusion does not read rows from the client yet"));
                     return Ok(());
                 }
-                self.control(key, &payload);
+                match state.phase {
+                    Phase::Open => self.control(key, &payload),
+                    Phase::Running(_) => {
+                        if let Phase::Running(task) = std::mem::take(&mut state.phase) {
+                            task.abort();
+                        }
+                        self.end_link(key, LinkError::invalid_input("control frame while a statement runs"));
+                    }
+                    Phase::Ended => {}
+                }
             }
             _ => unreachable!("dispatched by receive"),
         }
@@ -349,16 +393,23 @@ impl Connection {
             Err(error) => return self.end_link(key, error),
         };
         if header == CROSSING_COMMIT || header == CROSSING_ROLLBACK {
-            // Nothing was written on this link, so both end the same way.
-            if let Some(state) = self.links.get_mut(&key) {
-                state.phase = Phase::Ended;
-            }
+            let state = self.links.get_mut(&key).expect("checked by link_frame");
+            let pending = std::mem::take(&mut *state.pending.lock().expect("pending lock poisoned"));
+            let to_apply = if header == CROSSING_COMMIT { pending } else { Vec::new() };
+            state.link_ended.store(true, Ordering::SeqCst);
+            let outbound = self.outbound.clone();
             let (ns, link) = key;
-            for frame in stream_data_frames(ns, link, CONTROL_STREAM, &stream_payload(CROSSING_DONE, &[])) {
-                let _ = self.outbound.send(frame);
-            }
-            let _ = self.outbound.send(stream_end(ns, link, CONTROL_STREAM));
-            let _ = self.outbound.send(link_end(ns, link, None));
+            state.phase = Phase::Running(self.runtime.spawn(async move {
+                let reply = match apply(to_apply).await {
+                    Ok(()) => CROSSING_DONE.to_owned(),
+                    Err(error) => control_error(&error),
+                };
+                for frame in stream_data_frames(ns, link, CONTROL_STREAM, &stream_payload(&reply, &[])) {
+                    let _ = outbound.send(frame);
+                }
+                let _ = outbound.send(stream_end(ns, link, CONTROL_STREAM));
+                let _ = outbound.send(link_end(ns, link, None));
+            }));
             return;
         }
         let frame = match parse_plan_frame(header) {
@@ -385,6 +436,8 @@ impl Connection {
                 }
             }
         }
+        let (incoming, incoming_rx) = unbounded_channel();
+        state.incoming = Some(incoming);
         let statement = Statement {
             ns,
             link,
@@ -392,6 +445,9 @@ impl Connection {
             frame,
             tables,
             credits,
+            incoming: incoming_rx,
+            pending: Arc::clone(&state.pending),
+            link_ended: Arc::clone(&state.link_ended),
             outbound: self.outbound.clone(),
         };
         state.phase = Phase::Running(self.runtime.spawn(statement.run()));
@@ -534,7 +590,10 @@ impl Connection {
                         map(vec![
                             ("schema", schema.into()),
                             ("name", name.into()),
-                            ("verbs", strings(&["select"])),
+                            (
+                                "verbs",
+                                strings(if table.inserter.is_some() { &["select", "insert"][..] } else { &["select"] }),
+                            ),
                             ("primary_keys", strings(&table.primary_keys)),
                             ("not_null", Value::Array(Vec::new())),
                             ("row_ids", false.into()),

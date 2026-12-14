@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use arrow::ffi_stream::{RecordBatchStreamReader, FFI_ArrowArrayStream};
+use std::sync::Mutex as StdMutex;
+
+use arrow::datatypes::SchemaRef;
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+use arrow::record_batch::RecordBatchIterator;
 use n6k_fusion_core::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use n6k_fusion_core::arrow::record_batch::RecordBatch;
-use n6k_fusion_core::catalog::{Catalog, Param, Rpc, RpcFunction, Source, Table};
+use n6k_fusion_core::catalog::{Catalog, Inserter, Param, Rpc, RpcFunction, Source, Table};
 use n6k_fusion_core::connection::Connection;
 use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use pyo3::exceptions::PyValueError;
@@ -67,6 +71,54 @@ impl Source for PySource {
     }
 }
 
+/// Rows for Python, read once through the Arrow PyCapsule interface (`pa.table(stream)`).
+#[pyclass(name = "ArrowStream")]
+struct PyArrowStream {
+    stream: StdMutex<Option<FFI_ArrowArrayStream>>,
+}
+
+#[pymethods]
+impl PyArrowStream {
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Py<PyAny>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let _ = requested_schema;
+        let stream = self
+            .stream
+            .try_lock()
+            .ok()
+            .and_then(|mut s| s.take())
+            .ok_or_else(|| PyValueError::new_err("this stream was already read"))?;
+        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
+    }
+}
+
+/// `function(rows: ArrowStream)`.
+struct PyInserter {
+    function: Py<PyAny>,
+}
+
+impl Inserter for PyInserter {
+    fn insert(&self, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+        Python::attach(|py| -> PyResult<()> {
+            let rows = Py::new(
+                py,
+                PyArrowStream {
+                    stream: StdMutex::new(Some(stream)),
+                },
+            )?;
+            self.function.bind(py).call1((rows,))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// `function(kwargs: dict) -> pa.Table`.
 struct PyRpc {
     function: Py<PyAny>,
@@ -99,6 +151,7 @@ impl PyCatalog {
         }
     }
 
+    #[pyo3(signature = (schema, name, schema_ipc, primary_keys, function, on_insert = None))]
     fn add_table(
         &self,
         schema: &str,
@@ -106,6 +159,7 @@ impl PyCatalog {
         schema_ipc: Vec<u8>,
         primary_keys: Vec<String>,
         function: Py<PyAny>,
+        on_insert: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         let arrow_schema = try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let table = Table {
@@ -113,6 +167,7 @@ impl PyCatalog {
             schema: Arc::new(arrow_schema),
             primary_keys,
             source: Arc::new(PySource { function }),
+            inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
         };
         self.inner
             .write()

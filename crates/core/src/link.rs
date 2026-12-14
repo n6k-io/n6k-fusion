@@ -1,9 +1,14 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::array::{Int64Array, new_null_array};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::memory::{MemTable, MemorySchemaProvider};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
@@ -17,9 +22,9 @@ use futures::StreamExt;
 use rmpv::Value;
 use serde_json::Value as Json;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::catalog::{Source, Table};
+use crate::catalog::{Inserter, Source, Table};
 use crate::frame::*;
 
 pub const CONTROL_STREAM: i64 = 0;
@@ -46,6 +51,13 @@ impl LinkError {
     pub fn not_implemented(message: impl Into<String>) -> Self {
         Self {
             exception_type: "Not implemented",
+            message: message.into(),
+        }
+    }
+
+    pub fn permission(message: impl Into<String>) -> Self {
+        Self {
+            exception_type: "Permission",
             message: message.into(),
         }
     }
@@ -180,6 +192,7 @@ pub struct TableSnapshot {
     pub name: String,
     pub arrow_schema: SchemaRef,
     pub source: Arc<dyn Source>,
+    pub inserter: Option<Arc<dyn Inserter>>,
 }
 
 impl TableSnapshot {
@@ -189,6 +202,17 @@ impl TableSnapshot {
             name: name.to_owned(),
             arrow_schema: Arc::clone(&table.schema),
             source: Arc::clone(&table.source),
+            inserter: table.inserter.clone(),
+        }
+    }
+
+    fn clone_ref(&self) -> Self {
+        Self {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+            arrow_schema: Arc::clone(&self.arrow_schema),
+            source: Arc::clone(&self.source),
+            inserter: self.inserter.clone(),
         }
     }
 }
@@ -289,6 +313,122 @@ fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
         .map_err(|e| LinkError::invalid_input(e.to_string()))
 }
 
+/// What the client sends on a statement's near → far streams.
+pub enum Incoming {
+    Data { stream: i64, payload: Vec<u8> },
+    End { stream: i64 },
+}
+
+/// Whether a stream carries rows near → far (a seam), rather than far → near.
+pub fn into_far(stream: i64) -> bool {
+    stream > CONTROL_STREAM && ((stream - 1) >> 16) & 1 == 1
+}
+
+pub struct PendingInsert {
+    pub table: String,
+    pub inserter: Arc<dyn Inserter>,
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+}
+
+/// What a transaction has written so far; applied at COMMIT, dropped at ROLLBACK.
+pub type Pending = Arc<Mutex<Vec<PendingInsert>>>;
+
+/// Hands every pending insert to its table's inserter, in statement order.
+pub async fn apply(pending: Vec<PendingInsert>) -> Result<(), LinkError> {
+    for insert in pending {
+        let table = insert.table;
+        tokio::task::spawn_blocking(move || insert.inserter.insert(insert.schema, insert.batches))
+            .await
+            .map_err(|e| LinkError::invalid_input(e.to_string()))?
+            .map_err(|e| LinkError::invalid_input(format!("insert into {table}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// `ERROR\n<type>\n<message>` on control (crossing's `ControlError`).
+pub fn control_error(error: &LinkError) -> String {
+    format!("ERROR\n{}\n{}", error.exception_type, error.message)
+}
+
+struct WriteSpec {
+    schema: String,
+    table: String,
+    set_columns: Vec<String>,
+}
+
+const WRITE_TYPE: &str = "type.googleapis.com/crossing.Write";
+const SEAM_TYPE: &str = "type.googleapis.com/crossing.Seam";
+const VERB_INSERT: i64 = 1;
+
+/// The `Write` a statement performs: the relation the root's `Slice` wraps.
+fn write_of(plan: &Json) -> Result<Option<WriteSpec>, LinkError> {
+    let detail_type = |rel: &Json, kind: &str| -> Option<String> {
+        rel.get(kind)?.get("detail")?.get("@type")?.as_str().map(str::to_owned)
+    };
+    let Some(sliced) = plan
+        .pointer("/relations/0/root/input/extensionSingle/input")
+        .filter(|rel| detail_type(rel, "extensionSingle").as_deref() == Some(WRITE_TYPE))
+    else {
+        return Ok(None);
+    };
+    let write = &sliced["extensionSingle"];
+    let detail = &write["detail"];
+    let refuse = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what} yet")));
+    if detail["verb"].as_i64() != Some(VERB_INSERT) {
+        return refuse("UPDATE, DELETE or MERGE");
+    }
+    if detail["merge"].as_bool() == Some(true) || detail["onConflict"].as_i64().unwrap_or(0) != 0 {
+        return refuse("ON CONFLICT");
+    }
+    let nonempty = |key: &str| detail[key].as_array().is_some_and(|a| !a.is_empty());
+    if nonempty("returning") || nonempty("values") || nonempty("actions") {
+        return refuse("RETURNING or DEFAULT VALUES");
+    }
+    if !detail["catalog"].as_str().unwrap_or_default().is_empty() {
+        return refuse("writes into another catalog");
+    }
+    if detail_type(&write["input"], "extensionLeaf").as_deref() != Some(SEAM_TYPE) {
+        return refuse("an INSERT whose rows are not sent by the client");
+    }
+    let strings = |key: &str| -> Vec<String> {
+        detail[key]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    };
+    Ok(Some(WriteSpec {
+        schema: detail["schema"].as_str().unwrap_or("main").to_owned(),
+        table: detail["table"].as_str().unwrap_or_default().to_owned(),
+        set_columns: strings("setColumns"),
+    }))
+}
+
+/// The client's rows for `set_columns`, laid out as `target`: other columns are null.
+fn to_target(batch: &RecordBatch, set_columns: &[String], target: &SchemaRef) -> Result<RecordBatch, LinkError> {
+    if batch.num_columns() != set_columns.len() {
+        return Err(LinkError::invalid_input(format!(
+            "{} columns arrived for {} set columns",
+            batch.num_columns(),
+            set_columns.len()
+        )));
+    }
+    let columns = target
+        .fields()
+        .iter()
+        .map(|field| match set_columns.iter().position(|c| c == field.name()) {
+            Some(i) => cast(batch.column(i), field.data_type()).map_err(|e| LinkError::invalid_input(e.to_string())),
+            None => Ok(new_null_array(field.data_type(), batch.num_rows())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new_with_options(
+        Arc::clone(target),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| LinkError::invalid_input(e.to_string()))
+}
+
 pub struct Statement {
     pub ns: i64,
     pub link: i64,
@@ -297,6 +437,10 @@ pub struct Statement {
     pub tables: Vec<TableSnapshot>,
     /// One per result stream, indexed by the slice's own stream number.
     pub credits: Vec<Arc<Semaphore>>,
+    pub incoming: UnboundedReceiver<Incoming>,
+    pub pending: Pending,
+    /// Set once this statement has sent the link's `LINK_END`.
+    pub link_ended: Arc<AtomicBool>,
     pub outbound: Outbound,
 }
 
@@ -304,64 +448,185 @@ impl Statement {
     pub async fn run(self) {
         let (ns, link) = (self.ns, self.link);
         let outbound = self.outbound.clone();
+        let link_ended = Arc::clone(&self.link_ended);
         if let Err(error) = self.execute().await {
+            link_ended.store(true, Ordering::SeqCst);
             let _ = outbound.send(link_end(ns, link, Some(&error)));
         }
     }
 
-    async fn execute(self) -> Result<(), LinkError> {
-        if !self.frame.ends_transaction {
-            return Err(LinkError::not_implemented("n6k-fusion does not serve transactions yet"));
-        }
+    fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {
+        self.outbound.send(frame).map_err(|_| LinkError::invalid_input("socket closed"))
+    }
+
+    async fn execute(mut self) -> Result<(), LinkError> {
         let [slice] = self.frame.slices[..] else {
             return Err(LinkError::not_implemented("n6k-fusion serves one slice per statement"));
         };
         let json: Json =
             serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
+        for k in 1..self.frame.streams {
+            self.send(stream_end(self.ns, self.link, slice_stream(slice, false, k)))?;
+        }
+        match write_of(&json)? {
+            Some(write) => self.insert(slice, write).await?,
+            None => self.read(slice, json).await?,
+        }
+        self.end_statement().await
+    }
+
+    async fn read(&self, slice: i64, json: Json) -> Result<(), LinkError> {
         let plan: Plan = serde_json::from_value(unwrap_slices(json)?)
             .map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-        let ctx = session(&self.catalog, self.tables)?;
+        let tables = self.tables.iter().map(TableSnapshot::clone_ref).collect();
+        let ctx = session(&self.catalog, tables)?;
         let logical = from_substrait_plan(&ctx.state(), &plan).await?;
         let mut batches = ctx.execute_logical_plan(logical).await?.execute_stream().await?;
-
-        let send = |frame: Vec<u8>| self.outbound.send(frame).map_err(|_| LinkError::invalid_input("socket closed"));
-        for k in 1..self.frame.streams {
-            send(stream_end(self.ns, self.link, slice_stream(slice, false, k)))?;
-        }
-        let rows_stream = slice_stream(slice, false, 0);
-        let credits = &self.credits[0];
-        let mut writer: Option<StreamWriter<Vec<u8>>> = None;
-        let mut sequence: i64 = 0;
+        let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {
-            let batch = positional(&batch?)?;
-            for offset in (0..batch.num_rows()).step_by(MAX_FRAME_ROWS) {
-                let rows = batch.slice(offset, MAX_FRAME_ROWS.min(batch.num_rows() - offset));
-                let writer = match writer.as_mut() {
-                    Some(writer) => writer,
-                    None => writer.insert(
-                        StreamWriter::try_new(Vec::new(), &rows.schema())
-                            .map_err(|e| LinkError::invalid_input(e.to_string()))?,
-                    ),
-                };
-                writer.write(&rows).map_err(|e| LinkError::invalid_input(e.to_string()))?;
-                let arrow = std::mem::take(writer.get_mut());
-                let header = format!("{sequence} {sequence} {sequence} {}", arrow.len());
-                credits
-                    .acquire()
-                    .await
-                    .map_err(|_| LinkError::invalid_input("link ended"))?
-                    .forget();
-                for frame in stream_data_frames(self.ns, self.link, rows_stream, &stream_payload(&header, &arrow)) {
-                    send(frame)?;
+            rows.send(&positional(&batch?)?).await?;
+        }
+        self.send(stream_end(self.ns, self.link, slice_stream(slice, false, 0)))
+    }
+
+    async fn insert(&mut self, slice: i64, write: WriteSpec) -> Result<(), LinkError> {
+        let table = self
+            .tables
+            .iter()
+            .find(|t| t.schema == write.schema && t.name == write.table)
+            .ok_or_else(|| LinkError::invalid_input(format!("no table {}.{}", write.schema, write.table)))?;
+        let inserter = table.inserter.clone().ok_or_else(|| {
+            LinkError::permission(format!("{}.{} does not take inserts", write.schema, write.table))
+        })?;
+        let target = Arc::clone(&table.arrow_schema);
+        let mut arrow: HashMap<i64, Vec<u8>> = HashMap::new();
+        let mut open: usize = self.frame.streams as usize;
+        while open > 0 {
+            match self.incoming.recv().await {
+                Some(Incoming::Data { stream, payload }) => {
+                    let (_, rows) = split_payload(&payload)?;
+                    arrow.entry(stream).or_default().extend_from_slice(rows);
+                    self.send(stream_credit(self.ns, self.link, stream, 1))?;
                 }
-                sequence += 1;
+                Some(Incoming::End { stream }) => {
+                    if (0..self.frame.streams).any(|k| slice_stream(slice, true, k) == stream) {
+                        open -= 1;
+                    }
+                }
+                None => return Err(LinkError::invalid_input("link closed before its rows ended")),
             }
         }
-        send(stream_end(self.ns, self.link, rows_stream))?;
-        send(stream_end(self.ns, self.link, CONTROL_STREAM))?;
-        send(link_end(self.ns, self.link, None))?;
+        let mut batches = Vec::new();
+        for bytes in arrow.into_values().filter(|b| !b.is_empty()) {
+            let reader = StreamReader::try_new(std::io::Cursor::new(bytes), None)
+                .map_err(|e| LinkError::invalid_input(e.to_string()))?;
+            for batch in reader {
+                let batch = batch.map_err(|e| LinkError::invalid_input(e.to_string()))?;
+                batches.push(to_target(&batch, &write.set_columns, &target)?);
+            }
+        }
+        let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        self.pending.lock().expect("pending lock poisoned").push(PendingInsert {
+            table: format!("{}.{}", write.schema, write.table),
+            inserter,
+            schema: target,
+            batches,
+        });
+
+        let count_schema = Arc::new(Schema::new(vec![Field::new("c0", DataType::Int64, true)]));
+        let count_batch = RecordBatch::try_new(count_schema, vec![Arc::new(Int64Array::from(vec![count as i64]))])
+            .map_err(|e| LinkError::invalid_input(e.to_string()))?;
+        RowSender::new(self, slice).send(&count_batch).await?;
+        self.send(stream_end(self.ns, self.link, slice_stream(slice, false, 0)))?;
+        for k in 0..self.frame.streams {
+            self.send(stream_end(self.ns, self.link, slice_stream(slice, true, k)))?;
+        }
         Ok(())
     }
+
+    /// Inside a transaction, `DONE` on control; a statement that ends its transaction commits it here.
+    async fn end_statement(self) -> Result<(), LinkError> {
+        if !self.frame.ends_transaction {
+            for frame in stream_data_frames(self.ns, self.link, CONTROL_STREAM, &stream_payload(CROSSING_DONE, &[])) {
+                self.send(frame)?;
+            }
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut *self.pending.lock().expect("pending lock poisoned"));
+        apply(pending).await?;
+        self.link_ended.store(true, Ordering::SeqCst);
+        self.send(stream_end(self.ns, self.link, CONTROL_STREAM))?;
+        self.send(link_end(self.ns, self.link, None))
+    }
+}
+
+/// Rows far → near on a slice's first result stream, one frame per at most MAX_FRAME_ROWS rows,
+/// each taking a credit.
+struct RowSender<'a> {
+    statement: &'a Statement,
+    stream: i64,
+    writer: Option<StreamWriter<Vec<u8>>>,
+    sequence: i64,
+}
+
+impl<'a> RowSender<'a> {
+    fn new(statement: &'a Statement, slice: i64) -> Self {
+        Self {
+            statement,
+            stream: slice_stream(slice, false, 0),
+            writer: None,
+            sequence: 0,
+        }
+    }
+
+    async fn send(&mut self, batch: &RecordBatch) -> Result<(), LinkError> {
+        let statement = self.statement;
+        for offset in (0..batch.num_rows()).step_by(MAX_FRAME_ROWS) {
+            let rows = batch.slice(offset, MAX_FRAME_ROWS.min(batch.num_rows() - offset));
+            let writer = match self.writer.as_mut() {
+                Some(writer) => writer,
+                None => self.writer.insert(
+                    StreamWriter::try_new(Vec::new(), &rows.schema())
+                        .map_err(|e| LinkError::invalid_input(e.to_string()))?,
+                ),
+            };
+            writer.write(&rows).map_err(|e| LinkError::invalid_input(e.to_string()))?;
+            let arrow = std::mem::take(writer.get_mut());
+            let sequence = self.sequence;
+            let header = format!("{sequence} {sequence} {sequence} {}", arrow.len());
+            statement.credits[0]
+                .acquire()
+                .await
+                .map_err(|_| LinkError::invalid_input("link ended"))?
+                .forget();
+            for frame in stream_data_frames(statement.ns, statement.link, self.stream, &stream_payload(&header, &arrow)) {
+                statement.send(frame)?;
+            }
+            self.sequence += 1;
+        }
+        Ok(())
+    }
+}
+
+/// A stream frame's `(header, Arrow IPC)`.
+pub fn split_payload(payload: &[u8]) -> Result<(&str, &[u8]), LinkError> {
+    let bad = || LinkError::invalid_input("malformed stream frame");
+    let length = u32::from_le_bytes(payload.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
+    let header = std::str::from_utf8(payload.get(4..4 + length).ok_or_else(bad)?).map_err(|_| bad())?;
+    Ok((header, &payload[4 + length..]))
+}
+
+pub fn stream_credit(ns: i64, link: i64, stream: i64, n: i64) -> Vec<u8> {
+    encode(
+        vec![
+            ("t", FT_STREAM_CREDIT.into()),
+            ("ns", ns.into()),
+            ("link", link.into()),
+            ("stream", stream.into()),
+            ("n", n.into()),
+        ],
+        &[],
+    )
 }
 
 #[cfg(test)]

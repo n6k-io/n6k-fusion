@@ -35,13 +35,19 @@ class Server:
         *,
         primary_keys: Sequence[str] = (),
         arrow_schema: pa.Schema | None = None,
+        on_insert: Callable[[pa.Table], object] | None = None,
     ) -> None:
         """``fn`` is called for every query that reads the table. Without ``arrow_schema``,
-        it is also called once here to learn the schema."""
+        it is also called once here to learn the schema.
+
+        ``on_insert`` is called at COMMIT, once per INSERT statement the transaction ran, with
+        that statement's rows in the table's schema; columns the INSERT left out are null.
+        Raising fails the commit."""
         resolved = arrow_schema if arrow_schema is not None else fn().schema
         if missing := [k for k in primary_keys if k not in resolved.names]:
             raise ValueError(f"{schema}.{name}: primary keys {missing} are not columns of {resolved.names}")
-        self._catalog.add_table(schema, name, resolved.serialize().to_pybytes(), list(primary_keys), fn)
+        insert = None if on_insert is None else (lambda rows: on_insert(pa.table(rows)))
+        self._catalog.add_table(schema, name, resolved.serialize().to_pybytes(), list(primary_keys), fn, insert)
 
     def rpc(self, schema: str, name: str, fn: Callable[..., pa.Table], *, returns: pa.Schema) -> None:
         """``fn``'s parameters, each annotated ``int``, ``float``, ``str`` or ``bool``, are the SQL
