@@ -296,15 +296,15 @@ pub async fn apply(pending: Vec<PendingWrite>) -> Result<(), LinkError> {
         let (verb, done) = match write.change {
             Change::Insert(inserter) => (
                 "insert into",
-                tokio::task::spawn_blocking(move || inserter.insert(write.schema, write.batches)).await,
+                crate::context::blocking(move || inserter.insert(write.schema, write.batches)).await,
             ),
             Change::Update(updater, columns) => (
                 "update of",
-                tokio::task::spawn_blocking(move || updater.update(write.schema, write.batches, columns)).await,
+                crate::context::blocking(move || updater.update(write.schema, write.batches, columns)).await,
             ),
             Change::Delete(deleter) => (
                 "delete from",
-                tokio::task::spawn_blocking(move || deleter.delete(write.schema, write.batches)).await,
+                crate::context::blocking(move || deleter.delete(write.schema, write.batches)).await,
             ),
         };
         done.map_err(|e| LinkError::invalid_input(e.to_string()))?

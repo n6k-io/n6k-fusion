@@ -5,7 +5,7 @@ from typing import Any
 import pyarrow as pa
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from n6k_fusion import _core
+from n6k_fusion import _context, _core
 from n6k_fusion._core import Connection
 from n6k_fusion.database import Database, Filter, _grant_specs, _split
 from n6k_fusion.postgres import Postgres
@@ -73,12 +73,16 @@ class Server:
             return value
         if self._loop is None:
             raise RuntimeError("an async database method ran before the server served")
-        return asyncio.run_coroutine_threadsafe(_awaited(value), self._loop).result()
+        values = _context._current.get({})
+        return asyncio.run_coroutine_threadsafe(_awaited(value, values), self._loop).result()
 
-    async def serve(self, websocket: WebSocket) -> None:
+    async def serve(self, websocket: WebSocket, context: dict[str, object] | None = None) -> None:
+        """Serves one client. ``context`` is what the host knows of it after its own auth (e.g.
+        ``{"sub": ..., "tenant": ...}``): grant filters read it as ``$name``, callbacks as
+        ``n6k_fusion.context()``. A grant naming a value the context lacks refuses the attach."""
         self._loop = asyncio.get_running_loop()
         await websocket.accept()
-        connection = Connection(self._core)
+        connection = Connection(self._core, context or {})
         sending = asyncio.Lock()
 
         async def send(frame: bytes) -> None:
@@ -105,5 +109,10 @@ class Server:
             writer.cancel()
 
 
-async def _awaited(value: Any) -> Any:
-    return await value
+async def _awaited(value: Any, values: dict[str, object]) -> Any:
+    """Awaits on the serving loop, where the caller's context is not current: set it again."""
+    token = _context._current.set(values)
+    try:
+        return await value
+    finally:
+        _context._current.reset(token)

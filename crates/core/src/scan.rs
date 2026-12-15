@@ -251,7 +251,7 @@ impl TableProvider for ScannedTable {
         let columns: Vec<String> = asked.iter().map(|&i| self.arrow_schema.field(i).name().clone()).collect();
         let hints: Vec<FilterHint> = filters.iter().filter_map(hint).collect();
         let (scanner, schema, table) = (Arc::clone(&self.scanner), self.schema.clone(), self.table.clone());
-        let batches = tokio::task::spawn_blocking(move || scanner.scan(&schema, &table, columns, hints))
+        let batches = crate::context::blocking(move || scanner.scan(&schema, &table, columns, hints))
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .map_err(DataFusionError::Execution)?;

@@ -10,6 +10,14 @@ DataFusion's answer can differ from what the same SQL gives in DuckDB. Each is p
 | `lower` | `lower('İstanbul')` = `istanbul` | `i̇stanbul` (`i` + U+0307) | Same: full case mapping keeps the dot as a combining character. |
 | `LIKE` | `\` is an ordinary character | `\` escapes the next character | DataFusion's LIKE has `\` as its default escape; DuckDB has no default escape. |
 
+## Postgres
+
+- Read-only: INSERT, UPDATE and DELETE are refused.
+- Parts of a plan run in Postgres (federation), so a pushed call there gives Postgres's answer.
+- A plan with a string literal containing a backslash is refused (`tests/test_federation.py`). DataFusion's SQL
+  unparser (sqlparser) leaves a quote after a backslash undoubled; Postgres reads the backslash as an ordinary
+  character, so the literal would end early and the rest of the client's string would run as SQL.
+
 ## Transactions
 
 Inserts are held until `COMMIT` and dropped on `ROLLBACK` or a disconnect. Pinned in `tests/test_transactions.py`:

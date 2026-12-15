@@ -6,6 +6,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use crate::context::{self, Context};
 use crate::database::{Database, Databases, Rpc};
 use crate::frame::*;
 use crate::rpc::{Call, bind_arguments};
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
-const SERVER_OPEN_CAPS: &[&str] = &["has_function", "rpc_signatures"];
+const SERVER_OPEN_CAPS: &[&str] = &["catalog_plans", "has_function", "rpc_signatures"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -81,6 +82,8 @@ impl LinkState {
 /// `outbound`, in order, from the link's own task.
 pub struct Connection {
     databases: Databases,
+    /// From the host that accepted the socket: who the client is.
+    context: Context,
     runtime: Handle,
     outbound: Outbound,
     greeted: bool,
@@ -202,9 +205,10 @@ fn resp_end(id: i64, ns: i64) -> Vec<u8> {
 }
 
 impl Connection {
-    pub fn new(databases: Databases, runtime: Handle, outbound: Outbound) -> Self {
+    pub fn new(databases: Databases, context: Context, runtime: Handle, outbound: Outbound) -> Self {
         Self {
             databases,
+            context,
             runtime,
             outbound,
             greeted: false,
@@ -404,7 +408,7 @@ impl Connection {
             state.link_ended.store(true, Ordering::SeqCst);
             let outbound = self.outbound.clone();
             let (ns, link) = key;
-            state.phase = Phase::Running(self.runtime.spawn(async move {
+            state.phase = Phase::Running(self.runtime.spawn(context::scope(Arc::clone(&self.context), async move {
                 let reply = match apply(to_apply).await {
                     Ok(()) => CROSSING_DONE.to_owned(),
                     Err(error) => control_error(&error),
@@ -414,7 +418,7 @@ impl Connection {
                 }
                 let _ = outbound.send(stream_end(ns, link, CONTROL_STREAM));
                 let _ = outbound.send(link_end(ns, link, None));
-            }));
+            })));
             return;
         }
         let frame = match parse_plan_frame(header) {
@@ -428,6 +432,12 @@ impl Connection {
         let (ns, link) = key;
         let session = &self.sessions[&ns];
         let (catalog, database) = (session.name.clone(), Arc::clone(&session.database));
+        let mut others: Vec<(String, Arc<dyn Database>)> = Vec::new();
+        for other in self.sessions.values() {
+            if other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
+                others.push((other.name.clone(), Arc::clone(&other.database)));
+            }
+        }
         let mut credits = Vec::new();
         let state = self.links.get_mut(&key).expect("checked by link_frame");
         for &slice in &frame.slices {
@@ -446,6 +456,7 @@ impl Connection {
             link,
             catalog,
             database,
+            others,
             frame,
             credits,
             incoming: incoming_rx,
@@ -453,7 +464,7 @@ impl Connection {
             link_ended: Arc::clone(&state.link_ended),
             outbound: self.outbound.clone(),
         };
-        state.phase = Phase::Running(self.runtime.spawn(statement.run()));
+        state.phase = Phase::Running(self.runtime.spawn(context::scope(Arc::clone(&self.context), statement.run())));
     }
 
     fn hello(&mut self, header: &Header) -> Reply {
@@ -502,6 +513,11 @@ impl Connection {
         }
         let Some(database) = self.databases.read().expect("databases lock poisoned").get(catalog).cloned() else {
             return open_err(&format!("this server has no database named {catalog}"));
+        };
+        let database = match database.bind(&self.context) {
+            Ok(Some(bound)) => bound,
+            Ok(None) => database,
+            Err(e) => return open_err(&format!("{catalog}: {e}")),
         };
         self.sessions.insert(
             ns,
@@ -564,7 +580,7 @@ impl Connection {
             }
         };
         let credits = Arc::clone(&call.credits);
-        let task = self.runtime.spawn(call.run());
+        let task = self.runtime.spawn(context::scope(Arc::clone(&self.context), call.run()));
         self.requests.insert((ns, id), InFlight { credits, task });
         Vec::new()
     }

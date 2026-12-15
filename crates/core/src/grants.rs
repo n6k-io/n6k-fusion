@@ -8,21 +8,55 @@ use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, TableReference};
 use datafusion::datasource::provider_as_source;
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 
+use crate::context::Context;
 use crate::database::{Database, Deleter, Inserter, Rpc, TableInfo, Updater};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
-/// Rows a verb reaches: all of them, or those the filter keeps.
+/// Rows a verb reaches: all of them, or those the filter keeps. A filter naming `$name` holds
+/// placeholders until bound to a connection's context; `check` is then built.
 #[derive(Clone)]
 pub enum Rows {
     All,
-    Where { sql: String, expr: Expr, check: Arc<dyn PhysicalExpr> },
+    Where {
+        sql: String,
+        expr: Expr,
+        schema: Arc<DFSchema>,
+        check: Option<Arc<dyn PhysicalExpr>>,
+    },
+}
+
+fn has_placeholders(expr: &Expr) -> bool {
+    expr.exists(|e| Ok(matches!(e, Expr::Placeholder(_)))).unwrap_or(true)
+}
+
+/// `expr` with each `$name` replaced by the context's value for `name`, as a literal of the
+/// placeholder's type: a value, never SQL text.
+fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
+    expr.clone()
+        .transform(|e| {
+            let Expr::Placeholder(placeholder) = e else {
+                return Ok(Transformed::no(e));
+            };
+            let name = placeholder.id.trim_start_matches('$');
+            let value = context
+                .get(name)
+                .ok_or_else(|| DataFusionError::Plan(format!("the connection's context has no {name:?}")))?;
+            let value = match &placeholder.field {
+                Some(field) => value.cast_to(field.data_type())?,
+                None => value.clone(),
+            };
+            Ok(Transformed::yes(Expr::Literal(value, None)))
+        })
+        .map(|t| t.data)
 }
 
 /// One grant as configured: `filter` is `None` for every row.
@@ -55,20 +89,76 @@ impl Governed {
             let rows = match spec.filter {
                 None => Rows::All,
                 Some(sql) => {
-                    let df_schema = DFSchema::try_from(table.arrow_schema.as_ref().clone())
-                        .map_err(|e| format!("{name}: {e}"))?;
+                    let schema = Arc::new(
+                        DFSchema::try_from(table.arrow_schema.as_ref().clone())
+                            .map_err(|e| format!("{name}: {e}"))?,
+                    );
                     let expr = ctx
-                        .parse_sql_expr(&sql, &df_schema)
+                        .parse_sql_expr(&sql, &schema)
                         .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?;
-                    let check = ctx
-                        .create_physical_expr(expr.clone(), &df_schema)
-                        .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?;
-                    Rows::Where { sql, expr, check }
+                    let check = if has_placeholders(&expr) {
+                        None
+                    } else {
+                        Some(
+                            ctx.create_physical_expr(expr.clone(), &schema)
+                                .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?,
+                        )
+                    };
+                    Rows::Where {
+                        sql,
+                        expr,
+                        schema,
+                        check,
+                    }
                 }
             };
             grants.entry((spec.schema, spec.table)).or_default().insert(verb, rows);
         }
         Ok(Self { inner, grants })
+    }
+
+    /// These grants with every `$name` bound to `context`; `None` when no filter names one.
+    fn bound(&self, context: &Context) -> Result<Option<Self>, String> {
+        let unbound = self
+            .grants
+            .values()
+            .flat_map(HashMap::values)
+            .any(|rows| matches!(rows, Rows::Where { check: None, .. }));
+        if !unbound {
+            return Ok(None);
+        }
+        let ctx = SessionContext::new();
+        let mut grants = HashMap::new();
+        for ((schema, table), verbs) in &self.grants {
+            let mut bound_verbs = HashMap::new();
+            for (verb, rows) in verbs {
+                let rows = match rows {
+                    Rows::Where {
+                        sql,
+                        expr,
+                        schema: df_schema,
+                        check: None,
+                    } => {
+                        let explain = |e: DataFusionError| format!("{schema}.{table}: {verb} filter {sql:?}: {e}");
+                        let expr = bind(expr, context).map_err(explain)?;
+                        let check = ctx.create_physical_expr(expr.clone(), df_schema).map_err(explain)?;
+                        Rows::Where {
+                            sql: sql.clone(),
+                            expr,
+                            schema: Arc::clone(df_schema),
+                            check: Some(check),
+                        }
+                    }
+                    other => other.clone(),
+                };
+                bound_verbs.insert(*verb, rows);
+            }
+            grants.insert((schema.clone(), table.clone()), bound_verbs);
+        }
+        Ok(Some(Self {
+            inner: Arc::clone(&self.inner),
+            grants,
+        }))
     }
 
     fn rows(&self, schema: &str, table: &str, verb: &str) -> Option<&Rows> {
@@ -133,6 +223,9 @@ impl Database for Governed {
         let Some(Rows::Where { sql, check, .. }) = self.rows(schema, table, verb) else {
             return Ok(());
         };
+        let check = check
+            .as_ref()
+            .ok_or_else(|| format!("the {verb} policy on {schema}.{table} needs the connection's context"))?;
         for batch in batches {
             let kept = check
                 .evaluate(batch)
@@ -152,6 +245,10 @@ impl Database for Governed {
 
     fn sends_sql(&self) -> bool {
         self.inner.sends_sql()
+    }
+
+    fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, String> {
+        Ok(self.bound(context)?.map(|bound| Arc::new(bound) as Arc<dyn Database>))
     }
 
     fn table(&self, schema: &str, name: &str) -> Option<TableInfo> {

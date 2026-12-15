@@ -1,5 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+use n6k_fusion_core::context;
+use n6k_fusion_core::datafusion_common::ScalarValue;
+use pyo3::BoundObject;
+use pyo3::types::PyTuple;
 
 use std::sync::Mutex as StdMutex;
 
@@ -23,6 +28,54 @@ use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString};
 use rmpv::Value;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+/// `function(*args)` with the running statement's connection context current, for
+/// `n6k_fusion.context()`.
+fn call<'py, A: IntoPyObject<'py, Target = PyTuple>>(
+    py: Python<'py>,
+    function: &Py<PyAny>,
+    args: A,
+) -> PyResult<Bound<'py, PyAny>> {
+    let values = PyDict::new(py);
+    if let Some(context) = context::current() {
+        for (name, value) in context.iter() {
+            values.set_item(name, scalar_to_python(py, value)?)?;
+        }
+    }
+    let args: Bound<'py, PyTuple> = args.into_pyobject(py).map_err(Into::into)?.into_bound();
+    py.import("n6k_fusion._context")?.getattr("_call")?.call1((values, function.bind(py), args))
+}
+
+fn scalar_to_python<'py>(py: Python<'py>, value: &ScalarValue) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match value {
+        ScalarValue::Null => py.None().into_bound(py),
+        ScalarValue::Boolean(Some(v)) => PyBool::new(py, *v).to_owned().into_any(),
+        ScalarValue::Int64(Some(v)) => v.into_pyobject(py)?.into_any(),
+        ScalarValue::Float64(Some(v)) => v.into_pyobject(py)?.into_any(),
+        ScalarValue::Utf8(Some(v)) => PyString::new(py, v).into_any(),
+        other => return Err(PyValueError::new_err(format!("context value {other:?} has no Python form"))),
+    })
+}
+
+/// A context value from the host: `str`, `int`, `float`, `bool` or `None`.
+fn scalar_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
+    if value.is_none() {
+        Ok(ScalarValue::Null)
+    } else if let Ok(v) = value.cast::<PyBool>() {
+        Ok(ScalarValue::Boolean(Some(v.is_true())))
+    } else if let Ok(v) = value.extract::<i64>() {
+        Ok(ScalarValue::Int64(Some(v)))
+    } else if let Ok(v) = value.extract::<f64>() {
+        Ok(ScalarValue::Float64(Some(v)))
+    } else if let Ok(v) = value.extract::<String>() {
+        Ok(ScalarValue::Utf8(Some(v)))
+    } else {
+        Err(PyValueError::new_err(format!(
+            "context value {name:?} must be str, int, float, bool or None, not {}",
+            value.get_type().name()?
+        )))
+    }
+}
 
 /// Batches of anything with `__arrow_c_stream__` (a `pa.Table`).
 fn batches_of(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
@@ -73,7 +126,7 @@ struct PyTableFunction {
 
 impl TableFunction for PyTableFunction {
     fn batches(&self) -> Result<Vec<RecordBatch>, String> {
-        Python::attach(|py| batches_of(self.function.bind(py).call0()?.as_ref())).map_err(|e| e.to_string())
+        Python::attach(|py| batches_of(call(py, &self.function, ())?.as_ref())).map_err(|e| e.to_string())
     }
 }
 
@@ -110,7 +163,7 @@ struct PyInserter {
 impl Inserter for PyInserter {
     fn insert(&self, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
         Python::attach(|py| -> PyResult<()> {
-            self.function.bind(py).call1((rows_for_python(py, schema, batches)?,))?;
+            call(py, &self.function, (rows_for_python(py, schema, batches)?,))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -125,7 +178,7 @@ struct PyWriteFunction {
 impl Updater for PyWriteFunction {
     fn update(&self, rows: SchemaRef, batches: Vec<RecordBatch>, columns: Vec<String>) -> Result<(), String> {
         Python::attach(|py| -> PyResult<()> {
-            self.function.bind(py).call1((rows_for_python(py, rows, batches)?, columns))?;
+            call(py, &self.function, (rows_for_python(py, rows, batches)?, columns))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -135,7 +188,7 @@ impl Updater for PyWriteFunction {
 impl Deleter for PyWriteFunction {
     fn delete(&self, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
         Python::attach(|py| -> PyResult<()> {
-            self.function.bind(py).call1((rows_for_python(py, keys, batches)?,))?;
+            call(py, &self.function, (rows_for_python(py, keys, batches)?,))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -182,7 +235,7 @@ impl Scanner for PyScanner {
                     Ok((f.column, f.op, value))
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            batches_of(self.scan.bind(py).call1((schema, table, columns, hints))?.as_ref())
+            batches_of(call(py, &self.scan, (schema, table, columns, hints))?.as_ref())
         })
         .map_err(|e| e.to_string())
     }
@@ -190,7 +243,7 @@ impl Scanner for PyScanner {
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
         let insert = self.insert.as_ref().ok_or("this database takes no inserts")?;
         Python::attach(|py| -> PyResult<()> {
-            insert.bind(py).call1((schema, table, rows_for_python(py, rows, batches)?))?;
+            call(py, insert, (schema, table, rows_for_python(py, rows, batches)?))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -206,7 +259,7 @@ impl Scanner for PyScanner {
     ) -> Result<(), String> {
         let update = self.update.as_ref().ok_or("this database takes no updates")?;
         Python::attach(|py| -> PyResult<()> {
-            update.bind(py).call1((schema, table, rows_for_python(py, rows, batches)?, columns))?;
+            call(py, update, (schema, table, rows_for_python(py, rows, batches)?, columns))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -215,7 +268,7 @@ impl Scanner for PyScanner {
     fn delete(&self, schema: &str, table: &str, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
         let delete = self.delete.as_ref().ok_or("this database takes no deletes")?;
         Python::attach(|py| -> PyResult<()> {
-            delete.bind(py).call1((schema, table, rows_for_python(py, keys, batches)?))?;
+            call(py, delete, (schema, table, rows_for_python(py, keys, batches)?))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -234,7 +287,7 @@ impl RpcFunction for PyRpc {
             for (name, value) in &args {
                 kwargs.set_item(name, to_python(py, value)?)?;
             }
-            batches_of(self.function.bind(py).call1((kwargs,))?.as_ref())
+            batches_of(call(py, &self.function, (kwargs,))?.as_ref())
         })
         .map_err(|e| e.to_string())
     }
@@ -431,13 +484,20 @@ struct PyConnection {
 #[pymethods]
 impl PyConnection {
     #[new]
-    fn new(server: &PyServer) -> Self {
+    /// `context`: what the host knows of this client after its own auth.
+    fn new(server: &PyServer, context: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let mut values = BTreeMap::new();
+        for (name, value) in context.iter() {
+            let name: String = name.extract()?;
+            let value = scalar_from_python(&name, &value)?;
+            values.insert(name, value);
+        }
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
-        Self {
-            inner: Some(Connection::new(Arc::clone(&server.databases), runtime, sender)),
+        Ok(Self {
+            inner: Some(Connection::new(Arc::clone(&server.databases), Arc::new(values), runtime, sender)),
             outbound: Arc::new(Mutex::new(receiver)),
-        }
+        })
     }
 
     /// `(frames to send, close the socket after sending them)`.

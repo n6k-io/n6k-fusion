@@ -102,6 +102,12 @@ pub trait Database: Send + Sync {
         Ok(())
     }
 
+    /// This database for one connection, given its `context`: `None` when the context changes
+    /// nothing. An error refuses the connection's `OPEN`.
+    fn bind(&self, _context: &crate::context::Context) -> Result<Option<Arc<dyn Database>>, String> {
+        Ok(None)
+    }
+
     /// Whether parts of a plan reach this database as generated SQL text.
     fn sends_sql(&self) -> bool {
         false
@@ -290,7 +296,7 @@ impl TableProvider for FunctionTableProvider {
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let function = Arc::clone(&self.function);
-        let batches = tokio::task::spawn_blocking(move || function.batches())
+        let batches = crate::context::blocking(move || function.batches())
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .map_err(DataFusionError::Execution)?;

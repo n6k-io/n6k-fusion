@@ -95,7 +95,7 @@ impl Call {
     async fn respond(self) -> Result<(), RpcError> {
         let function = Arc::clone(&self.function);
         let args = self.args;
-        let batches = tokio::task::spawn_blocking(move || function.call(args))
+        let batches = crate::context::blocking(move || function.call(args))
             .await
             .map_err(|e| RpcError::invalid_input(e.to_string()))?
             .map_err(|e| RpcError::invalid_input(format!("{}: {e}", self.function_name)))?;
