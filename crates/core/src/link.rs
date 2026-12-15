@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::database::{Database, Deleter, Inserter, Updater};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::logical_expr::LogicalPlanBuilder;
-use crate::security::{Reachable, check_logical, check_plan, check_sql_literals};
+use crate::security::{Reachable, check_logical, check_plan};
 use crate::frame::*;
 
 pub const CONTROL_STREAM: i64 = 0;
@@ -540,11 +540,6 @@ impl Statement {
                 .collect(),
         }
     }
-
-    fn sends_sql(&self) -> bool {
-        self.databases().iter().any(|(_, database)| database.sends_sql())
-    }
-
     async fn execute(mut self) -> Result<(), LinkError> {
         let [slice] = self.frame.slices[..] else {
             return Err(LinkError::not_implemented("n6k-fusion serves one slice per statement"));
@@ -603,9 +598,6 @@ impl Statement {
         check_logical(&logical, &self.reachable())?;
         if let Some(filter) = self.database.write_filter(&write.schema, &write.table, verb) {
             logical = LogicalPlanBuilder::from(logical).filter(filter)?.build()?;
-        }
-        if self.sends_sql() {
-            check_sql_literals(&logical)?;
         }
         let found = ctx.execute_logical_plan(logical).await?.collect().await?;
 
@@ -674,9 +666,6 @@ impl Statement {
         let ctx = session(&self.databases())?;
         let logical = from_substrait_plan(&ctx.state(), &plan).await?;
         check_logical(&logical, &self.reachable())?;
-        if self.sends_sql() {
-            check_sql_literals(&logical)?;
-        }
         let mut batches = ctx.execute_logical_plan(logical).await?.execute_stream().await?;
         let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {

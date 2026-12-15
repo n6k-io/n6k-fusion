@@ -108,11 +108,6 @@ pub trait Database: Send + Sync {
         Ok(None)
     }
 
-    /// Whether parts of a plan reach this database as generated SQL text.
-    fn sends_sql(&self) -> bool {
-        false
-    }
-
     /// Whether this database computes `name(args)` as DuckDB would (`HAS_FUNCTION`).
     fn has_function(&self, _name: &str, _args: &[String]) -> bool {
         false

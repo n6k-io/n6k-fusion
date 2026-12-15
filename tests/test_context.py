@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from urllib.parse import quote
 
 import duckdb
+import psycopg
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -22,7 +23,7 @@ from n6k_fusion import Database, Server
 from conftest import _free_port
 from test_attach import run_within
 from test_federation import statements  # noqa: F401  (a fixture)
-from test_postgres import pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
+from test_postgres import PG, PG_DATABASE, pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
 
 DOCS = pa.table(
     {
@@ -141,6 +142,17 @@ def test_postgres_grant_reads_the_context(
     rows = run_within(connect(host, "ann/2"), "SELECT name FROM d.public.users")
     assert rows == [("bob",)]
     assert any('"tenant" = 2' in s for s in statements()), statements()
+
+
+@pytest.mark.parametrize("sub", ["a'b", "a''b", "a\\'b", "zz\\' OR 1=1) --"])
+def test_postgres_grant_matches_only_the_exact_user(pg_tables: None, server: Server, host: str, sub: str) -> None:
+    others = ["a'b", "a''b", "a\\'b", "zz\\' OR 1=1) --", "ann"]
+    with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
+        conn.execute("DELETE FROM public.users")
+        for i, name in enumerate(others):
+            conn.execute("INSERT INTO public.users VALUES (%s, %s, 1)", [i, name])
+    server.add("d", postgres(public__users={"select": "name = $sub"}))
+    assert run_within(connect(host, f"{sub}/1"), "SELECT name FROM d.public.users") == [(sub,)]
 
 
 def test_context_outside_a_callback_is_an_error() -> None:

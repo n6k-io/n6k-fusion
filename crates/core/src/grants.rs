@@ -243,10 +243,6 @@ impl Database for Governed {
         self.inner.has_function(name, args)
     }
 
-    fn sends_sql(&self) -> bool {
-        self.inner.sends_sql()
-    }
-
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, String> {
         Ok(self.bound(context)?.map(|bound| Arc::new(bound) as Arc<dyn Database>))
     }

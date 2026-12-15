@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::logical_expr::LogicalPlan;
 use serde_json::Value as Json;
 
 use crate::link::LinkError;
@@ -122,29 +122,6 @@ pub fn check_logical(plan: &LogicalPlan, reachable: &Reachable<'_>) -> Result<()
             }
             None => Ok(TreeNodeRecursion::Continue),
         }
-    })?;
-    refusal.map_or(Ok(()), Err)
-}
-
-/// For a database that receives generated SQL: no literal may hold a backslash. DataFusion's SQL
-/// unparser (sqlparser) leaves a quote that follows a backslash undoubled, and Postgres reads a
-/// backslash as an ordinary character, so `'a\'` would end the literal early and the rest of the
-/// client's string would run as SQL.
-pub fn check_sql_literals(plan: &LogicalPlan) -> Result<(), LinkError> {
-    let mut refusal = None;
-    plan.apply_with_subqueries(|node| {
-        node.apply_expressions(|expr| {
-            expr.apply(|e| {
-                if let Expr::Literal(value, _) = e
-                    && value.to_string().contains('\\')
-                {
-                    refusal = Some(refuse("a literal containing a backslash for a database that receives SQL".into()));
-                    return Ok(TreeNodeRecursion::Stop);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })?;
-        Ok(if refusal.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     })?;
     refusal.map_or(Ok(()), Err)
 }

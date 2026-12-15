@@ -14,9 +14,9 @@ DataFusion's answer can differ from what the same SQL gives in DuckDB. Each is p
 
 - Read-only: INSERT, UPDATE and DELETE are refused.
 - Parts of a plan run in Postgres (federation), so a pushed call there gives Postgres's answer.
-- A plan with a string literal containing a backslash is refused (`tests/test_federation.py`). DataFusion's SQL
-  unparser (sqlparser) leaves a quote after a backslash undoubled; Postgres reads the backslash as an ordinary
-  character, so the literal would end early and the rest of the client's string would run as SQL.
+- Strings and names are requoted before SQL reaches Postgres (`crates/core/src/postgres_sql.rs`): sqlparser alone
+  leaves a quote undoubled after a backslash or another quote, which let a client's string or column name run as
+  SQL. A literal of a kind it does not know how to quote is refused.
 
 ## Transactions
 

@@ -5,6 +5,7 @@ pub mod frame;
 pub mod functions;
 pub mod grants;
 pub mod link;
+mod postgres_sql;
 pub mod rpc;
 pub mod scan;
 pub mod security;
