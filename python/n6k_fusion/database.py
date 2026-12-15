@@ -35,11 +35,64 @@ def _split(name: str) -> tuple[str, str]:
     raise ValueError(f"{name!r} is not 'name' or 'schema.name'")
 
 
-class Database:
-    """What a client attaches: tables and RPCs made from Python functions."""
+Grants = dict[str, dict[str, bool | str]]
 
-    def __init__(self) -> None:
+
+def _grant_specs(grants: Grants) -> list[tuple[str, str, str, str | None]]:
+    """``{"schema.table": {verb: True | "filter"}}`` as ``(schema, table, verb, filter or None)``."""
+    specs = []
+    for name, verbs in grants.items():
+        schema, table = _split(name)
+        for verb, rows in verbs.items():
+            if rows is True:
+                specs.append((schema, table, verb, None))
+            elif isinstance(rows, str):
+                specs.append((schema, table, verb, rows))
+            elif rows is not False:
+                raise ValueError(f"{name}: {verb} must be True, False or a filter string, not {rows!r}")
+    return specs
+
+
+Filter = tuple[str, str, object]
+
+
+class Database:
+    """What a client attaches: tables and RPCs made from Python functions (``table``, ``rpc``),
+    or, in a subclass that overrides ``tables`` and ``scan`` (and optionally ``insert``),
+    tables it computes itself.
+
+    ``grants`` (``{"schema.table": {verb: True | False | "filter"}}``) limits a client to the
+    listed tables and verbs; a filter is a SQL expression over the table's columns. ``select``
+    reaches only the rows it keeps, ``insert`` refuses rows it does not keep. Without ``grants``,
+    every table and verb is reachable."""
+
+    def __init__(self, grants: Grants | None = None) -> None:
         self._core = FunctionDatabase()
+        self._grants = grants
+
+    def tables(self) -> dict[str, pa.Schema]:
+        """``{"schema.table": schema}``; read once, when the database is added to a server."""
+        raise NotImplementedError
+
+    def scan(self, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:
+        """``table``'s rows, ``columns`` only. ``filters`` (``(column, op, value)``) may be used to
+        read less; every row returned is filtered again, so ignoring them is correct. May be async."""
+        raise NotImplementedError
+
+    def insert(self, table: str, rows: pa.Table) -> None:
+        """Rows a transaction inserted, at COMMIT; raising fails the commit. May be async.
+        Without an override, the database is read-only."""
+        raise NotImplementedError
+
+    def _computes_tables(self) -> bool:
+        return type(self).scan is not Database.scan
+
+    def _takes_inserts(self) -> bool:
+        return type(self).insert is not Database.insert
+
+    def _refuse_if_computed(self) -> None:
+        if self._computes_tables():
+            raise TypeError(f"{type(self).__name__} overrides scan, so it cannot also hold function tables or rpcs")
 
     @overload
     def table(
@@ -78,6 +131,7 @@ class Database:
         ``on_insert`` is called at COMMIT, once per INSERT statement the transaction ran, with
         that statement's rows in the table's schema; columns the INSERT left out are null.
         Raising fails the commit."""
+        self._refuse_if_computed()
         if fn is None:
             return lambda f: self.table(
                 name, f, primary_keys=primary_keys, arrow_schema=arrow_schema, on_insert=on_insert
@@ -100,6 +154,7 @@ class Database:
         """``fn``'s parameters, each annotated ``int``, ``float``, ``str`` or ``bool``, are the SQL
         arguments; a Python default makes one optional. It must return a table of ``returns``.
         Without ``fn``, a decorator."""
+        self._refuse_if_computed()
         if fn is None:
             return lambda f: self.rpc(name, f, returns=returns)
         schema, function = _split(name)

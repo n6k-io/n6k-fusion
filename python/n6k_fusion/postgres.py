@@ -1,0 +1,23 @@
+from n6k_fusion.database import Database, Grants
+
+
+class Postgres(Database):
+    """A Postgres database, served read-only. Only the tables in ``grants`` are opened, so nothing
+    else in it is reachable; a grant's filter limits the rows a verb reaches, as for ``Database``.
+    Connects when added to a server."""
+
+    def __init__(
+        self,
+        *,
+        host: str,
+        database: str,
+        grants: Grants,
+        user: str = "postgres",
+        password: str = "",
+        port: int = 5432,
+        sslmode: str = "verify-full",
+    ) -> None:
+        super().__init__(grants=grants)
+        self._params = {"host": host, "port": str(port), "user": user, "db": database, "sslmode": sslmode}
+        if password:
+            self._params["pass"] = password

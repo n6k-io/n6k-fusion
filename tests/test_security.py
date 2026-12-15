@@ -35,13 +35,14 @@ def with_read(source: dict[str, Any]) -> dict[str, Any]:
     return plan
 
 
-async def run_plan(server_url: str, plan: dict[str, Any] | str) -> tuple[dict[str, Any], bytes]:
+async def run_plan(server_url: str, plan: dict[str, Any] | str, catalog: str = "db") -> tuple[dict[str, Any], bytes]:
     """The LINK_END the plan earns, and every body the server sent before it."""
     text = plan if isinstance(plan, str) else json.dumps(plan)
     seen = b""
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
-        await open_ns(ws)
+        await ws.send(pack_frame({"t": 15, "ns": 1, "catalog": catalog, "capabilities": ["has_function"]}))
+        assert (await recv(ws))[0]["t"] == 16
         await ws.send(pack_frame({"t": 20, "ns": 1, "link": 1}))
         payload = control_frame(f"PLAN\n1\n11\n0\n{text}")
         await ws.send(pack_frame({"t": 24, "ns": 1, "link": 1, "stream": 0, "fin": True}, payload))

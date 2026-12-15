@@ -1,10 +1,14 @@
 import asyncio
+import inspect
+from typing import Any
 
+import pyarrow as pa
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from n6k_fusion import _core
 from n6k_fusion._core import Connection
-from n6k_fusion.database import Database
+from n6k_fusion.database import Database, Filter, _grant_specs, _split
+from n6k_fusion.postgres import Postgres
 
 
 class Server:
@@ -12,12 +16,48 @@ class Server:
 
     def __init__(self) -> None:
         self._core = _core.Server()
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def add(self, name: str, database: Database) -> None:
-        """``name`` is what a client's ``ATTACH … AS name`` (or its ``catalog`` option) names."""
-        self._core.add(name, database._core)
+        """``name`` is what a client's ``ATTACH … AS name`` (or its ``catalog`` option) names.
+        Grants are checked here, so a table they name must already exist."""
+        grants = None if database._grants is None else _grant_specs(database._grants)
+        if isinstance(database, Postgres):
+            self._core.add_postgres(name, database._params, grants or [])
+            return
+        if not database._computes_tables():
+            self._core.add(name, database._core, grants)
+            return
+        schemas = {_split(table): schema for table, schema in database.tables().items()}
+        tables = [(s, t, schema.serialize().to_pybytes()) for (s, t), schema in schemas.items()]
+
+        def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:
+            result = self._resolve(database.scan(f"{schema}.{table}", columns, filters))
+            wanted = pa.schema([schemas[(schema, table)].field(c) for c in columns])
+            if not isinstance(result, pa.Table):
+                raise TypeError(f"{schema}.{table}: scan returned {type(result).__name__}, not a pyarrow Table")
+            if result.schema.equals(wanted):
+                return result
+            try:
+                return result.select(columns).cast(wanted)
+            except (KeyError, pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
+                raise ValueError(f"{schema}.{table}: scan returned {result.schema}, not {wanted}") from exc
+
+        def insert(schema: str, table: str, rows: Any) -> None:
+            self._resolve(database.insert(f"{schema}.{table}", pa.table(rows)))
+
+        self._core.add_scanning(name, tables, scan, insert if database._takes_inserts() else None, grants)
+
+    def _resolve(self, value: Any) -> Any:
+        """``value``, awaited on the serving event loop if it is awaitable. Runs off that loop."""
+        if not inspect.isawaitable(value):
+            return value
+        if self._loop is None:
+            raise RuntimeError("an async database method ran before the server served")
+        return asyncio.run_coroutine_threadsafe(_awaited(value), self._loop).result()
 
     async def serve(self, websocket: WebSocket) -> None:
+        self._loop = asyncio.get_running_loop()
         await websocket.accept()
         connection = Connection(self._core)
         sending = asyncio.Lock()
@@ -44,3 +84,7 @@ class Server:
         finally:
             connection.close()
             writer.cancel()
+
+
+async def _awaited(value: Any) -> Any:
+    return await value

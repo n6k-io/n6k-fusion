@@ -10,7 +10,10 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::error::DataFusionError;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::optimizer::Optimizer;
+use datafusion_federation::{FederatedQueryPlanner, FederationOptimizerRule, FederationOptions};
 use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::substrait::proto::Plan;
 use futures::StreamExt;
@@ -20,7 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::database::{Database, Inserter};
-use crate::security::{Reachable, check_logical, check_plan};
+use crate::security::{Reachable, check_logical, check_plan, check_sql_literals};
 use crate::frame::*;
 
 pub const CONTROL_STREAM: i64 = 0;
@@ -147,11 +150,22 @@ pub fn slice_stream(slice: i64, into_far: bool, stream: i64) -> i64 {
 /// A DataFusion session holding `databases`, each under its name; the first is the default catalog.
 fn session(databases: &[(String, Arc<dyn Database>)]) -> Result<SessionContext, LinkError> {
     let default = &databases[0].0;
-    let ctx = SessionContext::new_with_config(
-        SessionConfig::new()
-            .with_default_catalog_and_schema(default, "main")
-            .with_batch_size(MAX_FRAME_ROWS),
-    );
+    let config = SessionConfig::new()
+        .with_default_catalog_and_schema(default, "main")
+        .with_batch_size(MAX_FRAME_ROWS)
+        .with_option_extension(FederationOptions::default());
+    // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
+    // It runs last, after projections fold into scans: federating crossing's raw per-input projections
+    // makes DataFusion's unparser alias both sides of a join `derived_projection`.
+    let mut rules = Optimizer::new().rules;
+    rules.push(Arc::new(FederationOptimizerRule::new()));
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_optimizer_rules(rules)
+        .with_query_planner(Arc::new(FederatedQueryPlanner::new()))
+        .with_default_features()
+        .build();
+    let ctx = SessionContext::new_with_state(state);
     for (name, database) in databases {
         let catalog = match ctx.catalog(name) {
             Some(catalog) => catalog,
@@ -421,6 +435,9 @@ impl Statement {
         let ctx = session(&[(self.catalog.clone(), Arc::clone(&self.database))])?;
         let logical = from_substrait_plan(&ctx.state(), &plan).await?;
         check_logical(&logical, &self.reachable())?;
+        if self.database.sends_sql() {
+            check_sql_literals(&logical)?;
+        }
         let mut batches = ctx.execute_logical_plan(logical).await?.execute_stream().await?;
         let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {
@@ -464,6 +481,9 @@ impl Statement {
                 batches.push(to_target(&batch, &write.set_columns, &target)?);
             }
         }
+        self.database
+            .check_insert(&write.schema, &write.table, &batches)
+            .map_err(LinkError::permission)?;
         let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
         self.pending.lock().expect("pending lock poisoned").push(PendingInsert {
             table: format!("{}.{}", write.schema, write.table),

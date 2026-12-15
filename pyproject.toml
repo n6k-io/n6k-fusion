@@ -16,6 +16,7 @@ dev = [
     "uvicorn[standard]>=0.54",
     "duckdb==2.0.0",
     "n6k-duckdb>=0.13.5",
+    "psycopg[binary]>=3.2",
 ]
 
 [build-system]
@@ -26,6 +27,9 @@ build-backend = "maturin"
 manifest-path = "crates/py/Cargo.toml"
 python-source = "python"
 module-name = "n6k_fusion._core"
+# `uv sync` builds the editable install; a release build of the DataFusion crates takes many minutes.
+# Wheels for distribution: `maturin build --release`.
+profile = "dev"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

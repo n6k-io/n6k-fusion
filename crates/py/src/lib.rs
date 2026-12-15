@@ -13,6 +13,9 @@ use n6k_fusion_core::database::{
 };
 use n6k_fusion_core::connection::Connection;
 use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
+use n6k_fusion_core::grants::{GrantSpec, Governed};
+use n6k_fusion_core::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner};
+use n6k_fusion_core::sql::SqlDatabase;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString};
@@ -105,16 +108,60 @@ struct PyInserter {
 
 impl Inserter for PyInserter {
     fn insert(&self, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
-        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-        let stream = FFI_ArrowArrayStream::new(Box::new(reader));
         Python::attach(|py| -> PyResult<()> {
-            let rows = Py::new(
-                py,
-                PyArrowStream {
-                    stream: StdMutex::new(Some(stream)),
-                },
-            )?;
-            self.function.bind(py).call1((rows,))?;
+            self.function.bind(py).call1((rows_for_python(py, schema, batches)?,))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyArrowStream>> {
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    Py::new(
+        py,
+        PyArrowStream {
+            stream: StdMutex::new(Some(FFI_ArrowArrayStream::new(Box::new(reader)))),
+        },
+    )
+}
+
+/// `scan(schema, table, columns, filters) -> pa.Table`, `insert(schema, table, rows)`.
+struct PyScanner {
+    scan: Py<PyAny>,
+    insert: Option<Py<PyAny>>,
+}
+
+impl Scanner for PyScanner {
+    fn scan(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: Vec<String>,
+        filters: Vec<FilterHint>,
+    ) -> Result<Vec<RecordBatch>, String> {
+        Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
+            let hints = filters
+                .into_iter()
+                .map(|f| {
+                    let value = match f.value {
+                        HintValue::Int(v) => v.into_pyobject(py)?.into_any(),
+                        HintValue::Float(v) => v.into_pyobject(py)?.into_any(),
+                        HintValue::Str(v) => PyString::new(py, &v).into_any(),
+                        HintValue::Bool(v) => PyBool::new(py, v).to_owned().into_any(),
+                    };
+                    Ok((f.column, f.op, value))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            batches_of(self.scan.bind(py).call1((schema, table, columns, hints))?.as_ref())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
+        let insert = self.insert.as_ref().ok_or("this database is read-only")?;
+        Python::attach(|py| -> PyResult<()> {
+            insert.bind(py).call1((schema, table, rows_for_python(py, rows, batches)?))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -139,6 +186,9 @@ impl RpcFunction for PyRpc {
     }
 }
 
+/// `(schema, table, verb, filter or None)`.
+type GrantTuple = (String, String, String, Option<String>);
+
 #[pyclass(name = "Server")]
 struct PyServer {
     databases: Databases,
@@ -153,12 +203,83 @@ impl PyServer {
         }
     }
 
-    fn add(&self, name: &str, database: &PyFunctionDatabase) -> PyResult<()> {
+    /// `grants`: `(schema, table, verb, filter or None)`; `None` for no grants, so everything is reachable.
+    #[pyo3(signature = (name, database, grants = None))]
+    fn add(&self, name: &str, database: &PyFunctionDatabase, grants: Option<Vec<GrantTuple>>) -> PyResult<()> {
+        self.serve(name, Arc::clone(&database.inner) as Arc<dyn Database>, grants)
+    }
+
+    /// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert(schema,
+    /// table, rows)` takes committed inserts, `None` for read-only. `tables`: `(schema, table, schema IPC)`.
+    #[pyo3(signature = (name, tables, scan, insert = None, grants = None))]
+    fn add_scanning(
+        &self,
+        name: &str,
+        tables: Vec<(String, String, Vec<u8>)>,
+        scan: Py<PyAny>,
+        insert: Option<Py<PyAny>>,
+        grants: Option<Vec<GrantTuple>>,
+    ) -> PyResult<()> {
+        let tables = tables
+            .into_iter()
+            .map(|(schema, name, schema_ipc)| {
+                let arrow_schema =
+                    try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
+                Ok(ScanTable {
+                    schema,
+                    name,
+                    arrow_schema: Arc::new(arrow_schema),
+                    schema_ipc,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let inserts = insert.is_some();
+        let scanner = Arc::new(PyScanner { scan, insert });
+        self.serve(name, Arc::new(ScanDatabase::new(tables, scanner, inserts)), grants)
+    }
+
+    /// Connects now and opens every granted table; `params` are the pool's (`host`, `port`, `user`, `pass`,
+    /// `db`, `sslmode`). Read-only.
+    fn add_postgres(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        params: HashMap<String, String>,
+        grants: Vec<GrantTuple>,
+    ) -> PyResult<()> {
+        let mut tables: Vec<(String, String)> = grants.iter().map(|(s, t, _, _)| (s.clone(), t.clone())).collect();
+        tables.sort_unstable();
+        tables.dedup();
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        let database = py
+            .detach(|| runtime.block_on(SqlDatabase::postgres(params, tables)))
+            .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
+        self.serve(name, Arc::new(database), Some(grants))
+    }
+}
+
+impl PyServer {
+    fn serve(&self, name: &str, inner: Arc<dyn Database>, grants: Option<Vec<GrantTuple>>) -> PyResult<()> {
         let mut databases = self.databases.write().expect("databases lock poisoned");
         if databases.contains_key(name) {
             return Err(PyValueError::new_err(format!("a database named {name} is already added")));
         }
-        databases.insert(name.to_owned(), Arc::clone(&database.inner) as Arc<dyn Database>);
+        let served: Arc<dyn Database> = match grants {
+            None => inner,
+            Some(grants) => {
+                let specs = grants
+                    .into_iter()
+                    .map(|(schema, table, verb, filter)| GrantSpec {
+                        schema,
+                        table,
+                        verb,
+                        filter,
+                    })
+                    .collect();
+                Arc::new(Governed::new(inner, specs).map_err(PyValueError::new_err)?)
+            }
+        };
+        databases.insert(name.to_owned(), served);
         Ok(())
     }
 }
