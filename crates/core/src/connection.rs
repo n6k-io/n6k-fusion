@@ -7,9 +7,10 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::context::{self, Context};
-use crate::database::{Database, Databases, Rpc};
+use crate::database::{Database, Rpc};
 use crate::frame::*;
 use crate::postgres_transaction::Transactions;
+use crate::served::{Attached, Served};
 use crate::rpc::{Call, bind_arguments};
 use crate::link::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkError, Outbound, Pending,
@@ -95,7 +96,9 @@ impl LinkState {
 /// Synchronous replies come back from `receive`; everything a link sends goes to
 /// `outbound`, in order, from the link's own task.
 pub struct Connection {
-    databases: Databases,
+    served: Arc<Served>,
+    /// What `served` tells the client of changes to.
+    attached: Attached,
     /// From the host that accepted the socket: who the client is.
     context: Context,
     runtime: Handle,
@@ -116,6 +119,9 @@ struct InFlight {
 /// An `OPEN`ed `ns`: the database its catalog name named.
 struct Session {
     name: String,
+    /// As served when `database` was bound from it.
+    source: Arc<dyn Database>,
+    /// For this connection's context.
     database: Arc<dyn Database>,
 }
 
@@ -221,9 +227,12 @@ fn resp_end(id: i64, ns: i64) -> Vec<u8> {
 }
 
 impl Connection {
-    pub fn new(databases: Databases, context: Context, runtime: Handle, outbound: Outbound) -> Self {
+    pub fn new(served: Arc<Served>, context: Context, runtime: Handle, outbound: Outbound) -> Self {
+        let attached = Attached::default();
+        served.connected(&attached, outbound.clone());
         Self {
-            databases,
+            served,
+            attached,
             context,
             runtime,
             outbound,
@@ -258,6 +267,7 @@ impl Connection {
     /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.
     fn close_session(&mut self, ns: i64) {
         self.sessions.remove(&ns);
+        self.attached.lock().expect("attached lock poisoned").remove(&ns);
         self.requests.retain(|&(request_ns, _), request| {
             if request_ns == ns {
                 request.task.abort();
@@ -460,6 +470,9 @@ impl Connection {
             }
             Err(error) => return self.end_link(key, error),
         };
+        if let Err(error) = self.refresh_sessions() {
+            return self.end_link(key, LinkError::permission(error));
+        }
         let (ns, link) = key;
         let session = &self.sessions[&ns];
         let (catalog, database) = (session.name.clone(), Arc::clone(&session.database));
@@ -523,6 +536,25 @@ impl Connection {
         )])
     }
 
+    fn bound(&self, source: &Arc<dyn Database>) -> Result<Arc<dyn Database>, String> {
+        Ok(source.bind(&self.context)?.unwrap_or_else(|| Arc::clone(source)))
+    }
+
+    /// Takes up what is served now in place of each session's database, where that has been replaced.
+    fn refresh_sessions(&mut self) -> Result<(), String> {
+        let replaced: Vec<(i64, String, Arc<dyn Database>)> = self
+            .sessions
+            .iter()
+            .filter_map(|(ns, session)| Some((*ns, session.name.clone(), self.served.get(&session.name)?)))
+            .filter(|(ns, _, source)| !Arc::ptr_eq(source, &self.sessions[ns].source))
+            .collect();
+        for (ns, name, source) in replaced {
+            let database = self.bound(&source).map_err(|e| format!("{name}: {e}"))?;
+            self.sessions.insert(ns, Session { name, source, database });
+        }
+        Ok(())
+    }
+
     fn open(&mut self, header: &Header) -> Vec<u8> {
         let ns = header.int("ns").unwrap_or(0);
         let open_err = |message: &str| {
@@ -545,21 +577,15 @@ impl Connection {
         if self.sessions.contains_key(&ns) {
             return open_err("ns is already open");
         }
-        let Some(database) = self.databases.read().expect("databases lock poisoned").get(catalog).cloned() else {
+        let Some(source) = self.served.get(catalog) else {
             return open_err(&format!("this server has no database named {catalog}"));
         };
-        let database = match database.bind(&self.context) {
-            Ok(Some(bound)) => bound,
-            Ok(None) => database,
+        let database = match self.bound(&source) {
+            Ok(database) => database,
             Err(e) => return open_err(&format!("{catalog}: {e}")),
         };
-        self.sessions.insert(
-            ns,
-            Session {
-                name: catalog.to_owned(),
-                database,
-            },
-        );
+        self.attached.lock().expect("attached lock poisoned").insert(ns, catalog.to_owned());
+        self.sessions.insert(ns, Session { name: catalog.to_owned(), source, database });
         let caps = intersect(&header.strings("capabilities"), SERVER_OPEN_CAPS);
         encode(
             vec![
@@ -622,7 +648,7 @@ impl Connection {
     fn request(&mut self, header: &Header) -> Vec<Vec<u8>> {
         let id = header.int("id").unwrap_or(0);
         if header.int("op") == Some(OP_CATALOG_LIST) {
-            let names: Vec<String> = self.databases.read().expect("databases lock poisoned").keys().cloned().collect();
+            let names: Vec<String> = self.served.names();
             return vec![
                 encode(
                     vec![("t", FT_RESP_CHUNK.into()), ("id", id.into()), ("catalogs", strings(&names))],
@@ -634,6 +660,9 @@ impl Connection {
         let ns = header.int("ns").unwrap_or(0);
         if !self.sessions.contains_key(&ns) {
             return vec![err(id, ns, "IOException", &format!("ns {ns} is not open"))];
+        }
+        if let Err(error) = self.refresh_sessions() {
+            return vec![err(id, ns, "PermissionException", &error)];
         }
         if header.int("op") == Some(OP_RPC_SCALAR) {
             return self.call_rpc(header, id, ns);

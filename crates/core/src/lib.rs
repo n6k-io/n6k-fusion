@@ -13,6 +13,7 @@ mod postgres_write;
 pub mod rpc;
 pub mod scan;
 pub mod security;
+pub mod served;
 pub mod sql;
 mod visible;
 

@@ -1,7 +1,7 @@
 //! Grants: which tables and verbs a database exposes, and which rows each verb reaches.
 //! Filters are SQL expressions written by the server's owner, never by a client.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, BooleanArray};
@@ -115,6 +115,23 @@ impl Governed {
             grants.entry((spec.schema, spec.table)).or_default().insert(verb, rows);
         }
         Ok(Self { inner, grants })
+    }
+
+    /// As `new`, but without the tables whose grants do not fit them, and why each does not.
+    pub fn of_those_that_fit(inner: &Arc<dyn Database>, specs: Vec<GrantSpec>) -> (Self, Vec<String>) {
+        let mut by_table: BTreeMap<(String, String), Vec<GrantSpec>> = BTreeMap::new();
+        for spec in specs.into_iter().filter(|s| inner.table(&s.schema, &s.table).is_some()) {
+            by_table.entry((spec.schema.clone(), spec.table.clone())).or_default().push(spec);
+        }
+        let mut fitting = Self { inner: Arc::clone(inner), grants: HashMap::new() };
+        let mut problems = Vec::new();
+        for specs in by_table.into_values() {
+            match Self::new(Arc::clone(inner), specs) {
+                Ok(governed) => fitting.grants.extend(governed.grants),
+                Err(problem) => problems.push(problem),
+            }
+        }
+        (fitting, problems)
     }
 
     /// These grants with every `$name` bound to `context`; `None` when no filter names one.

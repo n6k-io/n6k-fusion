@@ -28,18 +28,38 @@ impl SqlDatabase {
     /// Connects and opens `tables` (`(schema, table)`); `params` are `Connector`'s.
     pub async fn postgres(params: HashMap<String, String>, tables: Vec<(String, String)>) -> Result<Self, String> {
         static OPENED: AtomicU64 = AtomicU64::new(0);
-        let connector = Connector::new(params).await.map_err(|e| e.to_string())?;
+        let connector = Arc::new(Connector::new(params).await.map_err(|e| e.to_string())?);
+        let name = format!("postgres {}", OPENED.fetch_add(1, Ordering::Relaxed));
+        let (opened, mut missing) = Self::open(connector, name, tables).await?;
+        missing.pop().map_or(Ok(opened), Err)
+    }
+
+    /// This database with `tables` as they are now, and what keeps any from being opened. Transactions open
+    /// on this one go on in that one.
+    pub async fn reopened(&self, tables: Vec<(String, String)>) -> Result<(Self, Vec<String>), String> {
+        Self::open(Arc::clone(&self.connector), self.name.clone(), tables).await
+    }
+
+    async fn open(
+        connector: Arc<Connector>,
+        database: String,
+        mut tables: Vec<(String, String)>,
+    ) -> Result<(Self, Vec<String>), String> {
         let mut described = Tables::new();
+        let mut missing = Vec::new();
         {
             let connection = connector.pooled().await.map_err(|e| e.to_string())?;
             for (schema, name) in &tables {
                 let columns = columns(&connection.conn, schema, name)
                     .await
-                    .map_err(|e| format!("{schema}.{name}: {e}"))?
-                    .ok_or_else(|| format!("{schema}.{name}: no such table, or it has no columns"))?;
-                described.insert((schema.clone(), name.clone()), columns);
+                    .map_err(|e| format!("{schema}.{name}: {e}"))?;
+                match columns {
+                    Some(columns) => drop(described.insert((schema.clone(), name.clone()), columns)),
+                    None => missing.push(format!("{schema}.{name}: no such table, or it has no columns")),
+                }
             }
         }
+        tables.retain(|table| described.contains_key(table));
         let described = Arc::new(described);
         let mut infos = Vec::new();
         for (schema, name) in tables {
@@ -55,12 +75,7 @@ impl SqlDatabase {
                 verbs: VERBS.to_vec(),
             });
         }
-        Ok(Self {
-            tables: infos,
-            name: format!("postgres {}", OPENED.fetch_add(1, Ordering::Relaxed)),
-            connector: Arc::new(connector),
-            described,
-        })
+        Ok((Self { tables: infos, name: database, connector, described }, missing))
     }
 }
 

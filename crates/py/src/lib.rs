@@ -14,13 +14,14 @@ use arrow::record_batch::RecordBatchIterator;
 use n6k_fusion_core::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use n6k_fusion_core::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{
-    Database, Databases, Deleter, FunctionDatabase, FunctionTable, Inserter, Param, Rpc, RpcFunction, TableFunction,
+    Database, Deleter, FunctionDatabase, FunctionTable, Inserter, Param, Rpc, RpcFunction, TableFunction,
     Updater,
 };
 use n6k_fusion_core::connection::Connection;
 use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use n6k_fusion_core::grants::{GrantSpec, Governed};
 use n6k_fusion_core::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
+use n6k_fusion_core::served::Served;
 use n6k_fusion_core::sql::SqlDatabase;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -296,9 +297,14 @@ impl RpcFunction for PyRpc {
 /// `(schema, table, verb, filter or None)`.
 type GrantTuple = (String, String, String, Option<String>);
 
+/// A Postgres database and the grants it is served under.
+type Refreshable = (Arc<SqlDatabase>, Vec<GrantTuple>);
+
 #[pyclass(name = "Server")]
 struct PyServer {
-    databases: Databases,
+    served: Arc<Served>,
+    /// Those `refresh` can read again.
+    postgres: StdMutex<HashMap<String, Refreshable>>,
 }
 
 #[pymethods]
@@ -306,7 +312,8 @@ impl PyServer {
     #[new]
     fn new() -> Self {
         Self {
-            databases: Arc::default(),
+            served: Arc::default(),
+            postgres: StdMutex::default(),
         }
     }
 
@@ -368,40 +375,57 @@ impl PyServer {
         params: HashMap<String, String>,
         grants: Vec<GrantTuple>,
     ) -> PyResult<()> {
-        let mut tables: Vec<(String, String)> = grants.iter().map(|(s, t, _, _)| (s.clone(), t.clone())).collect();
-        tables.sort_unstable();
-        tables.dedup();
+        let tables = granted(&grants);
         let runtime = pyo3_async_runtimes::tokio::get_runtime();
         let database = py
             .detach(|| runtime.block_on(SqlDatabase::postgres(params, tables)))
             .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
-        self.serve(name, Arc::new(database), Some(grants))
+        let database = Arc::new(database);
+        self.serve(name, Arc::clone(&database) as Arc<dyn Database>, Some(grants.clone()))?;
+        self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
+        Ok(())
     }
+
+    /// Reads a Postgres database's tables again. Returns why any that are granted are not served.
+    fn refresh(&self, py: Python<'_>, name: &str) -> PyResult<Vec<String>> {
+        let known = self.postgres.lock().expect("postgres lock poisoned").get(name).cloned();
+        let (before, grants) =
+            known.ok_or_else(|| PyValueError::new_err(format!("no Postgres database named {name} is served")))?;
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        let (database, mut problems) = py
+            .detach(|| runtime.block_on(before.reopened(granted(&grants))))
+            .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
+        let database = Arc::new(database);
+        let inner = Arc::clone(&database) as Arc<dyn Database>;
+        let (governed, misfits) = Governed::of_those_that_fit(&inner, specs(grants.clone()));
+        problems.extend(misfits);
+        self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
+        self.served.replace(name, Arc::new(governed));
+        Ok(problems)
+    }
+}
+
+fn granted(grants: &[GrantTuple]) -> Vec<(String, String)> {
+    let mut tables: Vec<(String, String)> = grants.iter().map(|(s, t, _, _)| (s.clone(), t.clone())).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
+fn specs(grants: Vec<GrantTuple>) -> Vec<GrantSpec> {
+    grants
+        .into_iter()
+        .map(|(schema, table, verb, filter)| GrantSpec { schema, table, verb, filter })
+        .collect()
 }
 
 impl PyServer {
     fn serve(&self, name: &str, inner: Arc<dyn Database>, grants: Option<Vec<GrantTuple>>) -> PyResult<()> {
-        let mut databases = self.databases.write().expect("databases lock poisoned");
-        if databases.contains_key(name) {
-            return Err(PyValueError::new_err(format!("a database named {name} is already added")));
-        }
         let served: Arc<dyn Database> = match grants {
             None => inner,
-            Some(grants) => {
-                let specs = grants
-                    .into_iter()
-                    .map(|(schema, table, verb, filter)| GrantSpec {
-                        schema,
-                        table,
-                        verb,
-                        filter,
-                    })
-                    .collect();
-                Arc::new(Governed::new(inner, specs).map_err(PyValueError::new_err)?)
-            }
+            Some(grants) => Arc::new(Governed::new(inner, specs(grants)).map_err(PyValueError::new_err)?),
         };
-        databases.insert(name.to_owned(), served);
-        Ok(())
+        self.served.add(name, served).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
 
@@ -495,7 +519,7 @@ impl PyConnection {
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         Ok(Self {
-            inner: Some(Connection::new(Arc::clone(&server.databases), Arc::new(values), runtime, sender)),
+            inner: Some(Connection::new(Arc::clone(&server.served), Arc::new(values), runtime, sender)),
             outbound: Arc::new(Mutex::new(receiver)),
         })
     }

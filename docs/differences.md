@@ -39,6 +39,10 @@ Types DuckDB or Arrow has no equal for are served as another:
 - They compare as that type: enums sort by label, `citext` is case-sensitive.
 - An array of more than one dimension, or `NaN` in a `numeric(p, s)`, fails the query, naming the column.
 
+- Tables are read when the database is added. After an `ALTER TABLE`, `server.refresh(name)` takes it up and tells
+  attached clients (`CATALOG_INVALIDATED`). A granted table that is gone, or whose filter names a column that is, is
+  logged and no longer served.
+
 ## Transactions
 
 A client transaction that reads Postgres is one Postgres transaction, on a connection of its own. Pinned in

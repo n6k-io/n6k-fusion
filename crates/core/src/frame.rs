@@ -11,6 +11,7 @@ pub const FT_RESP_END: i64 = 4;
 pub const FT_ERR: i64 = 5;
 pub const FT_CANCEL: i64 = 6;
 pub const FT_CREDIT: i64 = 7;
+pub const FT_PUSH: i64 = 8;
 pub const FT_PING: i64 = 9;
 pub const FT_PONG: i64 = 10;
 pub const FT_HELLO: i64 = 11;
@@ -35,6 +36,7 @@ pub const FRAME_TYPES: &[(&str, i64)] = &[
     ("ERR", FT_ERR),
     ("CANCEL", FT_CANCEL),
     ("CREDIT", FT_CREDIT),
+    ("PUSH", FT_PUSH),
     ("PING", FT_PING),
     ("PONG", FT_PONG),
     ("HELLO", FT_HELLO),
@@ -58,6 +60,7 @@ pub const OP_TABLE_SCHEMA: i64 = 3;
 pub const OP_RPC_SCALAR: i64 = 8;
 pub const OP_CATALOG_LIST: i64 = 19;
 pub const OP_HAS_FUNCTION: i64 = 23;
+pub const OP_CATALOG_INVALIDATED: i64 = 12;
 
 pub const OPS: &[(&str, i64)] = &[
     ("SCHEMA_LIST", OP_SCHEMA_LIST),
@@ -66,6 +69,7 @@ pub const OPS: &[(&str, i64)] = &[
     ("RPC_SCALAR", OP_RPC_SCALAR),
     ("CATALOG_LIST", OP_CATALOG_LIST),
     ("HAS_FUNCTION", OP_HAS_FUNCTION),
+    ("CATALOG_INVALIDATED", OP_CATALOG_INVALIDATED),
 ];
 
 #[derive(Debug, thiserror::Error)]

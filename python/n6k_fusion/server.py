@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import logging
 from typing import Any
 
 import pyarrow as pa
@@ -9,6 +10,8 @@ from n6k_fusion import _context, _core
 from n6k_fusion._core import Connection
 from n6k_fusion.database import Database, Filter, _grant_specs, _split
 from n6k_fusion.postgres import Postgres
+
+_log = logging.getLogger(__name__)
 
 
 class Server:
@@ -66,6 +69,14 @@ class Server:
             delete if database._overrides("delete") else None,
             grants,
         )
+
+    def refresh(self, name: str) -> None:
+        """Takes up changes to the tables of the ``Postgres`` database served as ``name``, such as an
+        ``ALTER TABLE``. Attached clients are told, and need not attach again; open transactions go on.
+        A granted table that is gone, or whose filter no longer fits it, is logged and not served until a
+        refresh finds it whole. Blocks: from async code, use ``asyncio.to_thread``."""
+        for problem in self._core.refresh(name):
+            _log.warning("%s: not serving %s", name, problem)
 
     def _resolve(self, value: Any) -> Any:
         """``value``, awaited on the serving event loop if it is awaitable. Runs off that loop."""

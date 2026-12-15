@@ -19,6 +19,8 @@ use crate::postgres_transaction::Transactions;
 pub enum DatabaseError {
     #[error("{schema}.{name} is already registered")]
     Duplicate { schema: String, name: String },
+    #[error("a database named {0} is already added")]
+    Served(String),
 }
 
 /// What `TABLES_LIST` and `TABLE_SCHEMA` say about a table.
@@ -100,9 +102,6 @@ pub struct Rpc {
     pub returns: SchemaRef,
     pub function: Arc<dyn RpcFunction>,
 }
-
-/// The server's databases by the name a client's `OPEN` names.
-pub type Databases = Arc<RwLock<BTreeMap<String, Arc<dyn Database>>>>;
 
 pub trait Database: Send + Sync {
     fn tables(&self) -> Vec<TableInfo>;
