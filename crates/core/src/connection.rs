@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rmpv::Value;
 use tokio::runtime::Handle;
@@ -61,10 +61,22 @@ struct LinkState {
     incoming: Option<UnboundedSender<Incoming>>,
     pending: Pending,
     transactions: Arc<Transactions>,
+    /// A statement has run on the link.
+    used: bool,
     link_ended: Arc<AtomicBool>,
 }
 
 impl LinkState {
+    /// The client is done with the link: if its transaction was not, that rolls back.
+    fn close(&self) {
+        if let Phase::Running(task) = &self.phase {
+            task.abort();
+        }
+        if !matches!(self.phase, Phase::Ended) && !self.link_ended.load(Ordering::SeqCst) {
+            self.transactions.roll_back();
+        }
+    }
+
     /// A finished task leaves the link open for its next statement, unless it ended the link.
     fn settle(&mut self) {
         if let Phase::Running(task) = &self.phase
@@ -91,6 +103,8 @@ pub struct Connection {
     greeted: bool,
     sessions: BTreeMap<i64, Session>,
     links: HashMap<(i64, i64), LinkState>,
+    /// By the `txn` its links were opened with.
+    transactions: HashMap<String, Weak<Transactions>>,
     requests: HashMap<(i64, i64), InFlight>,
 }
 
@@ -216,6 +230,7 @@ impl Connection {
             greeted: false,
             sessions: BTreeMap::new(),
             links: HashMap::new(),
+            transactions: HashMap::new(),
             requests: HashMap::new(),
         }
     }
@@ -250,10 +265,8 @@ impl Connection {
             request_ns != ns
         });
         self.links.retain(|&(link_ns, _), state| {
-            if link_ns == ns
-                && let Phase::Running(task) = &state.phase
-            {
-                task.abort();
+            if link_ns == ns {
+                state.close();
             }
             link_ns != ns
         });
@@ -314,7 +327,11 @@ impl Connection {
             if self.links.contains_key(&key) {
                 return Err(ProtocolError::DuplicateLink { ns, link });
             }
-            self.links.insert(key, LinkState::default());
+            let transactions = match header.str("txn") {
+                Some(txn) => self.transactions_of(txn),
+                None => Arc::default(),
+            };
+            self.links.insert(key, LinkState { transactions, ..LinkState::default() });
             return Ok(());
         }
         let Some(state) = self.links.get_mut(&key) else {
@@ -323,12 +340,8 @@ impl Connection {
         state.settle();
         match header.frame_type() {
             FT_LINK_CLOSE => {
-                if let Some(LinkState {
-                    phase: Phase::Running(task),
-                    ..
-                }) = self.links.remove(&key)
-                {
-                    task.abort();
+                if let Some(state) = self.links.remove(&key) {
+                    state.close();
                 }
             }
             FT_LINK_CANCEL => match std::mem::take(&mut state.phase) {
@@ -389,6 +402,16 @@ impl Connection {
         Ok(())
     }
 
+    fn transactions_of(&mut self, txn: &str) -> Arc<Transactions> {
+        self.transactions.retain(|_, transactions| transactions.strong_count() > 0);
+        if let Some(transactions) = self.transactions.get(txn).and_then(Weak::upgrade) {
+            return transactions;
+        }
+        let transactions = Arc::default();
+        self.transactions.insert(txn.to_owned(), Arc::downgrade(&transactions));
+        transactions
+    }
+
     fn end_link(&mut self, key: (i64, i64), error: LinkError) {
         if let Some(state) = self.links.get_mut(&key)
             && matches!(state.phase, Phase::Open)
@@ -414,7 +437,9 @@ impl Connection {
             let (ns, link) = key;
             state.phase = Phase::Running(self.runtime.spawn(context::scope(Arc::clone(&self.context), async move {
                 let done = if commits { commit(pending, &transactions).await } else { Ok(()) };
-                transactions.roll_back();
+                if !commits || done.is_err() {
+                    transactions.roll_back();
+                }
                 let reply = match done {
                     Ok(()) => CROSSING_DONE.to_owned(),
                     Err(error) => control_error(&error),
@@ -468,6 +493,8 @@ impl Connection {
             incoming: incoming_rx,
             pending: Arc::clone(&state.pending),
             transactions: Arc::clone(&state.transactions),
+            continues: std::mem::replace(&mut state.used, true),
+            wrote: AtomicBool::new(false),
             link_ended: Arc::clone(&state.link_ended),
             outbound: self.outbound.clone(),
         };

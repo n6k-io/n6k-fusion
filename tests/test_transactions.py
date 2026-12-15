@@ -28,18 +28,35 @@ def test_rollback_never_reaches_python(client: duckdb.DuckDBPyConnection, tables
     assert a.calls == []
 
 
-def test_commit_applies_each_statement_in_order(
-    client: duckdb.DuckDBPyConnection, tables: tuple[Recorder, Recorder]
-) -> None:
+def test_commit_hands_over_the_write(client: duckdb.DuckDBPyConnection, tables: tuple[Recorder, Recorder]) -> None:
     a, b = tables
     client.execute("BEGIN")
-    run_within(client, "INSERT INTO db.main.a VALUES (1, 'first', 1.0, 'c')")
-    run_within(client, "INSERT INTO db.main.b VALUES (2, 'second', 1.0, 'c')")
-    run_within(client, "INSERT INTO db.main.a VALUES (3, 'third', 1.0, 'c')")
-    assert a.calls == [] and b.calls == []
+    run_within(client, "INSERT INTO db.main.a VALUES (1, 'first', 1.0, 'c'), (2, 'second', 1.0, 'c')")
+    assert a.calls == []
     run_within(client, "COMMIT")
-    assert [[r["name"] for r in call] for call in a.calls] == [["first"], ["third"]]
-    assert [[r["name"] for r in call] for call in b.calls] == [["second"]]
+    assert [[r["name"] for r in call] for call in a.calls] == [["first", "second"]] and b.calls == []
+
+
+@pytest.mark.parametrize("then", ["INSERT INTO db.main.a VALUES (2, 'y', 1.0, 'c')", "INSERT INTO db.main.b VALUES (2, 'y', 1.0, 'c')", "SELECT * FROM db.main.a", "SELECT * FROM db.main.b"])
+def test_nothing_after_a_write(client: duckdb.DuckDBPyConnection, tables: tuple[Recorder, Recorder], then: str) -> None:
+    """A second write could fail once the first is done; a read would not see the first."""
+    a, b = tables
+    client.execute("BEGIN")
+    run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
+    with pytest.raises(duckdb.TransactionException, match="does not support transactions"):
+        run_within(client, then)
+    run_within(client, "COMMIT")
+    assert a.calls == [] and b.calls == []
+
+
+def test_reads_before_a_write(client: duckdb.DuckDBPyConnection, tables: tuple[Recorder, Recorder]) -> None:
+    a, _ = tables
+    client.execute("BEGIN")
+    run_within(client, "SELECT * FROM db.main.b")
+    run_within(client, "SELECT * FROM db.main.a")
+    run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
+    run_within(client, "COMMIT")
+    assert len(a.calls) == 1
 
 
 def test_read_inside_transaction(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
@@ -93,33 +110,3 @@ def test_disconnect_mid_transaction_applies_nothing(
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
     client.close()
     assert a.calls == []
-
-
-def test_commit_is_not_atomic_across_tables(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    """Limit, pinned: each insert is applied in turn, so one that fails leaves earlier ones applied."""
-    a = Recorder()
-
-    def refuse(rows: pa.Table) -> None:
-        raise ValueError("b refuses")
-
-    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
-    database.table("main.b", lambda: ITEMS.empty_table(), on_insert=refuse)
-    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
-    client.execute("BEGIN")
-    run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
-    run_within(client, f"INSERT INTO db.main.b VALUES {ROW}")
-    with pytest.raises(duckdb.Error, match="b refuses"):
-        run_within(client, "COMMIT")
-    assert len(a.calls) == 1
-
-
-def test_transaction_does_not_read_its_own_inserts(
-    database: Database, server_url: str, client: duckdb.DuckDBPyConnection
-) -> None:
-    """Limit, pinned: reads come from the table's Python function, which has not seen uncommitted rows."""
-    database.table("main.a", lambda: ITEMS.empty_table(), on_insert=Recorder())
-    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
-    client.execute("BEGIN")
-    run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
-    assert run_within(client, "SELECT count(*) FROM db.main.a") == [(0,)]
-    run_within(client, "ROLLBACK")

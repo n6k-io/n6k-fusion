@@ -7,18 +7,17 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
-use datafusion::catalog::view::ViewTable;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, TableReference};
-use datafusion::datasource::provider_as_source;
+use datafusion::common::DFSchema;
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
+use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 
 use crate::context::Context;
-use crate::database::{Database, Deleter, Inserter, Rpc, TableInfo, Updater};
+use crate::database::{Database, Deleter, DirectWriter, Inserter, Rpc, TableInfo, Updater};
 use crate::postgres_transaction::Transactions;
+use crate::visible::Visible;
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
@@ -186,15 +185,14 @@ impl Database for Governed {
         table: &str,
         transactions: Option<&Transactions>,
     ) -> Option<Arc<dyn TableProvider>> {
-        let inner = self.inner.table_provider(schema, table, transactions)?;
         match self.rows(schema, table, "select")? {
-            Rows::All => Some(inner),
+            Rows::All => self.inner.table_provider(schema, table, transactions),
             Rows::Where { expr, .. } => {
-                let plan = LogicalPlanBuilder::scan(TableReference::partial(schema, table), provider_as_source(inner), None)
-                    .and_then(|b| b.filter(expr.clone()))
-                    .and_then(|b| b.build())
-                    .ok()?;
-                Some(Arc::new(ViewTable::new(plan, None)))
+                if let Some(visible) = self.inner.visible_provider(schema, table, transactions, expr) {
+                    return Some(visible);
+                }
+                let inner = self.inner.table_provider(schema, table, transactions)?;
+                Some(Arc::new(Visible::new(inner, expr).ok()?))
             }
         }
     }
@@ -216,6 +214,15 @@ impl Database for Governed {
     fn deleter(&self, schema: &str, table: &str) -> Option<Arc<dyn Deleter>> {
         self.rows(schema, table, "delete")?;
         self.inner.deleter(schema, table)
+    }
+
+    fn direct_writer(&self, schema: &str, table: &str, verb: &str) -> Option<Arc<dyn DirectWriter>> {
+        self.rows(schema, table, verb)?;
+        // An UPDATE or DELETE tells which rows its condition holds for.
+        if verb != "insert" {
+            self.rows(schema, table, "select")?;
+        }
+        self.inner.direct_writer(schema, table, verb)
     }
 
     fn write_filter(&self, schema: &str, table: &str, verb: &str) -> Option<Expr> {

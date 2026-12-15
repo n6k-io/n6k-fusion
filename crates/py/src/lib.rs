@@ -360,7 +360,7 @@ impl PyServer {
     }
 
     /// Connects now and opens every granted table; `params` are the pool's (`host`, `port`, `user`, `pass`,
-    /// `db`, `sslmode`). Read-only.
+    /// `db`, `sslmode`).
     fn add_postgres(
         &self,
         py: Python<'_>,

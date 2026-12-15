@@ -1,5 +1,4 @@
-//! A database backed by an upstream SQL server (Postgres), read-only: only the tables its grants name
-//! are opened, so nothing else in the upstream is reachable.
+//! A database backed by an upstream SQL server (Postgres): only the tables its grants name are opened, so nothing else in the upstream is reachable.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,10 +8,13 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::catalog::TableProvider;
 use datafusion_federation::FederatedTableProviderAdaptor;
 
-use crate::database::{Database, TableInfo};
+use crate::database::{Database, DirectWriter, Expr, TableInfo};
 use crate::postgres_plan::{PostgresTable, Upstream};
 use crate::postgres_transaction::{Connector, Transactions};
 use crate::postgres_types::{Tables, arrow_schema, columns};
+use crate::postgres_write::PostgresWriter;
+
+const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
 pub struct SqlDatabase {
     tables: Vec<TableInfo>,
@@ -50,7 +52,7 @@ impl SqlDatabase {
                 arrow_schema,
                 schema_ipc,
                 primary_keys: Vec::new(),
-                verbs: vec!["select"],
+                verbs: VERBS.to_vec(),
             });
         }
         Ok(Self {
@@ -59,6 +61,26 @@ impl SqlDatabase {
             connector: Arc::new(connector),
             described,
         })
+    }
+}
+
+impl SqlDatabase {
+    fn provider(
+        &self,
+        schema: &str,
+        table: &str,
+        transactions: Option<&Transactions>,
+        visible: Option<Expr>,
+    ) -> Option<Arc<dyn TableProvider>> {
+        let info = self.tables.iter().find(|t| t.schema == schema && t.name == table)?;
+        let upstream = Arc::new(Upstream {
+            connector: Arc::clone(&self.connector),
+            transaction: transactions.map(|t| t.of(&self.name, &self.connector)),
+            tables: Arc::clone(&self.described),
+            database: self.name.clone(),
+        });
+        let source = PostgresTable { upstream, schema: Arc::clone(&info.arrow_schema), visible };
+        Some(Arc::new(FederatedTableProviderAdaptor::new(Arc::new(source))))
     }
 }
 
@@ -73,15 +95,28 @@ impl Database for SqlDatabase {
         table: &str,
         transactions: Option<&Transactions>,
     ) -> Option<Arc<dyn TableProvider>> {
-        let info = self.tables.iter().find(|t| t.schema == schema && t.name == table)?;
-        let upstream = Arc::new(Upstream {
+        self.provider(schema, table, transactions, None)
+    }
+
+    fn visible_provider(
+        &self,
+        schema: &str,
+        table: &str,
+        transactions: Option<&Transactions>,
+        visible: &Expr,
+    ) -> Option<Arc<dyn TableProvider>> {
+        self.provider(schema, table, transactions, Some(visible.clone()))
+    }
+
+    fn direct_writer(&self, schema: &str, table: &str, verb: &str) -> Option<Arc<dyn DirectWriter>> {
+        self.table(schema, table).filter(|_| VERBS.contains(&verb))?;
+        Some(Arc::new(PostgresWriter {
             connector: Arc::clone(&self.connector),
-            transaction: transactions.map(|t| t.of(&self.name, &self.connector)),
             tables: Arc::clone(&self.described),
             database: self.name.clone(),
-        });
-        let source = PostgresTable { upstream, schema: Arc::clone(&info.arrow_schema) };
-        Some(Arc::new(FederatedTableProviderAdaptor::new(Arc::new(source))))
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+        }))
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {

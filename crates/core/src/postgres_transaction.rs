@@ -63,27 +63,40 @@ fn cannot_connect(e: impl std::fmt::Display) -> DataFusionError {
 }
 
 /// The Postgres transactions of one client transaction, by served database; each begins on first use.
+/// Links the client gives the same `txn` share one of these.
 #[derive(Default)]
-pub struct Transactions(Mutex<HashMap<String, Arc<Transaction>>>);
+pub struct Transactions {
+    open: Mutex<HashMap<String, Arc<Transaction>>>,
+    rolled_back: AtomicBool,
+}
 
 impl Transactions {
     pub fn is_empty(&self) -> bool {
-        self.0.lock().expect("transactions lock poisoned").is_empty()
+        self.open.lock().expect("transactions lock poisoned").is_empty()
     }
 
     pub fn of(&self, database: &str, connector: &Arc<Connector>) -> Arc<Transaction> {
-        let mut transactions = self.0.lock().expect("transactions lock poisoned");
+        let mut transactions = self.open.lock().expect("transactions lock poisoned");
         let new = || Arc::new(Transaction { connector: Arc::clone(connector), begun: OnceCell::new() });
         Arc::clone(transactions.entry(database.to_owned()).or_insert_with(new))
     }
 
     fn take(&self) -> Vec<Arc<Transaction>> {
-        self.0.lock().expect("transactions lock poisoned").drain().map(|(_, t)| t).collect()
+        self.open.lock().expect("transactions lock poisoned").drain().map(|(_, t)| t).collect()
     }
 
     /// Each connection closes, so rolls back, once the last statement using it has gone.
     pub fn roll_back(&self) {
+        self.rolled_back.store(true, Ordering::SeqCst);
         self.take();
+    }
+
+    /// An error if a link has rolled back: what others did is gone, so none may go on or commit.
+    pub fn check(&self) -> Result<()> {
+        if self.rolled_back.load(Ordering::SeqCst) {
+            return Err(DataFusionError::Execution("the transaction was rolled back".to_owned()));
+        }
+        Ok(())
     }
 
     pub async fn commit(&self) -> Result<()> {
@@ -104,6 +117,13 @@ pub struct Transaction {
 impl Transaction {
     async fn begun(&self) -> Result<&Begun> {
         self.begun.get_or_try_init(|| Begun::new(&self.connector)).await
+    }
+
+    pub async fn run<T>(
+        &self,
+        statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, tokio_postgres::Error>,
+    ) -> Result<T> {
+        self.begun().await?.run(statement).await
     }
 }
 

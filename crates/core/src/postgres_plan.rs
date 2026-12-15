@@ -42,6 +42,8 @@ impl fmt::Debug for Upstream {
 pub struct PostgresTable {
     pub upstream: Arc<Upstream>,
     pub schema: SchemaRef,
+    /// The rows the client may know of; `None` for all.
+    pub visible: Option<Expr>,
 }
 
 impl TableSource for PostgresTable {

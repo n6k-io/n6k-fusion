@@ -10,25 +10,30 @@
 //! value would run as SQL, and `'a''b'` is `a'b`. Values come from clients, so every one is rewritten
 //! before it becomes text.
 
+use std::any::Any;
 use std::ops::ControlFlow;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, NullEquality, ScalarValue, TableReference};
+use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{
     BinaryExpr, Cast, Distinct, Expr, FetchType, Join, JoinType, LogicalPlan, Operator, SkipType, TableScan,
 };
+use datafusion::logical_expr::ExprSchemable;
 use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Ident, Value, ValueWithSpan, VisitMut, VisitorMut};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
+use datafusion_federation::get_table_source;
 
-use crate::postgres_types::{Column as Served, Tables};
+use crate::postgres_plan::PostgresTable;
+use crate::postgres_types::{Column as Served, Tables, arrow_schema};
+use crate::visible::typed;
 
 /// Rows come back in the plan's column order, named `c0, c1, …`.
 pub fn to_sql(plan: &LogicalPlan, tables: &Tables) -> Result<String> {
-    Ok(Writer { tables, relations: 0 }.relation(plan)?.sql)
+    Ok(Writer { tables, relations: 0, fence: plan_can_fail(plan, tables)? }.relation(plan)?.sql)
 }
 
 pub fn table_of<'a>(tables: &'a Tables, name: &TableReference) -> Result<&'a Vec<Served>> {
@@ -55,6 +60,8 @@ struct Relation {
 struct Named {
     plan: Column,
     sql: Column,
+    /// What it is read as, where that is not its own type.
+    cast: Option<DataType>,
     uuid: bool,
 }
 
@@ -83,6 +90,10 @@ fn select(items: &[String]) -> String {
 struct Writer<'a> {
     tables: &'a Tables,
     relations: usize,
+    /// Rows a client may not see are dropped before anything else runs. Postgres otherwise orders the
+    /// parts of a `WHERE` itself, and an error from a client's part can tell of such a row. It costs the
+    /// client's part its indexes, so only where something can fail.
+    fence: bool,
 }
 
 impl Writer<'_> {
@@ -100,7 +111,7 @@ impl Writer<'_> {
             .into_iter()
             .zip(relation.uuid)
             .enumerate()
-            .map(|(i, (plan, uuid))| Named { plan, sql: Column::new(Some(name.as_str()), format!("c{i}")), uuid })
+            .map(|(i, (plan, uuid))| Named { plan, sql: Column::new(Some(name.as_str()), format!("c{i}")), cast: None, uuid })
             .collect();
         Ok(From { sql: format!("({}) AS \"{name}\"", relation.sql), columns })
     }
@@ -220,23 +231,29 @@ impl Writer<'_> {
         let mut columns = Vec::new();
         let name = self.name();
         for (i, column) in names.into_iter().enumerate() {
-            let served = served
+            let column_served = served
                 .iter()
                 .find(|c| c.name == column)
                 .ok_or_else(|| DataFusionError::Plan(format!("{} has no column {column}", scan.table_name)))?;
-            items.push(served_column(&table, served));
+            items.push(served_column(&table, column_served));
             columns.push(Named {
                 plan: Column::new(Some(scan.table_name.clone()), column),
                 sql: Column::new(Some(name.as_str()), format!("c{i}")),
-                uuid: served.uuid,
+                cast: None,
+                uuid: column_served.uuid,
             });
         }
-        let read = format!(
+        let mut read = format!(
             "{} FROM {}.{} AS \"{table}\"",
             select(&items),
             quoted(scan.table_name.schema().unwrap_or_default()),
             quoted(scan.table_name.table()),
         );
+        if let Some(visible) = visible(scan)? {
+            let visible = row_expression(&typed(&visible, &arrow_schema(served))?, &table, served)?;
+            let fence = if self.fence { " OFFSET 0" } else { "" };
+            read += &format!(" WHERE {visible}{fence}");
+        }
         let uuid = columns[..projected].iter().map(|c| c.uuid).collect();
         if scan.filters.is_empty() && scan.fetch.is_none() && scan.skip.is_none() {
             return Ok(Relation { sql: read, uuid });
@@ -355,11 +372,130 @@ impl Writer<'_> {
             let one = format!("(SELECT ({}){cast} AS \"c0\") AS \"{name}\"", relation.sql);
             from.sql = if from.sql.is_empty() { one } else { format!("{} CROSS JOIN {one}", from.sql) };
             let column = Column::new(Some(name), "c0");
-            from.columns.push(Named { plan: column.clone(), sql: column.clone(), uuid: false });
+            from.columns.push(Named { plan: column.clone(), sql: column.clone(), cast: None, uuid: false });
             Ok(Transformed::new(Expr::Column(column), true, TreeNodeRecursion::Jump))
         });
         render(cast_uuids(expr?.data, &from.columns)?, &from.columns)
     }
+}
+
+/// The filter on the rows of a scan's table that its grants set.
+fn visible(scan: &TableScan) -> Result<Option<Expr>> {
+    let source = get_table_source(&scan.source)?;
+    let table = source.as_ref().and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<PostgresTable>());
+    table
+        .map(|t| t.visible.clone())
+        .ok_or_else(|| DataFusionError::Plan(format!("{} is not a postgres table", scan.table_name)))
+}
+
+/// Whether `expr`, over the columns of `table`, can fail on some row.
+pub fn can_fail(expr: &Expr, table: &[Served]) -> Result<bool> {
+    let schema = DFSchema::try_from(arrow_schema(table).as_ref().clone())?;
+    let read = expr.column_refs();
+    Ok(expression_can_fail(expr, &schema) || table.iter().any(|c| narrows(c) && read.iter().any(|r| r.name == c.name)))
+}
+
+/// A numeric can be too large for the double it is served as.
+fn narrows(column: &Served) -> bool {
+    column.cast.is_some() && column.data_type == DataType::Float64
+}
+
+fn plan_can_fail(plan: &LogicalPlan, tables: &Tables) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        let schema = match node {
+            LogicalPlan::TableScan(scan) => {
+                found |= table_of(tables, &scan.table_name)?.iter().any(narrows);
+                DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?
+            }
+            // Without a schema every cast counts as one that can fail.
+            _ => node
+                .inputs()
+                .iter()
+                .try_fold(DFSchema::empty(), |all, input| all.join(input.schema()))
+                .unwrap_or_else(|_| DFSchema::empty()),
+        };
+        node.apply_expressions(|e| {
+            found |= expression_can_fail(e, &schema);
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(found)
+}
+
+/// Unless everything in `expr` is known not to fail on any row.
+fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
+    let is_text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let safe = |e: &Expr| match e {
+        Expr::Column(_)
+        | Expr::Literal(..)
+        | Expr::Alias(_)
+        | Expr::Not(_)
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::Between(_)
+        | Expr::InList(_)
+        | Expr::Case(_)
+        | Expr::ScalarSubquery(_)
+        // These run on the rows a `WHERE` has kept.
+        | Expr::AggregateFunction(_)
+        | Expr::WindowFunction(_) => true,
+        Expr::BinaryExpr(BinaryExpr { op, .. }) => matches!(
+            op,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::And
+                | Operator::Or
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+        ),
+        // A pattern ending in an escape fails on the rows that match up to it.
+        Expr::Like(like) => {
+            like.escape_char.is_none()
+                && matches!(&*like.pattern, Expr::Literal(ScalarValue::Utf8(Some(p)), _) if !p.contains('\\'))
+        }
+        Expr::ScalarFunction(call) => ["upper", "lower"].contains(&call.name()),
+        Expr::Cast(cast) => match cast.expr.get_type(schema) {
+            Ok(from) => {
+                let to = cast.field.data_type();
+                let widens = match (&from, to) {
+                    (from, DataType::Float64) => from.is_integer() || *from == DataType::Float32,
+                    (DataType::Int16, DataType::Int32) => true,
+                    (from, DataType::Int64) => matches!(from, DataType::Int16 | DataType::Int32),
+                    _ => false,
+                };
+                from == *to || is_text(to) || widens
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    expr.exists(|e| Ok(!safe(e))).unwrap_or(true)
+}
+
+/// `expr`, over the columns of `table`, on its row called `name`: columns are read as they are served.
+pub fn row_expression(expr: &Expr, name: &str, table: &[Served]) -> Result<String> {
+    let columns: Vec<Named> = table
+        .iter()
+        .map(|c| Named {
+            plan: Column::from_name(&c.name),
+            sql: Column::new(Some(name), &c.name),
+            cast: c.cast.map(|_| c.data_type.clone()),
+            uuid: c.uuid,
+        })
+        .collect();
+    render(cast_uuids(expr.clone(), &columns)?, &columns)
 }
 
 /// A column as it is served: through its cast.
@@ -423,19 +559,41 @@ fn cast_uuids(expr: Expr, columns: &[Named]) -> Result<Expr> {
 
 fn render(expr: Expr, columns: &[Named]) -> Result<String> {
     let expr = expr
-        .transform(|e| match e {
+        .unalias_nested()
+        .data
+        .transform_down(|e| match e {
             Expr::Column(c) => {
                 let named = find(columns, &c).ok_or_else(|| DataFusionError::Plan(format!("no column {c}")))?;
-                Ok(Transformed::yes(Expr::Column(named.sql.clone())))
+                let column = Expr::Column(named.sql.clone());
+                Ok(Transformed::new(
+                    match &named.cast {
+                        Some(cast) => Expr::Cast(Cast::new(Box::new(column), cast.clone())),
+                        None => column,
+                    },
+                    true,
+                    TreeNodeRecursion::Jump,
+                ))
             }
-            Expr::Alias(alias) => Ok(Transformed::yes(*alias.expr)),
-            Expr::OuterReferenceColumn(..) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => {
-                unsupported(format!("the expression {e}"))
+            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::ScalarSubquery(_) => {
+                unsupported("a subquery here")
             }
+            // The unparser writes these as `inf`, a name, and `X'…'`, a bit string.
+            Expr::Literal(ScalarValue::Float32(Some(f)), _) if !f.is_finite() => as_text_of(f, DataType::Float32),
+            Expr::Literal(ScalarValue::Float64(Some(f)), _) if !f.is_finite() => as_text_of(f, DataType::Float64),
+            Expr::Literal(ScalarValue::Binary(Some(bytes)), _) => {
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                as_text_of(format!("\\x{hex}"), DataType::Binary)
+            }
+            Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported(format!("the expression {e}")),
             _ => Ok(Transformed::no(e)),
         })?
         .data;
     Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?)?))
+}
+
+fn as_text_of(value: impl std::fmt::Display, data_type: DataType) -> Result<Transformed<Expr>> {
+    let text = Expr::Literal(ScalarValue::Utf8(Some(value.to_string())), None);
+    Ok(Transformed::yes(Expr::Cast(Cast::new(Box::new(text), data_type))))
 }
 
 fn quote_for_postgres(mut expr: SqlExpr) -> Result<SqlExpr> {

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use datafusion::arrow::array::{Int64Array, new_null_array};
-use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -14,20 +14,21 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::optimizer::Optimizer;
 use datafusion_federation::{FederatedQueryPlanner, FederationOptimizerRule, FederationOptions};
-use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
+use base64::Engine;
+use datafusion_substrait::logical_plan::consumer::{from_substrait_extended_expr, from_substrait_plan};
 use datafusion_substrait::substrait::proto::Plan;
 use futures::StreamExt;
 use rmpv::Value;
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::database::{Database, Deleter, Inserter, Updater};
+use crate::database::{Database, Deleter, DirectWriter, Inserter, Updater};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::common::NullEquality;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::logical_expr::{Join, JoinType, LogicalPlan, LogicalPlanBuilder};
-use crate::postgres_transaction::Transactions;
+use datafusion::logical_expr::{Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder};
+use crate::postgres_transaction::{PostgresError, Transactions};
 use crate::security::{Reachable, check_logical, check_plan};
 use crate::frame::*;
 
@@ -83,7 +84,16 @@ impl LinkError {
 
 impl From<DataFusionError> for LinkError {
     fn from(e: DataFusionError) -> Self {
-        Self::invalid_input(e.to_string())
+        let DataFusionError::External(source) = e.find_root() else {
+            return Self::invalid_input(e.to_string());
+        };
+        let code = source.downcast_ref::<PostgresError>().and_then(|e| e.0.code());
+        let exception_type = match code.map(|c| &c.code()[..2]) {
+            Some("23") => "Constraint",
+            Some("40") => "TransactionContext",
+            _ => "Invalid Input",
+        };
+        Self { exception_type, message: source.to_string() }
     }
 }
 
@@ -147,9 +157,13 @@ pub fn unwrap_slices(node: Json) -> Result<Json, LinkError> {
     }
 }
 
-/// The client's deprecated `time`, `timestamp` and `timestampTz` types, all in microseconds, as the
-/// types DataFusion reads: it refuses the first and last, and takes `timestamp` for seconds.
-fn with_precision(node: &mut Json) {
+/// Rewrites what DataFusion's plan reader refuses or misreads.
+///
+/// `time`, `timestamp` and `timestampTz`, deprecated and all in microseconds: it refuses the first and
+/// last, and takes `timestamp` for seconds. An untyped null: it has no such type. Bytes, sent as their
+/// text with `\xNN` escapes: it would keep the escapes. A list sent as its text: it would make a list
+/// of that one text.
+fn readable(node: &mut Json) -> Result<(), LinkError> {
     match node {
         Json::Object(map) => {
             for (old, new, variation) in [
@@ -165,11 +179,48 @@ fn with_precision(node: &mut Json) {
                 body["typeVariationReference"] = variation.into();
                 map.insert(new.to_owned(), body);
             }
-            map.values_mut().for_each(with_precision);
+            if map.get("null").and_then(|t| t.pointer("/userDefined/typeParameters/0/string")) == Some(&json!("\"NULL\"")) {
+                map.insert("null".to_owned(), json!({ "string": { "nullability": "NULLABILITY_NULLABLE" } }));
+            }
+            if let Some(cast) = map.get("cast")
+                && let Some(text) = cast.pointer("/input/literal/string").and_then(Json::as_str)
+            {
+                if cast.pointer("/type/list").is_some() {
+                    return Err(LinkError::not_implemented("n6k-fusion does not serve list literals yet"));
+                }
+                if cast.pointer("/type/binary").is_some() {
+                    let bytes = base64::engine::general_purpose::STANDARD.encode(unescaped(text)?);
+                    map.remove("cast");
+                    map.insert("literal".to_owned(), json!({ "binary": bytes }));
+                }
+            }
+            map.values_mut().try_for_each(readable)
         }
-        Json::Array(items) => items.iter_mut().for_each(with_precision),
-        _ => {}
+        Json::Array(items) => items.iter_mut().try_for_each(readable),
+        _ => Ok(()),
     }
+}
+
+/// The bytes a text with `\xNN` escapes stands for.
+fn unescaped(text: &str) -> Result<Vec<u8>, LinkError> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        if *first != b'\\' {
+            bytes.push(*first);
+            rest = after;
+            continue;
+        }
+        let byte = after
+            .strip_prefix(b"x")
+            .and_then(|hex| hex.get(..2))
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())
+            .ok_or_else(|| LinkError::invalid_input("a backslash in bytes is not followed by xNN"))?;
+        bytes.push(byte);
+        rest = &after[3..];
+    }
+    Ok(bytes)
 }
 
 /// The client sends `x IN (…)` as a mark join on `=`, whose mark is NULL where SQL's `IN` is, and
@@ -365,6 +416,7 @@ async fn apply(pending: Vec<PendingWrite>) -> Result<(), LinkError> {
 
 /// Python's writes first: a hook that raises rolls Postgres back.
 pub async fn commit(pending: Vec<PendingWrite>, transactions: &Transactions) -> Result<(), LinkError> {
+    transactions.check()?;
     apply(pending).await?;
     Ok(transactions.commit().await?)
 }
@@ -393,6 +445,8 @@ impl Verb {
 
 struct WriteSpec {
     verb: Verb,
+    /// `None` for the link's own.
+    catalog: Option<String>,
     schema: String,
     table: String,
     target_columns: Vec<String>,
@@ -437,9 +491,6 @@ fn write_of(plan: &Json) -> Result<Option<WriteSpec>, LinkError> {
     if nonempty("returning") || nonempty("actions") {
         return refuse("RETURNING");
     }
-    if !detail["catalog"].as_str().unwrap_or_default().is_empty() {
-        return refuse("writes into another catalog");
-    }
     match verb {
         Verb::Insert if nonempty("values") => return refuse("DEFAULT VALUES"),
         Verb::Insert if !over_rows || detail_type(&write["input"], "extensionLeaf").as_deref() != Some(SEAM_TYPE) => {
@@ -456,6 +507,7 @@ fn write_of(plan: &Json) -> Result<Option<WriteSpec>, LinkError> {
     };
     Ok(Some(WriteSpec {
         verb,
+        catalog: detail["catalog"].as_str().filter(|c| !c.is_empty()).map(str::to_owned),
         schema: detail["schema"].as_str().unwrap_or("main").to_owned(),
         table: detail["table"].as_str().unwrap_or_default().to_owned(),
         target_columns: strings("targetColumns"),
@@ -463,6 +515,12 @@ fn write_of(plan: &Json) -> Result<Option<WriteSpec>, LinkError> {
         condition: detail.get("condition").filter(|c| !c.is_null()).cloned(),
         values: detail["values"].as_array().cloned().unwrap_or_default(),
     }))
+}
+
+/// The types of a write's `target_columns`.
+fn types_of(write: &WriteSpec, schema: &SchemaRef) -> Result<Vec<Json>, LinkError> {
+    let field = |c: &String| schema.field_with_name(c).map_err(|e| LinkError::invalid_input(e.to_string()));
+    write.target_columns.iter().map(|c| substrait_type(field(c)?.data_type())).collect()
 }
 
 /// Substrait's spelling of an Arrow type, for the tables an UPDATE or DELETE reads.
@@ -479,25 +537,69 @@ fn substrait_type(data_type: &DataType) -> Result<Json, LinkError> {
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "binary",
         DataType::Date32 => "date",
         other => {
-            return Err(LinkError::not_implemented(format!(
-                "n6k-fusion does not serve UPDATE or DELETE on {other} columns yet"
-            )));
+            let digits = |unit: &TimeUnit| match unit {
+                TimeUnit::Second => 0,
+                TimeUnit::Millisecond => 3,
+                TimeUnit::Microsecond => 6,
+                TimeUnit::Nanosecond => 9,
+            };
+            let (kind, mut body) = match other {
+                DataType::Decimal128(precision, scale) => ("decimal", json!({ "precision": precision, "scale": scale })),
+                DataType::Time64(unit) => {
+                    ("precisionTime", json!({ "precision": digits(unit), "typeVariationReference": 1 }))
+                }
+                DataType::Timestamp(unit, None) => ("precisionTimestamp", json!({ "precision": digits(unit) })),
+                DataType::Timestamp(unit, Some(_)) => ("precisionTimestampTz", json!({ "precision": digits(unit) })),
+                DataType::List(item) => ("list", json!({ "type": substrait_type(item.data_type())? })),
+                _ => {
+                    return Err(LinkError::not_implemented(format!(
+                        "n6k-fusion does not serve UPDATE or DELETE on {other} columns yet"
+                    )));
+                }
+            };
+            body["nullability"] = "NULLABILITY_NULLABLE".into();
+            return Ok(json!({ kind: body }));
         }
     };
-    Ok(serde_json::json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } }))
+    Ok(json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } }))
+}
+
+/// `expressions` over a write's `target_columns`, read with the client plan's function extensions.
+async fn expressions_of_write(
+    plan: &Json,
+    write: &WriteSpec,
+    schema: &SchemaRef,
+    expressions: &[Json],
+) -> Result<Vec<Expr>, LinkError> {
+    if expressions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let types = types_of(write, schema)?;
+    let mut extended = json!({
+        "baseSchema": {
+            "names": write.target_columns,
+            "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" }
+        },
+        "referredExpr": expressions
+            .iter()
+            .enumerate()
+            .map(|(i, e)| json!({ "expression": e, "outputNames": [format!("c{i}")] }))
+            .collect::<Vec<_>>(),
+    });
+    for key in ["version", "extensionUris", "extensionUrns", "extensions"] {
+        if let Some(value) = plan.get(key) {
+            extended[key] = value.clone();
+        }
+    }
+    let extended = serde_json::from_value(extended).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
+    let read = from_substrait_extended_expr(&SessionContext::new().state(), &extended).await?;
+    Ok(read.exprs.into_iter().map(|(expr, _)| expr).collect())
 }
 
 /// `SELECT target_columns..., values... FROM table WHERE condition` as a Substrait plan, keeping the
 /// client plan's function extensions so `condition` and `values` resolve.
 fn rows_of_write(plan: &Json, catalog: &str, write: &WriteSpec, schema: &SchemaRef) -> Result<Json, LinkError> {
-    let types = write
-        .target_columns
-        .iter()
-        .map(|c| {
-            let field = schema.field_with_name(c).map_err(|e| LinkError::invalid_input(e.to_string()))?;
-            substrait_type(field.data_type())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let types = types_of(write, schema)?;
     let mut rel = serde_json::json!({
         "read": {
             "baseSchema": {
@@ -520,6 +622,19 @@ fn rows_of_write(plan: &Json, catalog: &str, write: &WriteSpec, schema: &SchemaR
     Ok(synthetic)
 }
 
+/// The fields of `schema` that `columns` name, in its order.
+fn only(schema: &SchemaRef, columns: &[String]) -> Result<SchemaRef, LinkError> {
+    for column in columns {
+        schema.field_with_name(column).map_err(|e| LinkError::invalid_input(e.to_string()))?;
+    }
+    let fields: Vec<_> = schema.fields().iter().filter(|f| columns.contains(f.name())).cloned().collect();
+    if fields.len() != columns.len() || fields.is_empty() {
+        return Err(LinkError::invalid_input("an INSERT names each column it sets once"));
+    }
+    // A null where Postgres has none is for Postgres to refuse.
+    Ok(Arc::new(Schema::new(fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect::<Vec<_>>())))
+}
+
 /// The client's rows for `set_columns`, laid out as `target`: other columns are null.
 fn to_target(batch: &RecordBatch, set_columns: &[String], target: &SchemaRef) -> Result<RecordBatch, LinkError> {
     if batch.num_columns() != set_columns.len() {
@@ -533,7 +648,8 @@ fn to_target(batch: &RecordBatch, set_columns: &[String], target: &SchemaRef) ->
         .fields()
         .iter()
         .map(|field| match set_columns.iter().position(|c| c == field.name()) {
-            Some(i) => cast(batch.column(i), field.data_type()).map_err(|e| LinkError::invalid_input(e.to_string())),
+            Some(i) => cast_with_options(batch.column(i), field.data_type(), &CastOptions { safe: false, ..Default::default() })
+                .map_err(|e| LinkError::invalid_input(e.to_string())),
             None => Ok(new_null_array(field.data_type(), batch.num_rows())),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -558,6 +674,10 @@ pub struct Statement {
     pub incoming: UnboundedReceiver<Incoming>,
     pub pending: Pending,
     pub transactions: Arc<Transactions>,
+    /// The link has run another statement before this one.
+    pub continues: bool,
+    /// This statement has written to Postgres.
+    pub wrote: AtomicBool,
     /// Set once this statement has sent the link's `LINK_END`.
     pub link_ended: Arc<AtomicBool>,
     pub outbound: Outbound,
@@ -592,6 +712,15 @@ impl Statement {
         all
     }
 
+    /// The database a write names, of those open on the socket.
+    fn written(&self, write: &WriteSpec) -> Result<(String, Arc<dyn Database>), LinkError> {
+        let catalog = write.catalog.as_ref().unwrap_or(&self.catalog);
+        self.databases()
+            .into_iter()
+            .find(|(name, _)| name == catalog)
+            .ok_or_else(|| LinkError::permission(format!("n6k-fusion refuses a write to the catalog {catalog:?}")))
+    }
+
     fn reachable(&self) -> Reachable<'_> {
         Reachable {
             catalog: &self.catalog,
@@ -605,12 +734,13 @@ impl Statement {
         }
     }
     async fn execute(mut self) -> Result<(), LinkError> {
+        self.transactions.check()?;
         let [slice] = self.frame.slices[..] else {
             return Err(LinkError::not_implemented("n6k-fusion serves one slice per statement"));
         };
         let mut json: Json =
             serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-        with_precision(&mut json);
+        readable(&mut json)?;
         check_plan(&json, &self.reachable())?;
         for k in 1..self.frame.streams {
             self.send(stream_end(self.ns, self.link, slice_stream(slice, false, k)))?;
@@ -626,21 +756,25 @@ impl Statement {
     /// UPDATE or DELETE: read the rows it names, as DataFusion would any plan, then hold their keys
     /// (and, for UPDATE, new values) until COMMIT.
     async fn change_rows(&self, slice: i64, json: &Json, write: WriteSpec) -> Result<(), LinkError> {
+        let (catalog, database) = self.written(&write)?;
         let name = format!("{}.{}", write.schema, write.table);
-        let table = self
-            .database
+        let table = database
             .table(&write.schema, &write.table)
             .ok_or_else(|| LinkError::invalid_input(format!("no table {name}")))?;
         let verb = write.verb.name();
+        if let Some(writer) = database.direct_writer(&write.schema, &write.table, verb) {
+            let count = self.change_directly(json, &write, &table.arrow_schema, &*database, &*writer).await?;
+            return self.send_count(slice, count).await;
+        }
         let change = match write.verb {
             Verb::Update => Change::Update(
-                self.database
+                database
                     .updater(&write.schema, &write.table)
                     .ok_or_else(|| LinkError::permission(format!("{name} does not take updates")))?,
                 write.set_columns.clone(),
             ),
             _ => Change::Delete(
-                self.database
+                database
                     .deleter(&write.schema, &write.table)
                     .ok_or_else(|| LinkError::permission(format!("{name} does not take deletes")))?,
             ),
@@ -654,14 +788,14 @@ impl Statement {
             return Err(LinkError::not_implemented("n6k-fusion does not serve an UPDATE of a primary key yet"));
         }
         let target = Arc::clone(&table.arrow_schema);
-        let synthetic = rows_of_write(json, &self.catalog, &write, &target)?;
+        let synthetic = rows_of_write(json, &catalog, &write, &target)?;
         check_plan(&synthetic, &self.reachable())?;
         let plan: Plan =
             serde_json::from_value(synthetic).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
         let ctx = session(&self.databases(), self.transactions())?;
         let mut logical = from_substrait_plan(&ctx.state(), &plan).await?;
         check_logical(&logical, &self.reachable())?;
-        if let Some(filter) = self.database.write_filter(&write.schema, &write.table, verb) {
+        if let Some(filter) = database.write_filter(&write.schema, &write.table, verb) {
             logical = LogicalPlanBuilder::from(logical).filter(filter)?.build()?;
         }
         let found = ctx.execute_logical_plan(logical).await?.collect().await?;
@@ -696,7 +830,7 @@ impl Statement {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let whole = RecordBatch::try_new(Arc::clone(&target), whole).map_err(invalid)?;
-                self.database
+                database
                     .check_write(&write.schema, &write.table, verb, &[whole])
                     .map_err(LinkError::permission)?;
             }
@@ -715,6 +849,34 @@ impl Statement {
             });
         }
         self.send_count(slice, count).await
+    }
+
+    async fn change_directly(
+        &self,
+        json: &Json,
+        write: &WriteSpec,
+        schema: &SchemaRef,
+        database: &dyn Database,
+        writer: &dyn DirectWriter,
+    ) -> Result<usize, LinkError> {
+        let verb = write.verb.name();
+        let condition: Vec<Json> = write.condition.iter().cloned().collect();
+        let condition = expressions_of_write(json, write, schema, &condition).await?.pop();
+        let filters = ["select", verb].map(|verb| database.write_filter(&write.schema, &write.table, verb));
+        let reachable: Vec<Expr> = filters.iter().flatten().cloned().collect();
+        self.wrote.store(true, Ordering::SeqCst);
+        if write.verb == Verb::Delete {
+            return Ok(writer.delete(&self.transactions, condition.as_ref(), &reachable).await?);
+        }
+        let values = expressions_of_write(json, write, schema, &write.values).await?;
+        if values.is_empty() || values.len() != write.set_columns.len() {
+            return Err(LinkError::invalid_input("an UPDATE gives each column it sets one value"));
+        }
+        let set: Vec<(String, Expr)> = write.set_columns.iter().cloned().zip(values).collect();
+        let policy = filters[1].as_ref();
+        writer.update(&self.transactions, &set, condition.as_ref(), &reachable, policy).await?.ok_or_else(|| {
+            LinkError::permission(format!("a row breaks the update policy on {}.{}", write.schema, write.table))
+        })
     }
 
     async fn send_count(&self, slice: i64, count: usize) -> Result<(), LinkError> {
@@ -741,14 +903,19 @@ impl Statement {
     }
 
     async fn insert(&mut self, slice: i64, write: WriteSpec) -> Result<(), LinkError> {
-        let table = self
-            .database
+        let (_, database) = self.written(&write)?;
+        let table = database
             .table(&write.schema, &write.table)
             .ok_or_else(|| LinkError::invalid_input(format!("no table {}.{}", write.schema, write.table)))?;
-        let inserter = self.database.inserter(&write.schema, &write.table).ok_or_else(|| {
-            LinkError::permission(format!("{}.{} does not take inserts", write.schema, write.table))
-        })?;
-        let target = table.arrow_schema;
+        let direct = database.direct_writer(&write.schema, &write.table, "insert");
+        let inserter = database.inserter(&write.schema, &write.table);
+        if direct.is_none() && inserter.is_none() {
+            return Err(LinkError::permission(format!("{}.{} does not take inserts", write.schema, write.table)));
+        }
+        let target = match direct {
+            Some(_) => only(&table.arrow_schema, &write.set_columns)?,
+            None => table.arrow_schema,
+        };
         let mut arrow: HashMap<i64, Vec<u8>> = HashMap::new();
         let mut open: usize = self.frame.streams as usize;
         while open > 0 {
@@ -775,16 +942,28 @@ impl Statement {
                 batches.push(to_target(&batch, &write.set_columns, &target)?);
             }
         }
-        self.database
-            .check_write(&write.schema, &write.table, "insert", &batches)
-            .map_err(LinkError::permission)?;
-        let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        self.pending.lock().expect("pending lock poisoned").push(PendingWrite {
-            table: format!("{}.{}", write.schema, write.table),
-            change: Change::Insert(inserter),
-            schema: target,
-            batches,
-        });
+        let count = match (direct, inserter) {
+            (Some(writer), _) => {
+                let policy = database.write_filter(&write.schema, &write.table, "insert");
+                self.wrote.store(true, Ordering::SeqCst);
+                writer.insert(&self.transactions, &batches, policy.as_ref()).await?.ok_or_else(|| {
+                    let name = format!("{}.{}", write.schema, write.table);
+                    LinkError::permission(format!("a row breaks the insert policy on {name}"))
+                })?
+            }
+            (None, Some(inserter)) => {
+                database.check_write(&write.schema, &write.table, "insert", &batches).map_err(LinkError::permission)?;
+                let count = batches.iter().map(RecordBatch::num_rows).sum();
+                self.pending.lock().expect("pending lock poisoned").push(PendingWrite {
+                    table: format!("{}.{}", write.schema, write.table),
+                    change: Change::Insert(inserter),
+                    schema: target,
+                    batches,
+                });
+                count
+            }
+            (None, None) => unreachable!("refused above"),
+        };
         self.send_count(slice, count).await?;
         for k in 0..self.frame.streams {
             self.send(stream_end(self.ns, self.link, slice_stream(slice, true, k)))?;
@@ -801,7 +980,12 @@ impl Statement {
             return Ok(());
         }
         let pending = std::mem::take(&mut *self.pending.lock().expect("pending lock poisoned"));
-        commit(pending, &self.transactions).await?;
+        if self.continues || self.wrote.load(Ordering::SeqCst) {
+            commit(pending, &self.transactions).await?;
+        } else {
+            // Any Postgres transaction open is another link's, which commits it.
+            apply(pending).await?;
+        }
         self.link_ended.store(true, Ordering::SeqCst);
         self.send(stream_end(self.ns, self.link, CONTROL_STREAM))?;
         self.send(link_end(self.ns, self.link, None))
@@ -887,6 +1071,14 @@ mod tests {
         assert!(frame.ends_transaction);
         assert_eq!((frame.streams, frame.slices, frame.plan.as_str()), (11, vec![0], "{\"a\":1}"));
         assert!(parse_plan_frame("COMMIT").unwrap().is_none());
+    }
+
+    #[test]
+    fn bytes_from_text() {
+        assert_eq!(unescaped("a\\x00\\xFf\\x5Cb").unwrap(), b"a\x00\xff\\b");
+        for bad in ["\\", "\\x", "\\x0", "\\n", "\\x+1", "\\x0é"] {
+            assert!(unescaped(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

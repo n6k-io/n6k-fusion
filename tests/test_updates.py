@@ -90,6 +90,8 @@ def test_rollback(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection
     hooks = serve()
     client.execute("BEGIN")
     run_within(client, "UPDATE w.main.items SET price = 0 WHERE id = 1")
+    run_within(client, "ROLLBACK")
+    client.execute("BEGIN")
     run_within(client, "DELETE FROM w.main.items WHERE id = 2")
     run_within(client, "ROLLBACK")
     assert hooks.updates == [] and hooks.deletes == []

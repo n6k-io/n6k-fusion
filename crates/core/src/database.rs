@@ -49,6 +49,38 @@ pub trait Deleter: Send + Sync {
     fn delete(&self, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
 }
 
+/// Writes that run with their statement, in the client's transaction, rather than at COMMIT.
+#[async_trait]
+pub trait DirectWriter: Send + Sync {
+    /// Inserts `batches`, which hold only the columns the statement sets. The rows inserted, or `None`
+    /// if one, as stored, breaks `policy`: the transaction must then not commit.
+    async fn insert(
+        &self,
+        transactions: &Transactions,
+        batches: &[RecordBatch],
+        policy: Option<&Expr>,
+    ) -> Result<Option<usize>, DataFusionError>;
+
+    /// Sets columns to expressions over the old row, in those of the `reachable` rows that meet the
+    /// client's `condition`. Returns as `insert` does.
+    async fn update(
+        &self,
+        transactions: &Transactions,
+        set: &[(String, Expr)],
+        condition: Option<&Expr>,
+        reachable: &[Expr],
+        policy: Option<&Expr>,
+    ) -> Result<Option<usize>, DataFusionError>;
+
+    /// Deletes those of the `reachable` rows that meet the client's `condition`.
+    async fn delete(
+        &self,
+        transactions: &Transactions,
+        condition: Option<&Expr>,
+        reachable: &[Expr],
+    ) -> Result<usize, DataFusionError>;
+}
+
 /// Called once per request with the arguments the client passed, by parameter name; blocking.
 /// Omitted arguments are absent, so the function's own defaults apply.
 pub trait RpcFunction: Send + Sync {
@@ -84,6 +116,18 @@ pub trait Database: Send + Sync {
         transactions: Option<&Transactions>,
     ) -> Option<Arc<dyn TableProvider>>;
 
+    /// `table_provider` with only the rows that meet `visible`, where the database itself keeps the
+    /// others from what a client's expressions can tell; `None` where it does not.
+    fn visible_provider(
+        &self,
+        _schema: &str,
+        _table: &str,
+        _transactions: Option<&Transactions>,
+        _visible: &Expr,
+    ) -> Option<Arc<dyn TableProvider>> {
+        None
+    }
+
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         Vec::new()
     }
@@ -97,6 +141,11 @@ pub trait Database: Send + Sync {
     }
 
     fn deleter(&self, _schema: &str, _table: &str) -> Option<Arc<dyn Deleter>> {
+        None
+    }
+
+    /// For a table whose writes run directly; the others' go to `inserter`, `updater` and `deleter`.
+    fn direct_writer(&self, _schema: &str, _table: &str, _verb: &str) -> Option<Arc<dyn DirectWriter>> {
         None
     }
 

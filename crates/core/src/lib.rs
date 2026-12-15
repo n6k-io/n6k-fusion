@@ -9,10 +9,12 @@ mod postgres_plan;
 mod postgres_sql;
 pub mod postgres_transaction;
 mod postgres_types;
+mod postgres_write;
 pub mod rpc;
 pub mod scan;
 pub mod security;
 pub mod sql;
+mod visible;
 
 pub use datafusion::arrow;
 pub use datafusion::common as datafusion_common;

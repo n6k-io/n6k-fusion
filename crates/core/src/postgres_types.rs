@@ -5,15 +5,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
+    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
     Int32Array, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray, Time64MicrosecondArray,
     TimestampMicrosecondArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{
+    DataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Schema,
+    SchemaRef, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
+};
 use datafusion::error::{DataFusionError, Result};
-use tokio_postgres::types::{FromSql, Kind, Type};
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type};
 use tokio_postgres::{Client, Row};
 
 const MAX_DECIMAL_DIGITS: i32 = 38;
@@ -27,6 +31,8 @@ pub struct Column {
     /// Its table's oid and its number there, as Postgres describes result columns.
     pub origin: (u32, i16),
     pub data_type: DataType,
+    /// Its own type, without a length: a cast to `varchar(3)` would cut a value that assignment refuses.
+    pub pg_type: String,
     /// The Postgres type the column is cast to wherever it is read; `None` where Arrow holds its values.
     pub cast: Option<&'static str>,
     /// Served as text but left a uuid in Postgres: `postgres_plan` casts it where that matters.
@@ -51,7 +57,8 @@ SELECT a.attname::text,
        CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text ELSE '' END,
        CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END,
        c.oid,
-       a.attnum
+       a.attnum,
+       pg_catalog.format_type(a.atttypid, -1)
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -73,6 +80,7 @@ pub async fn columns(client: &Client, schema: &str, table: &str) -> Result<Optio
                 name: row.get(0),
                 origin: (row.get(5), row.get(6)),
                 data_type,
+                pg_type: row.get(7),
                 cast: cast.or_else(|| if row.get(2) { base_name(&base) } else { None }),
                 uuid,
                 nullable: !row.get::<_, bool>(1),
@@ -373,6 +381,141 @@ fn decode_lists(element: &Type, wanted: &DataType, values: &[Option<&[u8]>]) -> 
         .map_err(|e| e.to_string())
 }
 
+/// An array parameter, as Postgres reads it.
+#[derive(Debug)]
+pub struct Encoded {
+    pub data_type: Type,
+    bytes: Vec<u8>,
+}
+
+impl ToSql for Encoded {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(&self.bytes);
+        Ok(IsNull::No)
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+/// `values` as one Postgres array of their type.
+pub fn encode(values: &dyn Array) -> Decoded<Encoded> {
+    fn each<'a, T>(
+        values: impl Iterator<Item = Option<T>> + 'a,
+        one: impl Fn(T) -> Decoded<Vec<u8>> + 'a,
+    ) -> Box<dyn Iterator<Item = Decoded<Option<Vec<u8>>>> + 'a> {
+        Box::new(values.map(move |v| v.map(&one).transpose()))
+    }
+    macro_rules! big_endian {
+        ($type:ty) => {
+            each(values.as_primitive::<$type>().iter(), |v| Ok(v.to_be_bytes().to_vec()))
+        };
+    }
+    let (data_type, element, items) = match values.data_type() {
+        DataType::Boolean => {
+            (Type::BOOL_ARRAY, Type::BOOL, each(values.as_boolean().iter(), |v| Ok(vec![u8::from(v)])))
+        }
+        DataType::Int16 => (Type::INT2_ARRAY, Type::INT2, big_endian!(Int16Type)),
+        DataType::Int32 => (Type::INT4_ARRAY, Type::INT4, big_endian!(Int32Type)),
+        DataType::Int64 => (Type::INT8_ARRAY, Type::INT8, big_endian!(Int64Type)),
+        DataType::Float32 => (Type::FLOAT4_ARRAY, Type::FLOAT4, big_endian!(Float32Type)),
+        DataType::Float64 => (Type::FLOAT8_ARRAY, Type::FLOAT8, big_endian!(Float64Type)),
+        DataType::Utf8 => {
+            (Type::TEXT_ARRAY, Type::TEXT, each(values.as_string::<i32>().iter(), |v| Ok(v.as_bytes().to_vec())))
+        }
+        DataType::Binary => {
+            (Type::BYTEA_ARRAY, Type::BYTEA, each(values.as_binary::<i32>().iter(), |v| Ok(v.to_vec())))
+        }
+        DataType::Date32 => (
+            Type::DATE_ARRAY,
+            Type::DATE,
+            each(values.as_primitive::<Date32Type>().iter(), |v| Ok(postgres_date(v)?.to_be_bytes().to_vec())),
+        ),
+        DataType::Time64(TimeUnit::Microsecond) => {
+            (Type::TIME_ARRAY, Type::TIME, big_endian!(Time64MicrosecondType))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, zone) => {
+            let moments = values.as_primitive::<TimestampMicrosecondType>().iter();
+            let items = each(moments, |v| Ok(postgres_timestamp(v)?.to_be_bytes().to_vec()));
+            match zone {
+                Some(_) => (Type::TIMESTAMPTZ_ARRAY, Type::TIMESTAMPTZ, items),
+                None => (Type::TIMESTAMP_ARRAY, Type::TIMESTAMP, items),
+            }
+        }
+        DataType::Decimal128(_, scale) => {
+            let scale = u32::try_from(*scale).map_err(|_| format!("a decimal of scale {scale}"))?;
+            let items = each(values.as_primitive::<Decimal128Type>().iter(), move |v| Ok(postgres_numeric(v, scale)));
+            (Type::NUMERIC_ARRAY, Type::NUMERIC, items)
+        }
+        other => return Err(format!("n6k-fusion does not write {other} values")),
+    };
+    let length = |n: usize| i32::try_from(n).map(i32::to_be_bytes).map_err(|_| "more than Postgres takes".to_owned());
+    let mut bytes = Vec::new();
+    bytes.extend(i32::from(!values.is_empty()).to_be_bytes());
+    bytes.extend(i32::from(values.null_count() > 0).to_be_bytes());
+    bytes.extend(element.oid().to_be_bytes());
+    if !values.is_empty() {
+        bytes.extend(length(values.len())?);
+        bytes.extend(1i32.to_be_bytes());
+    }
+    for item in items {
+        match item? {
+            Some(item) => {
+                bytes.extend(length(item.len())?);
+                bytes.extend(item);
+            }
+            None => bytes.extend((-1i32).to_be_bytes()),
+        }
+    }
+    length(bytes.len())?;
+    Ok(Encoded { data_type, bytes })
+}
+
+fn postgres_date(days: i32) -> Decoded<i32> {
+    match days {
+        i32::MAX => Ok(i32::MAX),
+        days if days == -i32::MAX => Ok(i32::MIN),
+        _ => days.checked_sub(EPOCH_DAYS).ok_or_else(|| "a date out of range".to_owned()),
+    }
+}
+
+fn postgres_timestamp(micros: i64) -> Decoded<i64> {
+    match micros {
+        i64::MAX => Ok(i64::MAX),
+        micros if micros == -i64::MAX => Ok(i64::MIN),
+        _ => micros.checked_sub(EPOCH_MICROS).ok_or_else(|| "a timestamp out of range".to_owned()),
+    }
+}
+
+/// `value / 10^scale`, in base 10000 around the decimal point.
+fn postgres_numeric(value: i128, scale: u32) -> Vec<u8> {
+    let digits = value.unsigned_abs().to_string();
+    let places = scale as usize;
+    let digits = format!("{digits:0>width$}", width = places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
+    let whole = format!("{}{whole}", "0".repeat((4 - whole.len() % 4) % 4));
+    let fraction = format!("{fraction}{}", "0".repeat((4 - fraction.len() % 4) % 4));
+    let groups: Vec<i16> = format!("{whole}{fraction}")
+        .as_bytes()
+        .chunks(4)
+        .map(|g| g.iter().fold(0, |n, d| n * 10 + i16::from(d - b'0')))
+        .collect();
+    let leading = groups.iter().take_while(|g| **g == 0).count();
+    let trailing = groups[leading..].iter().rev().take_while(|g| **g == 0).count();
+    let kept = &groups[leading..groups.len() - trailing];
+    let weight = (whole.len() / 4) as i16 - 1 - leading as i16;
+    let mut raw = Vec::new();
+    raw.extend((kept.len() as i16).to_be_bytes());
+    raw.extend(if kept.is_empty() { 0 } else { weight }.to_be_bytes());
+    raw.extend(if value < 0 { 0x4000u16 } else { 0 }.to_be_bytes());
+    raw.extend((scale as i16).to_be_bytes());
+    kept.iter().for_each(|g| raw.extend(g.to_be_bytes()));
+    raw
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +540,26 @@ mod tests {
         assert!(numeric(&wire(false, 10, &[1]), 0).is_err());
         assert_eq!(numeric_to_f64(&wire(true, 1, &[1, 2345, 6700])), Ok(-12345.67));
         assert_eq!(numeric_to_f64(&wire(false, 0, &[])), Ok(0.0));
+    }
+
+    #[test]
+    fn numerics_round_trip() {
+        let max = 10i128.pow(38) - 1;
+        for scale in [0, 1, 3, 4, 5, 8, 37] {
+            for value in [0, 1, -1, 9999, 10_000, 10_001, 123_456_789, -100_000_000, max, -max] {
+                assert_eq!(numeric(&postgres_numeric(value, scale), scale), Ok(value), "{value} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn moments_round_trip() {
+        for days in [0, -1, 10_957, i32::MAX, -i32::MAX] {
+            assert_eq!(postgres_date(days).and_then(date), Ok(days));
+        }
+        for micros in [0, -1, EPOCH_MICROS, i64::MAX, -i64::MAX] {
+            assert_eq!(postgres_timestamp(micros).and_then(timestamp), Ok(micros));
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 
 import duckdb
 import psycopg
+import pyarrow as pa
 import pytest
 
 from n6k_fusion import Database, Server
@@ -32,7 +33,10 @@ def pg(admin: psycopg.Connection, server: Server, server_url: str, client: duckd
 
 def in_transaction(admin: psycopg.Connection) -> int:
     [count] = admin.execute(
-        "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid() AND xact_start IS NOT NULL",
+        # A failed transaction has no xact_start, though it is still open.
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()"
+        " AND backend_type = 'client backend'"  # not autovacuum
+        " AND (xact_start IS NOT NULL OR state LIKE 'idle in transaction%%')",
         [PG_DATABASE],
     ).fetchone() or (None,)
     assert isinstance(count, int)
@@ -59,6 +63,20 @@ def test_reads_in_a_transaction_agree(pg: duckdb.DuckDBPyConnection, admin: psyc
     run_within(pg, "COMMIT")
     assert run_within(pg, COUNT) == [(4,)]
     assert settles(admin)
+
+
+@pytest.mark.xfail(strict=True, reason="the released client does not send `txn` on LINK_OPEN yet")
+def test_reads_through_two_databases_agree(
+    pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, database: Database, server_url: str
+) -> None:
+    database.table("main.one", lambda: pa.table({"k": pa.array([1], pa.int64())}))
+    pg.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    pg.execute("BEGIN")
+    assert run_within(pg, COUNT) == [(3,)]
+    admin.execute("INSERT INTO public.users VALUES (4, 'dee', 1)")
+    joined = run_within(pg, "SELECT count(*) FROM db.main.one o JOIN pg.public.users u ON o.k = o.k")
+    run_within(pg, "COMMIT")
+    assert joined == [(3,)]
 
 
 def test_two_scans_in_one_statement_agree(
@@ -172,8 +190,6 @@ def test_connection_closes_with_its_transaction(pg: duckdb.DuckDBPyConnection, a
 def test_python_only_transaction_opens_none(
     pg: duckdb.DuckDBPyConnection, database: Database, server_url: str, admin: psycopg.Connection
 ) -> None:
-    import pyarrow as pa
-
     database.table("main.t", lambda: pa.table({"x": [1]}))
     pg.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     pg.execute("BEGIN")

@@ -12,19 +12,50 @@ DataFusion's answer can differ from what the same SQL gives in DuckDB. Each is p
 
 ## Postgres
 
-- Read-only: INSERT, UPDATE and DELETE are refused.
+- An INSERT, UPDATE or DELETE is one Postgres statement, run when the client's does. No primary key is needed. Columns
+  an INSERT leaves out take Postgres's defaults.
+- An UPDATE or DELETE needs the `select` grant too, and reaches only the rows that grant's filter keeps. Its condition
+  compares columns as they are served, so it changes the rows a SELECT with that condition returns.
+- `UPDATE … FROM`, `DELETE … USING` and a subquery in a condition are refused. A client may send an UPDATE as the first
+  when it computes the new values itself, as for a list.
+- Two transactions changing one row: the second fails, as does an UPDATE or DELETE on its own.
+- A client's expression that can fail on a row's value runs after the grant's filter, so its error cannot tell of a
+  hidden row; it then uses no index.
+- A grant's insert or update filter is checked on the rows as Postgres stores them: after defaults and `BEFORE` triggers, but not
+  `AFTER` triggers. A row that breaks it fails the statement and rolls back the transaction.
 - Parts of a plan run in Postgres (federation), so a pushed call there gives Postgres's answer.
-- Strings and names are requoted before SQL reaches Postgres (`crates/core/src/postgres_sql.rs`): sqlparser alone
-  leaves a quote undoubled after a backslash or another quote, which let a client's string or column name run as
-  SQL. A literal of a kind it does not know how to quote is refused.
+- Strings are requoted before SQL reaches Postgres (`crates/core/src/postgres_sql.rs`): sqlparser alone leaves a
+  quote undoubled after a backslash or another quote, which let a client's string run as SQL. A literal of a kind it
+  does not know how to quote is refused. Names from a client are never sent: relations and columns are numbered.
+
+Types DuckDB or Arrow has no equal for are served as another:
+
+| Postgres | Served as |
+|---|---|
+| `numeric` without a precision, or over 38 digits | `DOUBLE`, so digits past about 15 are lost |
+| `uuid`, `json`, `jsonb`, enums, `citext`, `interval`, ranges, `char(n)`, extension types | `VARCHAR` |
+| arrays of those | `VARCHAR`, as Postgres writes the array |
+
+- They compare as that type: enums sort by label, `citext` is case-sensitive.
+- An array of more than one dimension, or `NaN` in a `numeric(p, s)`, fails the query, naming the column.
 
 ## Transactions
 
-Inserts are held until `COMMIT` and dropped on `ROLLBACK` or a disconnect. Pinned in `tests/test_transactions.py`:
+A client transaction that reads Postgres is one Postgres transaction, on a connection of its own. Pinned in
+`tests/test_postgres_transactions.py`:
 
-- A commit is not atomic: each insert is handed to its table's `on_insert` in turn, so one that raises leaves the
-  ones before it applied.
-- A transaction does not read its own inserts: reads call the table's Python function, which has not seen them.
+- It is `REPEATABLE READ`, and its snapshot is taken by the first statement to read Postgres, not by `BEGIN`.
+- Only Postgres's `max_connections` limits how many are open at once.
+- A client transaction may use several links. A client that sends `txn` on `LINK_OPEN` gets
+  one Postgres transaction for them all (`tests/test_shared_transactions.py`); for one that does not, each link has its
+  own, so a join through another database can see other rows.
+
+Writes to Python tables are held until `COMMIT` and dropped on `ROLLBACK` or a disconnect. Pinned in
+`tests/test_transactions.py`:
+
+- A commit is not atomic: each write is handed to its table's hook in turn, so one that raises leaves the ones
+  before it applied.
+- A transaction does not read its own writes: reads call the table's Python function, which has not seen them.
 
 ## Not pushed
 

@@ -2,7 +2,7 @@ from n6k_fusion.database import Database, Grants
 
 
 class Postgres(Database):
-    """A Postgres database, served read-only. Only the tables in ``grants`` are opened, so nothing
+    """A Postgres database, read and written by clients as ``grants`` allow. Only the tables in ``grants`` are opened, so nothing
     else in it is reachable; a grant's filter limits the rows a verb reaches, as for ``Database``.
     Connects when added to a server. Each client transaction that reads it has a connection of its own."""
 
