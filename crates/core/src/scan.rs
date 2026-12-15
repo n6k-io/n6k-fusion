@@ -13,7 +13,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 
-use crate::database::{Database, Inserter, TableInfo};
+use crate::database::{Database, Deleter, Inserter, TableInfo, Updater};
 
 /// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
 pub struct FilterHint {
@@ -34,8 +34,27 @@ pub trait Scanner: Send + Sync {
     fn scan(&self, schema: &str, table: &str, columns: Vec<String>, filters: Vec<FilterHint>)
     -> Result<Vec<RecordBatch>, String>;
 
-    /// Called at COMMIT; absent when the database is read-only.
+    /// Writes, called at COMMIT; each is called only if `Writes` says the scanner takes it.
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
+
+    fn update(
+        &self,
+        schema: &str,
+        table: &str,
+        rows: SchemaRef,
+        batches: Vec<RecordBatch>,
+        columns: Vec<String>,
+    ) -> Result<(), String>;
+
+    fn delete(&self, schema: &str, table: &str, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
+}
+
+/// Which writes a scanner takes.
+#[derive(Clone, Copy, Default)]
+pub struct Writes {
+    pub insert: bool,
+    pub update: bool,
+    pub delete: bool,
 }
 
 pub struct ScanTable {
@@ -43,21 +62,32 @@ pub struct ScanTable {
     pub name: String,
     pub arrow_schema: SchemaRef,
     pub schema_ipc: Vec<u8>,
+    pub primary_keys: Vec<String>,
 }
 
 pub struct ScanDatabase {
     tables: Vec<ScanTable>,
     scanner: Arc<dyn Scanner>,
-    inserts: bool,
+    writes: Writes,
 }
 
 impl ScanDatabase {
-    pub fn new(tables: Vec<ScanTable>, scanner: Arc<dyn Scanner>, inserts: bool) -> Self {
+    pub fn new(tables: Vec<ScanTable>, scanner: Arc<dyn Scanner>, writes: Writes) -> Self {
         Self {
             tables,
             scanner,
-            inserts,
+            writes,
         }
+    }
+
+    fn writer(&self, schema: &str, table: &str, takes: bool) -> Option<Arc<ScanWriter>> {
+        (takes && self.find(schema, table).is_some()).then(|| {
+            Arc::new(ScanWriter {
+                schema: schema.to_owned(),
+                table: table.to_owned(),
+                scanner: Arc::clone(&self.scanner),
+            })
+        })
     }
 
     fn find(&self, schema: &str, table: &str) -> Option<&ScanTable> {
@@ -74,8 +104,16 @@ impl Database for ScanDatabase {
                 name: t.name.clone(),
                 arrow_schema: Arc::clone(&t.arrow_schema),
                 schema_ipc: t.schema_ipc.clone(),
-                primary_keys: Vec::new(),
-                verbs: if self.inserts { vec!["select", "insert"] } else { vec!["select"] },
+                primary_keys: t.primary_keys.clone(),
+                verbs: [
+                    ("select", true),
+                    ("insert", self.writes.insert),
+                    ("update", self.writes.update),
+                    ("delete", self.writes.delete),
+                ]
+                .into_iter()
+                .filter_map(|(verb, takes)| takes.then_some(verb))
+                .collect(),
             })
             .collect()
     }
@@ -91,13 +129,15 @@ impl Database for ScanDatabase {
     }
 
     fn inserter(&self, schema: &str, table: &str) -> Option<Arc<dyn Inserter>> {
-        (self.inserts && self.find(schema, table).is_some()).then(|| {
-            Arc::new(ScanInserter {
-                schema: schema.to_owned(),
-                table: table.to_owned(),
-                scanner: Arc::clone(&self.scanner),
-            }) as Arc<dyn Inserter>
-        })
+        self.writer(schema, table, self.writes.insert).map(|w| w as Arc<dyn Inserter>)
+    }
+
+    fn updater(&self, schema: &str, table: &str) -> Option<Arc<dyn Updater>> {
+        self.writer(schema, table, self.writes.update).map(|w| w as Arc<dyn Updater>)
+    }
+
+    fn deleter(&self, schema: &str, table: &str) -> Option<Arc<dyn Deleter>> {
+        self.writer(schema, table, self.writes.delete).map(|w| w as Arc<dyn Deleter>)
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {
@@ -105,15 +145,27 @@ impl Database for ScanDatabase {
     }
 }
 
-struct ScanInserter {
+struct ScanWriter {
     schema: String,
     table: String,
     scanner: Arc<dyn Scanner>,
 }
 
-impl Inserter for ScanInserter {
+impl Inserter for ScanWriter {
     fn insert(&self, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
         self.scanner.insert(&self.schema, &self.table, schema, batches)
+    }
+}
+
+impl Updater for ScanWriter {
+    fn update(&self, rows: SchemaRef, batches: Vec<RecordBatch>, columns: Vec<String>) -> Result<(), String> {
+        self.scanner.update(&self.schema, &self.table, rows, batches, columns)
+    }
+}
+
+impl Deleter for ScanWriter {
+    fn delete(&self, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
+        self.scanner.delete(&self.schema, &self.table, keys, batches)
     }
 }
 

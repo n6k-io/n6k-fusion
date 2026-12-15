@@ -14,7 +14,7 @@ use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 
-use crate::database::{Database, Inserter, Rpc, TableInfo};
+use crate::database::{Database, Deleter, Inserter, Rpc, TableInfo, Updater};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
@@ -112,8 +112,25 @@ impl Database for Governed {
         self.inner.inserter(schema, table)
     }
 
-    fn check_insert(&self, schema: &str, table: &str, batches: &[RecordBatch]) -> Result<(), String> {
-        let Some(Rows::Where { sql, check, .. }) = self.rows(schema, table, "insert") else {
+    fn updater(&self, schema: &str, table: &str) -> Option<Arc<dyn Updater>> {
+        self.rows(schema, table, "update")?;
+        self.inner.updater(schema, table)
+    }
+
+    fn deleter(&self, schema: &str, table: &str) -> Option<Arc<dyn Deleter>> {
+        self.rows(schema, table, "delete")?;
+        self.inner.deleter(schema, table)
+    }
+
+    fn write_filter(&self, schema: &str, table: &str, verb: &str) -> Option<Expr> {
+        match self.rows(schema, table, verb)? {
+            Rows::All => None,
+            Rows::Where { expr, .. } => Some(expr.clone()),
+        }
+    }
+
+    fn check_write(&self, schema: &str, table: &str, verb: &str, batches: &[RecordBatch]) -> Result<(), String> {
+        let Some(Rows::Where { sql, check, .. }) = self.rows(schema, table, verb) else {
             return Ok(());
         };
         for batch in batches {
@@ -123,7 +140,7 @@ impl Database for Governed {
                 .map_err(|e| e.to_string())?;
             let kept = kept.as_any().downcast_ref::<BooleanArray>().ok_or("the insert policy is not a predicate")?;
             if kept.true_count() != kept.len() {
-                return Err(format!("a row breaks the insert policy on {schema}.{table} ({sql})"));
+                return Err(format!("a row breaks the {verb} policy on {schema}.{table} ({sql})"));
             }
         }
         Ok(())

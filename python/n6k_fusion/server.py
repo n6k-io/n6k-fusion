@@ -29,7 +29,12 @@ class Server:
             self._core.add(name, database._core, grants)
             return
         schemas = {_split(table): schema for table, schema in database.tables().items()}
-        tables = [(s, t, schema.serialize().to_pybytes()) for (s, t), schema in schemas.items()]
+        keys = {_split(table): list(columns) for table, columns in database.primary_keys().items()}
+        if unknown := sorted(f"{s}.{t}" for s, t in keys.keys() - schemas.keys()):
+            raise ValueError(f"primary_keys names tables that tables() does not: {unknown}")
+        tables = [
+            (s, t, schema.serialize().to_pybytes(), keys.get((s, t), [])) for (s, t), schema in schemas.items()
+        ]
 
         def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:
             result = self._resolve(database.scan(f"{schema}.{table}", columns, filters))
@@ -46,7 +51,21 @@ class Server:
         def insert(schema: str, table: str, rows: Any) -> None:
             self._resolve(database.insert(f"{schema}.{table}", pa.table(rows)))
 
-        self._core.add_scanning(name, tables, scan, insert if database._takes_inserts() else None, grants)
+        def update(schema: str, table: str, rows: Any, columns: list[str]) -> None:
+            self._resolve(database.update(f"{schema}.{table}", pa.table(rows), columns))
+
+        def delete(schema: str, table: str, keys: Any) -> None:
+            self._resolve(database.delete(f"{schema}.{table}", pa.table(keys)))
+
+        self._core.add_scanning(
+            name,
+            tables,
+            scan,
+            insert if database._overrides("insert") else None,
+            update if database._overrides("update") else None,
+            delete if database._overrides("delete") else None,
+            grants,
+        )
 
     def _resolve(self, value: Any) -> Any:
         """``value``, awaited on the serving event loop if it is awaitable. Runs off that loop."""

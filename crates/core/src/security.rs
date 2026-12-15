@@ -24,10 +24,18 @@ const CROSSING_PREFIX: &str = "type.googleapis.com/crossing.";
 /// Crossing's relations n6k-fusion serves; other crossing relations are not served yet.
 const SERVED_CROSSING: &[&str] = &["Slice", "Seam", "Write"];
 
-/// The `(schema, table)`s a session may name.
+/// The `(catalog, schema, table)`s a statement may name: those of every database open on its
+/// socket. A name without a catalog means `catalog`, the statement's own.
 pub struct Reachable<'a> {
     pub catalog: &'a str,
-    pub tables: HashSet<(String, String)>,
+    pub tables: HashSet<(String, String, String)>,
+}
+
+impl Reachable<'_> {
+    fn contains(&self, catalog: Option<&str>, schema: &str, table: &str) -> bool {
+        let catalog = catalog.unwrap_or(self.catalog);
+        self.tables.contains(&(catalog.to_owned(), schema.to_owned(), table.to_owned()))
+    }
 }
 
 fn refuse(message: String) -> LinkError {
@@ -72,16 +80,12 @@ fn check_named_table(named: &Json, reachable: &Reachable<'_>) -> Result<(), Link
         .and_then(Json::as_array)
         .map(|names| names.iter().filter_map(Json::as_str).collect())
         .unwrap_or_default();
-    let (schema, table) = match names[..] {
-        [catalog, schema, table] if catalog == reachable.catalog => (schema, table),
-        [schema, table] => (schema, table),
-        _ => return Err(refuse(format!("the table {names:?}"))),
+    let found = match names[..] {
+        [catalog, schema, table] => reachable.contains(Some(catalog), schema, table),
+        [schema, table] => reachable.contains(None, schema, table),
+        _ => false,
     };
-    if reachable.tables.contains(&(schema.to_owned(), table.to_owned())) {
-        Ok(())
-    } else {
-        Err(refuse(format!("the table {names:?}")))
-    }
+    if found { Ok(()) } else { Err(refuse(format!("the table {names:?}"))) }
 }
 
 /// The plan DataFusion built from it: only plain relational nodes, scanning only registered tables.
@@ -91,10 +95,8 @@ pub fn check_logical(plan: &LogicalPlan, reachable: &Reachable<'_>) -> Result<()
         let problem = match node {
             LogicalPlan::TableScan(scan) => {
                 let name = &scan.table_name;
-                let catalog_ok = name.catalog().is_none_or(|c| c == reachable.catalog);
                 let schema = name.schema().unwrap_or("main");
-                (!catalog_ok || !reachable.tables.contains(&(schema.to_owned(), name.table().to_owned())))
-                    .then(|| format!("a scan of {name}"))
+                (!reachable.contains(name.catalog(), schema, name.table())).then(|| format!("a scan of {name}"))
             }
             LogicalPlan::Projection(_)
             | LogicalPlan::Filter(_)
@@ -154,7 +156,7 @@ mod tests {
     fn reachable() -> Reachable<'static> {
         Reachable {
             catalog: "db",
-            tables: [("main".to_owned(), "items".to_owned())].into_iter().collect(),
+            tables: [("db".to_owned(), "main".to_owned(), "items".to_owned())].into_iter().collect(),
         }
     }
 

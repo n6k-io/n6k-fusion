@@ -9,12 +9,13 @@ use arrow::record_batch::RecordBatchIterator;
 use n6k_fusion_core::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use n6k_fusion_core::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{
-    Database, Databases, FunctionDatabase, FunctionTable, Inserter, Param, Rpc, RpcFunction, TableFunction,
+    Database, Databases, Deleter, FunctionDatabase, FunctionTable, Inserter, Param, Rpc, RpcFunction, TableFunction,
+    Updater,
 };
 use n6k_fusion_core::connection::Connection;
 use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use n6k_fusion_core::grants::{GrantSpec, Governed};
-use n6k_fusion_core::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner};
+use n6k_fusion_core::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
 use n6k_fusion_core::sql::SqlDatabase;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -116,6 +117,31 @@ impl Inserter for PyInserter {
     }
 }
 
+/// `function(rows: ArrowStream, columns: list[str])`, `function(keys: ArrowStream)`.
+struct PyWriteFunction {
+    function: Py<PyAny>,
+}
+
+impl Updater for PyWriteFunction {
+    fn update(&self, rows: SchemaRef, batches: Vec<RecordBatch>, columns: Vec<String>) -> Result<(), String> {
+        Python::attach(|py| -> PyResult<()> {
+            self.function.bind(py).call1((rows_for_python(py, rows, batches)?, columns))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl Deleter for PyWriteFunction {
+    fn delete(&self, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
+        Python::attach(|py| -> PyResult<()> {
+            self.function.bind(py).call1((rows_for_python(py, keys, batches)?,))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
 fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyArrowStream>> {
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     Py::new(
@@ -126,10 +152,13 @@ fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>)
     )
 }
 
-/// `scan(schema, table, columns, filters) -> pa.Table`, `insert(schema, table, rows)`.
+/// `scan(schema, table, columns, filters) -> pa.Table`, `insert(schema, table, rows)`,
+/// `update(schema, table, rows, columns)`, `delete(schema, table, keys)`.
 struct PyScanner {
     scan: Py<PyAny>,
     insert: Option<Py<PyAny>>,
+    update: Option<Py<PyAny>>,
+    delete: Option<Py<PyAny>>,
 }
 
 impl Scanner for PyScanner {
@@ -159,9 +188,34 @@ impl Scanner for PyScanner {
     }
 
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
-        let insert = self.insert.as_ref().ok_or("this database is read-only")?;
+        let insert = self.insert.as_ref().ok_or("this database takes no inserts")?;
         Python::attach(|py| -> PyResult<()> {
             insert.bind(py).call1((schema, table, rows_for_python(py, rows, batches)?))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn update(
+        &self,
+        schema: &str,
+        table: &str,
+        rows: SchemaRef,
+        batches: Vec<RecordBatch>,
+        columns: Vec<String>,
+    ) -> Result<(), String> {
+        let update = self.update.as_ref().ok_or("this database takes no updates")?;
+        Python::attach(|py| -> PyResult<()> {
+            update.bind(py).call1((schema, table, rows_for_python(py, rows, batches)?, columns))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, schema: &str, table: &str, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
+        let delete = self.delete.as_ref().ok_or("this database takes no deletes")?;
+        Python::attach(|py| -> PyResult<()> {
+            delete.bind(py).call1((schema, table, rows_for_python(py, keys, batches)?))?;
             Ok(())
         })
         .map_err(|e| e.to_string())
@@ -209,20 +263,24 @@ impl PyServer {
         self.serve(name, Arc::clone(&database.inner) as Arc<dyn Database>, grants)
     }
 
-    /// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert(schema,
-    /// table, rows)` takes committed inserts, `None` for read-only. `tables`: `(schema, table, schema IPC)`.
-    #[pyo3(signature = (name, tables, scan, insert = None, grants = None))]
+    /// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert`,
+    /// `update` and `delete` take committed writes, `None` for each it does not take.
+    /// `tables`: `(schema, table, schema IPC, primary keys)`.
+    #[pyo3(signature = (name, tables, scan, insert = None, update = None, delete = None, grants = None))]
+    #[allow(clippy::too_many_arguments)]
     fn add_scanning(
         &self,
         name: &str,
-        tables: Vec<(String, String, Vec<u8>)>,
+        tables: Vec<(String, String, Vec<u8>, Vec<String>)>,
         scan: Py<PyAny>,
         insert: Option<Py<PyAny>>,
+        update: Option<Py<PyAny>>,
+        delete: Option<Py<PyAny>>,
         grants: Option<Vec<GrantTuple>>,
     ) -> PyResult<()> {
         let tables = tables
             .into_iter()
-            .map(|(schema, name, schema_ipc)| {
+            .map(|(schema, name, schema_ipc, primary_keys)| {
                 let arrow_schema =
                     try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
                 Ok(ScanTable {
@@ -230,12 +288,22 @@ impl PyServer {
                     name,
                     arrow_schema: Arc::new(arrow_schema),
                     schema_ipc,
+                    primary_keys,
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let inserts = insert.is_some();
-        let scanner = Arc::new(PyScanner { scan, insert });
-        self.serve(name, Arc::new(ScanDatabase::new(tables, scanner, inserts)), grants)
+        let writes = Writes {
+            insert: insert.is_some(),
+            update: update.is_some(),
+            delete: delete.is_some(),
+        };
+        let scanner = Arc::new(PyScanner {
+            scan,
+            insert,
+            update,
+            delete,
+        });
+        self.serve(name, Arc::new(ScanDatabase::new(tables, scanner, writes)), grants)
     }
 
     /// Connects now and opens every granted table; `params` are the pool's (`host`, `port`, `user`, `pass`,
@@ -298,7 +366,8 @@ impl PyFunctionDatabase {
         }
     }
 
-    #[pyo3(signature = (schema, name, schema_ipc, primary_keys, function, on_insert = None))]
+    #[pyo3(signature = (schema, name, schema_ipc, primary_keys, function, on_insert = None, on_update = None, on_delete = None))]
+    #[allow(clippy::too_many_arguments)]
     fn add_table(
         &self,
         schema: &str,
@@ -307,6 +376,8 @@ impl PyFunctionDatabase {
         primary_keys: Vec<String>,
         function: Py<PyAny>,
         on_insert: Option<Py<PyAny>>,
+        on_update: Option<Py<PyAny>>,
+        on_delete: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         let arrow_schema = try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let table = FunctionTable {
@@ -315,6 +386,8 @@ impl PyFunctionDatabase {
             primary_keys,
             function: Arc::new(PyTableFunction { function }),
             inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
+            updater: on_update.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Updater>),
+            deleter: on_delete.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Deleter>),
         };
         self.inner
             .add_table(schema, name, table)

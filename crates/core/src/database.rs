@@ -10,7 +10,7 @@ use datafusion::catalog::memory::MemTable;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::Expr;
+pub use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +33,17 @@ pub struct TableInfo {
 /// schema; blocking. An error fails the commit.
 pub trait Inserter: Send + Sync {
     fn insert(&self, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
+}
+
+/// Called at COMMIT with each UPDATE's rows: the primary key columns, then the `columns` it set, with
+/// their new values; blocking. An error fails the commit.
+pub trait Updater: Send + Sync {
+    fn update(&self, rows: SchemaRef, batches: Vec<RecordBatch>, columns: Vec<String>) -> Result<(), String>;
+}
+
+/// Called at COMMIT with each DELETE's primary keys; blocking. An error fails the commit.
+pub trait Deleter: Send + Sync {
+    fn delete(&self, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
 }
 
 /// Called once per request with the arguments the client passed, by parameter name; blocking.
@@ -72,8 +83,22 @@ pub trait Database: Send + Sync {
         None
     }
 
-    /// Whether an INSERT's rows may be written; an error fails the statement.
-    fn check_insert(&self, _schema: &str, _table: &str, _batches: &[RecordBatch]) -> Result<(), String> {
+    fn updater(&self, _schema: &str, _table: &str) -> Option<Arc<dyn Updater>> {
+        None
+    }
+
+    fn deleter(&self, _schema: &str, _table: &str) -> Option<Arc<dyn Deleter>> {
+        None
+    }
+
+    /// The rows an UPDATE or DELETE (`verb`) may reach, beyond those a read reaches; `None` for all.
+    fn write_filter(&self, _schema: &str, _table: &str, _verb: &str) -> Option<Expr> {
+        None
+    }
+
+    /// Whether rows an INSERT or UPDATE (`verb`) would write, whole and in the table's schema, may be
+    /// written; an error fails the statement.
+    fn check_write(&self, _schema: &str, _table: &str, _verb: &str, _rows: &[RecordBatch]) -> Result<(), String> {
         Ok(())
     }
 
@@ -122,6 +147,24 @@ pub struct FunctionTable {
     pub primary_keys: Vec<String>,
     pub function: Arc<dyn TableFunction>,
     pub inserter: Option<Arc<dyn Inserter>>,
+    pub updater: Option<Arc<dyn Updater>>,
+    pub deleter: Option<Arc<dyn Deleter>>,
+}
+
+impl FunctionTable {
+    fn verbs(&self) -> Vec<&'static str> {
+        let mut verbs = vec!["select"];
+        if self.inserter.is_some() {
+            verbs.push("insert");
+        }
+        if self.updater.is_some() {
+            verbs.push("update");
+        }
+        if self.deleter.is_some() {
+            verbs.push("delete");
+        }
+        verbs
+    }
 }
 
 /// Tables and RPCs made from functions, added at any time.
@@ -179,7 +222,7 @@ impl Database for FunctionDatabase {
                 arrow_schema: Arc::clone(&table.schema),
                 schema_ipc: table.schema_ipc.clone(),
                 primary_keys: table.primary_keys.clone(),
-                verbs: if table.inserter.is_some() { vec!["select", "insert"] } else { vec!["select"] },
+                verbs: table.verbs(),
             })
             .collect()
     }
@@ -203,6 +246,14 @@ impl Database for FunctionDatabase {
 
     fn inserter(&self, schema: &str, table: &str) -> Option<Arc<dyn Inserter>> {
         self.function_table(schema, table)?.inserter.clone()
+    }
+
+    fn updater(&self, schema: &str, table: &str) -> Option<Arc<dyn Updater>> {
+        self.function_table(schema, table)?.updater.clone()
+    }
+
+    fn deleter(&self, schema: &str, table: &str) -> Option<Arc<dyn Deleter>> {
+        self.function_table(schema, table)?.deleter.clone()
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {

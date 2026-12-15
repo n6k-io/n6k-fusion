@@ -54,17 +54,20 @@ def _grant_specs(grants: Grants) -> list[tuple[str, str, str, str | None]]:
 
 
 Filter = tuple[str, str, object]
+InsertFn = Callable[[pa.Table], object]
+UpdateFn = Callable[[pa.Table, list[str]], object]
+DeleteFn = Callable[[pa.Table], object]
 
 
 class Database:
     """What a client attaches: tables and RPCs made from Python functions (``table``, ``rpc``),
-    or, in a subclass that overrides ``tables`` and ``scan`` (and optionally ``insert``),
-    tables it computes itself.
+    or, in a subclass that overrides ``tables`` and ``scan`` (and optionally ``primary_keys``,
+    ``insert``, ``update``, ``delete``), tables it computes itself.
 
     ``grants`` (``{"schema.table": {verb: True | False | "filter"}}``) limits a client to the
-    listed tables and verbs; a filter is a SQL expression over the table's columns. ``select``
-    reaches only the rows it keeps, ``insert`` refuses rows it does not keep. Without ``grants``,
-    every table and verb is reachable."""
+    listed tables and verbs; a filter is a SQL expression over the table's columns. ``select``,
+    ``update`` and ``delete`` reach only the rows it keeps; ``insert`` and ``update`` refuse new
+    rows it does not keep. Without ``grants``, every table and verb is reachable."""
 
     def __init__(self, grants: Grants | None = None) -> None:
         self._core = FunctionDatabase()
@@ -79,16 +82,28 @@ class Database:
         read less; every row returned is filtered again, so ignoring them is correct. May be async."""
         raise NotImplementedError
 
+    def primary_keys(self) -> dict[str, list[str]]:
+        """``{"schema.table": [column, ...]}``; UPDATE and DELETE address rows by them."""
+        return {}
+
     def insert(self, table: str, rows: pa.Table) -> None:
         """Rows a transaction inserted, at COMMIT; raising fails the commit. May be async.
-        Without an override, the database is read-only."""
+        Not overridden: the database takes no inserts. Likewise ``update`` and ``delete``."""
+        raise NotImplementedError
+
+    def update(self, table: str, rows: pa.Table, columns: list[str]) -> None:
+        """An UPDATE, at COMMIT: ``rows`` holds the primary key, then the ``columns`` it set, new values."""
+        raise NotImplementedError
+
+    def delete(self, table: str, keys: pa.Table) -> None:
+        """A DELETE, at COMMIT: the primary keys of the rows it deleted."""
         raise NotImplementedError
 
     def _computes_tables(self) -> bool:
         return type(self).scan is not Database.scan
 
-    def _takes_inserts(self) -> bool:
-        return type(self).insert is not Database.insert
+    def _overrides(self, method: str) -> bool:
+        return getattr(type(self), method) is not getattr(Database, method)
 
     def _refuse_if_computed(self) -> None:
         if self._computes_tables():
@@ -102,7 +117,9 @@ class Database:
         *,
         primary_keys: Sequence[str] = (),
         arrow_schema: pa.Schema | None = None,
-        on_insert: Callable[[pa.Table], object] | None = None,
+        on_insert: InsertFn | None = None,
+        on_update: UpdateFn | None = None,
+        on_delete: DeleteFn | None = None,
     ) -> TableFn: ...
 
     @overload
@@ -113,7 +130,9 @@ class Database:
         *,
         primary_keys: Sequence[str] = (),
         arrow_schema: pa.Schema | None = None,
-        on_insert: Callable[[pa.Table], object] | None = None,
+        on_insert: InsertFn | None = None,
+        on_update: UpdateFn | None = None,
+        on_delete: DeleteFn | None = None,
     ) -> Callable[[TableFn], TableFn]: ...
 
     def table(
@@ -123,25 +142,43 @@ class Database:
         *,
         primary_keys: Sequence[str] = (),
         arrow_schema: pa.Schema | None = None,
-        on_insert: Callable[[pa.Table], object] | None = None,
+        on_insert: InsertFn | None = None,
+        on_update: UpdateFn | None = None,
+        on_delete: DeleteFn | None = None,
     ) -> Any:
         """``fn`` is called for every query that reads the table. Without ``arrow_schema``,
         it is also called once here to learn the schema. Without ``fn``, a decorator.
 
-        ``on_insert`` is called at COMMIT, once per INSERT statement the transaction ran, with
-        that statement's rows in the table's schema; columns the INSERT left out are null.
-        Raising fails the commit."""
+        Each write hook is called at COMMIT, once per statement the transaction ran; raising
+        fails the commit. ``on_insert(rows)`` gets the rows in the table's schema, columns the
+        INSERT left out null. ``on_update(rows, columns)`` gets the primary key, then the
+        ``columns`` the UPDATE set, with their new values. ``on_delete(keys)`` gets the primary
+        keys. UPDATE and DELETE need ``primary_keys``."""
         self._refuse_if_computed()
         if fn is None:
             return lambda f: self.table(
-                name, f, primary_keys=primary_keys, arrow_schema=arrow_schema, on_insert=on_insert
+                name,
+                f,
+                primary_keys=primary_keys,
+                arrow_schema=arrow_schema,
+                on_insert=on_insert,
+                on_update=on_update,
+                on_delete=on_delete,
             )
         schema, table = _split(name)
         resolved = arrow_schema if arrow_schema is not None else fn().schema
         if missing := [k for k in primary_keys if k not in resolved.names]:
             raise ValueError(f"{name}: primary keys {missing} are not columns of {resolved.names}")
-        insert = None if on_insert is None else (lambda rows: on_insert(pa.table(rows)))
-        self._core.add_table(schema, table, resolved.serialize().to_pybytes(), list(primary_keys), fn, insert)
+        self._core.add_table(
+            schema,
+            table,
+            resolved.serialize().to_pybytes(),
+            list(primary_keys),
+            fn,
+            None if on_insert is None else (lambda rows: on_insert(pa.table(rows))),
+            None if on_update is None else (lambda rows, columns: on_update(pa.table(rows), columns)),
+            None if on_delete is None else (lambda keys: on_delete(pa.table(keys))),
+        )
         return fn
 
     @overload
