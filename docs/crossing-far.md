@@ -37,7 +37,8 @@ Far → near, as pykit's server does it with `ends_transaction = 1`:
 Near then sends `STREAM_CREDIT` and `LINK_CLOSE`.
 
 With `ends_transaction = 0`, far replies `DONE` (or `ERROR\n<type>\n<message>`) on control and waits for
-`COMMIT`/`ROLLBACK`, answered with `DONE` before control closes.
+`COMMIT`/`ROLLBACK`, answered with `DONE` before control closes. n6k-fusion reports a failed statement in
+`LINK_END` instead, which ends the link; it sends `ERROR` only for a failed `COMMIT`.
 
 ## An insert
 
@@ -55,7 +56,7 @@ With `ends_transaction = 0`, far replies `DONE` (or `ERROR\n<type>\n<message>`) 
    `LINK_END`.
 
 pykit's server calls its insert hook during step 1–3, so a rolled-back insert still reaches Python. n6k-fusion
-holds the rows until `COMMIT`.
+holds a Python table's rows until `COMMIT`; into a Postgres table they go at step 3, in its transaction.
 
 ## An update or delete
 
@@ -64,6 +65,7 @@ with no input: `targetColumns`, `condition` (absent for every row) and, for UPDA
 Substrait expressions over `targetColumns`. Far replies as for an insert, without the near → far streams: the
 affected count on stream 1, `STREAM_END` on it, `DONE`; then `COMMIT`/`ROLLBACK`.
 
+A change to a Postgres table runs there with the statement, in its transaction. For a Python table,
 n6k-fusion reads the rows as `SELECT targetColumns, values FROM table WHERE condition` (the client plan's function
 extensions kept), applies the grant's filter, and holds primary keys (and new values) until `COMMIT`.
 

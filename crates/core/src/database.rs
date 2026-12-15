@@ -150,24 +150,27 @@ pub trait Database: Send + Sync {
         None
     }
 
-    /// The rows an UPDATE or DELETE (`verb`) may reach, beyond those a read reaches; `None` for all.
+    /// The filter on the rows `verb` (any of the four) may read or write. `None` is no filter, not permission:
+    /// it is also the answer for a verb that is not granted.
     fn write_filter(&self, _schema: &str, _table: &str, _verb: &str) -> Option<Expr> {
         None
     }
 
     /// Whether rows an INSERT or UPDATE (`verb`) would write, whole and in the table's schema, may be
-    /// written; an error fails the statement.
+    /// written; an error fails the statement. Not asked of a `DirectWriter`'s writes: it is given their
+    /// `write_filter` to check.
     fn check_write(&self, _schema: &str, _table: &str, _verb: &str, _rows: &[RecordBatch]) -> Result<(), String> {
         Ok(())
     }
 
     /// This database for one connection, given its `context`: `None` when the context changes
-    /// nothing. An error refuses the connection's `OPEN`.
+    /// nothing. An error refuses the connection's `OPEN` or, where this replaces a database it has open,
+    /// its later statements and requests.
     fn bind(&self, _context: &Context) -> Result<Option<Arc<dyn Database>>, String> {
         Ok(None)
     }
 
-    /// Whether this database computes `name(args)` as DuckDB would (`HAS_FUNCTION`).
+    /// Whether a client may push `name(args)` to this database (`HAS_FUNCTION`).
     fn has_function(&self, _name: &str, _args: &[String]) -> bool {
         false
     }

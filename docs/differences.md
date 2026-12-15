@@ -45,10 +45,10 @@ Types DuckDB or Arrow has no equal for are served as another:
 
 ## Transactions
 
-A client transaction that reads Postgres is one Postgres transaction, on a connection of its own. Pinned in
+A client transaction that reads or writes Postgres is one Postgres transaction, on a connection of its own. Pinned in
 `tests/test_postgres_transactions.py`:
 
-- It is `REPEATABLE READ`, and its snapshot is taken by the first statement to read Postgres, not by `BEGIN`.
+- It is `REPEATABLE READ`, and its snapshot is taken by the first statement to use Postgres, not by `BEGIN`.
 - Only Postgres's `max_connections` limits how many are open at once.
 - A client transaction may use several links. A client that sends `txn` on `LINK_OPEN` gets
   one Postgres transaction for them all (`tests/test_shared_transactions.py`); for one that does not, each link has its

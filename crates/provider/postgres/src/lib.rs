@@ -27,7 +27,7 @@ const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
 pub struct SqlDatabase {
     tables: Vec<TableInfo>,
-    /// Names this database among those served.
+    /// Identifies this database in `Transactions` and to federation; not the name it is served under.
     name: String,
     connector: Arc<Connector>,
     described: Arc<Tables>,

@@ -67,7 +67,8 @@ pub struct GrantSpec {
     pub filter: Option<String>,
 }
 
-/// A database seen through grants: only granted tables, only granted verbs, only reachable rows.
+/// A database seen through grants: only granted tables, only granted verbs, only reachable rows. RPCs are
+/// not governed: every client can call them all.
 pub struct Governed {
     inner: Arc<dyn Database>,
     grants: HashMap<(String, String), HashMap<&'static str, Rows>>,
@@ -117,7 +118,8 @@ impl Governed {
         Ok(Self { inner, grants })
     }
 
-    /// As `new`, but without the tables whose grants do not fit them, and why each does not.
+    /// As `new`, but without the tables whose grants do not fit them, and why each does not. Granted tables
+    /// that `inner` does not have are left out without a reason: reporting them is up to the caller.
     pub fn of_those_that_fit(inner: &Arc<dyn Database>, specs: Vec<GrantSpec>) -> (Self, Vec<String>) {
         let mut by_table: BTreeMap<(String, String), Vec<GrantSpec>> = BTreeMap::new();
         for spec in specs.into_iter().filter(|s| inner.table(&s.schema, &s.table).is_some()) {

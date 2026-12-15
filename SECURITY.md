@@ -1,0 +1,46 @@
+# Threat model
+
+Who is trusted, who is the attacker, and what n6k-fusion must guarantee. Code and reviews are judged
+against it, and changes to the model are made here.
+
+## Trusted
+
+- **Host.** Authenticates each client, chooses what it is served, and writes the grants and the context.
+- **Provider code.** Python tables, write hooks and RPCs are the host's code.
+- **Upstream databases.** Such as the Postgres server behind a provider.
+
+## Attacker
+
+- **Client.** Sends any frame and any plan. Nothing it sends is safe because the n6k client would not send it.
+
+## Boundary
+
+- **With grants.** The client reaches only the granted tables, verbs and rows.
+- **Without grants.** The client reaches everything in the database.
+- **RPC.** Host code, not covered by grants. Any client of the database can call it.
+
+## n6k-fusion must
+
+- Serve only what the host served to that client.
+- Check every plan on the server, and refuse any table, operation or function it does not allow.
+- Never let client input change the structure of the SQL it runs.
+- Apply grants on the server or the provider, never the client.
+- Never reveal a hidden row through results, row counts, or an expression that fails on it.
+- Keep clients apart: one client's context and transactions never affect another's.
+- Never give a client the host's filesystem, network or credentials.
+- Survive hostile frames and plans: no crash, no hang, no unbounded memory.
+
+## User error
+
+A mistake by the trusted host. It is not a vulnerability. n6k-fusion should fail with a clear error where it
+can, but it does not have to stay safe. Examples:
+
+- Granting more than intended, or serving a database without grants.
+- Granting a view that exposes more than intended.
+- An RPC that does not check who is calling it.
+
+## Accepted leaks
+
+- **Error text** from upstream databases and provider code reaches the client.
+- **Constraints reveal that a hidden row exists.** A write that breaks a unique or foreign key fails, even when the
+  row it conflicts with is hidden.

@@ -18,7 +18,7 @@ use n6k_fusion_core::database::{Database, DatabaseError, Deleter, Inserter, Rpc,
 use n6k_fusion_core::functions;
 use n6k_fusion_core::transaction::Transactions;
 
-/// Called once per query that reads the table; blocking.
+/// Called for each scan of the table, so more than once by a query that joins it to itself; blocking.
 pub trait TableFunction: Send + Sync {
     fn batches(&self) -> Result<Vec<RecordBatch>, String>;
 }

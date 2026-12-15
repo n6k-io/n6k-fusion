@@ -22,8 +22,7 @@ pub fn session(
         .with_batch_size(MAX_FRAME_ROWS)
         .with_option_extension(FederationOptions::default());
     // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
-    // It runs last, after projections fold into scans: federating crossing's raw per-input projections
-    // makes DataFusion's unparser alias both sides of a join `derived_projection`.
+    // It runs last, so upstreams are given plans DataFusion has already optimised.
     let mut rules = Optimizer::new().rules;
     rules.push(Arc::new(FederationOptimizerRule::new()));
     let state = SessionStateBuilder::new()

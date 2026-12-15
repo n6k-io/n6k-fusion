@@ -30,7 +30,8 @@ pub enum HintValue {
     Bool(bool),
 }
 
-/// Blocking; called once per query that reads a table, with the columns it needs.
+/// Blocking; `scan` is called for each scan of a table, so more than once by a query that joins it to
+/// itself, with the columns that scan needs.
 pub trait Scanner: Send + Sync {
     fn scan(&self, schema: &str, table: &str, columns: Vec<String>, filters: Vec<FilterHint>)
     -> Result<Vec<RecordBatch>, String>;

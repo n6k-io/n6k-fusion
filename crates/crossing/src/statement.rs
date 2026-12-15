@@ -91,7 +91,7 @@ pub struct Statement {
     pub database: Arc<dyn Database>,
     /// The other databases open on the socket, which a plan may also name (`catalog_plans`).
     pub others: Vec<(String, Arc<dyn Database>)>,
-    /// One per result stream, indexed by the slice's own stream number.
+    /// One per slice, for its first result stream: the only one that carries rows.
     pub credits: Vec<Arc<Semaphore>>,
     pub incoming: UnboundedReceiver<Incoming>,
     pub pending: Pending,
@@ -178,8 +178,8 @@ impl Statement {
         self.end_statement().await
     }
 
-    /// UPDATE or DELETE: read the rows it names, as DataFusion would any plan, then hold their keys
-    /// (and, for UPDATE, new values) until COMMIT.
+    /// UPDATE or DELETE. Without a `DirectWriter`, reads the rows it names, as DataFusion would any plan, then
+    /// holds their keys (and, for UPDATE, new values) until COMMIT.
     async fn change_rows(&self, slice: i64, json: &Json, write: WriteSpec) -> Result<(), LinkError> {
         let (catalog, database) = self.written(&write)?;
         let name = format!("{}.{}", write.schema, write.table);

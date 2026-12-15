@@ -95,8 +95,7 @@ impl LinkState {
     }
 }
 
-/// Synchronous replies come back from `receive`; everything a link sends goes to
-/// `outbound`, in order, from the link's own task.
+/// Synchronous replies come back from `receive`; everything else goes to `outbound`, from several tasks.
 pub struct Connection {
     served: Arc<Served>,
     /// What `served` tells the client of changes to.

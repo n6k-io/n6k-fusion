@@ -1,5 +1,6 @@
-//! `HAS_FUNCTION`: which DuckDB calls DataFusion answers the same way. The client pushes a call
-//! to the server only on a yes, so a no keeps it on the client and costs only pushdown.
+//! `HAS_FUNCTION`: which DuckDB calls DataFusion may answer, a few of them differently
+//! (docs/differences.md). The client pushes a call to the server only on a yes, so a no keeps it on the
+//! client and costs only pushdown.
 //!
 //! Names and argument types are DuckDB's spelling (`*`, `~~`, `count_star`; `DOUBLE`, `VARCHAR`).
 

@@ -33,9 +33,10 @@ pub struct Column {
     pub data_type: DataType,
     /// Its own type, without a length: a cast to `varchar(3)` would cut a value that assignment refuses.
     pub pg_type: String,
-    /// The Postgres type the column is cast to wherever it is read; `None` where Arrow holds its values.
+    /// The Postgres type the column is cast to wherever it is read; `None` where it is read as it is. A domain
+    /// over a scalar type always has one, even where Arrow holds its values.
     pub cast: Option<&'static str>,
-    /// Served as text but left a uuid in Postgres: `plan` casts it where that matters.
+    /// Served as text but left a uuid in Postgres: `sql::cast_uuids` casts it where that matters.
     pub uuid: bool,
     pub nullable: bool,
 }
@@ -165,7 +166,7 @@ impl<'a> FromSql<'a> for Raw<'a> {
 /// `rows` as `schema`, by position. A value Arrow cannot hold is an error naming its column.
 pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<RecordBatch> {
     let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
-    // A plan needing no columns is sent as `SELECT 1`.
+    // Rows can have no columns: only their count matters.
     if rows.is_empty() || schema.fields().is_empty() {
         let empty = schema.fields().iter().map(|f| datafusion::arrow::array::new_empty_array(f.data_type())).collect();
         return Ok(RecordBatch::try_new_with_options(Arc::clone(schema), empty, &options)?);

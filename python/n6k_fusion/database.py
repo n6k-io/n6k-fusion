@@ -69,7 +69,9 @@ class Database:
     ``grants`` (``{"schema.table": {verb: True | False | "filter"}}``) limits a client to the
     listed tables and verbs; a filter is a SQL expression over the table's columns. ``select``,
     ``update`` and ``delete`` reach only the rows it keeps; ``insert`` and ``update`` refuse new
-    rows it does not keep. Without ``grants``, every table and verb is reachable."""
+    rows it does not keep. ``update`` and ``delete`` need ``select`` granted too, and reach only
+    the rows its filter keeps as well. Without ``grants``, every table and verb is reachable.
+    ``grants`` do not limit RPCs: any client can call them all."""
 
     def __init__(self, grants: Grants | None = None) -> None:
         self._core = FunctionDatabase()
@@ -148,8 +150,8 @@ class Database:
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
     ) -> Any:
-        """``fn`` is called for every query that reads the table. Without ``arrow_schema``,
-        it is also called once here to learn the schema. Without ``fn``, a decorator.
+        """``fn`` is called for each scan of the table, so twice by a query that joins it to itself.
+        Without ``arrow_schema``, it is also called once here to learn the schema. Without ``fn``, a decorator.
 
         A transaction writes once to a database of Python tables. The write hook is called at
         COMMIT; raising fails the commit. ``on_insert(rows)`` gets the rows in the table's schema, columns the

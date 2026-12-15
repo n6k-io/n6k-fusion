@@ -1,4 +1,5 @@
-//! What a client's plan may reach. Fails closed: anything not recognised is refused.
+//! What a client's plan may reach. `check_plan` refuses only the relations it lists, unknown extensions and
+//! unreachable tables; `check_logical` refuses every node it does not know, so a plan must pass both.
 
 use std::collections::HashSet;
 
@@ -8,7 +9,8 @@ use serde_json::Value as Json;
 
 use crate::error::LinkError;
 
-/// Substrait relation kinds that read outside the registered tables or change state.
+/// Substrait relation kinds refused outright: those that read outside the registered tables or change
+/// state, and others n6k-fusion does not serve.
 const FORBIDDEN_RELATIONS: &[&str] = &[
     "localFiles",
     "extensionTable",

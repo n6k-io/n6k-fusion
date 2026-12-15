@@ -4,7 +4,8 @@ from n6k_fusion.database import Database, Grants
 class Postgres(Database):
     """A Postgres database, read and written by clients as ``grants`` allow. Only the tables in ``grants`` are opened, so nothing
     else in it is reachable; a grant's filter limits the rows a verb reaches, as for ``Database``.
-    Connects when added to a server. Each client transaction that reads it has a connection of its own."""
+    Connects when added to a server. Each client transaction that reads or
+    writes it has a connection of its own; a read outside one uses a shared pool."""
 
     def __init__(
         self,
