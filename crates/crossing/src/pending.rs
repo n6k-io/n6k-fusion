@@ -24,7 +24,8 @@ pub struct PendingWrite {
     pub batches: Vec<RecordBatch>,
 }
 
-/// What a transaction has written so far; applied at COMMIT, dropped at ROLLBACK.
+/// The writes one link holds: applied at its COMMIT, dropped at ROLLBACK. Other links of the transaction have
+/// their own, and a `DirectWriter`'s writes are never here.
 pub type Pending = Arc<Mutex<Vec<PendingWrite>>>;
 
 /// Hands every pending write to its table, in statement order.

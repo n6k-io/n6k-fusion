@@ -81,7 +81,8 @@ Not a link: a plain request. The client lists RPCs from `TABLES_LIST`'s `functio
 `default` as SQL text or null). With `rpc_signatures` open, the client turns named arguments into positions,
 so `args` is positional and omitted trailing arguments take the server's defaults.
 
-Reply: `RESP_SCHEMA` (schema message), `RESP_CHUNK {arrow: true}` per batch, each taking one `CREDIT`, a final
+Reply: `RESP_SCHEMA` (schema message), one `RESP_CHUNK {arrow: true}` or more per batch (n6k-fusion
+keeps to the row limit below), each taking one `CREDIT`, a final
 `RESP_CHUNK {arrow: true}` holding the end-of-stream marker (no credit), then `RESP_END {rowcount: null}`.
 `WHERE` on an RPC's result runs on the client.
 

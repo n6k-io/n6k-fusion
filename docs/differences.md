@@ -24,9 +24,8 @@ DataFusion's answer can differ from what the same SQL gives in DuckDB. Each is p
 - A grant's insert or update filter is checked on the rows as Postgres stores them: after defaults and `BEFORE` triggers, but not
   `AFTER` triggers. A row that breaks it fails the statement and rolls back the transaction.
 - Parts of a plan run in Postgres (federation), so a pushed call there gives Postgres's answer.
-- Strings are requoted before SQL reaches Postgres (`crates/provider/postgres/src/sql.rs`): sqlparser alone leaves a
-  quote undoubled after a backslash or another quote, which let a client's string run as SQL. A literal of a kind it
-  does not know how to quote is refused. Names from a client are never sent: relations and columns are numbered.
+- A client's strings and names cannot run as SQL in Postgres: `crates/provider/postgres/src/sql.rs` says how. A
+  literal of a kind it does not know how to quote is refused.
 
 Types DuckDB or Arrow has no equal for are served as another:
 
@@ -69,9 +68,5 @@ Python tables have no transactions. A write to one is held until `COMMIT`, hande
 
 ## Not pushed
 
-These stay on the client, so they always give DuckDB's answer:
-
-- `NOT LIKE`: DataFusion's Substrait consumer has no `not_like`.
-- Integer `+ - * /`: DuckDB's `/` is float division and integer overflow raises.
-- `sum`/`avg` over integers: DuckDB sums into HUGEINT and does not overflow.
-- Every function not listed in `crates/core/src/functions.rs`.
+A call that `crates/core/src/functions.rs` does not list stays on the client, so it always gives DuckDB's answer. The
+reasons are there.

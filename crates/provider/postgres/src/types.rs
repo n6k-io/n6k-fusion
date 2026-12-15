@@ -68,7 +68,7 @@ JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetyp
 WHERE n.nspname::text = $1 AND c.relname::text = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
 ORDER BY a.attnum";
 
-/// `None` when there is no such table.
+/// `None` when there is no such table or view, or it has no columns.
 pub async fn columns(client: &Client, schema: &str, table: &str) -> Result<Option<Vec<Column>>, tokio_postgres::Error> {
     let rows = client.query(COLUMNS, &[&schema, &table]).await?;
     let columns: Vec<Column> = rows

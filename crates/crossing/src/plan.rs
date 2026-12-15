@@ -110,7 +110,8 @@ fn unescaped(text: &str) -> Result<Vec<u8>, LinkError> {
 }
 
 /// The client sends `x IN (…)` as a mark join on `=`, whose mark is NULL where SQL's `IN` is, and
-/// `EXISTS` as one on `IS NOT DISTINCT FROM`. DataFusion's reader takes both for the second kind.
+/// `EXISTS` as one on `IS NOT DISTINCT FROM`. DataFusion's reader tells them apart only by how
+/// they compare nulls, and marks neither null-aware.
 pub fn null_aware_in(plan: LogicalPlan) -> Result<LogicalPlan, DataFusionError> {
     plan.transform_up_with_subqueries(|node| match node {
         LogicalPlan::Join(join)

@@ -100,7 +100,7 @@ pub struct Statement {
     pub continues: bool,
     /// This statement has written through a `DirectWriter`.
     pub wrote: AtomicBool,
-    /// Set once this statement has sent the link's `LINK_END`.
+    /// Set just before this statement sends the link's `LINK_END`.
     pub link_ended: Arc<AtomicBool>,
     pub outbound: Outbound,
 }

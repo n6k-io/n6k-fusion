@@ -66,7 +66,7 @@ impl PyServer {
 
     /// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert`,
     /// `update` and `delete` take committed writes, `None` for each it does not take.
-    /// `tables`: `(schema, table, schema IPC, primary keys)`.
+    /// `tables` are `scan_database`'s.
     #[pyo3(signature = (name, tables, scan, insert = None, update = None, delete = None, grants = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_scanning(
@@ -83,8 +83,7 @@ impl PyServer {
         self.serve(name, Arc::new(database), grants)
     }
 
-    /// Connects now and opens every granted table; `params` are the pool's (`host`, `port`, `user`, `pass`,
-    /// `db`, `sslmode`).
+    /// Connects now and opens every granted table; `params` are the Postgres `Connector`'s.
     fn add_postgres(
         &self,
         py: Python<'_>,
@@ -181,7 +180,7 @@ impl PyConnection {
         Ok((frames.iter().map(|f| PyBytes::new(py, f)).collect(), close))
     }
 
-    /// Awaits the next frame a link sends; `None` once the connection is closed.
+    /// Awaits the next frame to send that `receive` did not return; `None` once the connection is closed.
     fn next_frame<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let outbound = Arc::clone(&self.outbound);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

@@ -90,7 +90,9 @@ class Server:
     async def serve(self, websocket: WebSocket, context: dict[str, object] | None = None) -> None:
         """Serves one client. ``context`` is what the host knows of it after its own auth (e.g.
         ``{"sub": ..., "tenant": ...}``): grant filters read it as ``$name``, callbacks as
-        ``n6k_fusion.context()``. A grant naming a value the context lacks refuses the attach."""
+        ``n6k_fusion.context()``. A grant naming a value the context lacks refuses the attach.
+        Values are ``str``, ``int``, ``float``, ``bool`` or ``None``: any other raises ``ValueError``,
+        with the socket already accepted."""
         self._loop = asyncio.get_running_loop()
         await websocket.accept()
         connection = Connection(self._core, context or {})

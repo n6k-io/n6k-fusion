@@ -1,4 +1,4 @@
-//! Running SQL on Postgres connections: alone, or in the transaction of a client's link.
+//! Running SQL on Postgres connections: alone, or in a client's transaction.
 
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

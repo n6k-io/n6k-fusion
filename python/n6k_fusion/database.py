@@ -92,6 +92,7 @@ class Database:
 
     def insert(self, table: str, rows: pa.Table) -> None:
         """Rows a transaction inserted, at COMMIT; raising fails the commit. May be async.
+        Called for an INSERT of no rows too; ``update`` and ``delete`` are not called for none.
         Not overridden: the database takes no inserts. Likewise ``update`` and ``delete``."""
         raise NotImplementedError
 
@@ -155,7 +156,7 @@ class Database:
 
         A transaction writes once to a database of Python tables. The write hook is called at
         COMMIT; raising fails the commit. ``on_insert(rows)`` gets the rows in the table's schema, columns the
-        INSERT left out null. ``on_update(rows, columns)`` gets the primary key, then the
+        INSERT left out null; it is called for an INSERT of no rows too. ``on_update(rows, columns)`` gets the primary key, then the
         ``columns`` the UPDATE set, with their new values. ``on_delete(keys)`` gets the primary
         keys. UPDATE and DELETE need ``primary_keys``."""
         self._refuse_if_computed()
