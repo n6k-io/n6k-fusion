@@ -64,6 +64,8 @@ class Database:
     or, in a subclass that overrides ``tables`` and ``scan`` (and optionally ``primary_keys``,
     ``insert``, ``update``, ``delete``), tables it computes itself.
 
+    It has no transactions: a client's transaction may write to it once, and then write nothing else.
+
     ``grants`` (``{"schema.table": {verb: True | False | "filter"}}``) limits a client to the
     listed tables and verbs; a filter is a SQL expression over the table's columns. ``select``,
     ``update`` and ``delete`` reach only the rows it keeps; ``insert`` and ``update`` refuse new
@@ -149,8 +151,8 @@ class Database:
         """``fn`` is called for every query that reads the table. Without ``arrow_schema``,
         it is also called once here to learn the schema. Without ``fn``, a decorator.
 
-        Each write hook is called at COMMIT, once per statement the transaction ran; raising
-        fails the commit. ``on_insert(rows)`` gets the rows in the table's schema, columns the
+        A transaction writes once to a database of Python tables. The write hook is called at
+        COMMIT; raising fails the commit. ``on_insert(rows)`` gets the rows in the table's schema, columns the
         INSERT left out null. ``on_update(rows, columns)`` gets the primary key, then the
         ``columns`` the UPDATE set, with their new values. ``on_delete(keys)`` gets the primary
         keys. UPDATE and DELETE need ``primary_keys``."""

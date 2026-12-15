@@ -197,6 +197,10 @@ impl Database for Governed {
         }
     }
 
+    fn transactional(&self) -> bool {
+        self.inner.transactional()
+    }
+
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         self.inner.rpcs()
     }

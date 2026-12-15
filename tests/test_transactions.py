@@ -2,7 +2,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 
-from n6k_fusion import Database
+from n6k_fusion import Database, Server
 
 from test_attach import run_within
 from test_writes import ITEMS, Recorder
@@ -81,7 +81,7 @@ def test_commit_failure_reaches_client(database: Database, server_url: str, clie
 
 
 def test_failed_statement_discards_transaction(
-    database: Database, server_url: str, client: duckdb.DuckDBPyConnection
+    server: Server, database: Database, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     a = Recorder()
 
@@ -89,12 +89,15 @@ def test_failed_statement_discards_transaction(
         raise RuntimeError("source down")
 
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
-    database.table("main.broken", broken, arrow_schema=ITEMS)
-    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    other = Database()
+    other.table("main.broken", broken, arrow_schema=ITEMS)
+    server.add("other", other)
+    for name in ("db", "other"):
+        client.execute(f"ATTACH 'n6k://{server_url}' AS {name} (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
     with pytest.raises(duckdb.Error, match="source down"):
-        run_within(client, "SELECT * FROM db.main.broken")
+        run_within(client, "SELECT * FROM other.main.broken")
     # As in DuckDB itself, COMMIT after a failed statement succeeds and rolls back.
     run_within(client, "COMMIT")
     assert a.calls == []

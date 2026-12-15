@@ -128,6 +128,11 @@ pub trait Database: Send + Sync {
         None
     }
 
+    /// Whether its writes run in the client's transaction, which can undo them.
+    fn transactional(&self) -> bool {
+        false
+    }
+
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         Vec::new()
     }

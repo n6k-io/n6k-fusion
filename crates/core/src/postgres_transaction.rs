@@ -68,6 +68,24 @@ fn cannot_connect(e: impl std::fmt::Display) -> DataFusionError {
 pub struct Transactions {
     open: Mutex<HashMap<String, Arc<Transaction>>>,
     rolled_back: AtomicBool,
+    written: Mutex<Option<Written>>,
+}
+
+/// The one database a transaction has written: more would need two-phase commit.
+struct Written {
+    database: String,
+    transactional: bool,
+}
+
+/// A statement the transaction cannot take without risking what its `COMMIT` promises.
+#[derive(Debug, thiserror::Error)]
+pub enum NotAllowed {
+    #[error("{0:?} does not support transactions: COMMIT before using it again")]
+    Again(String),
+    #[error("cannot write to {0:?} and {1:?} in one transaction: {2:?} does not support transactions")]
+    Alone(String, String, String),
+    #[error("cannot write to {0:?} and {1:?} in one transaction: that needs two-phase commit, which n6k-fusion does not do yet")]
+    TwoPhase(String, String),
 }
 
 impl Transactions {
@@ -97,6 +115,32 @@ impl Transactions {
             return Err(DataFusionError::Execution("the transaction was rolled back".to_owned()));
         }
         Ok(())
+    }
+
+    /// Before a statement reads `database`: without transactions, a read would miss what was written.
+    pub fn may_read(&self, database: &str) -> Result<(), NotAllowed> {
+        match &*self.written.lock().expect("written lock poisoned") {
+            Some(w) if !w.transactional && w.database == database => Err(NotAllowed::Again(database.to_owned())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Before a write to `database`, which `transactional` says has transactions. Without, it is written
+    /// once, at COMMIT, and alone: should another write then fail, it could not be undone.
+    pub fn may_write(&self, database: &str, transactional: bool) -> Result<(), NotAllowed> {
+        let mut written = self.written.lock().expect("written lock poisoned");
+        let Some(before) = &*written else {
+            *written = Some(Written { database: database.to_owned(), transactional });
+            return Ok(());
+        };
+        let (first, second) = (before.database.clone(), database.to_owned());
+        match (first == second, before.transactional, transactional) {
+            (true, true, _) => Ok(()),
+            (true, false, _) => Err(NotAllowed::Again(second)),
+            (false, false, _) => Err(NotAllowed::Alone(first.clone(), second, first)),
+            (false, true, false) => Err(NotAllowed::Alone(first, second.clone(), second)),
+            (false, true, true) => Err(NotAllowed::TwoPhase(first, second)),
+        }
     }
 
     pub async fn commit(&self) -> Result<()> {

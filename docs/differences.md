@@ -50,12 +50,18 @@ A client transaction that reads Postgres is one Postgres transaction, on a conne
   one Postgres transaction for them all (`tests/test_shared_transactions.py`); for one that does not, each link has its
   own, so a join through another database can see other rows.
 
-Writes to Python tables are held until `COMMIT` and dropped on `ROLLBACK` or a disconnect. Pinned in
-`tests/test_transactions.py`:
+Python tables have no transactions. A write to one is held until `COMMIT`, handed over in one call, and dropped on
+`ROLLBACK` or a disconnect. What one transaction may write, pinned in `tests/test_write_support.py`:
 
-- A commit is not atomic: each write is handed to its table's hook in turn, so one that raises leaves the ones
-  before it applied.
-- A transaction does not read its own writes: reads call the table's Python function, which has not seen them.
+| Databases written | Allowed |
+|---|---|
+| any of Python tables | one write, on its own |
+| one of Postgres | any number of writes |
+| several | no: that needs two-phase commit |
+
+- After a write to a Python database, reading or writing it again before `COMMIT` is refused: the read would miss the
+  write. Other databases can still be read.
+- A refusal, like any error, rolls back the transaction, so nothing is saved.
 
 ## Not pushed
 

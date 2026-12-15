@@ -28,7 +28,7 @@ use datafusion::arrow::array::ArrayRef;
 use datafusion::common::NullEquality;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::{Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder};
-use crate::postgres_transaction::{PostgresError, Transactions};
+use crate::postgres_transaction::{NotAllowed, PostgresError, Transactions};
 use crate::security::{Reachable, check_logical, check_plan};
 use crate::frame::*;
 
@@ -94,6 +94,12 @@ impl From<DataFusionError> for LinkError {
             _ => "Invalid Input",
         };
         Self { exception_type, message: source.to_string() }
+    }
+}
+
+impl From<NotAllowed> for LinkError {
+    fn from(e: NotAllowed) -> Self {
+        Self { exception_type: "TransactionContext", message: e.to_string() }
     }
 }
 
@@ -414,7 +420,7 @@ async fn apply(pending: Vec<PendingWrite>) -> Result<(), LinkError> {
     Ok(())
 }
 
-/// Python's writes first: a hook that raises rolls Postgres back.
+/// A transaction writes one database: the pending write or a Postgres transaction's, never both.
 pub async fn commit(pending: Vec<PendingWrite>, transactions: &Transactions) -> Result<(), LinkError> {
     transactions.check()?;
     apply(pending).await?;
@@ -515,6 +521,21 @@ fn write_of(plan: &Json) -> Result<Option<WriteSpec>, LinkError> {
         condition: detail.get("condition").filter(|c| !c.is_null()).cloned(),
         values: detail["values"].as_array().cloned().unwrap_or_default(),
     }))
+}
+
+/// The catalogs of the tables a plan reads; `own` for a name without one.
+fn catalogs_read<'a>(plan: &'a Json, own: &'a str) -> Vec<&'a str> {
+    match plan {
+        Json::Object(map) => {
+            let mut catalogs: Vec<&str> = map.values().flat_map(|v| catalogs_read(v, own)).collect();
+            if let Some(names) = map.get("namedTable").and_then(|t| t.get("names")).and_then(Json::as_array) {
+                catalogs.push(if names.len() == 3 { names[0].as_str().unwrap_or(own) } else { own });
+            }
+            catalogs
+        }
+        Json::Array(items) => items.iter().flat_map(|v| catalogs_read(v, own)).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The types of a write's `target_columns`.
@@ -742,6 +763,9 @@ impl Statement {
             serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
         readable(&mut json)?;
         check_plan(&json, &self.reachable())?;
+        for catalog in catalogs_read(&json, &self.catalog) {
+            self.transactions.may_read(catalog)?;
+        }
         for k in 1..self.frame.streams {
             self.send(stream_end(self.ns, self.link, slice_stream(slice, false, k)))?;
         }
@@ -763,6 +787,7 @@ impl Statement {
             .ok_or_else(|| LinkError::invalid_input(format!("no table {name}")))?;
         let verb = write.verb.name();
         if let Some(writer) = database.direct_writer(&write.schema, &write.table, verb) {
+            self.transactions.may_write(&catalog, database.transactional())?;
             let count = self.change_directly(json, &write, &table.arrow_schema, &*database, &*writer).await?;
             return self.send_count(slice, count).await;
         }
@@ -787,6 +812,7 @@ impl Statement {
         if write.set_columns.iter().any(|c| table.primary_keys.contains(c)) {
             return Err(LinkError::not_implemented("n6k-fusion does not serve an UPDATE of a primary key yet"));
         }
+        self.transactions.may_write(&catalog, database.transactional())?;
         let target = Arc::clone(&table.arrow_schema);
         let synthetic = rows_of_write(json, &catalog, &write, &target)?;
         check_plan(&synthetic, &self.reachable())?;
@@ -903,7 +929,7 @@ impl Statement {
     }
 
     async fn insert(&mut self, slice: i64, write: WriteSpec) -> Result<(), LinkError> {
-        let (_, database) = self.written(&write)?;
+        let (catalog, database) = self.written(&write)?;
         let table = database
             .table(&write.schema, &write.table)
             .ok_or_else(|| LinkError::invalid_input(format!("no table {}.{}", write.schema, write.table)))?;
@@ -933,6 +959,8 @@ impl Statement {
                 None => return Err(LinkError::invalid_input("link closed before its rows ended")),
             }
         }
+        // Only now: the statement's own reads, on other links, have fed the rows.
+        self.transactions.may_write(&catalog, database.transactional())?;
         let mut batches = Vec::new();
         for bytes in arrow.into_values().filter(|b| !b.is_empty()) {
             let reader = StreamReader::try_new(std::io::Cursor::new(bytes), None)

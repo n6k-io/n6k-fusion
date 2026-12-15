@@ -98,6 +98,10 @@ impl Database for SqlDatabase {
         self.provider(schema, table, transactions, None)
     }
 
+    fn transactional(&self) -> bool {
+        true
+    }
+
     fn visible_provider(
         &self,
         schema: &str,
