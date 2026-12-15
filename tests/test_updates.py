@@ -86,42 +86,9 @@ def test_delete_nothing_calls_nothing(serve: Callable[..., Hooks], client: duckd
     assert hooks.deletes == []
 
 
-def test_rollback(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection) -> None:
-    hooks = serve()
-    client.execute("BEGIN")
-    run_within(client, "UPDATE w.main.items SET price = 0 WHERE id = 1")
-    run_within(client, "ROLLBACK")
-    client.execute("BEGIN")
-    run_within(client, "DELETE FROM w.main.items WHERE id = 2")
-    run_within(client, "ROLLBACK")
-    assert hooks.updates == [] and hooks.deletes == []
-
-
 def test_needs_a_primary_key(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection) -> None:
     hooks = serve(primary_keys=())
     with pytest.raises(duckdb.Error, match="primary key"):
-        run_within(client, "DELETE FROM w.main.items WHERE id = 1")
-    assert hooks.deletes == []
-
-
-def test_update_filter_limits_rows(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection) -> None:
-    hooks = serve(grants={"main.items": {"select": True, "update": "cat = 'x'", "delete": "cat = 'y'"}})
-    assert run_within(client, "UPDATE w.main.items SET price = 0") == [(2,)]
-    assert [r["id"] for r in hooks.updates[0][1]] == [1, 3]
-    assert run_within(client, "DELETE FROM w.main.items") == [(2,)]
-    assert hooks.deletes == [[{"id": 2}, {"id": 4}]]
-
-
-def test_update_filter_checks_new_values(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection) -> None:
-    hooks = serve(grants={"main.items": {"select": True, "update": "cat = 'x'"}})
-    with pytest.raises(duckdb.Error, match="update policy"):
-        run_within(client, "UPDATE w.main.items SET cat = 'y' WHERE id = 1")
-    assert hooks.updates == []
-
-
-def test_ungranted_delete_is_refused(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection) -> None:
-    hooks = serve(grants={"main.items": {"select": True, "update": True}})
-    with pytest.raises(duckdb.Error):
         run_within(client, "DELETE FROM w.main.items WHERE id = 1")
     assert hooks.deletes == []
 

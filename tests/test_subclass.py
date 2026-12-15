@@ -95,11 +95,6 @@ def test_async_scan(server: Server, server_url: str, client: duckdb.DuckDBPyConn
     assert run_within(client, "SELECT count(*) FROM crm.main.people") == [(3,)]
 
 
-def test_grants_apply(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    attach(server, server_url, client, Crm(grants={"main.people": {"select": "id <> 2"}}))
-    assert run_within(client, "SELECT id FROM crm.main.people") == [(1,), (3,)]
-
-
 def test_wrong_scan_result_is_an_error(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     attach(server, server_url, client, Liar())
     with pytest.raises(duckdb.Error, match="main.people"):

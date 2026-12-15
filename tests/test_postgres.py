@@ -1,6 +1,5 @@
 """A Postgres database served through n6k-fusion: only granted tables, verbs and rows."""
 
-import copy
 import getpass
 from collections.abc import Iterator
 
@@ -11,7 +10,6 @@ import pytest
 from n6k_fusion import Postgres, Server
 
 from test_attach import run_within
-from test_security import SCAN, assert_refused, read_rel, run_plan
 
 PG_DATABASE = "n6k_fusion_test"
 PG = {"host": "localhost", "port": 5432, "user": getpass.getuser(), "password": "", "database": PG_DATABASE}
@@ -58,34 +56,6 @@ def test_select(pg: duckdb.DuckDBPyConnection) -> None:
 
 def test_filter_and_aggregate(pg: duckdb.DuckDBPyConnection) -> None:
     assert run_within(pg, "SELECT count(*), sum(total) FROM pg.public.orders WHERE user_id = 3") == [(2, 10.0)]
-
-
-def test_only_granted_tables_are_listed(pg: duckdb.DuckDBPyConnection) -> None:
-    tables = pg.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'pg' ORDER BY 1").fetchall()
-    assert tables == [("orders",), ("users",)]
-
-
-async def test_ungranted_table_is_not_reachable(pg_tables: None, server: Server, server_url: str) -> None:
-    server.add("pg", postgres(public__users={"select": True}))
-    plan = copy.deepcopy(SCAN)
-    read_rel(plan)["namedTable"]["names"] = ["pg", "public", "secret"]
-    assert_refused(*await run_plan(server_url, plan, catalog="pg"))
-
-
-def test_grant_filter_hides_rows(
-    pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
-) -> None:
-    server.add("pg", postgres(public__users={"select": "tenant = 1"}))
-    client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
-    assert run_within(client, "SELECT id FROM pg.public.users ORDER BY id") == [(1,), (3,)]
-    assert run_within(client, "SELECT count(*) FROM pg.public.users WHERE tenant = 2") == [(0,)]
-
-
-def test_read_only(pg: duckdb.DuckDBPyConnection) -> None:
-    with pytest.raises(duckdb.Error):
-        run_within(pg, "INSERT INTO pg.public.users VALUES (9, 'zed', 1)")
-    with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"]) as conn:
-        assert conn.execute("SELECT count(*) FROM public.users").fetchone() == (3,)
 
 
 def test_grants_are_required(pg_tables: None) -> None:

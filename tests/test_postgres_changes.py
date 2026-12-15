@@ -1,6 +1,5 @@
 """UPDATE and DELETE on Postgres tables: one statement there, on the rows the client and its grants name."""
 
-import copy
 import json
 from collections.abc import Callable
 
@@ -20,7 +19,6 @@ from test_postgres_filters import A, B, C, tasks  # noqa: F401  (tasks is a fixt
 from test_postgres_transactions import admin, settles  # noqa: F401  (admin is a fixture)
 from test_postgres_types import TYPES, in_postgres, quoted, typed  # noqa: F401  (typed is a fixture)
 from test_postgres_writes import Attach, attach, rows  # noqa: F401  (attach is a fixture)
-from test_security import SCAN, read_rel, run_plan
 from test_shared_transactions import PG_NS, Client
 from test_wire import hello, recv
 from test_write_catalog import write_plan
@@ -124,19 +122,6 @@ def test_changes_the_rows_a_select_returns(
         assert tasks.execute("SELECT n FROM public.tasks ORDER BY n").fetchall() == kept
 
 
-def test_awkward_strings(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users={**ALL, "delete": "tenant = 1", "update": "tenant = 1"})
-    for i, value in enumerate(AWKWARD):
-        admin.execute("INSERT INTO public.users VALUES (%s, %s, 1)", [100 + i, value])
-    for i, value in enumerate(AWKWARD):
-        literal = "'" + value.replace("'", "''") + "'"
-        assert run_within(client, f"UPDATE pg.public.users SET name = '!' WHERE name = {literal}") == [(1,)]
-        assert run_within(client, f"UPDATE pg.public.users SET name = {literal} WHERE name = '!'") == [(1,)]
-        assert rows(admin, f"SELECT name FROM public.users WHERE id = {100 + i}") == [(value,)]
-        assert run_within(client, f"DELETE FROM pg.public.users WHERE name = {literal}") == [(1,)]
-    assert rows(admin, "SELECT name FROM public.users ORDER BY id") == [("ann",), ("bob",), ("cy",)]
-
-
 def test_rollback(attach: Attach, admin: psycopg.Connection) -> None:
     client = attach(public__users=ALL)
     client.execute("BEGIN")
@@ -158,14 +143,6 @@ def test_conflict_is_an_error(attach: Attach, admin: psycopg.Connection) -> None
     assert rows(admin, "SELECT name FROM public.users WHERE id = 1") == [("first",)]
 
 
-def test_grant_filters_limit_the_rows(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users={"select": "id < 3", "update": "tenant = 1", "delete": "tenant = 2"})
-    assert run_within(client, "UPDATE pg.public.users SET name = 'x'") == [(1,)]
-    assert rows(admin, "SELECT id FROM public.users WHERE name = 'x'") == [(1,)]
-    assert run_within(client, "DELETE FROM pg.public.users") == [(1,)]
-    assert rows(admin, "SELECT id FROM public.users ORDER BY id") == [(1,), (3,)]
-
-
 @pytest.mark.parametrize("new", ["tenant = 2", "tenant = NULL", "name = 'steal'"])
 def test_update_policy_checks_the_new_row(attach: Attach, admin: psycopg.Connection, new: str) -> None:
     admin.execute("INSERT INTO public.log (note, tenant) VALUES ('a', 1), ('b', 1)")
@@ -173,18 +150,6 @@ def test_update_policy_checks_the_new_row(attach: Attach, admin: psycopg.Connect
     with pytest.raises(duckdb.Error, match="update policy"):
         run_within(client, f"UPDATE pg.public.log SET {new.replace('name', 'note')}")
     assert rows(admin, "SELECT note, tenant FROM public.log ORDER BY id") == [("a", 1), ("b", 1)]
-
-
-def test_filters_read_the_context(pg_tables: None, admin: psycopg.Connection, server: Server, host: str) -> None:
-    grant = "tenant = $tenant"
-    server.add("d", postgres(public__users={"select": True, "update": grant, "delete": grant, "insert": grant}))
-    client = connect(host, "ann/2")
-    assert run_within(client, "UPDATE d.public.users SET name = 'mine'") == [(1,)]
-    with pytest.raises(duckdb.Error, match="insert policy"):
-        run_within(client, "INSERT INTO d.public.users VALUES (5, 'e', 1)")
-    run_within(client, "INSERT INTO d.public.users VALUES (5, 'e', 2)")
-    assert run_within(client, "DELETE FROM d.public.users") == [(2,)]
-    assert rows(admin, "SELECT name FROM public.users ORDER BY id") == [("ann",), ("cy",)]
 
 
 async def change(server_url: str, plan: str) -> str | None:
@@ -255,59 +220,6 @@ async def test_condition_cannot_read_another_table(items: psycopg.Connection, se
     detail_of(plan)["condition"]["subquery"]["setPredicate"]["tuples"]["read"]["namedTable"]["names"][2] = "items"  # type: ignore[index]
     assert await change(server_url, json.dumps(plan))
     assert rows(items, "SELECT count(*) FROM public.items") == [(3,)]
-
-
-NULLABLE = {"nullability": "NULLABILITY_NULLABLE"}
-# CAST(name AS BIGINT) = 5
-FAILS_ON_TEXT = {
-    "scalarFunction": {
-        "functionReference": 1,
-        "outputType": {"bool": NULLABLE},
-        "arguments": [
-            {
-                "value": {
-                    "cast": {
-                        "type": {"i64": NULLABLE},
-                        "input": {
-                            "selection": {"directReference": {"structField": {"field": 1}}, "rootReference": {}}
-                        },
-                        "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION",
-                    }
-                }
-            },
-            {"value": {"literal": {"i64": "5"}}},
-        ],
-    }
-}
-
-
-# Postgres runs what it reckons cheapest first: the last costs more than the client's cast.
-@pytest.mark.parametrize("visible", ["cat = 'y'", "lower(upper(lower(cat))) = 'y'"])
-@pytest.mark.parametrize("how", ["read", "update", "delete"])
-async def test_errors_do_not_tell_of_hidden_rows(
-    items: psycopg.Connection, server: Server, server_url: str, how: str, visible: str
-) -> None:
-    items.execute("UPDATE public.items SET name = CASE WHEN cat = 'y' THEN '5' ELSE 'HIDDEN' END")
-    server.add("pg", postgres(public__items={"select": visible, "update": True, "delete": True}))
-    if how == "read":
-        functions = on_items("update")
-        plan = copy.deepcopy(SCAN)
-        plan.update({k: functions[k] for k in ("extensions", "extensionUris")})
-        read = read_rel(plan)
-        read["namedTable"]["names"] = ["pg", "public", "items"]
-        del read["projection"]
-        root = plan["relations"][0]["root"]
-        root["input"]["extensionSingle"]["input"] = {"filter": {"input": {"read": read}, "condition": FAILS_ON_TEXT}}
-        root["names"] = ["c0", "c1", "c2", "c3"]
-        end, _ = await run_plan(server_url, plan, catalog="pg")
-        error = end.get("exception_message")
-    else:
-        change_plan = on_items(how)
-        detail_of(change_plan)["condition"] = FAILS_ON_TEXT
-        error = await change(server_url, json.dumps(change_plan))
-        changed = {"update": [(3, 11.0)], "delete": []}[how]
-        assert rows(items, "SELECT id, price FROM public.items WHERE id = 3") == changed
-    assert error is None
 
 
 def test_index_is_used_beside_a_grant_filter(

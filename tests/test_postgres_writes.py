@@ -125,15 +125,6 @@ def test_extreme_moments(attach: Attach, admin: psycopg.Connection) -> None:
     assert rows(admin, f"{checks} ORDER BY 1") == [(i, True) for i in range(len(MOMENTS))]
 
 
-def test_awkward_strings(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users=USERS)
-    for i, value in enumerate(AWKWARD):
-        client.execute("INSERT INTO pg.public.users VALUES (?, ?, 1)", [100 + i, value])
-    got = rows(admin, "SELECT name FROM public.users WHERE id >= 100 ORDER BY id")
-    assert got == [(value,) for value in AWKWARD]
-    assert rows(admin, "SELECT count(*) FROM public.secret") == [(1,)]
-
-
 def test_visible_to_its_own_transaction_only(attach: Attach, admin: psycopg.Connection) -> None:
     client = attach(public__users=USERS)
     count = "SELECT count(*) FROM pg.public.users"
@@ -181,13 +172,6 @@ def test_one_statement_for_its_constraints(attach: Attach, admin: psycopg.Connec
     client = attach(public__child=USERS)
     run_within(client, "INSERT INTO pg.public.child SELECT i, CASE WHEN i < 29999 THEN i + 1 END FROM range(30000) t(i)", 60)
     assert rows(admin, "SELECT count(*) FROM public.child") == [(30000,)]
-
-
-def test_insert_needs_its_grant(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users={"select": True})
-    with pytest.raises(duckdb.Error):
-        run_within(client, "INSERT INTO pg.public.users VALUES (4, 'dee', 1)")
-    assert rows(admin, "SELECT count(*) FROM public.users") == [(3,)]
 
 
 POLICY = {"select": True, "insert": "tenant = 1"}

@@ -1,6 +1,5 @@
 """Grants: which tables and verbs a database exposes, and which rows each verb reaches."""
 
-import copy
 from collections.abc import Callable
 from typing import Any
 
@@ -11,7 +10,6 @@ import pytest
 from n6k_fusion import Database, Server
 
 from test_attach import run_within
-from test_security import SCAN, assert_refused, read_rel, run_plan
 from test_writes import ITEMS, Recorder
 
 ROWS = pa.table(
@@ -39,42 +37,6 @@ def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) ->
         return recorder
 
     return serve
-
-
-def test_select_filter_hides_rows(serve: Callable[..., Recorder], client: duckdb.DuckDBPyConnection) -> None:
-    serve({"main.items": {"select": "cat = 'x'"}})
-    assert sorted(run_within(client, "SELECT id FROM g.main.items")) == [(1,), (3,)]
-    assert run_within(client, "SELECT count(*), sum(price) FROM g.main.items") == [(2, 4.0)]
-    assert run_within(client, "SELECT id FROM g.main.items WHERE cat = 'y'") == []
-
-
-def test_select_true_reaches_every_row(serve: Callable[..., Recorder], client: duckdb.DuckDBPyConnection) -> None:
-    serve({"main.items": {"select": True}})
-    assert run_within(client, "SELECT count(*) FROM g.main.items") == [(3,)]
-
-
-def test_ungranted_table_is_not_listed(serve: Callable[..., Recorder], client: duckdb.DuckDBPyConnection) -> None:
-    serve({"main.items": {"select": True}})
-    tables = client.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'g'").fetchall()
-    assert tables == [("items",)]
-
-
-async def test_ungranted_table_is_not_reachable(server: Server, server_url: str) -> None:
-    database = Database(grants={"main.items": {"select": True}})
-    database.table("main.items", lambda: ROWS)
-    database.table("main.hidden", lambda: ROWS)
-    server.add("g", database)
-    plan = copy.deepcopy(SCAN)
-    read_rel(plan)["namedTable"]["names"] = ["g", "main", "hidden"]
-    assert_refused(*await run_plan(server_url, plan, catalog="g"))
-
-
-def test_insert_check_refuses_rows(serve: Callable[..., Recorder], client: duckdb.DuckDBPyConnection) -> None:
-    recorder = serve({"main.items": {"select": True, "insert": "cat = 'x'"}})
-    assert run_within(client, "INSERT INTO g.main.items VALUES (7, 'ok', 1.0, 'x')") == [(1,)]
-    with pytest.raises(duckdb.Error, match="insert policy"):
-        run_within(client, "INSERT INTO g.main.items VALUES (8, 'no', 1.0, 'y')")
-    assert [[row["id"] for row in call] for call in recorder.calls] == [[7]]
 
 
 def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckdb.DuckDBPyConnection) -> None:

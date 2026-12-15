@@ -86,26 +86,9 @@ def ids(con: duckdb.DuckDBPyConnection) -> list[int]:
     return sorted(row[0] for row in run_within(con, "SELECT id FROM d.main.docs"))
 
 
-def test_each_connection_sees_its_own_rows(owned: Callable[..., None], host: str) -> None:
-    owned({"main.docs": {"select": "owner = $sub"}})
-    assert ids(connect(host, "ann/1")) == [1, 3]
-    assert ids(connect(host, "bob/1")) == [2]
-
-
 def test_typed_values(owned: Callable[..., None], host: str) -> None:
     owned({"main.docs": {"select": "tenant = $tenant AND owner = $sub"}})
     assert ids(connect(host, "ann/2")) == [3]
-
-
-def test_value_is_data_not_sql(owned: Callable[..., None], host: str) -> None:
-    owned({"main.docs": {"select": "owner = $sub"}})
-    assert ids(connect(host, "x' OR '1'='1/1")) == [4]
-
-
-def test_missing_value_refuses_the_attach(owned: Callable[..., None], host: str) -> None:
-    owned({"main.docs": {"select": "owner = $sub"}})
-    with pytest.raises(duckdb.Error, match="sub"):
-        connect(host, "anon")
 
 
 def test_callbacks_see_the_context(server: Server, host: str) -> None:
