@@ -7,7 +7,7 @@ import duckdb
 import psycopg
 import pytest
 
-from n6k_fusion import Database, Postgres, Server
+from n6k_fusion import Database, Server
 
 from test_attach import run_within
 from test_federation import statements  # noqa: F401  (a fixture)
@@ -140,35 +140,33 @@ def test_interrupt_stops_the_query(pg: duckdb.DuckDBPyConnection, admin: psycopg
     assert settles(admin)
 
 
-def test_idle_transactions_leave_room_for_reads(
-    admin: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
-) -> None:
-    server.add("pg", Postgres(**PG, sslmode="disable", pool_size=2, grants={"public.users": {"select": True}}))
-    client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
-    run_within(client, COUNT)
-    idle = [client.cursor() for _ in range(2)]
-    for cursor in idle:
+def test_open_transactions_do_not_hold_up_reads(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
+    """More of them than the pool for reads has connections."""
+    cursors = [pg.cursor() for _ in range(12)]
+    for cursor in cursors:
         cursor.execute("BEGIN")
         run_within(cursor, COUNT)
-    assert in_transaction(admin) == 2
-    assert run_within(client, COUNT) == [(3,)]
-    for cursor in idle:
+    assert in_transaction(admin) == 12
+    assert run_within(pg, COUNT) == [(3,)]
+    for cursor in cursors:
         run_within(cursor, "ROLLBACK")
-
-
-def test_idle_transaction_is_ended(
-    admin: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
-) -> None:
-    grants = {"public.users": {"select": True}}
-    server.add("pg", Postgres(**PG, sslmode="disable", idle_transaction_timeout=1, grants=grants))
-    client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
-    client.execute("BEGIN")
-    run_within(client, COUNT)
     assert settles(admin)
-    with pytest.raises(duckdb.Error, match="idle"):
-        run_within(client, COUNT)
-    client.execute("ROLLBACK")
-    assert run_within(client, COUNT) == [(3,)]
+
+
+def test_connection_closes_with_its_transaction(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
+    def connections() -> object:
+        return admin.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = %s", [PG_DATABASE]).fetchone()
+
+    run_within(pg, COUNT)
+    before = connections()
+    for end in ["COMMIT", "ROLLBACK"] * 3:
+        pg.execute("BEGIN")
+        run_within(pg, COUNT)
+        run_within(pg, end)
+    deadline = time.monotonic() + 5
+    while connections() != before:
+        assert time.monotonic() < deadline, (before, connections())
+        time.sleep(0.05)
 
 
 def test_python_only_transaction_opens_none(

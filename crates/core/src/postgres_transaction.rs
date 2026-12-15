@@ -11,9 +11,9 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::AsyncDbConnection;
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection;
 use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
+use datafusion_table_providers::util::secrets::to_secret_map;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
-use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio_postgres::types::ToSql;
 
@@ -31,17 +31,35 @@ pub fn postgres_error(e: tokio_postgres::Error) -> DataFusionError {
 #[error("postgres: {}", .0.as_db_error().map_or_else(|| .0.to_string(), |db| db.message().to_owned()))]
 pub struct PostgresError(pub tokio_postgres::Error);
 
-pub async fn connect(pool: &PostgresConnectionPool) -> Result<PostgresConnection> {
-    pool.connect_direct().await.map_err(|e| DataFusionError::Execution(format!("cannot connect to postgres: {e}")))
+/// Reads outside a transaction share a pool. A transaction has a connection to itself, closed when it
+/// ends: Postgres rolls back whatever was not committed.
+pub struct Connector {
+    params: HashMap<String, String>,
+    pool: PostgresConnectionPool,
 }
 
-/// One database's connections. Transactions have a pool of their own, so that idle ones leave reads
-/// outside a transaction their connections.
-pub struct Pools {
-    pub reads: Arc<PostgresConnectionPool>,
-    pub transactions: Arc<PostgresConnectionPool>,
-    /// Seconds after which Postgres ends a transaction that runs nothing; 0 for never.
-    pub idle_timeout: u32,
+impl Connector {
+    /// `params` are the pool's: `host`, `port`, `user`, `pass`, `db`, `sslmode`.
+    pub async fn new(params: HashMap<String, String>) -> Result<Self> {
+        let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect)?;
+        Ok(Self { params, pool })
+    }
+
+    pub async fn pooled(&self) -> Result<PostgresConnection> {
+        self.pool.connect_direct().await.map_err(cannot_connect)
+    }
+
+    /// The provider connects only through a pool: one of one, which goes when its connection does.
+    async fn own(&self) -> Result<PostgresConnection> {
+        let mut params = self.params.clone();
+        params.insert("connection_pool_size".to_owned(), "1".to_owned());
+        let pool = PostgresConnectionPool::new(to_secret_map(params)).await.map_err(cannot_connect)?;
+        pool.connect_direct().await.map_err(cannot_connect)
+    }
+}
+
+fn cannot_connect(e: impl std::fmt::Display) -> DataFusionError {
+    DataFusionError::Execution(format!("cannot connect to postgres: {e}"))
 }
 
 /// The Postgres transactions of one client transaction, by served database; each begins on first use.
@@ -53,9 +71,9 @@ impl Transactions {
         self.0.lock().expect("transactions lock poisoned").is_empty()
     }
 
-    pub fn of(&self, database: &str, pools: &Arc<Pools>) -> Arc<Transaction> {
+    pub fn of(&self, database: &str, connector: &Arc<Connector>) -> Arc<Transaction> {
         let mut transactions = self.0.lock().expect("transactions lock poisoned");
-        let new = || Arc::new(Transaction { pools: Arc::clone(pools), begun: OnceCell::new() });
+        let new = || Arc::new(Transaction { connector: Arc::clone(connector), begun: OnceCell::new() });
         Arc::clone(transactions.entry(database.to_owned()).or_insert_with(new))
     }
 
@@ -63,7 +81,7 @@ impl Transactions {
         self.0.lock().expect("transactions lock poisoned").drain().map(|(_, t)| t).collect()
     }
 
-    /// Each rolls back once the last statement using it has gone.
+    /// Each connection closes, so rolls back, once the last statement using it has gone.
     pub fn roll_back(&self) {
         self.take();
     }
@@ -79,49 +97,36 @@ impl Transactions {
 }
 
 pub struct Transaction {
-    pools: Arc<Pools>,
+    connector: Arc<Connector>,
     begun: OnceCell<Begun>,
 }
 
 impl Transaction {
     async fn begun(&self) -> Result<&Begun> {
-        self.begun.get_or_try_init(|| Begun::new(&self.pools)).await
+        self.begun.get_or_try_init(|| Begun::new(&self.connector)).await
     }
 }
 
-/// An open transaction; rolled back when dropped, unless committed.
 struct Begun {
-    /// `None` only once dropped.
-    connection: Option<PostgresConnection>,
+    connection: PostgresConnection,
     /// Held for each statement: tokio-postgres can stall when results are read side by side.
     statement: AsyncMutex<()>,
     /// A statement was sent whose end has not been seen.
     running: AtomicBool,
-    committed: AtomicBool,
     cursors: AtomicU64,
-    idle_timeout: u32,
-    runtime: Handle,
 }
 
 impl Begun {
-    async fn new(pools: &Pools) -> Result<Self> {
+    async fn new(connector: &Connector) -> Result<Self> {
         let begun = Self {
-            connection: Some(connect(&pools.transactions).await?),
+            connection: connector.own().await?,
             statement: AsyncMutex::new(()),
             running: AtomicBool::new(false),
-            committed: AtomicBool::new(false),
             cursors: AtomicU64::new(0),
-            idle_timeout: pools.idle_timeout,
-            runtime: Handle::current(),
         };
         // A cursor is planned to return a tenth of its rows soon; these are read whole.
-        let begin = format!(
-            "BEGIN ISOLATION LEVEL REPEATABLE READ; \
-             SET LOCAL cursor_tuple_fraction = 1; \
-             SET LOCAL idle_in_transaction_session_timeout = '{}s'",
-            pools.idle_timeout
-        );
-        begun.run(async |client| client.batch_execute(&begin).await).await?;
+        let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL cursor_tuple_fraction = 1";
+        begun.run(async |client| client.batch_execute(begin).await).await?;
         Ok(begun)
     }
 
@@ -130,43 +135,22 @@ impl Begun {
         statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, tokio_postgres::Error>,
     ) -> Result<T> {
         let _alone = self.statement.lock().await;
-        let client: &tokio_postgres::Client = &self.connection.as_ref().expect("open until dropped").conn;
         self.running.store(true, Ordering::SeqCst);
-        let done = statement(client).await;
+        let done = statement(&self.connection.conn).await;
         self.running.store(false, Ordering::SeqCst);
-        done.map_err(|e| {
-            if client.is_closed() && self.idle_timeout > 0 {
-                return DataFusionError::Execution(format!(
-                    "postgres ended the transaction: {} (one idle for {} s is ended)",
-                    PostgresError(e),
-                    self.idle_timeout
-                ));
-            }
-            postgres_error(e)
-        })
+        done.map_err(postgres_error)
     }
 
     async fn commit(&self) -> Result<()> {
-        self.run(async |client| client.batch_execute("COMMIT").await).await?;
-        self.committed.store(true, Ordering::SeqCst);
-        Ok(())
+        self.run(async |client| client.batch_execute("COMMIT").await).await
     }
 }
 
 impl Drop for Begun {
+    /// Postgres notices a closed connection only between statements, so one still running is cancelled.
     fn drop(&mut self) {
-        let Some(connection) = self.connection.take() else {
-            return;
-        };
         if *self.running.get_mut() {
-            abandon(&connection);
-        } else if !*self.committed.get_mut() {
-            // The pool would hand the connection on with its transaction open.
-            self.runtime.spawn(async move {
-                if connection.conn.batch_execute("ROLLBACK").await.is_err() {
-                    abandon(&connection);
-                }
-            });
+            abandon(&self.connection);
         }
     }
 }
@@ -239,9 +223,9 @@ fn abandon(connection: &PostgresConnection) {
     let _ = connection.query_arrow("SELECT 1", &[], None).now_or_never();
 }
 
-/// The rows of `sql`, in `transaction` or on a connection of their own.
+/// The rows of `sql`, in `transaction` or on a pooled connection.
 pub fn stream(
-    pools: &Pools,
+    connector: &Arc<Connector>,
     transaction: Option<&Arc<Transaction>>,
     sql: String,
     schema: SchemaRef,
@@ -249,18 +233,18 @@ pub fn stream(
 ) -> BoxStream<'static, Result<RecordBatch>> {
     match transaction {
         Some(transaction) => stream_in(Arc::clone(transaction), sql, schema, tables).boxed(),
-        None => stream_alone(Arc::clone(&pools.reads), sql, schema, tables).boxed(),
+        None => stream_alone(Arc::clone(connector), sql, schema, tables).boxed(),
     }
 }
 
 fn stream_alone(
-    pool: Arc<PostgresConnectionPool>,
+    connector: Arc<Connector>,
     sql: String,
     schema: SchemaRef,
     tables: Arc<Tables>,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send {
     futures::stream::once(async move {
-        let running = Running { connection: connect(&pool).await?, finished: false };
+        let running = Running { connection: connector.pooled().await?, finished: false };
         let rows = running
             .connection
             .conn

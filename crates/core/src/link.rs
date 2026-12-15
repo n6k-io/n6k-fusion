@@ -24,7 +24,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::database::{Database, Deleter, Inserter, Updater};
 use datafusion::arrow::array::ArrayRef;
-use datafusion::logical_expr::LogicalPlanBuilder;
+use datafusion::common::NullEquality;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::logical_expr::{Join, JoinType, LogicalPlan, LogicalPlanBuilder};
 use crate::postgres_transaction::Transactions;
 use crate::security::{Reachable, check_logical, check_plan};
 use crate::frame::*;
@@ -168,6 +170,25 @@ fn with_precision(node: &mut Json) {
         Json::Array(items) => items.iter_mut().for_each(with_precision),
         _ => {}
     }
+}
+
+/// The client sends `x IN (…)` as a mark join on `=`, whose mark is NULL where SQL's `IN` is, and
+/// `EXISTS` as one on `IS NOT DISTINCT FROM`. DataFusion's reader takes both for the second kind.
+fn null_aware_in(plan: LogicalPlan) -> Result<LogicalPlan, DataFusionError> {
+    plan.transform_up_with_subqueries(|node| match node {
+        LogicalPlan::Join(join)
+            if join.join_type == JoinType::LeftMark
+                && join.null_equality == NullEquality::NullEqualsNothing
+                && !join.on.is_empty() =>
+        {
+            let null_aware_value_keys = join.on.len();
+            let aware = Join { null_aware: true, null_aware_value_keys, ..join };
+            Ok(Transformed::yes(LogicalPlan::Join(aware).recompute_schema()?))
+        }
+        other => Ok(Transformed::no(other)),
+    })?
+    .map_data(|plan| plan.transform_up(|node| node.recompute_schema().map(Transformed::yes)).map(|t| t.data))
+    .map(|t| t.data)
 }
 
 /// Crossing's stream numbering: slice, direction, then the slice's own stream.
@@ -710,6 +731,7 @@ impl Statement {
         let ctx = session(&self.databases(), self.transactions())?;
         let logical = from_substrait_plan(&ctx.state(), &plan).await?;
         check_logical(&logical, &self.reachable())?;
+        let logical = null_aware_in(logical)?;
         let mut batches = ctx.execute_logical_plan(logical).await?.execute_stream().await?;
         let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {

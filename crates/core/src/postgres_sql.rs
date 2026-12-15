@@ -289,14 +289,18 @@ impl Writer<'_> {
         let mut items: Vec<String> = kept_columns.iter().map(|c| c.sql.quoted_flat_name()).collect();
         let mut uuid: Vec<bool> = kept_columns.iter().map(|c| c.uuid).collect();
         let matched = if join.null_aware {
-            let ([key], None) = (&keys[..], &join.filter) else {
-                return unsupported("NOT IN over several columns");
+            let [key] = &keys[..] else {
+                return unsupported("IN over several columns");
             };
             let Expr::BinaryExpr(BinaryExpr { left, right, .. }) = cast_uuids(key.clone(), &both.columns)? else {
                 return unsupported("this NOT IN");
             };
             let (left, right) = (render(*left, &both.columns)?, render(*right, &both.columns)?);
-            format!("{left} IN (SELECT {right} FROM {other})")
+            let compared = match &join.filter {
+                Some(filter) => format!(" WHERE {}", self.expr(filter, &mut both)?),
+                None => String::new(),
+            };
+            format!("{left} IN (SELECT {right} FROM {other}{compared})")
         } else {
             format!("EXISTS (SELECT 1 FROM {other} WHERE {on})")
         };

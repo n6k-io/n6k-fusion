@@ -20,11 +20,11 @@ use datafusion::physical_plan::{
 use datafusion_federation::{FederatedPlanNode, FederatedTableSource, FederationPlanner, FederationProvider};
 
 use crate::postgres_sql::to_sql;
-use crate::postgres_transaction::{Pools, Transaction, stream};
+use crate::postgres_transaction::{Connector, Transaction, stream};
 use crate::postgres_types::Tables;
 
 pub struct Upstream {
-    pub pools: Arc<Pools>,
+    pub connector: Arc<Connector>,
     /// The client transaction's, if statements are to run in one.
     pub transaction: Option<Arc<Transaction>>,
     pub tables: Arc<Tables>,
@@ -172,8 +172,8 @@ impl ExecutionPlan for PostgresExec {
 
     fn execute(&self, _partition: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let schema = self.schema();
-        let Upstream { pools, transaction, tables, .. } = &*self.upstream;
-        let rows = stream(pools, transaction.as_ref(), self.sql.clone(), Arc::clone(&schema), Arc::clone(tables));
+        let Upstream { connector, transaction, tables, .. } = &*self.upstream;
+        let rows = stream(connector, transaction.as_ref(), self.sql.clone(), Arc::clone(&schema), Arc::clone(tables));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
     }
 

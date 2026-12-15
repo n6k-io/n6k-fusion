@@ -8,49 +8,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::catalog::TableProvider;
 use datafusion_federation::FederatedTableProviderAdaptor;
-use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
-use datafusion_table_providers::util::secrets::to_secret_map;
 
 use crate::database::{Database, TableInfo};
 use crate::postgres_plan::{PostgresTable, Upstream};
-use crate::postgres_transaction::{Pools, Transactions, connect};
+use crate::postgres_transaction::{Connector, Transactions};
 use crate::postgres_types::{Tables, arrow_schema, columns};
 
 pub struct SqlDatabase {
     tables: Vec<TableInfo>,
     /// Names this database among those served.
     name: String,
-    pools: Arc<Pools>,
+    connector: Arc<Connector>,
     described: Arc<Tables>,
 }
 
-/// How to reach a Postgres database.
-pub struct PostgresOptions {
-    /// The pool's `host`, `port`, `user`, `pass`, `db`, `sslmode`.
-    pub params: HashMap<String, String>,
-    /// Connections for reads outside transactions, and as many again for transactions.
-    pub pool_size: u32,
-    /// Seconds after which a transaction that runs nothing is ended; 0 for never.
-    pub idle_transaction_timeout: u32,
-}
-
 impl SqlDatabase {
-    /// Connects and opens `tables` (`(schema, table)`).
-    pub async fn postgres(options: PostgresOptions, tables: Vec<(String, String)>) -> Result<Self, String> {
+    /// Connects and opens `tables` (`(schema, table)`); `params` are `Connector`'s.
+    pub async fn postgres(params: HashMap<String, String>, tables: Vec<(String, String)>) -> Result<Self, String> {
         static OPENED: AtomicU64 = AtomicU64::new(0);
-        let mut params = options.params;
-        params.insert("connection_pool_size".to_owned(), options.pool_size.to_string());
-        let pool = async || {
-            PostgresConnectionPool::new(to_secret_map(params.clone()))
-                .await
-                .map(Arc::new)
-                .map_err(|e| format!("cannot connect to postgres: {e}"))
-        };
-        let pools =
-            Pools { reads: pool().await?, transactions: pool().await?, idle_timeout: options.idle_transaction_timeout };
+        let connector = Connector::new(params).await.map_err(|e| e.to_string())?;
         let mut described = Tables::new();
         {
-            let connection = connect(&pools.reads).await.map_err(|e| e.to_string())?;
+            let connection = connector.pooled().await.map_err(|e| e.to_string())?;
             for (schema, name) in &tables {
                 let columns = columns(&connection.conn, schema, name)
                     .await
@@ -77,7 +56,7 @@ impl SqlDatabase {
         Ok(Self {
             tables: infos,
             name: format!("postgres {}", OPENED.fetch_add(1, Ordering::Relaxed)),
-            pools: Arc::new(pools),
+            connector: Arc::new(connector),
             described,
         })
     }
@@ -96,8 +75,8 @@ impl Database for SqlDatabase {
     ) -> Option<Arc<dyn TableProvider>> {
         let info = self.tables.iter().find(|t| t.schema == schema && t.name == table)?;
         let upstream = Arc::new(Upstream {
-            pools: Arc::clone(&self.pools),
-            transaction: transactions.map(|t| t.of(&self.name, &self.pools)),
+            connector: Arc::clone(&self.connector),
+            transaction: transactions.map(|t| t.of(&self.name, &self.connector)),
             tables: Arc::clone(&self.described),
             database: self.name.clone(),
         });
