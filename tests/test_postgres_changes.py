@@ -1,33 +1,29 @@
 """UPDATE and DELETE on Postgres tables: one statement there, on the rows the client and its grants name."""
 
-import json
 from collections.abc import Callable
 
 import duckdb
 import psycopg
 import pytest
-import websockets
-from n6k_protocol import pack_frame
-
+from helpers import (
+    TYPES,
+    A,
+    B,
+    C,
+    PgAttach,
+    postgres,
+    quoted,
+    rows,
+    run_within,
+    settles,
+)
 from n6k_fusion import Server
-
-from test_attach import run_within
-from test_context import connect, host  # noqa: F401  (host is a fixture)
-from test_federation import AWKWARD, statements  # noqa: F401  (statements is a fixture)
-from test_postgres import PG, PG_DATABASE, pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
-from test_postgres_filters import A, B, C, tasks  # noqa: F401  (tasks is a fixture)
-from test_postgres_transactions import admin, settles  # noqa: F401  (admin is a fixture)
-from test_postgres_types import TYPES, in_postgres, quoted, typed  # noqa: F401  (typed is a fixture)
-from test_postgres_writes import Attach, attach, rows  # noqa: F401  (attach is a fixture)
-from test_shared_transactions import PG_NS, Client
-from test_wire import hello, recv
-from test_write_catalog import write_plan
 
 ALL = {"select": True, "insert": True, "update": True, "delete": True}
 
 
-def test_update_one(attach: Attach, admin: psycopg.Connection, statements: Callable[[], list[str]]) -> None:
-    client = attach(public__users=ALL)
+def test_update_one(pg_attach: PgAttach, admin: psycopg.Connection, statements: Callable[[], list[str]]) -> None:
+    client = pg_attach(public__users=ALL)
     assert run_within(client, "UPDATE pg.public.users SET name = 'anna' WHERE id = 1") == [(1,)]
     assert rows(admin, "SELECT * FROM public.users ORDER BY id") == [(1, "anna", 1), (2, "bob", 2), (3, "cy", 1)]
     sent = [s for s in statements() if '"users"' in s]
@@ -35,46 +31,46 @@ def test_update_one(attach: Attach, admin: psycopg.Connection, statements: Calla
     assert settles(admin)
 
 
-def test_delete_some(attach: Attach, admin: psycopg.Connection, statements: Callable[[], list[str]]) -> None:
-    client = attach(public__users=ALL)
+def test_delete_some(pg_attach: PgAttach, admin: psycopg.Connection, statements: Callable[[], list[str]]) -> None:
+    client = pg_attach(public__users=ALL)
     assert run_within(client, "DELETE FROM pg.public.users WHERE tenant = 1") == [(2,)]
     assert rows(admin, "SELECT id FROM public.users") == [(2,)]
     sent = [s for s in statements() if '"users"' in s]
     assert len(sent) == 1 and "DELETE" in sent[0], sent
 
 
-def test_every_row(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users=ALL)
+def test_every_row(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
+    client = pg_attach(public__users=ALL)
     assert run_within(client, "UPDATE pg.public.users SET tenant = 9") == [(3,)]
     assert rows(admin, "SELECT DISTINCT tenant FROM public.users") == [(9,)]
     assert run_within(client, "DELETE FROM pg.public.users") == [(3,)]
     assert run_within(client, "DELETE FROM pg.public.users") == [(0,)]
 
 
-def test_new_values_from_old(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__orders=ALL)
+def test_new_values_from_old(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
+    client = pg_attach(public__orders=ALL)
     run_within(client, "UPDATE pg.public.orders SET total = total * 2 + 1, user_id = oid, oid = user_id WHERE oid = 10")
     assert rows(admin, "SELECT * FROM public.orders WHERE user_id = 10") == [(1, 10, 11.0)]
 
 
-def test_without_a_primary_key(attach: Attach, admin: psycopg.Connection) -> None:
+def test_without_a_primary_key(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
     admin.execute("CREATE TABLE public.twin (a integer, b text); INSERT INTO public.twin VALUES (1, 'x'), (1, 'x'), (2, NULL)")
-    client = attach(public__twin=ALL)
+    client = pg_attach(public__twin=ALL)
     assert run_within(client, "UPDATE pg.public.twin SET b = 'y' WHERE a = 1") == [(2,)]
     assert run_within(client, "DELETE FROM pg.public.twin WHERE b IS NULL") == [(1,)]
     assert rows(admin, "SELECT * FROM public.twin") == [(1, "y"), (1, "y")]
 
 
-def test_change_a_primary_key(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users=ALL)
+def test_change_a_primary_key(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
+    client = pg_attach(public__users=ALL)
     assert run_within(client, "UPDATE pg.public.users SET id = 10 WHERE id = 1") == [(1,)]
     assert rows(admin, "SELECT name FROM public.users WHERE id = 10") == [("ann",)]
 
 
 @pytest.mark.parametrize("name", [n for n in TYPES if "[]" not in TYPES[n][2]])
-def test_set_every_type(typed: psycopg.Connection, attach: Attach, admin: psycopg.Connection, name: str) -> None:
+def test_set_every_type(typed: psycopg.Connection, pg_attach: PgAttach, admin: psycopg.Connection, name: str) -> None:
     """Row 2, all nulls, takes row 1's value as the client reads it; row 1 becomes null."""
-    client = attach(public__types=ALL)
+    client = pg_attach(public__types=ALL)
     expected = rows(admin, f"SELECT {quoted(name)}::text FROM public.types WHERE n = 1")
     client.execute(f"CREATE TEMP TABLE copied AS SELECT {quoted(name)} AS v FROM pg.public.types WHERE n = 1")
     literal = run_within(client, "SELECT v::VARCHAR FROM copied")[0][0]
@@ -122,8 +118,8 @@ def test_changes_the_rows_a_select_returns(
         assert tasks.execute("SELECT n FROM public.tasks ORDER BY n").fetchall() == kept
 
 
-def test_rollback(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users=ALL)
+def test_rollback(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
+    client = pg_attach(public__users=ALL)
     client.execute("BEGIN")
     run_within(client, "UPDATE pg.public.users SET name = 'x'")
     run_within(client, "DELETE FROM pg.public.users WHERE id = 1")
@@ -132,8 +128,8 @@ def test_rollback(attach: Attach, admin: psycopg.Connection) -> None:
     assert rows(admin, "SELECT name FROM public.users ORDER BY id") == [("ann",), ("bob",), ("cy",)]
 
 
-def test_conflict_is_an_error(attach: Attach, admin: psycopg.Connection) -> None:
-    client = attach(public__users=ALL)
+def test_conflict_is_an_error(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
+    client = pg_attach(public__users=ALL)
     client.execute("BEGIN")
     run_within(client, "SELECT * FROM pg.public.users")
     admin.execute("UPDATE public.users SET name = 'first' WHERE id = 1")
@@ -144,82 +140,12 @@ def test_conflict_is_an_error(attach: Attach, admin: psycopg.Connection) -> None
 
 
 @pytest.mark.parametrize("new", ["tenant = 2", "tenant = NULL", "name = 'steal'"])
-def test_update_policy_checks_the_new_row(attach: Attach, admin: psycopg.Connection, new: str) -> None:
+def test_update_policy_checks_the_new_row(pg_attach: PgAttach, admin: psycopg.Connection, new: str) -> None:
     admin.execute("INSERT INTO public.log (note, tenant) VALUES ('a', 1), ('b', 1)")
-    client = attach(public__log={"select": True, "update": "tenant = 1"})
+    client = pg_attach(public__log={"select": True, "update": "tenant = 1"})
     with pytest.raises(duckdb.Error, match="update policy"):
         run_within(client, f"UPDATE pg.public.log SET {new.replace('name', 'note')}")
     assert rows(admin, "SELECT note, tenant FROM public.log ORDER BY id") == [("a", 1), ("b", 1)]
-
-
-async def change(server_url: str, plan: str) -> str | None:
-    async with websockets.connect(f"ws://{server_url}/ws") as ws:
-        await hello(ws)
-        await ws.send(pack_frame({"t": 15, "ns": PG_NS, "catalog": "pg", "capabilities": []}))
-        assert (await recv(ws))[0]["t"] == 16
-        client = Client(ws)
-        link = await client.link(PG_NS, None)
-        await client.control(link, f"PLAN\n1\n1\n0\n{plan}")
-        return (await client.reply(link))[1]
-
-
-def on_items(name: str, table: str = "items") -> dict[str, object]:
-    plan: dict[str, object] = json.loads(write_plan(name, ""))
-    detail_of(plan).update(schema="public", table=table)
-    return plan
-
-
-def detail_of(plan: dict[str, object]) -> dict[str, object]:
-    [write] = plan["relations"][0]["root"]["input"]["extensionSingle"]["input"].values()  # type: ignore[index]
-    return write["detail"]  # type: ignore[no-any-return]
-
-
-@pytest.fixture
-def items(admin: psycopg.Connection) -> psycopg.Connection:
-    """What the captured plans are over: they change the row of id 2."""
-    admin.execute("""
-        DROP TABLE IF EXISTS public.items;
-        CREATE TABLE public.items (id bigint, name text, price double precision, cat text);
-        INSERT INTO public.items VALUES (1, 'a', 1, 'x'), (2, 'b', 2, 'x'), (3, 'c', 10, 'y');
-    """)
-    return admin
-
-
-CONTENTS = "SELECT id, price FROM public.items ORDER BY id"
-
-
-async def test_change_that_ends_its_transaction_commits(items: psycopg.Connection, server: Server, server_url: str) -> None:
-    server.add("pg", postgres(public__items=ALL))
-    assert await change(server_url, json.dumps(on_items("update"))) is None
-    assert rows(items, CONTENTS) == [(1, 1.0), (2, 3.0), (3, 10.0)]
-
-
-@pytest.mark.parametrize("verb", ["update", "delete"])
-@pytest.mark.parametrize("grants", [{"select": True}, {"update": True, "delete": True}, {"select": True, "insert": True}])
-async def test_ungranted_change_is_refused_by_the_server(
-    items: psycopg.Connection, server: Server, server_url: str, verb: str, grants: dict[str, object]
-) -> None:
-    """A change reads the rows it names, so it needs `select` too."""
-    server.add("pg", postgres(public__items=grants))
-    error = await change(server_url, json.dumps(on_items(verb)))
-    assert error and "does not take" in error
-    assert rows(items, CONTENTS) == [(1, 1.0), (2, 2.0), (3, 10.0)]
-
-
-async def test_condition_cannot_read_another_table(items: psycopg.Connection, server: Server, server_url: str) -> None:
-    server.add("pg", postgres(public__items=ALL))
-    plan = on_items("delete")
-    read = {
-        "read": {
-            "baseSchema": {"names": ["id"], "struct": {"types": [{"i64": {}}], "nullability": "NULLABILITY_REQUIRED"}},
-            "namedTable": {"names": ["pg", "public", "secret"]},
-        }
-    }
-    detail_of(plan)["condition"] = {"subquery": {"setPredicate": {"predicateOp": "PREDICATE_OP_EXISTS", "tuples": read}}}
-    assert await change(server_url, json.dumps(plan))
-    detail_of(plan)["condition"]["subquery"]["setPredicate"]["tuples"]["read"]["namedTable"]["names"][2] = "items"  # type: ignore[index]
-    assert await change(server_url, json.dumps(plan))
-    assert rows(items, "SELECT count(*) FROM public.items") == [(3,)]
 
 
 def test_index_is_used_beside_a_grant_filter(

@@ -1,19 +1,8 @@
 import duckdb
 import pyarrow as pa
 import pytest
-
+from helpers import ITEMS, run_within
 from n6k_fusion import Database
-
-from test_attach import run_within
-
-ITEMS = pa.schema(
-    [
-        pa.field("id", pa.int64()),
-        pa.field("name", pa.string()),
-        pa.field("price", pa.float64()),
-        pa.field("cat", pa.string()),
-    ]
-)
 
 
 class Recorder:

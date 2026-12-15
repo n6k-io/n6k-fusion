@@ -2,37 +2,25 @@
 
 import copy
 from collections.abc import Callable
-from pathlib import Path
 
 import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-
+from helpers import (
+    AWKWARD,
+    PG,
+    PG_DATABASE,
+    SCAN,
+    PgAttach,
+    postgres,
+    read_rel,
+    run_plan,
+    run_within,
+)
 from n6k_fusion import Database, Server
 
-from test_attach import run_within
-from test_postgres import PG, PG_DATABASE, pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
-from test_security import SCAN, read_rel, run_plan
-
-PG_LOG = Path("/opt/homebrew/var/log/postgresql@14.log")
 JOIN = "SELECT u.name, o.total FROM pg.public.users u JOIN pg.public.orders o ON o.user_id = u.id"
-
-
-@pytest.fixture
-def statements() -> Callable[[], list[str]]:
-    """The statements Postgres logged since the fixture began."""
-    if not PG_LOG.exists():
-        pytest.fail(f"{PG_LOG} is not readable; these tests read the statements Postgres logs")
-    start = PG_LOG.stat().st_size
-
-    def read() -> list[str]:
-        with PG_LOG.open(errors="replace") as log:
-            log.seek(start)
-            lines = log.read().splitlines()
-        return [line for line in lines if ("statement: " in line or "execute " in line) and "pg_" not in line]
-
-    return read
 
 
 def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: dict[str, object]) -> None:
@@ -73,24 +61,6 @@ HOSTILE = [
     "/* */ ' OR 1=1 --",
     "ann\u0000",
     "\u02bc OR 1=1",
-]
-
-
-AWKWARD = [
-    "zz\\' OR 1=1) --",
-    "zz\\' OR tenant = 2) --",
-    "zz\\' UNION SELECT id FROM public.secret) --",
-    "C:\\temp",
-    "trailing\\",
-    "a\\\\b",
-    "a'b",
-    "a''b",
-    "a'''b",
-    "\\'",
-    "''",
-    "line\nbreak\ttab",
-    "E'x'",
-    "$1 %s {}",
 ]
 
 
@@ -170,3 +140,17 @@ def test_hostile_literals_arrive_as_data(
     assert rows == []
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"]) as conn:
         assert conn.execute("SELECT count(*) FROM public.users").fetchone() == (3,)
+
+
+def test_function_the_provider_has_runs_there(pg_attach: PgAttach, statements: Callable[[], list[str]]) -> None:
+    client = pg_attach(public__users={"select": True})
+    assert sorted(run_within(client, "SELECT upper(name) FROM pg.public.users WHERE id > 1")) == [("BOB",), ("CY",)]
+    [sent] = [s for s in statements() if '"users"' in s]
+    assert "upper(" in sent and "> 1" in sent, sent
+
+
+def test_function_only_the_client_has_runs_there(pg_attach: PgAttach, statements: Callable[[], list[str]]) -> None:
+    client = pg_attach(public__users={"select": True})
+    assert sorted(run_within(client, "SELECT reverse(name) FROM pg.public.users WHERE id > 1")) == [("bob",), ("yc",)]
+    [sent] = [s for s in statements() if '"users"' in s]
+    assert "reverse" not in sent and "> 1" in sent, sent

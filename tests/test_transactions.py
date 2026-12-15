@@ -1,11 +1,9 @@
 import duckdb
 import pyarrow as pa
 import pytest
-
+from helpers import ITEMS, run_within
 from n6k_fusion import Database, Server
-
-from test_attach import run_within
-from test_writes import ITEMS, Recorder
+from test_writes import Recorder
 
 
 @pytest.fixture

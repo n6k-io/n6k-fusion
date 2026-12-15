@@ -2,9 +2,9 @@ import threading
 import time
 
 import duckdb
-import pytest
 import pyarrow as pa
-
+import pytest
+from helpers import run_within
 from n6k_fusion import Database
 
 ITEMS = pa.table({"id": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
@@ -17,28 +17,6 @@ def test_show_tables(database: Database, server_url: str, client: duckdb.DuckDBP
     assert tables == [("items",)]
     columns = client.execute("DESCRIBE db.main.items").fetchall()
     assert [(c[0], c[1], c[3]) for c in columns] == [("id", "BIGINT", "PRI"), ("name", "VARCHAR", None)]
-
-
-def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10) -> list[tuple[object, ...]]:
-    """The query's rows; a hang fails the test instead of the run."""
-    outcome: list[object] = []
-
-    def run() -> None:
-        try:
-            outcome.append(client.execute(sql).fetchall())
-        except BaseException as exc:
-            outcome.append(exc)
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    thread.join(timeout=seconds)
-    if thread.is_alive():
-        client.interrupt()
-        thread.join(timeout=seconds)
-        pytest.fail(f"{sql!r} did not finish within {seconds}s")
-    if isinstance(outcome[0], BaseException):
-        raise outcome[0]
-    return outcome[0]  # type: ignore[return-value]
 
 
 def test_select_star(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:

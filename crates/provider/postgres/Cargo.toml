@@ -13,3 +13,9 @@ futures.workspace = true
 n6k-fusion-core.workspace = true
 tokio.workspace = true
 tokio-postgres = "0.7.19"
+
+[dev-dependencies]
+n6k-fusion-crossing.workspace = true
+n6k-fusion-testing.workspace = true
+serde_json = "1.0.157"
+tokio = { workspace = true, features = ["time"] }

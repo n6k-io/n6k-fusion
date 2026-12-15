@@ -1,0 +1,270 @@
+//! The frames of a connection, one at a time.
+
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::datasource::TableType;
+use datafusion::logical_expr::Expr;
+use datafusion::physical_plan::ExecutionPlan;
+use n6k_fusion_core::context::Context;
+use n6k_fusion_core::database::{Database, RpcFunction, TableInfo};
+use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_crossing::frame::*;
+use n6k_fusion_testing::client::{CONTROL, Client, payload};
+use n6k_fusion_testing::memory::{Memory, info, items};
+use n6k_fusion_testing::{plans, run, serving};
+use rmpv::Value;
+
+async fn client() -> Client {
+    Client::new(&serving([("db", Arc::new(Memory::new(&[])))]), &["db"]).await
+}
+
+fn request(id: i64, op: i64) -> Vec<(&'static str, Value)> {
+    vec![("t", FT_REQ.into()), ("id", id.into()), ("op", op.into()), ("ns", 1.into())]
+}
+
+async fn assert_ends(client: &mut Client, id: i64) {
+    let (end, _) = client.recv().await;
+    assert_eq!((end.frame_type(), end.int("id"), end.int("ns")), (FT_RESP_END, Some(id), Some(1)));
+}
+
+#[test]
+fn catalog_requests() {
+    run(async {
+        let mut client = client().await;
+        client.send(request(1, OP_SCHEMA_LIST), &[]);
+        assert_eq!(client.recv().await.0.strings("schemas"), ["main"]);
+        assert_ends(&mut client, 1).await;
+
+        client.send([request(2, OP_TABLES_LIST), vec![("table_functions", true.into())]].concat(), &[]);
+        let (listed, _) = client.recv().await;
+        let table = &listed.get("tables").unwrap().as_array().unwrap()[1];
+        assert_eq!((table["schema"].as_str(), table["name"].as_str()), (Some("main"), Some("items")));
+        assert_eq!((&table["primary_keys"], table["row_ids"].as_bool()), (&strings(&["id"]), Some(false)));
+        assert_eq!(listed.get("table_functions").unwrap().as_array().unwrap().len(), 0);
+        assert_ends(&mut client, 2).await;
+
+        let named = vec![("schema", "main".into()), ("table", "items".into())];
+        client.send([request(3, OP_TABLE_SCHEMA), named].concat(), &[]);
+        let (header, schema) = client.recv().await;
+        assert_eq!(header.frame_type(), FT_RESP_SCHEMA);
+        assert_eq!(try_schema_from_ipc_buffer(&schema).unwrap(), *items());
+        assert_ends(&mut client, 3).await;
+    });
+}
+
+#[test]
+fn unknown_table_is_a_catalog_error() {
+    run(async {
+        let mut client = client().await;
+        let named = vec![("schema", "main".into()), ("table", "nope".into())];
+        client.send([request(1, OP_TABLE_SCHEMA), named].concat(), &[]);
+        let (answer, _) = client.recv().await;
+        assert_eq!((answer.frame_type(), answer.str("exception_type")), (FT_ERR, Some("CatalogException")));
+    });
+}
+
+#[test]
+fn first_frame_must_be_hello_of_this_version() {
+    let hello = |version: i64| vec![("t", FT_HELLO.into()), ("protocol_version", version.into())];
+    run(async {
+        let served = serving([("db", Arc::new(Memory::new(&[])))]);
+        for first in [vec![("t", FT_OPEN.into()), ("ns", 1.into())], hello(PROTOCOL_VERSION + 1), hello(0)] {
+            let mut client = Client::silent(&served, Context::default());
+            assert!(client.raw(&encode(first, &[])).is_err());
+            assert_eq!(client.recv().await.0.frame_type(), FT_HELLO_ERR);
+        }
+    });
+}
+
+#[test]
+fn offers_only_the_capabilities_it_has() {
+    run(async {
+        let mut client = Client::silent(&serving([("db", Arc::new(Memory::new(&[])))]), Context::default());
+        let asked = |known: &[&str]| strings(&[known, &["jsonrpc"]].concat());
+        let hello = vec![("t", FT_HELLO.into()), ("protocol_version", PROTOCOL_VERSION.into())];
+        client.send([hello, vec![("capabilities", asked(&["crossing"]))]].concat(), &[]);
+        assert_eq!(client.recv().await.0.strings("capabilities"), ["crossing"]);
+        let known = ["catalog_plans", "has_function", "rpc_signatures"];
+        let open = vec![("t", FT_OPEN.into()), ("ns", 1.into()), ("catalog", "db".into())];
+        client.send([open, vec![("capabilities", asked(&known))]].concat(), &[]);
+        assert_eq!(client.recv().await.0.strings("capabilities"), known);
+    });
+}
+
+#[test]
+fn has_function_answers() {
+    let cases: [(&str, &[&str], bool); 11] = [
+        ("*", &["DOUBLE", "DOUBLE"], true),
+        ("count_star", &[], true),
+        ("sum", &["DOUBLE"], true),
+        ("avg", &["DOUBLE"], true),
+        ("MIN", &["VARCHAR"], true),
+        ("~~", &["VARCHAR", "VARCHAR"], true),
+        ("upper", &["VARCHAR"], true),
+        ("!~~", &["VARCHAR", "VARCHAR"], false),
+        // DuckDB's `/` on integers is float division; DataFusion's truncates.
+        ("/", &["INTEGER", "INTEGER"], false),
+        // DuckDB sums integers into HUGEINT and never overflows; DataFusion sums into BIGINT.
+        ("sum", &["BIGINT"], false),
+        ("no_such_function", &[], false),
+    ];
+    run(async {
+        let mut client = client().await;
+        for (name, args, exists) in cases {
+            client.send([request(1, OP_HAS_FUNCTION), vec![("name", name.into()), ("args", strings(args))]].concat(), &[]);
+            assert_eq!(client.recv().await.0.bool("exists"), Some(exists), "{name}");
+        }
+        client.send([request(1, OP_HAS_FUNCTION), vec![("name", "".into())]].concat(), &[]);
+        assert_eq!(client.recv().await.0.str("exception_type"), Some("InvalidInputException"));
+    });
+}
+
+struct Waits(Mutex<Receiver<()>>);
+
+impl RpcFunction for Waits {
+    fn call(&self, _: Vec<(String, Value)>) -> Result<Vec<RecordBatch>, String> {
+        let _ = self.0.lock().unwrap().recv();
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn cancelled_rpc_ends_cancelled() {
+    run(async {
+        let (_release, waits) = channel();
+        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits(Mutex::new(waits))));
+        let mut client = Client::new(&serving([("db", Arc::new(database))]), &["db"]).await;
+        client.send([request(5, OP_RPC_SCALAR), vec![("function", "slow".into())]].concat(), &[]);
+        client.send(vec![("t", FT_CANCEL.into()), ("id", 5.into()), ("ns", 1.into())], &[]);
+        let (end, _) = client.recv().await;
+        assert_eq!((end.frame_type(), end.int("id"), end.bool("cancelled")), (FT_RESP_END, Some(5), Some(true)));
+    });
+}
+
+#[test]
+fn cancel_of_id_zero_closes_the_session_without_a_reply() {
+    run(async {
+        let mut client = client().await;
+        client.send(vec![("t", FT_CANCEL.into()), ("id", 0.into()), ("ns", 1.into())], &[]);
+        client.send(vec![("t", FT_CREDIT.into()), ("id", 1.into()), ("ns", 1.into()), ("n", 1.into())], &[]);
+        assert!(client.answered().is_none());
+        client.still_answers().await;
+        client.send(request(1, OP_SCHEMA_LIST), &[]);
+        assert!(client.recv().await.0.str("exception_message").unwrap().contains("not open"));
+    });
+}
+
+#[test]
+fn bad_plan_ends_only_its_link() {
+    run(async {
+        let mut client = client().await;
+        let link = client.link(1, None);
+        client.control(link, "PLAN\n1\n1\n0\n{not json");
+        client.reply(link).await.unwrap_err();
+        client.on(FT_LINK_CLOSE, link, Vec::new());
+        client.still_answers().await;
+    });
+}
+
+/// Polls: woken from a wait, it would be too late to come between `DONE` and the statement's end.
+#[test]
+fn commit_may_follow_done_at_once() {
+    run(async {
+        let mut client = client().await;
+        for i in 0..300 {
+            let link = client.link(1, None);
+            client.control(link, &format!("PLAN\n0\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
+            loop {
+                let Some((header, _)) = client.answered() else {
+                    std::hint::spin_loop();
+                    continue;
+                };
+                assert_ne!(header.frame_type(), FT_LINK_END, "{:?}", header.str("exception_message"));
+                if header.int("stream") == Some(CONTROL) {
+                    break;
+                }
+            }
+            client.end(link, "COMMIT").await.unwrap_or_else(|e| panic!("transaction {i}: {e}"));
+        }
+    });
+}
+
+/// Its table is never done being read.
+#[derive(Debug)]
+struct Endless;
+
+impl Database for Endless {
+    fn tables(&self) -> Vec<TableInfo> {
+        vec![info("items", &items(), &["select"])]
+    }
+
+    fn table_provider(&self, _: &str, _: &str, _: Option<&Transactions>) -> Option<Arc<dyn TableProvider>> {
+        Some(Arc::new(Self))
+    }
+}
+
+#[async_trait]
+impl TableProvider for Endless {
+    fn schema(&self) -> SchemaRef {
+        items()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _: &dyn Session,
+        _: Option<&[usize]>,
+        _: &[Expr],
+        _: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        std::future::pending().await
+    }
+}
+
+#[test]
+fn cancelled_link_interrupts_its_statement() {
+    run(async {
+        let mut client = Client::new(&serving([("db", Arc::new(Endless))]), &["db"]).await;
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n1\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
+        client.on(FT_LINK_CANCEL, link, Vec::new());
+        assert_eq!(client.recv().await.0.str("exception_type"), Some("INTERRUPT"));
+    });
+}
+
+#[test]
+fn end_of_an_empty_transaction_is_done() {
+    run(async {
+        let mut client = client().await;
+        for verb in ["COMMIT", "ROLLBACK"] {
+            let link = client.link(1, None);
+            client.control(link, verb);
+            let (header, body) = client.recv().await;
+            assert_eq!((header.frame_type(), header.int("stream")), (FT_STREAM_DATA, Some(CONTROL)));
+            assert_eq!((header.bool("fin"), body), (Some(true), payload("DONE", &[])));
+            assert_eq!(client.recv().await.0.frame_type(), FT_STREAM_END);
+            let (end, _) = client.recv().await;
+            assert_eq!((end.frame_type(), end.str("exception_type")), (FT_LINK_END, None));
+        }
+    });
+}
+
+#[test]
+fn frames_out_of_place_close_the_socket() {
+    run(async {
+        let unopened = vec![("t", FT_LINK_CLOSE.into()), ("ns", 1.into()), ("link", 9.into())];
+        let from_a_server = vec![("t", FT_RESP_END.into()), ("id", 1.into()), ("ns", 1.into())];
+        for frame in [unopened, from_a_server] {
+            assert!(client().await.raw(&encode(frame, &[])).is_err());
+        }
+    });
+}

@@ -1,0 +1,109 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use n6k_fusion_core::database::Database;
+use n6k_fusion_provider_postgres::SqlDatabase;
+use n6k_fusion_testing::contract::Provider;
+use n6k_fusion_testing::memory::{Row, SECRET};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::{Client, NoTls};
+
+/// Not the Python tests' database: both may run at once.
+const DATABASE: &str = "n6k_fusion_rust";
+
+/// Every test uses the same tables.
+static TABLES: Mutex<()> = Mutex::const_new(());
+
+async fn connect(database: &str) -> Client {
+    let user = std::env::var("USER").unwrap();
+    let (client, connection) = tokio_postgres::connect(&format!("host=localhost user={user} dbname={database}"), NoTls)
+        .await
+        .expect("these tests need a Postgres on localhost");
+    tokio::spawn(connection);
+    client
+}
+
+pub struct InPostgres {
+    pub admin: Client,
+    served: Arc<SqlDatabase>,
+    _alone: MutexGuard<'static, ()>,
+}
+
+/// Another connection of the server's to the same database, with `tables` of `main`.
+pub async fn open(tables: &[&str]) -> Arc<SqlDatabase> {
+    let params = HashMap::from(
+        [
+            ("host", "localhost"),
+            ("port", "5432"),
+            ("user", &std::env::var("USER").unwrap()),
+            ("db", DATABASE),
+            ("sslmode", "disable"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned())),
+    );
+    let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
+    Arc::new(SqlDatabase::postgres(params, tables).await.unwrap())
+}
+
+impl Provider for InPostgres {
+    async fn make(rows: &[Row]) -> Self {
+        let alone = TABLES.lock().await;
+        let postgres = connect("postgres").await;
+        let exists = postgres.query("SELECT 1 FROM pg_database WHERE datname = $1", &[&DATABASE]).await.unwrap();
+        if exists.is_empty() {
+            postgres.batch_execute(&format!("CREATE DATABASE {DATABASE}")).await.unwrap();
+        }
+        let admin = connect(DATABASE).await;
+        admin
+            .batch_execute(
+                "SET client_min_messages = warning;
+                 SET lock_timeout = '5s';
+                 DROP SCHEMA IF EXISTS main CASCADE;
+                 CREATE SCHEMA main;
+                 CREATE TABLE main.items (id bigint PRIMARY KEY, name text, price double precision, cat text);
+                 CREATE TABLE main.hidden (LIKE main.items);",
+            )
+            .await
+            .unwrap();
+        let insert = "INSERT INTO main.items VALUES ($1, $2, $3, $4)";
+        for (id, name, price, cat) in rows {
+            admin.execute(insert, &[id, name, price, cat]).await.unwrap();
+        }
+        admin.execute("INSERT INTO main.hidden VALUES (1, $1, 1, 'x')", &[&SECRET]).await.unwrap();
+        Self { admin, served: open(&["items", "hidden"]).await, _alone: alone }
+    }
+
+    fn database(&self) -> Arc<dyn Database> {
+        Arc::clone(&self.served) as _
+    }
+
+    async fn stored(&self) -> Vec<Row> {
+        let found = self.admin.query("SELECT * FROM main.items ORDER BY id", &[]).await.unwrap();
+        found.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect()
+    }
+}
+
+impl InPostgres {
+    pub async fn count(&self, sql: &str) -> i64 {
+        self.admin.query_one(sql, &[]).await.unwrap().get(0)
+    }
+
+    pub async fn in_transaction(&self) -> i64 {
+        // A failed transaction has no xact_start, though it is still open.
+        self.count(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+             AND backend_type = 'client backend' AND (xact_start IS NOT NULL OR state LIKE 'idle in transaction%')",
+        )
+        .await
+    }
+
+    /// Every transaction ends, soon.
+    pub async fn settles(&self) {
+        let since = Instant::now();
+        while self.in_transaction().await > 0 {
+            assert!(since.elapsed() < Duration::from_secs(5), "a transaction is left open");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}

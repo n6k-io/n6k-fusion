@@ -6,10 +6,8 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-
+from helpers import run_within
 from n6k_fusion import Database, Server
-
-from test_attach import run_within
 
 PEOPLE = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
 ROWS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["ann", "bob", "cy"]}, schema=PEOPLE)

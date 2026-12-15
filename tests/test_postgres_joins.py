@@ -5,13 +5,8 @@ from collections.abc import Callable
 import duckdb
 import psycopg
 import pytest
-
+from helpers import A, postgres, run_within
 from n6k_fusion import Server
-
-from test_attach import run_within
-from test_federation import statements  # noqa: F401  (a fixture)
-from test_postgres import pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
-from test_postgres_filters import A, tasks  # noqa: F401  (tasks is a fixture)
 
 TABLES = {"users": "public.users", "orders": "public.orders", "tasks": "public.tasks", "notes": "public.notes"}
 

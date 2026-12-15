@@ -11,3 +11,6 @@ datafusion.workspace = true
 n6k-fusion-core.workspace = true
 pyo3.workspace = true
 rmpv.workspace = true
+
+[dev-dependencies]
+n6k-fusion-testing.workspace = true

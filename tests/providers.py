@@ -1,15 +1,12 @@
-"""What `test_provider_contract.py` needs of each kind of provider: a table, and what it holds afterwards."""
+"""Each kind of provider, holding `main.items`, and what it holds afterwards."""
 
 from typing import Any, Protocol
 
 import psycopg
 import pyarrow as pa
 import pytest
-
+from helpers import ITEMS, PG, PG_DATABASE
 from n6k_fusion import Database, Postgres
-
-from test_postgres import PG, PG_DATABASE, pg_tables  # noqa: F401  (a fixture)
-from test_writes import ITEMS
 
 Row = tuple[int, str | None, float | None, str | None]
 Grants = dict[str, dict[str, bool | str]]
@@ -141,10 +138,3 @@ class InPostgres:
 
 
 PROVIDERS = {"functions": FunctionTables, "subclass": Subclass, "postgres": InPostgres}
-
-
-@pytest.fixture(params=PROVIDERS)
-def provider(request: pytest.FixtureRequest) -> Provider:
-    if request.param == "postgres":
-        request.getfixturevalue("pg_tables")
-    return PROVIDERS[request.param]()

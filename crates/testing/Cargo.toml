@@ -1,0 +1,15 @@
+[package]
+name = "n6k-fusion-testing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+datafusion.workspace = true
+n6k-fusion-core.workspace = true
+n6k-fusion-crossing.workspace = true
+rmpv.workspace = true
+serde_json = "1.0.157"
+tokio = { workspace = true, features = ["time"] }

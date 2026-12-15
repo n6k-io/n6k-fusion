@@ -1,0 +1,7 @@
+//! One program: each links all of DataFusion. Needs a Postgres on localhost, as the Python tests do.
+
+mod changes;
+mod contract;
+mod several;
+mod shared;
+mod upstream;

@@ -1,0 +1,34 @@
+//! For tests only: a client of a `Connection`, plans no real client sends, and a database to aim them at.
+
+pub mod client;
+pub mod contract;
+pub mod memory;
+pub mod plans;
+
+use std::sync::Arc;
+
+use n6k_fusion_core::database::Database;
+use n6k_fusion_crossing::served::Served;
+
+/// `crates/py` gives its workers as much.
+const WORKER_STACK: usize = 64 * 1024 * 1024;
+/// A main thread's, where Python hands frames to `Connection::receive`; a test's own is 2 MiB.
+const CALLER_STACK: usize = 8 * 1024 * 1024;
+
+pub fn run<T: Send>(test: impl Future<Output = T> + Send) -> T {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    let runtime = runtime.worker_threads(2).enable_all().thread_stack_size(WORKER_STACK).build().unwrap();
+    std::thread::scope(|scope| {
+        let caller = std::thread::Builder::new().stack_size(CALLER_STACK);
+        let test = caller.spawn_scoped(scope, || runtime.block_on(test)).unwrap().join();
+        test.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+pub fn serving<const N: usize>(databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
+    let served = Served::default();
+    for (name, database) in databases {
+        served.add(name, database).unwrap();
+    }
+    Arc::new(served)
+}

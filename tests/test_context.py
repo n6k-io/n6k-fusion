@@ -1,29 +1,16 @@
 """A connection's context, given by the host that authenticated it: `$name` in grants, and
 `n6k_fusion.context()` inside Python callbacks."""
 
-import threading
-import time
-from collections.abc import Callable, Iterator
-
-from urllib.parse import quote
+from collections.abc import Callable
 
 import duckdb
+import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-import uvicorn
-from starlette.applications import Starlette
-from starlette.routing import WebSocketRoute
-from starlette.websockets import WebSocket
-
-import n6k_fusion
+from helpers import PG, PG_DATABASE, connect, postgres, run_within
 from n6k_fusion import Database, Server
-
-from conftest import _free_port
-from test_attach import run_within
-from test_federation import statements  # noqa: F401  (a fixture)
-from test_postgres import PG, PG_DATABASE, pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
 
 DOCS = pa.table(
     {
@@ -32,44 +19,6 @@ DOCS = pa.table(
         "tenant": pa.array([1, 1, 2, 2], pa.int64()),
     }
 )
-
-
-@pytest.fixture
-def host(server: Server) -> Iterator[str]:
-    """Stands in for a host that authenticated each client: `/<sub>/<tenant>/ws` is served with
-    context `{"sub": <sub>, "tenant": <tenant>}`; `/anon/ws` with none."""
-
-    async def authenticated(websocket: WebSocket) -> None:
-        params = websocket.path_params
-        await server.serve(websocket, context={"sub": params["sub"], "tenant": int(params["tenant"])})
-
-    async def anonymous(websocket: WebSocket) -> None:
-        await server.serve(websocket)
-
-    app = Starlette(
-        routes=[WebSocketRoute("/anon/ws", anonymous), WebSocketRoute("/{sub}/{tenant}/ws", authenticated)]
-    )
-    port = _free_port()
-    uv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
-    thread = threading.Thread(target=uv.run, daemon=True)
-    thread.start()
-    while not uv.started:
-        time.sleep(0.05)
-    yield f"127.0.0.1:{port}"
-    uv.should_exit = True
-    thread.join(timeout=10)
-
-
-def connect(host: str, path: str, alias: str = "d") -> duckdb.DuckDBPyConnection:
-    from n6k_server.extension import load_n6k
-
-    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    con.install_extension("httpfs")
-    con.load_extension("httpfs")
-    load_n6k(con)
-    url = f"n6k://{host}/{quote(path)}".replace("'", "''")
-    con.execute(f"ATTACH '{url}' AS {alias} (TYPE n6k, catalog 'd')")
-    return con
 
 
 @pytest.fixture

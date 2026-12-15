@@ -1,27 +1,24 @@
 """A client's transaction is one Postgres transaction: one snapshot, and nothing left behind."""
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-
+from helpers import (
+    PG,
+    PG_DATABASE,
+    in_transaction,
+    postgres,
+    run_within,
+    settles,
+)
 from n6k_fusion import Database, Server
-
-from test_attach import run_within
-from test_federation import statements  # noqa: F401  (a fixture)
-from test_postgres import PG, PG_DATABASE, pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
 
 GRANTS = {"public__users": {"select": True}, "public__orders": {"select": True}}
 COUNT = "SELECT count(*) FROM pg.public.users"
-
-
-@pytest.fixture
-def admin(pg_tables: None) -> Iterator[psycopg.Connection]:
-    with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
-        yield conn
 
 
 @pytest.fixture
@@ -29,28 +26,6 @@ def pg(admin: psycopg.Connection, server: Server, server_url: str, client: duckd
     server.add("pg", postgres(**GRANTS))
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
     return client
-
-
-def in_transaction(admin: psycopg.Connection) -> int:
-    [count] = admin.execute(
-        # A failed transaction has no xact_start, though it is still open.
-        "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()"
-        " AND backend_type = 'client backend'"  # not autovacuum
-        " AND (xact_start IS NOT NULL OR state LIKE 'idle in transaction%%')",
-        [PG_DATABASE],
-    ).fetchone() or (None,)
-    assert isinstance(count, int)
-    return count
-
-
-def settles(admin: psycopg.Connection, seconds: float = 5) -> bool:
-    """Whether every transaction ends within `seconds`."""
-    deadline = time.monotonic() + seconds
-    while in_transaction(admin):
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.05)
-    return True
 
 
 def test_reads_in_a_transaction_agree(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:

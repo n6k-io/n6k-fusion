@@ -5,10 +5,8 @@ from collections.abc import Callable
 import duckdb
 import pyarrow as pa
 import pytest
-
+from helpers import run_within
 from n6k_fusion import Database
-
-from test_attach import run_within
 
 T = pa.table(
     {

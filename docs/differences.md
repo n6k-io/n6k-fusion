@@ -50,11 +50,11 @@ A client transaction that reads or writes Postgres is one Postgres transaction, 
 - It is `REPEATABLE READ`, and its snapshot is taken by the first statement to use Postgres, not by `BEGIN`.
 - Only Postgres's `max_connections` limits how many are open at once.
 - A client transaction may use several links. A client that sends `txn` on `LINK_OPEN` gets
-  one Postgres transaction for them all (`tests/test_shared_transactions.py`); for one that does not, each link has its
+  one Postgres transaction for them all (`crates/provider/postgres/tests/all/shared.rs`); for one that does not, each link has its
   own, so a join through another database can see other rows.
 
 Python tables have no transactions. A write to one is held until `COMMIT`, handed over in one call, and dropped on
-`ROLLBACK` or a disconnect. What one transaction may write, pinned in `tests/test_write_support.py`:
+`ROLLBACK` or a disconnect. What one transaction may write, pinned in `crates/provider/postgres/tests/all/several.rs`:
 
 | Databases written | Allowed |
 |---|---|

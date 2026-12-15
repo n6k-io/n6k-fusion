@@ -1,46 +1,12 @@
 """Filters and joins on columns Postgres serves through a cast: DuckDB's meaning, Postgres's indexes."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import duckdb
 import psycopg
 import pytest
-
+from helpers import A, B, C, postgres, run_within
 from n6k_fusion import Server
-
-from test_attach import run_within
-from test_federation import statements  # noqa: F401  (a fixture)
-from test_postgres import PG, PG_DATABASE, pg_tables, postgres  # noqa: F401  (pg_tables is a fixture)
-
-A, B, C = (f"{c * 8}-{c * 4}-4{c * 3}-8{c * 3}-{c * 12}" for c in "abc")
-
-SETUP = f"""
-SET client_min_messages = warning;
-CREATE EXTENSION IF NOT EXISTS citext;
-DROP TABLE IF EXISTS public.tasks, public.notes, public.other;
-DROP TYPE IF EXISTS public.n6k_priority;
-CREATE TYPE public.n6k_priority AS ENUM ('low', 'medium', 'high');
-CREATE TABLE public.tasks (
-    n integer, id uuid PRIMARY KEY, priority public.n6k_priority, email citext, due timestamptz,
-    cost numeric(10,2), day date, hour time, seen timestamp
-);
-CREATE TABLE public.notes (n integer, task uuid, email citext, priority public.n6k_priority);
-INSERT INTO public.tasks VALUES
-    (1, '{A}', 'low', 'Ann@x', '2024-01-01 00:00+00', 1.10, '2024-01-01', '01:00', '2024-01-01 00:00'),
-    (2, '{B}', 'medium', 'ann@x', '2024-01-01 00:00:00.000001+00', 2.20, '1960-01-01', '02:00', '1960-01-01 00:00'),
-    (3, '{C}', 'high', 'bob@x', '2025-01-01 00:00+05', 3.30, NULL, NULL, NULL);
-INSERT INTO public.notes VALUES (10, '{A}', 'ann@x', 'low'), (11, '{C}', 'bob@x', 'high'), (12, NULL, NULL, NULL);
-"""
-
-
-@pytest.fixture
-def tasks(pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Iterator[psycopg.Connection]:
-    with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
-        conn.execute(SETUP)  # type: ignore[arg-type]
-        server.add("pg", postgres(public__tasks={"select": True}, public__notes={"select": True}))
-        client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
-        client.execute("SET TimeZone = 'UTC'")
-        yield conn
 
 
 @pytest.mark.parametrize(

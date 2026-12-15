@@ -1,0 +1,250 @@
+"""What tests share that is not a fixture."""
+
+import asyncio
+import getpass
+import json
+import struct
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import duckdb
+import psycopg
+import pyarrow as pa
+import pytest
+import websockets
+from n6k_fusion import Postgres
+from n6k_protocol import pack_frame, unpack_frame, validate_header
+from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
+from n6k_server.extension import load_n6k
+
+PgAttach = Callable[..., duckdb.DuckDBPyConnection]
+
+ITEMS = pa.schema(
+    [
+        pa.field("id", pa.int64()),
+        pa.field("name", pa.string()),
+        pa.field("price", pa.float64()),
+        pa.field("cat", pa.string()),
+    ]
+)
+
+
+def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10) -> list[tuple[object, ...]]:
+    """The query's rows; a hang fails the test instead of the run."""
+    outcome: list[object] = []
+
+    def run() -> None:
+        try:
+            outcome.append(client.execute(sql).fetchall())
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(timeout=seconds)
+    if thread.is_alive():
+        client.interrupt()
+        thread.join(timeout=seconds)
+        pytest.fail(f"{sql!r} did not finish within {seconds}s")
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0]  # type: ignore[return-value]
+
+
+RECV_TIMEOUT_S = 5
+
+
+async def recv(ws: Any) -> tuple[dict[str, Any], bytes]:
+    header, body = unpack_frame(await asyncio.wait_for(ws.recv(), RECV_TIMEOUT_S))
+    validate_header(header)
+    return header, bytes(body)
+
+
+async def hello(ws: Any) -> None:
+    await ws.send(pack_frame({"t": 11, "token": "", "protocol_version": N6K_PROTOCOL_VERSION, "capabilities": ["crossing", "jsonrpc"]}))
+    header, _ = await recv(ws)
+    assert header == {"t": 12, "protocol_version": N6K_PROTOCOL_VERSION, "capabilities": ["crossing"]}
+
+
+def control_frame(header: str) -> bytes:
+    encoded = header.encode()
+    return struct.pack("<I", len(encoded)) + encoded
+
+
+SCAN = json.loads((Path(__file__).parent / "fixtures" / "plans" / "scan.json").read_text())
+
+
+def read_rel(plan: dict[str, Any]) -> dict[str, Any]:
+    node = plan["relations"][0]["root"]["input"]["extensionSingle"]["input"]
+    while "read" not in node:
+        node = node["project"]["input"]
+    return node["read"]
+
+
+async def run_plan(server_url: str, plan: dict[str, Any] | str, catalog: str = "db") -> tuple[dict[str, Any], bytes]:
+    """The LINK_END the plan earns, and every body the server sent before it."""
+    text = plan if isinstance(plan, str) else json.dumps(plan)
+    seen = b""
+    async with websockets.connect(f"ws://{server_url}/ws") as ws:
+        await hello(ws)
+        await ws.send(pack_frame({"t": 15, "ns": 1, "catalog": catalog, "capabilities": ["has_function"]}))
+        assert (await recv(ws))[0]["t"] == 16
+        await ws.send(pack_frame({"t": 20, "ns": 1, "link": 1}))
+        payload = control_frame(f"PLAN\n1\n11\n0\n{text}")
+        await ws.send(pack_frame({"t": 24, "ns": 1, "link": 1, "stream": 0, "fin": True}, payload))
+        while True:
+            header, body = await recv(ws)
+            seen += body
+            if header["t"] == 23:
+                return header, seen
+
+
+def client() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    con.install_extension("httpfs")
+    con.load_extension("httpfs")
+    load_n6k(con)
+    return con
+
+
+def connect(host: str, path: str, alias: str = "d") -> duckdb.DuckDBPyConnection:
+    con = client()
+    url = f"n6k://{host}/{quote(path)}".replace("'", "''")
+    con.execute(f"ATTACH '{url}' AS {alias} (TYPE n6k, catalog 'd')")
+    return con
+
+
+PG_LOG = Path("/opt/homebrew/var/log/postgresql@14.log")
+
+
+AWKWARD = [
+    "zz\\' OR 1=1) --",
+    "zz\\' OR tenant = 2) --",
+    "zz\\' UNION SELECT id FROM public.secret) --",
+    "C:\\temp",
+    "trailing\\",
+    "a\\\\b",
+    "a'b",
+    "a''b",
+    "a'''b",
+    "\\'",
+    "''",
+    "line\nbreak\ttab",
+    "E'x'",
+    "$1 %s {}",
+]
+
+
+PG_DATABASE = "n6k_fusion_test"
+
+
+PG = {"host": "localhost", "port": 5432, "user": getpass.getuser(), "password": "", "database": PG_DATABASE}
+
+
+TABLES = """
+DROP TABLE IF EXISTS public.users, public.orders, public.secret;
+CREATE TABLE public.users (id bigint PRIMARY KEY, name text, tenant bigint);
+CREATE TABLE public.orders (oid bigint PRIMARY KEY, user_id bigint, total double precision);
+CREATE TABLE public.secret (id bigint, name text, price double precision, cat text);
+INSERT INTO public.users VALUES (1, 'ann', 1), (2, 'bob', 2), (3, 'cy', 1);
+INSERT INTO public.orders VALUES (10, 1, 5.0), (11, 3, 7.5), (12, 3, 2.5), (13, 2, 100.0);
+INSERT INTO public.secret VALUES (1, 'TOPSECRET-7f3a', 1.0, 'x');
+"""
+
+
+def postgres(**grants: dict[str, object]) -> Postgres:
+    return Postgres(**PG, sslmode="disable", grants={k.replace("__", "."): v for k, v in grants.items()})
+
+
+def in_transaction(admin: psycopg.Connection) -> int:
+    [count] = admin.execute(
+        # A failed transaction has no xact_start, though it is still open.
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()"
+        " AND backend_type = 'client backend'"  # not autovacuum
+        " AND (xact_start IS NOT NULL OR state LIKE 'idle in transaction%%')",
+        [PG_DATABASE],
+    ).fetchone() or (None,)
+    assert isinstance(count, int)
+    return count
+
+
+def settles(admin: psycopg.Connection, seconds: float = 5) -> bool:
+    """Whether every transaction ends within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while in_transaction(admin):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def rows(admin: psycopg.Connection, sql: str) -> list[tuple[object, ...]]:
+    return admin.execute(sql.encode()).fetchall()
+
+
+def quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+A, B, C = (f"{c * 8}-{c * 4}-4{c * 3}-8{c * 3}-{c * 12}" for c in "abc")
+
+TASKS = f"""
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS citext;
+DROP TABLE IF EXISTS public.tasks, public.notes, public.other;
+DROP TYPE IF EXISTS public.n6k_priority;
+CREATE TYPE public.n6k_priority AS ENUM ('low', 'medium', 'high');
+CREATE TABLE public.tasks (
+    n integer, id uuid PRIMARY KEY, priority public.n6k_priority, email citext, due timestamptz,
+    cost numeric(10,2), day date, hour time, seen timestamp
+);
+CREATE TABLE public.notes (n integer, task uuid, email citext, priority public.n6k_priority);
+INSERT INTO public.tasks VALUES
+    (1, '{A}', 'low', 'Ann@x', '2024-01-01 00:00+00', 1.10, '2024-01-01', '01:00', '2024-01-01 00:00'),
+    (2, '{B}', 'medium', 'ann@x', '2024-01-01 00:00:00.000001+00', 2.20, '1960-01-01', '02:00', '1960-01-01 00:00'),
+    (3, '{C}', 'high', 'bob@x', '2025-01-01 00:00+05', 3.30, NULL, NULL, NULL);
+INSERT INTO public.notes VALUES (10, '{A}', 'ann@x', 'low'), (11, '{C}', 'bob@x', 'high'), (12, NULL, NULL, NULL);
+"""
+
+
+# column: (Postgres type, value, DuckDB type, cast it is served through)
+TYPES: dict[str, tuple[str, str, str, str | None]] = {
+    "bool_": ("boolean", "true", "BOOLEAN", None),
+    "int2_": ("smallint", "-32768", "SMALLINT", None),
+    "int4_": ("integer", "-2147483648", "INTEGER", None),
+    "int8_": ("bigint", "9223372036854775807", "BIGINT", None),
+    "float4_": ("real", "1.5", "FLOAT", None),
+    "float8_": ("double precision", "'-Infinity'", "DOUBLE", None),
+    "numeric_": ("numeric(12,4)", "-12345678.9012", "DECIMAL(12,4)", None),
+    "numeric_38": ("numeric(38,10)", "1234567890123456789012345678.0123456789", "DECIMAL(38,10)", None),
+    "numeric_bare": ("numeric", "0.1", "DOUBLE", "double precision"),
+    "numeric_wide": ("numeric(50,2)", "12.25", "DOUBLE", "double precision"),
+    "text_": ("text", "'a\\b''c'", "VARCHAR", None),
+    "varchar_": ("varchar(20)", "'v'", "VARCHAR", None),
+    "char_": ("char(5)", "'ab'", "VARCHAR", "text"),
+    "uuid_": ("uuid", "'A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11'", "VARCHAR", "text"),
+    "bytea_": ("bytea", r"'\x00ff10'", "BLOB", None),
+    "date_": ("date", "'2024-02-29'", "DATE", None),
+    "time_": ("time", "'23:59:59.123456'", "TIME", None),
+    "timestamp_": ("timestamp", "'2024-02-29 12:34:56.789012'", "TIMESTAMP", None),
+    "timestamptz_": ("timestamptz", "'2024-02-29 12:34:56.789012+05'", "TIMESTAMP WITH TIME ZONE", None),
+    "interval_": ("interval", "'1 mon 2 days 03:00'", "VARCHAR", "text"),
+    "json_": ("json", """'{"a": [1, null]}'""", "VARCHAR", "text"),
+    "jsonb_": ("jsonb", """'{"b": "x''y"}'""", "VARCHAR", "text"),
+    "enum_": ("n6k_level", "'high'", "VARCHAR", "text"),
+    "citext_": ("citext", "'MiXed'", "VARCHAR", "text"),
+    "range_": ("int4range", "'[1,5)'", "VARCHAR", "text"),
+    "inet_": ("inet", "'10.0.0.1/8'", "VARCHAR", "text"),
+    "domain_": ("n6k_positive", "7", "INTEGER", "integer"),
+    "int_array": ("integer[]", "'{1,NULL,3}'", "INTEGER[]", None),
+    "text_array": ("text[]", """'{a,"b,c",NULL}'""", "VARCHAR[]", None),
+    "empty_array": ("bigint[]", "'{}'", "BIGINT[]", None),
+    "numeric_array": ("numeric(6,2)[]", "'{1.25,-3.5}'", "DECIMAL(6,2)[]", None),
+    "enum_array": ("n6k_level[]", "'{low,high}'", "VARCHAR", "text"),
+    'odd "na\\me': ("integer", "5", "INTEGER", None),
+    'odd "ca\\st': ("n6k_level", "'low'", "VARCHAR", "text"),
+}
