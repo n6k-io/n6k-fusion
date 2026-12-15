@@ -6,16 +6,18 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::context::{self, Context};
-use crate::database::{Database, Rpc};
+use n6k_fusion_core::context::{self, Context};
+use n6k_fusion_core::database::{Database, Rpc};
 use crate::frame::*;
-use crate::postgres_transaction::Transactions;
+use n6k_fusion_core::transaction::Transactions;
 use crate::served::{Attached, Served};
 use crate::rpc::{Call, bind_arguments};
-use crate::link::{
-    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkError, Outbound, Pending,
-    Statement, commit, control_error, into_far, link_end, parse_plan_frame, slice_stream,
-    stream_data_frames, stream_end, stream_payload,
+use crate::error::LinkError;
+use crate::pending::{Pending, commit};
+use crate::statement::Statement;
+use crate::stream::{
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, Outbound, control_error, into_far,
+    link_end, parse_plan_frame, slice_stream, stream_data_frames, stream_end, stream_payload,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};

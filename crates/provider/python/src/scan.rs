@@ -13,8 +13,8 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 
-use crate::database::{Database, Deleter, Inserter, TableInfo, Updater};
-use crate::postgres_transaction::Transactions;
+use n6k_fusion_core::database::{Database, Deleter, Inserter, TableInfo, Updater};
+use n6k_fusion_core::transaction::Transactions;
 
 /// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
 pub struct FilterHint {
@@ -142,7 +142,7 @@ impl Database for ScanDatabase {
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {
-        crate::functions::has_function(name, args)
+        n6k_fusion_core::functions::has_function(name, args)
     }
 }
 
@@ -252,7 +252,7 @@ impl TableProvider for ScannedTable {
         let columns: Vec<String> = asked.iter().map(|&i| self.arrow_schema.field(i).name().clone()).collect();
         let hints: Vec<FilterHint> = filters.iter().filter_map(hint).collect();
         let (scanner, schema, table) = (Arc::clone(&self.scanner), self.schema.clone(), self.table.clone());
-        let batches = crate::context::blocking(move || scanner.scan(&schema, &table, columns, hints))
+        let batches = n6k_fusion_core::context::blocking(move || scanner.scan(&schema, &table, columns, hints))
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .map_err(DataFusionError::Execution)?;

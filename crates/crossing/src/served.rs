@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use crate::database::{Database, DatabaseError};
+use n6k_fusion_core::database::{Database, DatabaseError};
 use crate::frame::{FT_PUSH, OP_CATALOG_INVALIDATED, encode, strings};
-use crate::link::Outbound;
+use crate::stream::Outbound;
 
 /// The names of the databases a connection has open, by `ns`.
 pub type Attached = Arc<Mutex<BTreeMap<i64, String>>>;

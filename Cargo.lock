@@ -2615,28 +2615,64 @@ name = "n6k-fusion-core"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "datafusion",
+ "rmpv",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "n6k-fusion-crossing"
+version = "0.0.1"
+dependencies = [
  "base64 0.22.1",
  "datafusion",
  "datafusion-federation",
  "datafusion-substrait",
- "datafusion-table-providers",
  "futures",
+ "n6k-fusion-core",
  "rmpv",
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "n6k-fusion-provider-postgres"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "datafusion",
+ "datafusion-federation",
+ "datafusion-table-providers",
+ "futures",
+ "n6k-fusion-core",
+ "tokio",
  "tokio-postgres",
+]
+
+[[package]]
+name = "n6k-fusion-provider-python"
+version = "0.0.1"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "datafusion",
+ "n6k-fusion-core",
+ "pyo3",
+ "rmpv",
 ]
 
 [[package]]
 name = "n6k-fusion-py"
 version = "0.0.1"
 dependencies = [
- "arrow",
  "n6k-fusion-core",
+ "n6k-fusion-crossing",
+ "n6k-fusion-provider-postgres",
+ "n6k-fusion-provider-python",
  "pyo3",
  "pyo3-async-runtimes",
- "rmpv",
  "tokio",
 ]
 

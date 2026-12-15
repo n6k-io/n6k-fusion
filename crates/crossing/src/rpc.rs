@@ -4,9 +4,9 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use rmpv::Value;
 use tokio::sync::Semaphore;
 
-use crate::database::{Rpc, RpcFunction};
+use n6k_fusion_core::database::{Rpc, RpcFunction};
 use crate::frame::*;
-use crate::link::{MAX_FRAME_ROWS, Outbound};
+use crate::stream::{MAX_FRAME_ROWS, Outbound};
 
 pub struct RpcError {
     pub exception_type: &'static str,
@@ -95,7 +95,7 @@ impl Call {
     async fn respond(self) -> Result<(), RpcError> {
         let function = Arc::clone(&self.function);
         let args = self.args;
-        let batches = crate::context::blocking(move || function.call(args))
+        let batches = n6k_fusion_core::context::blocking(move || function.call(args))
             .await
             .map_err(|e| RpcError::invalid_input(e.to_string()))?
             .map_err(|e| RpcError::invalid_input(format!("{}: {e}", self.function_name)))?;

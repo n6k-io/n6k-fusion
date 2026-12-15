@@ -6,7 +6,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::logical_expr::LogicalPlan;
 use serde_json::Value as Json;
 
-use crate::link::LinkError;
+use crate::error::LinkError;
 
 /// Substrait relation kinds that read outside the registered tables or change state.
 const FORBIDDEN_RELATIONS: &[&str] = &[

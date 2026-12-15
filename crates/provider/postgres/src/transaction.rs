@@ -1,157 +1,26 @@
 //! Running SQL on Postgres connections: alone, or in the transaction of a client's link.
 
-use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::error::{DataFusionError, Result};
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::AsyncDbConnection;
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection;
-use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
-use datafusion_table_providers::util::secrets::to_secret_map;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio_postgres::types::ToSql;
 
-use crate::link::MAX_FRAME_ROWS;
-use crate::postgres_types::{Tables, decode_rows};
+use crate::connector::{Connector, postgres_error};
+use crate::types::{Tables, decode_rows};
+use n6k_fusion_core::transaction::{self, Transactions};
 
-const CURSOR_ROWS: usize = 4 * MAX_FRAME_ROWS;
-
-pub fn postgres_error(e: tokio_postgres::Error) -> DataFusionError {
-    DataFusionError::External(Box::new(PostgresError(e)))
-}
-
-/// `tokio_postgres::Error` displays as "db error"; this says what Postgres said.
-#[derive(Debug, thiserror::Error)]
-#[error("postgres: {}", .0.as_db_error().map_or_else(|| .0.to_string(), |db| db.message().to_owned()))]
-pub struct PostgresError(pub tokio_postgres::Error);
-
-/// Reads outside a transaction share a pool. A transaction has a connection to itself, closed when it
-/// ends: Postgres rolls back whatever was not committed.
-pub struct Connector {
-    params: HashMap<String, String>,
-    pool: PostgresConnectionPool,
-}
-
-impl Connector {
-    /// `params` are the pool's: `host`, `port`, `user`, `pass`, `db`, `sslmode`.
-    pub async fn new(params: HashMap<String, String>) -> Result<Self> {
-        let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect)?;
-        Ok(Self { params, pool })
-    }
-
-    pub async fn pooled(&self) -> Result<PostgresConnection> {
-        self.pool.connect_direct().await.map_err(cannot_connect)
-    }
-
-    /// The provider connects only through a pool: one of one, which goes when its connection does.
-    async fn own(&self) -> Result<PostgresConnection> {
-        let mut params = self.params.clone();
-        params.insert("connection_pool_size".to_owned(), "1".to_owned());
-        let pool = PostgresConnectionPool::new(to_secret_map(params)).await.map_err(cannot_connect)?;
-        pool.connect_direct().await.map_err(cannot_connect)
-    }
-}
-
-fn cannot_connect(e: impl std::fmt::Display) -> DataFusionError {
-    DataFusionError::Execution(format!("cannot connect to postgres: {e}"))
-}
-
-/// The Postgres transactions of one client transaction, by served database; each begins on first use.
-/// Links the client gives the same `txn` share one of these.
-#[derive(Default)]
-pub struct Transactions {
-    open: Mutex<HashMap<String, Arc<Transaction>>>,
-    rolled_back: AtomicBool,
-    written: Mutex<Option<Written>>,
-}
-
-/// The one database a transaction has written: more would need two-phase commit.
-struct Written {
-    database: String,
-    transactional: bool,
-}
-
-/// A statement the transaction cannot take without risking what its `COMMIT` promises.
-#[derive(Debug, thiserror::Error)]
-pub enum NotAllowed {
-    #[error("{0:?} does not support transactions: COMMIT before using it again")]
-    Again(String),
-    #[error("cannot write to {0:?} and {1:?} in one transaction: {2:?} does not support transactions")]
-    Alone(String, String, String),
-    #[error("cannot write to {0:?} and {1:?} in one transaction: that needs two-phase commit, which n6k-fusion does not do yet")]
-    TwoPhase(String, String),
-}
-
-impl Transactions {
-    pub fn is_empty(&self) -> bool {
-        self.open.lock().expect("transactions lock poisoned").is_empty()
-    }
-
-    pub fn of(&self, database: &str, connector: &Arc<Connector>) -> Arc<Transaction> {
-        let mut transactions = self.open.lock().expect("transactions lock poisoned");
-        let new = || Arc::new(Transaction { connector: Arc::clone(connector), begun: OnceCell::new() });
-        Arc::clone(transactions.entry(database.to_owned()).or_insert_with(new))
-    }
-
-    fn take(&self) -> Vec<Arc<Transaction>> {
-        self.open.lock().expect("transactions lock poisoned").drain().map(|(_, t)| t).collect()
-    }
-
-    /// Each connection closes, so rolls back, once the last statement using it has gone.
-    pub fn roll_back(&self) {
-        self.rolled_back.store(true, Ordering::SeqCst);
-        self.take();
-    }
-
-    /// An error if a link has rolled back: what others did is gone, so none may go on or commit.
-    pub fn check(&self) -> Result<()> {
-        if self.rolled_back.load(Ordering::SeqCst) {
-            return Err(DataFusionError::Execution("the transaction was rolled back".to_owned()));
-        }
-        Ok(())
-    }
-
-    /// Before a statement reads `database`: without transactions, a read would miss what was written.
-    pub fn may_read(&self, database: &str) -> Result<(), NotAllowed> {
-        match &*self.written.lock().expect("written lock poisoned") {
-            Some(w) if !w.transactional && w.database == database => Err(NotAllowed::Again(database.to_owned())),
-            _ => Ok(()),
-        }
-    }
-
-    /// Before a write to `database`, which `transactional` says has transactions. Without, it is written
-    /// once, at COMMIT, and alone: should another write then fail, it could not be undone.
-    pub fn may_write(&self, database: &str, transactional: bool) -> Result<(), NotAllowed> {
-        let mut written = self.written.lock().expect("written lock poisoned");
-        let Some(before) = &*written else {
-            *written = Some(Written { database: database.to_owned(), transactional });
-            return Ok(());
-        };
-        let (first, second) = (before.database.clone(), database.to_owned());
-        match (first == second, before.transactional, transactional) {
-            (true, true, _) => Ok(()),
-            (true, false, _) => Err(NotAllowed::Again(second)),
-            (false, false, _) => Err(NotAllowed::Alone(first.clone(), second, first)),
-            (false, true, false) => Err(NotAllowed::Alone(first, second.clone(), second)),
-            (false, true, true) => Err(NotAllowed::TwoPhase(first, second)),
-        }
-    }
-
-    pub async fn commit(&self) -> Result<()> {
-        for transaction in self.take() {
-            if let Some(begun) = transaction.begun.get() {
-                begun.commit().await?;
-            }
-        }
-        Ok(())
-    }
-}
+const BATCH_ROWS: usize = 2048;
+const CURSOR_ROWS: usize = 4 * BATCH_ROWS;
 
 pub struct Transaction {
     connector: Arc<Connector>,
@@ -159,6 +28,11 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// The part of `transactions` on the served `database`.
+    pub fn of(transactions: &Transactions, database: &str, connector: &Arc<Connector>) -> Arc<Self> {
+        transactions.of(database, || Self { connector: Arc::clone(connector), begun: OnceCell::new() })
+    }
+
     async fn begun(&self) -> Result<&Begun> {
         self.begun.get_or_try_init(|| Begun::new(&self.connector)).await
     }
@@ -168,6 +42,16 @@ impl Transaction {
         statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, tokio_postgres::Error>,
     ) -> Result<T> {
         self.begun().await?.run(statement).await
+    }
+}
+
+#[async_trait]
+impl transaction::Transaction for Transaction {
+    async fn commit(&self) -> Result<()> {
+        match self.begun.get() {
+            Some(begun) => begun.commit().await,
+            None => Ok(()),
+        }
     }
 }
 
@@ -315,7 +199,7 @@ fn stream_alone(
             .query_raw(&sql, std::iter::empty::<&(dyn ToSql + Sync)>())
             .await
             .map_err(postgres_error)?;
-        let chunks = Box::pin(rows.chunks(MAX_FRAME_ROWS));
+        let chunks = Box::pin(rows.chunks(BATCH_ROWS));
         Ok::<_, DataFusionError>(futures::stream::try_unfold((running, chunks), move |(mut running, mut chunks)| {
             let (schema, tables) = (Arc::clone(&schema), Arc::clone(&tables));
             async move {

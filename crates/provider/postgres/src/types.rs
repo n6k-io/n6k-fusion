@@ -35,7 +35,7 @@ pub struct Column {
     pub pg_type: String,
     /// The Postgres type the column is cast to wherever it is read; `None` where Arrow holds its values.
     pub cast: Option<&'static str>,
-    /// Served as text but left a uuid in Postgres: `postgres_plan` casts it where that matters.
+    /// Served as text but left a uuid in Postgres: `plan` casts it where that matters.
     pub uuid: bool,
     pub nullable: bool,
 }

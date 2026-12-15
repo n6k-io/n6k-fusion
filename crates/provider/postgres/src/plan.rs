@@ -19,9 +19,10 @@ use datafusion::physical_plan::{
 };
 use datafusion_federation::{FederatedPlanNode, FederatedTableSource, FederationPlanner, FederationProvider};
 
-use crate::postgres_sql::to_sql;
-use crate::postgres_transaction::{Connector, Transaction, stream};
-use crate::postgres_types::Tables;
+use crate::sql::to_sql;
+use crate::connector::Connector;
+use crate::transaction::{Transaction, stream};
+use crate::types::Tables;
 
 pub struct Upstream {
     pub connector: Arc<Connector>,

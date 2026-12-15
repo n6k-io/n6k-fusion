@@ -1,0 +1,80 @@
+use datafusion::error::DataFusionError;
+
+use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::transaction::NotAllowed;
+
+/// An error that ends a link, spelled as DuckDB's `Exception::ExceptionTypeToString`.
+#[derive(Debug)]
+pub struct LinkError {
+    pub exception_type: &'static str,
+    pub message: String,
+}
+
+impl LinkError {
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self {
+            exception_type: "Not implemented",
+            message: message.into(),
+        }
+    }
+
+    pub fn permission(message: impl Into<String>) -> Self {
+        Self {
+            exception_type: "Permission",
+            message: message.into(),
+        }
+    }
+
+    pub fn interrupted(message: impl Into<String>) -> Self {
+        Self {
+            exception_type: "INTERRUPT",
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self {
+            exception_type: "Invalid Input",
+            message: message.into(),
+        }
+    }
+}
+
+impl From<DataFusionError> for LinkError {
+    fn from(e: DataFusionError) -> Self {
+        let DataFusionError::External(source) = e.find_root() else {
+            return Self::invalid_input(e.to_string());
+        };
+        let exception_type = match source.downcast_ref::<ProviderError>().map(|e| e.kind) {
+            Some(ErrorKind::Constraint) => "Constraint",
+            Some(ErrorKind::Transaction) => "TransactionContext",
+            Some(ErrorKind::Other) | None => "Invalid Input",
+        };
+        Self { exception_type, message: source.to_string() }
+    }
+}
+
+impl From<NotAllowed> for LinkError {
+    fn from(e: NotAllowed) -> Self {
+        Self { exception_type: "TransactionContext", message: e.to_string() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spells_provider_errors_as_duckdb_does() {
+        for (kind, exception_type) in [
+            (ErrorKind::Constraint, "Constraint"),
+            (ErrorKind::Transaction, "TransactionContext"),
+            (ErrorKind::Other, "Invalid Input"),
+        ] {
+            let error = ProviderError { kind, message: "said".to_owned() };
+            let error = DataFusionError::External(Box::new(error)).context("while scanning");
+            let error = LinkError::from(error);
+            assert_eq!((error.exception_type, error.message.as_str()), (exception_type, "said"));
+        }
+    }
+}

@@ -27,9 +27,9 @@ use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 use datafusion_federation::get_table_source;
 
-use crate::postgres_plan::PostgresTable;
-use crate::postgres_types::{Column as Served, Tables, arrow_schema};
-use crate::visible::typed;
+use crate::plan::PostgresTable;
+use crate::types::{Column as Served, Tables, arrow_schema};
+use n6k_fusion_core::visible::typed;
 
 /// Rows come back in the plan's column order, named `c0, c1, …`.
 pub fn to_sql(plan: &LogicalPlan, tables: &Tables) -> Result<String> {

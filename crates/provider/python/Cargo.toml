@@ -1,0 +1,13 @@
+[package]
+name = "n6k-fusion-provider-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow = { version = "=60.2.0", default-features = false, features = ["ffi"] }
+async-trait.workspace = true
+datafusion.workspace = true
+n6k-fusion-core.workspace = true
+pyo3.workspace = true
+rmpv.workspace = true

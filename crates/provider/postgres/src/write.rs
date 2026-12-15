@@ -10,11 +10,13 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
 use tokio_postgres::types::{ToSql, Type};
 
-use crate::database::DirectWriter;
-use crate::postgres_sql::{can_fail, quoted, row_expression};
-use crate::postgres_transaction::{Connector, Transactions};
-use crate::postgres_types::{Column as Served, Encoded, Tables, arrow_schema, encode};
-use crate::visible::typed;
+use n6k_fusion_core::database::DirectWriter;
+use crate::sql::{can_fail, quoted, row_expression};
+use crate::connector::Connector;
+use crate::transaction::Transaction;
+use crate::types::{Column as Served, Encoded, Tables, arrow_schema, encode};
+use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::visible::typed;
 
 /// What a change calls the row it is on.
 const ROW: &str = "n6k_row";
@@ -69,7 +71,7 @@ impl PostgresWriter {
     async fn run(&self, transactions: &Transactions, sql: &str, params: &[Encoded]) -> Result<Option<usize>> {
         let types: Vec<Type> = params.iter().map(|p| p.data_type.clone()).collect();
         let values: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as _).collect();
-        let transaction = transactions.of(&self.database, &self.connector);
+        let transaction = Transaction::of(transactions, &self.database, &self.connector);
         let rows = transaction
             .run(async |client| {
                 let statement = client.prepare_typed(sql, &types).await?;
@@ -155,8 +157,7 @@ impl DirectWriter for PostgresWriter {
     ) -> Result<usize> {
         let (schema, table) = (quoted(&self.schema), quoted(&self.table));
         let sql = format!("DELETE FROM {schema}.{table} AS {ROW}{}", self.rows(condition, reachable)?);
-        let deleted = transactions
-            .of(&self.database, &self.connector)
+        let deleted = Transaction::of(transactions, &self.database, &self.connector)
             .run(async |client| client.execute(&sql, &[]).await)
             .await?;
         Ok(deleted as usize)

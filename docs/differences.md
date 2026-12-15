@@ -24,7 +24,7 @@ DataFusion's answer can differ from what the same SQL gives in DuckDB. Each is p
 - A grant's insert or update filter is checked on the rows as Postgres stores them: after defaults and `BEFORE` triggers, but not
   `AFTER` triggers. A row that breaks it fails the statement and rolls back the transaction.
 - Parts of a plan run in Postgres (federation), so a pushed call there gives Postgres's answer.
-- Strings are requoted before SQL reaches Postgres (`crates/core/src/postgres_sql.rs`): sqlparser alone leaves a
+- Strings are requoted before SQL reaches Postgres (`crates/provider/postgres/src/sql.rs`): sqlparser alone leaves a
   quote undoubled after a backslash or another quote, which let a client's string run as SQL. A literal of a kind it
   does not know how to quote is refused. Names from a client are never sent: relations and columns are numbered.
 

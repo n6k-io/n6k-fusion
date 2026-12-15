@@ -16,7 +16,7 @@ use datafusion::prelude::SessionContext;
 
 use crate::context::Context;
 use crate::database::{Database, Deleter, DirectWriter, Inserter, Rpc, TableInfo, Updater};
-use crate::postgres_transaction::Transactions;
+use crate::transaction::Transactions;
 use crate::visible::Visible;
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];

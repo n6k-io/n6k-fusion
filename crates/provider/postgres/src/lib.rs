@@ -1,5 +1,12 @@
 //! A database backed by an upstream SQL server (Postgres): only the tables its grants name are opened, so nothing else in the upstream is reachable.
 
+mod connector;
+mod plan;
+mod sql;
+mod transaction;
+mod types;
+mod write;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,11 +15,13 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::catalog::TableProvider;
 use datafusion_federation::FederatedTableProviderAdaptor;
 
-use crate::database::{Database, DirectWriter, Expr, TableInfo};
-use crate::postgres_plan::{PostgresTable, Upstream};
-use crate::postgres_transaction::{Connector, Transactions};
-use crate::postgres_types::{Tables, arrow_schema, columns};
-use crate::postgres_write::PostgresWriter;
+use n6k_fusion_core::database::{Database, DirectWriter, Expr, TableInfo};
+use crate::plan::{PostgresTable, Upstream};
+use crate::connector::Connector;
+use crate::transaction::Transaction;
+use crate::types::{Tables, arrow_schema, columns};
+use crate::write::PostgresWriter;
+use n6k_fusion_core::transaction::Transactions;
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
@@ -90,7 +99,7 @@ impl SqlDatabase {
         let info = self.tables.iter().find(|t| t.schema == schema && t.name == table)?;
         let upstream = Arc::new(Upstream {
             connector: Arc::clone(&self.connector),
-            transaction: transactions.map(|t| t.of(&self.name, &self.connector)),
+            transaction: transactions.map(|t| Transaction::of(t, &self.name, &self.connector)),
             tables: Arc::clone(&self.described),
             database: self.name.clone(),
         });
@@ -139,6 +148,6 @@ impl Database for SqlDatabase {
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {
-        crate::functions::has_function(name, args)
+        n6k_fusion_core::functions::has_function(name, args)
     }
 }
