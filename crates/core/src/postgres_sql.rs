@@ -1,66 +1,442 @@
-//! The SQL federation generates for Postgres, made safe to render.
+//! Writes a plan as one Postgres statement.
 //!
-//! sqlparser renders a quote inside a string or quoted identifier undoubled when it follows a
-//! backslash or another quote, taking it for already escaped. Postgres disagrees: `'a\'` is a whole
-//! string, so the rest of the value would run as SQL, and `'a''b'` is `a'b`. Values and names come
-//! from clients, so every one is rewritten before the statement becomes text.
+//! DataFusion's unparser renders the expressions. The relations are written here: the unparser names
+//! derived tables alike, loses track of their columns and drops one side of a mark join, so most
+//! joins come out as SQL Postgres refuses. Every relation gets a name of its own and numbered columns,
+//! so no name from a client reaches Postgres.
+//!
+//! sqlparser renders a quote inside a string undoubled when it follows a backslash or another quote,
+//! taking it for already escaped. Postgres disagrees: `'a\'` is a whole string, so the rest of the
+//! value would run as SQL, and `'a''b'` is `a'b`. Values come from clients, so every one is rewritten
+//! before it becomes text.
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
-use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, NullEquality, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::SendableRecordBatchStream;
-use datafusion::physical_plan::PhysicalExpr;
-use datafusion::sql::sqlparser::ast::{Ident, Statement, Value, ValueWithSpan, VisitMut, VisitorMut};
-use datafusion::sql::unparser::dialect::Dialect;
-use datafusion_federation::sql::{AstAnalyzer, SQLExecutor};
+use datafusion::logical_expr::expr::InList;
+use datafusion::logical_expr::{
+    BinaryExpr, Cast, Distinct, Expr, FetchType, Join, JoinType, LogicalPlan, Operator, SkipType, TableScan,
+};
+use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Ident, Value, ValueWithSpan, VisitMut, VisitorMut};
+use datafusion::sql::unparser::Unparser;
+use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 
-/// Runs federated SQL on `inner`, quoting it for Postgres first.
-pub struct PostgresExecutor {
-    pub inner: Arc<dyn SQLExecutor>,
+use crate::postgres_types::{Column as Served, Tables};
+
+/// Rows come back in the plan's column order, named `c0, c1, …`.
+pub fn to_sql(plan: &LogicalPlan, tables: &Tables) -> Result<String> {
+    Ok(Writer { tables, relations: 0 }.relation(plan)?.sql)
 }
 
-#[async_trait]
-impl SQLExecutor for PostgresExecutor {
-    fn name(&self) -> &str {
-        self.inner.name()
+pub fn table_of<'a>(tables: &'a Tables, name: &TableReference) -> Result<&'a Vec<Served>> {
+    tables
+        .get(&(name.schema().unwrap_or_default().to_owned(), name.table().to_owned()))
+        .ok_or_else(|| DataFusionError::Plan(format!("{name} is not served")))
+}
+
+pub fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
+    Err(DataFusionError::NotImplemented(format!("{what} in postgres")))
+}
+
+/// A `SELECT` of `c0, c1, …`; `uuid` says which are uuids in Postgres, though the plan takes them for text.
+struct Relation {
+    sql: String,
+    uuid: Vec<bool>,
+}
+
+/// What a column of the plan is called in the statement being written.
+struct Named {
+    plan: Column,
+    sql: Column,
+    uuid: bool,
+}
+
+struct From {
+    /// The relations, as they follow `FROM`.
+    sql: String,
+    columns: Vec<Named>,
+}
+
+impl From {
+    fn uuid(&self) -> Vec<bool> {
+        self.columns.iter().map(|c| c.uuid).collect()
     }
 
-    fn compute_context(&self) -> Option<String> {
-        self.inner.compute_context()
-    }
-
-    fn dialect(&self) -> Arc<dyn Dialect> {
-        self.inner.dialect()
-    }
-
-    fn ast_analyzer(&self) -> Option<AstAnalyzer> {
-        Some(Box::new(quote_for_postgres))
-    }
-
-    fn execute(
-        &self,
-        query: &str,
-        schema: SchemaRef,
-        filters: &[Arc<dyn PhysicalExpr>],
-    ) -> Result<SendableRecordBatchStream> {
-        self.inner.execute(query, schema, filters)
-    }
-
-    async fn table_names(&self) -> Result<Vec<String>> {
-        self.inner.table_names().await
-    }
-
-    async fn get_table_schema(&self, table_name: &str) -> Result<SchemaRef> {
-        self.inner.get_table_schema(table_name).await
+    /// Every column, as `c0, c1, …`.
+    fn all(&self) -> Vec<String> {
+        self.columns.iter().map(|c| c.sql.quoted_flat_name()).collect()
     }
 }
 
-fn quote_for_postgres(mut statement: Statement) -> Result<Statement> {
-    match statement.visit(&mut Quote) {
-        ControlFlow::Continue(()) => Ok(statement),
+fn select(items: &[String]) -> String {
+    let items: Vec<String> = items.iter().enumerate().map(|(i, item)| format!("{item} AS \"c{i}\"")).collect();
+    format!("SELECT {}", items.join(", "))
+}
+
+struct Writer<'a> {
+    tables: &'a Tables,
+    relations: usize,
+}
+
+impl Writer<'_> {
+    fn name(&mut self) -> String {
+        self.relations += 1;
+        format!("q{}", self.relations)
+    }
+
+    fn from(&mut self, input: &LogicalPlan) -> Result<From> {
+        let relation = self.relation(input)?;
+        let name = self.name();
+        let columns = input
+            .schema()
+            .columns()
+            .into_iter()
+            .zip(relation.uuid)
+            .enumerate()
+            .map(|(i, (plan, uuid))| Named { plan, sql: Column::new(Some(name.as_str()), format!("c{i}")), uuid })
+            .collect();
+        Ok(From { sql: format!("({}) AS \"{name}\"", relation.sql), columns })
+    }
+
+    fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+        match plan {
+            LogicalPlan::TableScan(scan) => self.scan(scan),
+            LogicalPlan::SubqueryAlias(alias) => self.relation(&alias.input),
+            LogicalPlan::Repartition(repartition) => self.relation(&repartition.input),
+            LogicalPlan::Projection(projection) => {
+                let mut from = self.from(&projection.input)?;
+                let uuid = projection.expr.iter().map(|e| is_bare_uuid(e, &from.columns)).collect();
+                let items = self.items(&projection.expr, &mut from)?;
+                Ok(Relation { sql: format!("{} FROM {}", select(&items), from.sql), uuid })
+            }
+            LogicalPlan::Filter(filter) => {
+                let mut from = self.from(&filter.input)?;
+                let predicate = self.expr(&filter.predicate, &mut from)?;
+                let sql = format!("{} FROM {} WHERE {predicate}", select(&from.all()), from.sql);
+                Ok(Relation { sql, uuid: from.uuid() })
+            }
+            LogicalPlan::Sort(sort) => {
+                let mut from = self.from(&sort.input)?;
+                let mut keys = Vec::new();
+                for key in &sort.expr {
+                    let expr = self.item(&key.expr, &mut from)?;
+                    let direction = if key.asc { "ASC" } else { "DESC" };
+                    let nulls = if key.nulls_first { "FIRST" } else { "LAST" };
+                    keys.push(format!("{expr} {direction} NULLS {nulls}"));
+                }
+                let mut sql =
+                    format!("{} FROM {} ORDER BY {}", select(&from.all()), from.sql, keys.join(", "));
+                if let Some(fetch) = sort.fetch {
+                    sql += &format!(" LIMIT {fetch}");
+                }
+                Ok(Relation { sql, uuid: from.uuid() })
+            }
+            LogicalPlan::Limit(limit) => {
+                let from = self.from(&limit.input)?;
+                let mut sql = format!("{} FROM {}", select(&from.all()), from.sql);
+                match limit.get_fetch_type()? {
+                    FetchType::Literal(Some(fetch)) => sql += &format!(" LIMIT {fetch}"),
+                    FetchType::Literal(None) => {}
+                    FetchType::UnsupportedExpr => return unsupported("a computed LIMIT"),
+                }
+                match limit.get_skip_type()? {
+                    SkipType::Literal(0) => {}
+                    SkipType::Literal(skip) => sql += &format!(" OFFSET {skip}"),
+                    SkipType::UnsupportedExpr => return unsupported("a computed OFFSET"),
+                }
+                Ok(Relation { sql, uuid: from.uuid() })
+            }
+            LogicalPlan::Distinct(Distinct::All(input)) => {
+                let from = self.from(input)?;
+                let items = select(&from.all()).replacen("SELECT", "SELECT DISTINCT", 1);
+                Ok(Relation { sql: format!("{items} FROM {}", from.sql), uuid: from.uuid() })
+            }
+            LogicalPlan::Aggregate(aggregate) => {
+                let groups = &aggregate.group_expr;
+                if groups.iter().any(|e| matches!(e, Expr::GroupingSet(_))) {
+                    return unsupported("grouping sets");
+                }
+                let mut from = self.from(&aggregate.input)?;
+                let relations = from.sql.clone();
+                let mut uuid: Vec<bool> = groups.iter().map(|e| is_bare_uuid(e, &from.columns)).collect();
+                uuid.resize(groups.len() + aggregate.aggr_expr.len(), false);
+                let exprs: Vec<Expr> = groups.iter().chain(&aggregate.aggr_expr).cloned().collect();
+                let items = self.items(&exprs, &mut from)?;
+                if from.sql != relations {
+                    return unsupported("a subquery in an aggregate");
+                }
+                let mut sql = format!("{} FROM {}", select(&items), from.sql);
+                if !groups.is_empty() {
+                    let positions: Vec<String> = (1..=groups.len()).map(|i| i.to_string()).collect();
+                    sql += &format!(" GROUP BY {}", positions.join(", "));
+                }
+                Ok(Relation { sql, uuid })
+            }
+            LogicalPlan::Window(window) => {
+                let mut from = self.from(&window.input)?;
+                let mut items = from.all();
+                let mut uuid = from.uuid();
+                items.extend(self.items(&window.window_expr, &mut from)?);
+                uuid.resize(items.len(), false);
+                Ok(Relation { sql: format!("{} FROM {}", select(&items), from.sql), uuid })
+            }
+            LogicalPlan::Union(union) => {
+                let mut branches = Vec::new();
+                for input in &union.inputs {
+                    let from = self.from(input)?;
+                    let items: Vec<String> = from
+                        .columns
+                        .iter()
+                        .map(|c| c.sql.quoted_flat_name() + if c.uuid { "::text" } else { "" })
+                        .collect();
+                    branches.push(format!("({} FROM {})", select(&items), from.sql));
+                }
+                Ok(Relation { sql: branches.join(" UNION ALL "), uuid: vec![false; plan.schema().fields().len()] })
+            }
+            LogicalPlan::Join(join) => self.join(join),
+            other => unsupported(format!("a {} node", other.display())),
+        }
+    }
+
+    /// Its columns through their casts, then its filters over those.
+    fn scan(&mut self, scan: &TableScan) -> Result<Relation> {
+        let served = table_of(self.tables, &scan.table_name)?;
+        let mut names: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
+        let projected = names.len();
+        for column in scan.filters.iter().flat_map(Expr::column_refs) {
+            if !names.contains(&column.name) {
+                names.push(column.name.clone());
+            }
+        }
+        let table = self.name();
+        let mut items = Vec::new();
+        let mut columns = Vec::new();
+        let name = self.name();
+        for (i, column) in names.into_iter().enumerate() {
+            let served = served
+                .iter()
+                .find(|c| c.name == column)
+                .ok_or_else(|| DataFusionError::Plan(format!("{} has no column {column}", scan.table_name)))?;
+            items.push(served_column(&table, served));
+            columns.push(Named {
+                plan: Column::new(Some(scan.table_name.clone()), column),
+                sql: Column::new(Some(name.as_str()), format!("c{i}")),
+                uuid: served.uuid,
+            });
+        }
+        let read = format!(
+            "{} FROM {}.{} AS \"{table}\"",
+            select(&items),
+            quoted(scan.table_name.schema().unwrap_or_default()),
+            quoted(scan.table_name.table()),
+        );
+        let uuid = columns[..projected].iter().map(|c| c.uuid).collect();
+        if scan.filters.is_empty() && scan.fetch.is_none() && scan.skip.is_none() {
+            return Ok(Relation { sql: read, uuid });
+        }
+        let mut from = From { sql: format!("({read}) AS \"{name}\""), columns };
+        let filters =
+            scan.filters.iter().map(|f| self.expr(f, &mut from)).collect::<Result<Vec<_>>>()?.join(" AND ");
+        let mut sql = format!("{} FROM {}", select(&from.all()[..projected]), from.sql);
+        if !filters.is_empty() {
+            sql += &format!(" WHERE {filters}");
+        }
+        if let Some(fetch) = scan.fetch {
+            sql += &format!(" LIMIT {fetch}");
+        }
+        if let Some(skip) = scan.skip {
+            sql += &format!(" OFFSET {skip}");
+        }
+        Ok(Relation { sql, uuid })
+    }
+
+    fn join(&mut self, join: &Join) -> Result<Relation> {
+        let left = self.from(&join.left)?;
+        let right = self.from(&join.right)?;
+        let (left_sql, right_sql) = (left.sql.clone(), right.sql.clone());
+        let width = left.columns.len();
+        let mut both = From { sql: String::new(), columns: left.columns };
+        both.columns.extend(right.columns);
+
+        let equal = match join.null_equality {
+            NullEquality::NullEqualsNothing => Operator::Eq,
+            NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
+        };
+        let mut keys = Vec::new();
+        for (l, r) in &join.on {
+            let pair = Expr::BinaryExpr(BinaryExpr::new(Box::new(l.clone()), equal, Box::new(r.clone())));
+            keys.push(pair);
+        }
+        let on = keys.iter().chain(&join.filter).map(|e| self.expr(e, &mut both)).collect::<Result<Vec<_>>>()?;
+        if !both.sql.is_empty() {
+            return unsupported("a subquery in a join condition");
+        }
+        let on = if on.is_empty() { "TRUE".to_owned() } else { on.join(" AND ") };
+
+        let (kept, other, kept_columns) = match join.join_type {
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                (&right_sql, &left_sql, &both.columns[width..])
+            }
+            _ => (&left_sql, &right_sql, &both.columns[..width]),
+        };
+        let mut items: Vec<String> = kept_columns.iter().map(|c| c.sql.quoted_flat_name()).collect();
+        let mut uuid: Vec<bool> = kept_columns.iter().map(|c| c.uuid).collect();
+        let matched = if join.null_aware {
+            let ([key], None) = (&keys[..], &join.filter) else {
+                return unsupported("NOT IN over several columns");
+            };
+            let Expr::BinaryExpr(BinaryExpr { left, right, .. }) = cast_uuids(key.clone(), &both.columns)? else {
+                return unsupported("this NOT IN");
+            };
+            let (left, right) = (render(*left, &both.columns)?, render(*right, &both.columns)?);
+            format!("{left} IN (SELECT {right} FROM {other})")
+        } else {
+            format!("EXISTS (SELECT 1 FROM {other} WHERE {on})")
+        };
+        let sql = match join.join_type {
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                if join.join_type == JoinType::Full && join.on.is_empty() {
+                    return unsupported("a FULL JOIN without an equality");
+                }
+                let kind = match join.join_type {
+                    JoinType::Inner => "INNER",
+                    JoinType::Left => "LEFT",
+                    JoinType::Right => "RIGHT",
+                    _ => "FULL",
+                };
+                uuid = both.uuid();
+                format!("{} FROM {left_sql} {kind} JOIN {right_sql} ON {on}", select(&both.all()))
+            }
+            JoinType::LeftSemi | JoinType::RightSemi => format!("{} FROM {kept} WHERE {matched}", select(&items)),
+            JoinType::LeftAnti | JoinType::RightAnti => {
+                format!("{} FROM {kept} WHERE NOT ({matched})", select(&items))
+            }
+            JoinType::LeftMark | JoinType::RightMark => {
+                items.push(matched);
+                uuid.push(false);
+                format!("{} FROM {kept}", select(&items))
+            }
+        };
+        Ok(Relation { sql, uuid })
+    }
+
+    fn items(&mut self, exprs: &[Expr], from: &mut From) -> Result<Vec<String>> {
+        exprs.iter().map(|e| self.item(e, from)).collect()
+    }
+
+    /// An expression whose value is passed on: a uuid column on its own stays one.
+    fn item(&mut self, expr: &Expr, from: &mut From) -> Result<String> {
+        if is_bare_uuid(expr, &from.columns) {
+            return render(expr.clone(), &from.columns);
+        }
+        self.expr(expr, from)
+    }
+
+    /// A scalar subquery becomes a relation of one row, added to `from`.
+    fn expr(&mut self, expr: &Expr, from: &mut From) -> Result<String> {
+        let expr = expr.clone().transform_down(|e| {
+            let Expr::ScalarSubquery(subquery) = &e else {
+                return Ok(Transformed::no(e));
+            };
+            let relation = self.relation(&subquery.subquery)?;
+            let name = self.name();
+            let cast = if relation.uuid.contains(&true) { "::text" } else { "" };
+            let one = format!("(SELECT ({}){cast} AS \"c0\") AS \"{name}\"", relation.sql);
+            from.sql = if from.sql.is_empty() { one } else { format!("{} CROSS JOIN {one}", from.sql) };
+            let column = Column::new(Some(name), "c0");
+            from.columns.push(Named { plan: column.clone(), sql: column.clone(), uuid: false });
+            Ok(Transformed::new(Expr::Column(column), true, TreeNodeRecursion::Jump))
+        });
+        render(cast_uuids(expr?.data, &from.columns)?, &from.columns)
+    }
+}
+
+/// A column as it is served: through its cast.
+fn served_column(table: &str, column: &Served) -> String {
+    let cast = column.cast.map(|cast| format!("::{cast}")).unwrap_or_default();
+    format!("\"{table}\".{}{cast}", quoted(&column.name))
+}
+
+fn find<'a>(columns: &'a [Named], column: &Column) -> Option<&'a Named> {
+    columns.iter().find(|c| c.plan == *column).or_else(|| {
+        let mut named = columns.iter().filter(|c| column.relation.is_none() && c.plan.name == column.name);
+        named.next().filter(|_| named.next().is_none())
+    })
+}
+
+fn is_uuid(expr: &Expr, columns: &[Named]) -> bool {
+    matches!(expr, Expr::Column(c) if find(columns, c).is_some_and(|c| c.uuid))
+}
+
+fn is_bare_uuid(expr: &Expr, columns: &[Named]) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_bare_uuid(&alias.expr, columns),
+        _ => is_uuid(expr, columns),
+    }
+}
+
+/// A text equals a uuid's text exactly when it is a uuid as Postgres writes one, and equal.
+fn is_canonical(expr: &Expr) -> bool {
+    let Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)), _) =
+        expr
+    else {
+        return false;
+    };
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+/// Casts uuid columns to text, except where comparing them as uuids says the same: that uses indexes.
+fn cast_uuids(expr: Expr, columns: &[Named]) -> Result<Expr> {
+    let uuid = |e: &Expr| is_uuid(e, columns);
+    let leave = |e: Expr| Ok(Transformed::new(e, false, TreeNodeRecursion::Jump));
+    expr.transform_down(|e| match &e {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq | Operator::NotEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom,
+            right,
+        }) if (uuid(left) && (uuid(right) || is_canonical(right))) || (is_canonical(left) && uuid(right)) => leave(e),
+        Expr::InList(InList { expr, list, .. }) if uuid(expr) && list.iter().all(is_canonical) => leave(e),
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) if uuid(inner) => leave(e),
+        Expr::Column(_) if uuid(&e) => {
+            let text = Expr::Cast(Cast::new(Box::new(e), DataType::Utf8));
+            Ok(Transformed::new(text, true, TreeNodeRecursion::Jump))
+        }
+        _ => Ok(Transformed::no(e)),
+    })
+    .map(|t| t.data)
+}
+
+fn render(expr: Expr, columns: &[Named]) -> Result<String> {
+    let expr = expr
+        .transform(|e| match e {
+            Expr::Column(c) => {
+                let named = find(columns, &c).ok_or_else(|| DataFusionError::Plan(format!("no column {c}")))?;
+                Ok(Transformed::yes(Expr::Column(named.sql.clone())))
+            }
+            Expr::Alias(alias) => Ok(Transformed::yes(*alias.expr)),
+            Expr::OuterReferenceColumn(..) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => {
+                unsupported(format!("the expression {e}"))
+            }
+            _ => Ok(Transformed::no(e)),
+        })?
+        .data;
+    Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?)?))
+}
+
+fn quote_for_postgres(mut expr: SqlExpr) -> Result<SqlExpr> {
+    match expr.visit(&mut Quote) {
+        ControlFlow::Continue(()) => Ok(expr),
         ControlFlow::Break(refusal) => Err(DataFusionError::Plan(refusal)),
     }
 }
@@ -99,18 +475,11 @@ impl VisitorMut for Quote {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::sql::sqlparser::ast::{Expr, SelectItem, SetExpr};
     use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
     use datafusion::sql::sqlparser::parser::Parser;
 
-    fn statement(sql: &str) -> Statement {
-        Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().remove(0)
-    }
-
-    fn item(statement: &mut Statement) -> &mut SelectItem {
-        let Statement::Query(query) = statement else { panic!() };
-        let SetExpr::Select(select) = query.body.as_mut() else { panic!() };
-        &mut select.projection[0]
+    fn parsed(sql: &str) -> SqlExpr {
+        Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).unwrap().parse_expr().unwrap()
     }
 
     /// Every string of up to 6 of the characters that matter survives rendering, as a value and as
@@ -125,12 +494,8 @@ mod tests {
             strings.extend(last.iter().cloned());
         }
         for s in strings.iter().filter(|s| !s.is_empty()) {
-            let mut ast = statement("SELECT 'v' AS \"n\"");
-            let SelectItem::ExprWithAlias { expr, alias } = item(&mut ast) else { panic!() };
-            *expr = Expr::Value(Value::SingleQuotedString(s.clone()).into());
-            alias.value = s.clone();
-
-            let text = quote_for_postgres(ast).unwrap().to_string();
+            let value = SqlExpr::Value(Value::SingleQuotedString(s.clone()).into());
+            let text = format!("SELECT {} AS {}", quote_for_postgres(value).unwrap(), quoted(s));
             assert_eq!(read_select(&text), (s.clone(), s.clone()), "{text}");
         }
     }
@@ -167,6 +532,6 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_quote() {
-        assert!(quote_for_postgres(statement("SELECT $$x$$")).is_err());
+        assert!(quote_for_postgres(parsed("$$x$$")).is_err());
     }
 }

@@ -1,3 +1,4 @@
+import gc
 import socket
 import threading
 import time
@@ -22,6 +23,13 @@ def _free_port() -> int:
 @pytest.fixture
 def database() -> Database:
     return Database()
+
+
+@pytest.fixture(autouse=True)
+def released() -> Iterator[None]:
+    """A server keeps its Postgres connections until collected; the tests together would use them all."""
+    yield
+    gc.collect()
 
 
 @pytest.fixture

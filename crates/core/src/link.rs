@@ -25,6 +25,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::database::{Database, Deleter, Inserter, Updater};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::logical_expr::LogicalPlanBuilder;
+use crate::postgres_transaction::Transactions;
 use crate::security::{Reachable, check_logical, check_plan};
 use crate::frame::*;
 
@@ -144,13 +145,41 @@ pub fn unwrap_slices(node: Json) -> Result<Json, LinkError> {
     }
 }
 
+/// The client's deprecated `time`, `timestamp` and `timestampTz` types, all in microseconds, as the
+/// types DataFusion reads: it refuses the first and last, and takes `timestamp` for seconds.
+fn with_precision(node: &mut Json) {
+    match node {
+        Json::Object(map) => {
+            for (old, new, variation) in [
+                ("time", "precisionTime", 1),
+                ("timestamp", "precisionTimestamp", 0),
+                ("timestampTz", "precisionTimestampTz", 0),
+            ] {
+                if !map.get(old).is_some_and(|t| t.get("nullability").is_some()) {
+                    continue;
+                }
+                let mut body = map.remove(old).expect("just found");
+                body["precision"] = 6.into();
+                body["typeVariationReference"] = variation.into();
+                map.insert(new.to_owned(), body);
+            }
+            map.values_mut().for_each(with_precision);
+        }
+        Json::Array(items) => items.iter_mut().for_each(with_precision),
+        _ => {}
+    }
+}
+
 /// Crossing's stream numbering: slice, direction, then the slice's own stream.
 pub fn slice_stream(slice: i64, into_far: bool, stream: i64) -> i64 {
     1 + ((((slice << 1) | i64::from(into_far)) << 16) | stream)
 }
 
 /// A DataFusion session holding `databases`, each under its name; the first is the default catalog.
-fn session(databases: &[(String, Arc<dyn Database>)]) -> Result<SessionContext, LinkError> {
+fn session(
+    databases: &[(String, Arc<dyn Database>)],
+    transactions: Option<&Transactions>,
+) -> Result<SessionContext, LinkError> {
     let default = &databases[0].0;
     let config = SessionConfig::new()
         .with_default_catalog_and_schema(default, "main")
@@ -186,7 +215,7 @@ fn session(databases: &[(String, Arc<dyn Database>)]) -> Result<SessionContext, 
                     schema
                 }
             };
-            if let Some(provider) = database.table_provider(&table.schema, &table.name) {
+            if let Some(provider) = database.table_provider(&table.schema, &table.name, transactions) {
                 schema.register_table(table.name, provider)?;
             }
         }
@@ -290,7 +319,7 @@ pub struct PendingWrite {
 pub type Pending = Arc<Mutex<Vec<PendingWrite>>>;
 
 /// Hands every pending write to its table, in statement order.
-pub async fn apply(pending: Vec<PendingWrite>) -> Result<(), LinkError> {
+async fn apply(pending: Vec<PendingWrite>) -> Result<(), LinkError> {
     for write in pending {
         let table = write.table;
         let (verb, done) = match write.change {
@@ -311,6 +340,12 @@ pub async fn apply(pending: Vec<PendingWrite>) -> Result<(), LinkError> {
             .map_err(|e| LinkError::invalid_input(format!("{verb} {table}: {e}")))?;
     }
     Ok(())
+}
+
+/// Python's writes first: a hook that raises rolls Postgres back.
+pub async fn commit(pending: Vec<PendingWrite>, transactions: &Transactions) -> Result<(), LinkError> {
+    apply(pending).await?;
+    Ok(transactions.commit().await?)
 }
 
 /// `ERROR\n<type>\n<message>` on control (crossing's `ControlError`).
@@ -501,6 +536,7 @@ pub struct Statement {
     pub credits: Vec<Arc<Semaphore>>,
     pub incoming: UnboundedReceiver<Incoming>,
     pub pending: Pending,
+    pub transactions: Arc<Transactions>,
     /// Set once this statement has sent the link's `LINK_END`.
     pub link_ended: Arc<AtomicBool>,
     pub outbound: Outbound,
@@ -511,7 +547,9 @@ impl Statement {
         let (ns, link) = (self.ns, self.link);
         let outbound = self.outbound.clone();
         let link_ended = Arc::clone(&self.link_ended);
+        let transactions = Arc::clone(&self.transactions);
         if let Err(error) = self.execute().await {
+            transactions.roll_back();
             link_ended.store(true, Ordering::SeqCst);
             let _ = outbound.send(link_end(ns, link, Some(&error)));
         }
@@ -519,6 +557,11 @@ impl Statement {
 
     fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {
         self.outbound.send(frame).map_err(|_| LinkError::invalid_input("socket closed"))
+    }
+
+    /// `None` for a statement that is all of its client's transaction.
+    fn transactions(&self) -> Option<&Transactions> {
+        (!self.frame.ends_transaction || !self.transactions.is_empty()).then_some(&self.transactions)
     }
 
     /// Own database first: the session's default catalog.
@@ -544,8 +587,9 @@ impl Statement {
         let [slice] = self.frame.slices[..] else {
             return Err(LinkError::not_implemented("n6k-fusion serves one slice per statement"));
         };
-        let json: Json =
+        let mut json: Json =
             serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
+        with_precision(&mut json);
         check_plan(&json, &self.reachable())?;
         for k in 1..self.frame.streams {
             self.send(stream_end(self.ns, self.link, slice_stream(slice, false, k)))?;
@@ -593,7 +637,7 @@ impl Statement {
         check_plan(&synthetic, &self.reachable())?;
         let plan: Plan =
             serde_json::from_value(synthetic).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-        let ctx = session(&self.databases())?;
+        let ctx = session(&self.databases(), self.transactions())?;
         let mut logical = from_substrait_plan(&ctx.state(), &plan).await?;
         check_logical(&logical, &self.reachable())?;
         if let Some(filter) = self.database.write_filter(&write.schema, &write.table, verb) {
@@ -663,7 +707,7 @@ impl Statement {
     async fn read(&self, slice: i64, json: Json) -> Result<(), LinkError> {
         let plan: Plan = serde_json::from_value(unwrap_slices(json)?)
             .map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-        let ctx = session(&self.databases())?;
+        let ctx = session(&self.databases(), self.transactions())?;
         let logical = from_substrait_plan(&ctx.state(), &plan).await?;
         check_logical(&logical, &self.reachable())?;
         let mut batches = ctx.execute_logical_plan(logical).await?.execute_stream().await?;
@@ -735,7 +779,7 @@ impl Statement {
             return Ok(());
         }
         let pending = std::mem::take(&mut *self.pending.lock().expect("pending lock poisoned"));
-        apply(pending).await?;
+        commit(pending, &self.transactions).await?;
         self.link_ended.store(true, Ordering::SeqCst);
         self.send(stream_end(self.ns, self.link, CONTROL_STREAM))?;
         self.send(link_end(self.ns, self.link, None))

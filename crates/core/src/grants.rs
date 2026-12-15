@@ -18,6 +18,7 @@ use datafusion::prelude::SessionContext;
 
 use crate::context::Context;
 use crate::database::{Database, Deleter, Inserter, Rpc, TableInfo, Updater};
+use crate::postgres_transaction::Transactions;
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
@@ -179,8 +180,13 @@ impl Database for Governed {
             .collect()
     }
 
-    fn table_provider(&self, schema: &str, table: &str) -> Option<Arc<dyn TableProvider>> {
-        let inner = self.inner.table_provider(schema, table)?;
+    fn table_provider(
+        &self,
+        schema: &str,
+        table: &str,
+        transactions: Option<&Transactions>,
+    ) -> Option<Arc<dyn TableProvider>> {
+        let inner = self.inner.table_provider(schema, table, transactions)?;
         match self.rows(schema, table, "select")? {
             Rows::All => Some(inner),
             Rows::Where { expr, .. } => {

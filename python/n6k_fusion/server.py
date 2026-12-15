@@ -23,7 +23,7 @@ class Server:
         Grants are checked here, so a table they name must already exist."""
         grants = None if database._grants is None else _grant_specs(database._grants)
         if isinstance(database, Postgres):
-            self._core.add_postgres(name, database._params, grants or [])
+            self._core.add_postgres(name, database._params, *database._limits, grants or [])
             return
         if not database._computes_tables():
             self._core.add(name, database._core, grants)

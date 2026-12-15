@@ -36,6 +36,7 @@ def pg_tables() -> Iterator[None]:
         # Statements on this test database only, so tests can read what reached Postgres.
         admin.execute(f"ALTER DATABASE {PG_DATABASE} SET log_statement = 'all'")
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
+        conn.execute("SET lock_timeout = '5s'")
         conn.execute(SETUP)
     yield
 

@@ -9,10 +9,11 @@ use tokio::task::JoinHandle;
 use crate::context::{self, Context};
 use crate::database::{Database, Databases, Rpc};
 use crate::frame::*;
+use crate::postgres_transaction::Transactions;
 use crate::rpc::{Call, bind_arguments};
 use crate::link::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkError, Outbound, Pending,
-    Statement, apply, control_error, into_far, link_end, parse_plan_frame, slice_stream,
+    Statement, commit, control_error, into_far, link_end, parse_plan_frame, slice_stream,
     stream_data_frames, stream_end, stream_payload,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +60,7 @@ struct LinkState {
     /// The running statement's near → far rows.
     incoming: Option<UnboundedSender<Incoming>>,
     pending: Pending,
+    transactions: Arc<Transactions>,
     link_ended: Arc<AtomicBool>,
 }
 
@@ -392,6 +394,7 @@ impl Connection {
             && matches!(state.phase, Phase::Open)
         {
             state.phase = Phase::Ended;
+            state.transactions.roll_back();
             let _ = self.outbound.send(link_end(key.0, key.1, Some(&error)));
         }
     }
@@ -404,12 +407,15 @@ impl Connection {
         if header == CROSSING_COMMIT || header == CROSSING_ROLLBACK {
             let state = self.links.get_mut(&key).expect("checked by link_frame");
             let pending = std::mem::take(&mut *state.pending.lock().expect("pending lock poisoned"));
-            let to_apply = if header == CROSSING_COMMIT { pending } else { Vec::new() };
+            let transactions = Arc::clone(&state.transactions);
+            let commits = header == CROSSING_COMMIT;
             state.link_ended.store(true, Ordering::SeqCst);
             let outbound = self.outbound.clone();
             let (ns, link) = key;
             state.phase = Phase::Running(self.runtime.spawn(context::scope(Arc::clone(&self.context), async move {
-                let reply = match apply(to_apply).await {
+                let done = if commits { commit(pending, &transactions).await } else { Ok(()) };
+                transactions.roll_back();
+                let reply = match done {
                     Ok(()) => CROSSING_DONE.to_owned(),
                     Err(error) => control_error(&error),
                 };
@@ -461,6 +467,7 @@ impl Connection {
             credits,
             incoming: incoming_rx,
             pending: Arc::clone(&state.pending),
+            transactions: Arc::clone(&state.transactions),
             link_ended: Arc::clone(&state.link_ended),
             outbound: self.outbound.clone(),
         };

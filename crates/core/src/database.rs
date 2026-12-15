@@ -13,6 +13,8 @@ use datafusion::error::DataFusionError;
 pub use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 
+use crate::postgres_transaction::Transactions;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
     #[error("{schema}.{name} is already registered")]
@@ -20,6 +22,7 @@ pub enum DatabaseError {
 }
 
 /// What `TABLES_LIST` and `TABLE_SCHEMA` say about a table.
+#[derive(Clone)]
 pub struct TableInfo {
     pub schema: String,
     pub name: String,
@@ -72,8 +75,14 @@ pub type Databases = Arc<RwLock<BTreeMap<String, Arc<dyn Database>>>>;
 pub trait Database: Send + Sync {
     fn tables(&self) -> Vec<TableInfo>;
 
-    /// For reads: what DataFusion scans.
-    fn table_provider(&self, schema: &str, table: &str) -> Option<Arc<dyn TableProvider>>;
+    /// For reads: what DataFusion scans. `transactions` are the client transaction's, absent for a
+    /// statement alone in its own.
+    fn table_provider(
+        &self,
+        schema: &str,
+        table: &str,
+        transactions: Option<&Transactions>,
+    ) -> Option<Arc<dyn TableProvider>>;
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         Vec::new()
@@ -228,7 +237,7 @@ impl Database for FunctionDatabase {
             .collect()
     }
 
-    fn table_provider(&self, schema: &str, table: &str) -> Option<Arc<dyn TableProvider>> {
+    fn table_provider(&self, schema: &str, table: &str, _: Option<&Transactions>) -> Option<Arc<dyn TableProvider>> {
         let table = self.function_table(schema, table)?;
         Some(Arc::new(FunctionTableProvider {
             schema: Arc::clone(&table.schema),

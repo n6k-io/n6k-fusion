@@ -14,6 +14,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPu
 use datafusion::physical_plan::ExecutionPlan;
 
 use crate::database::{Database, Deleter, Inserter, TableInfo, Updater};
+use crate::postgres_transaction::Transactions;
 
 /// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
 pub struct FilterHint {
@@ -118,7 +119,7 @@ impl Database for ScanDatabase {
             .collect()
     }
 
-    fn table_provider(&self, schema: &str, table: &str) -> Option<Arc<dyn TableProvider>> {
+    fn table_provider(&self, schema: &str, table: &str, _: Option<&Transactions>) -> Option<Arc<dyn TableProvider>> {
         let found = self.find(schema, table)?;
         Some(Arc::new(ScannedTable {
             schema: schema.to_owned(),

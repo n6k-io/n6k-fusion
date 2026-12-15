@@ -2624,6 +2624,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

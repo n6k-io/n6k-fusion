@@ -21,7 +21,7 @@ use n6k_fusion_core::connection::Connection;
 use n6k_fusion_core::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use n6k_fusion_core::grants::{GrantSpec, Governed};
 use n6k_fusion_core::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
-use n6k_fusion_core::sql::SqlDatabase;
+use n6k_fusion_core::sql::{PostgresOptions, SqlDatabase};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString};
@@ -361,19 +361,23 @@ impl PyServer {
 
     /// Connects now and opens every granted table; `params` are the pool's (`host`, `port`, `user`, `pass`,
     /// `db`, `sslmode`). Read-only.
+    #[allow(clippy::too_many_arguments)]
     fn add_postgres(
         &self,
         py: Python<'_>,
         name: &str,
         params: HashMap<String, String>,
+        pool_size: u32,
+        idle_transaction_timeout: u32,
         grants: Vec<GrantTuple>,
     ) -> PyResult<()> {
         let mut tables: Vec<(String, String)> = grants.iter().map(|(s, t, _, _)| (s.clone(), t.clone())).collect();
         tables.sort_unstable();
         tables.dedup();
+        let options = PostgresOptions { params, pool_size, idle_transaction_timeout };
         let runtime = pyo3_async_runtimes::tokio::get_runtime();
         let database = py
-            .detach(|| runtime.block_on(SqlDatabase::postgres(params, tables)))
+            .detach(|| runtime.block_on(SqlDatabase::postgres(options, tables)))
             .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
         self.serve(name, Arc::new(database), Some(grants))
     }
@@ -525,8 +529,15 @@ impl PyConnection {
     }
 }
 
+/// Planning recurses into a client's plan, and an overflow kills the process. A plan nests at most 128
+/// deep (serde_json's limit), which a debug build's frames carry well past tokio's 2 MiB.
+const WORKER_STACK: usize = 64 * 1024 * 1024;
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all().thread_stack_size(WORKER_STACK);
+    pyo3_async_runtimes::tokio::init(runtime);
     m.add_class::<PyServer>()?;
     m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PyConnection>()?;

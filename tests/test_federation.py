@@ -153,9 +153,8 @@ async def test_hostile_column_names_are_not_sql(
     end, seen = await run_plan(server_url, plan, catalog="pg")
     assert "exception_type" not in end, end
     assert b"TOPSECRET" not in seen
-    quoted = '"' + name.replace('"', '""') + '"'
     reads = [s for s in statements() if '"users"' in s]
-    assert reads and all(f'SELECT "users"."id" AS {quoted}, "users"."name" AS "c1"' in s for s in reads), reads
+    assert reads and all(name not in s and "secret" not in s and "DROP" not in s for s in reads), reads
 
 
 @pytest.mark.parametrize("value", HOSTILE)
