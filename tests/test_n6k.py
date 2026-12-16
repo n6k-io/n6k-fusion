@@ -15,7 +15,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 from conftest import Hosted, Web
-from helpers import EVERYTHING, ITEMS, add_postgres, connect, run_within
+from helpers import EVERYTHING, ITEMS, add_postgres, connect, free_port, run_within
 from n6k_fusion import ConnectN6k, Event, Functions, Server
 from n6k_fusion.grants import Grants
 from n6k_fusion.n6k import _listen
@@ -47,17 +47,28 @@ class OfDuckDB:
         self.con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
         load_n6k_server(self.con)
         self.con.execute("ATTACH ':memory:' AS src")
+        self.serving: threading.Thread | None = None
+        self.url = ""
+
+    def reset(self) -> None:
+        """Leaves ``DATA`` in ``src``, and nothing else."""
+        for kind, listed in (
+            ("TABLE", "table_name FROM duckdb_tables()"),
+            ("TYPE", "type_name FROM duckdb_types()"),
+            ("MACRO TABLE", "function_name FROM duckdb_functions()"),
+        ):
+            made = self.con.execute(f"SELECT DISTINCT {listed} WHERE database_name = 'src' AND NOT internal").fetchall()
+            for (name,) in made:
+                self.con.execute(f"DROP {kind} src.{name}")
         for name, rows in DATA.items():
             self.con.register("given", rows)
             self.con.execute(f"CREATE TABLE src.{name} AS FROM given")
             self.con.unregister("given")
-        self.serving: threading.Thread | None = None
 
-    def serve(self, port: int | None = None) -> str:
-        if port is None:
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = int(s.getsockname()[1])
+    def serve(self) -> str:
+        if self.serving is not None:
+            return self.url
+        port = free_port()
         serving = self.con.cursor()
         load_n6k_server(serving)
 
@@ -74,7 +85,8 @@ class OfDuckDB:
         while True:
             try:
                 with closing(socket.create_connection(("127.0.0.1", port), timeout=0.5)):
-                    return f"n6k://127.0.0.1:{port}"
+                    self.url = f"n6k://127.0.0.1:{port}"
+                    return self.url
             except OSError:
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
@@ -85,11 +97,17 @@ class OfDuckDB:
             self.serving.join(timeout=10)
 
 
-@pytest.fixture
-def of_duckdb() -> Iterator[OfDuckDB]:
+@pytest.fixture(scope="module")
+def duckdb_server() -> Iterator[OfDuckDB]:
     remote = OfDuckDB()
     yield remote
     remote.stop()
+
+
+@pytest.fixture
+def of_duckdb(duckdb_server: OfDuckDB) -> OfDuckDB:
+    duckdb_server.reset()
+    return duckdb_server
 
 
 @pytest.fixture

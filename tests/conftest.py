@@ -1,6 +1,8 @@
 import gc
 import itertools
+import os
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -24,6 +26,11 @@ from n6k_fusion import Functions, Server
 from providers import PROVIDERS, Provider
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
+
+os.environ.setdefault(
+    "N6K_EXTENSION_DIR",
+    str(Path(__file__).resolve().parents[2] / "duckdb-n6k-protocol/build/release/extension"),
+)
 
 
 @pytest.fixture
