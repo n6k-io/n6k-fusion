@@ -1,6 +1,5 @@
 """What is served of a provider, and how that changes while clients are connected."""
 
-import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -11,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from conftest import Web
-from helpers import EVERYTHING, PG, connect, run_within
+from helpers import EVERYTHING, PG, connect, run_within, soon
 from n6k_fusion import ConnectN6k, CustomProvider, Files, Functions, Postgres, Server
 from n6k_fusion.custom import Filter
 from providers import Provider, Row
@@ -28,14 +27,6 @@ def ids(client: duckdb.DuckDBPyConnection, table: str = "d.main.items") -> list[
 def tables(client: duckdb.DuckDBPyConnection) -> list[object]:
     sql = "SELECT table_name FROM duckdb_tables() WHERE database_name = 'd' ORDER BY 1"
     return [row[0] for row in run_within(client, sql)]
-
-
-def soon(what: Callable[[], object], expected: object) -> None:
-    """The client hears of a change just after it is made."""
-    deadline = time.monotonic() + 5
-    while (found := what()) != expected:
-        assert time.monotonic() < deadline, found
-        time.sleep(0.02)
 
 
 @pytest.fixture

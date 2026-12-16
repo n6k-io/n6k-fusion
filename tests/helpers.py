@@ -64,6 +64,21 @@ def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10)
     return outcome[0]  # type: ignore[return-value]
 
 
+def soon(what: Callable[[], object], expected: object) -> None:
+    """The client hears of a change just after it is made. Until then it may ask for a table that has gone."""
+    deadline = time.monotonic() + 5
+    while True:
+        found: object
+        try:
+            found = what()
+        except duckdb.CatalogException as exc:
+            found = exc
+        if found == expected:
+            return
+        assert time.monotonic() < deadline, found
+        time.sleep(0.02)
+
+
 RECV_TIMEOUT_S = 5
 
 
