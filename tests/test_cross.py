@@ -4,8 +4,8 @@
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import postgres, run_within
-from n6k_fusion import Database, Server
+from helpers import add_postgres, run_within
+from n6k_fusion import Functions, Server
 from test_pushdown import explain
 
 TENANTS = pa.table({"id": pa.array([1, 2], pa.int64()), "label": ["acme", "globex"]})
@@ -15,9 +15,9 @@ JOIN = (
 
 
 @pytest.fixture
-def both(pg_tables: None, server: Server, database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+def both(pg_tables: None, server: Server, database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
     database.table("main.tenants", lambda: TENANTS)
-    server.add("pg", postgres(public__users={"select": "tenant <> 2"}))
+    add_postgres(server, "pg", public__users={"select": "tenant <> 2"})
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
     return client

@@ -11,11 +11,11 @@ from helpers import (
     PG,
     PG_DATABASE,
     in_transaction,
-    postgres,
+    add_postgres,
     run_within,
     settles,
 )
-from n6k_fusion import Database, Server
+from n6k_fusion import Functions, Server
 
 GRANTS = {"public__users": {"select": True}, "public__orders": {"select": True}}
 COUNT = "SELECT count(*) FROM pg.public.users"
@@ -23,7 +23,7 @@ COUNT = "SELECT count(*) FROM pg.public.users"
 
 @pytest.fixture
 def pg(admin: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
-    server.add("pg", postgres(**GRANTS))
+    add_postgres(server, "pg", **GRANTS)
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
     return client
 
@@ -42,7 +42,7 @@ def test_reads_in_a_transaction_agree(pg: duckdb.DuckDBPyConnection, admin: psyc
 
 @pytest.mark.xfail(strict=True, reason="the released client does not send `txn` on LINK_OPEN yet")
 def test_reads_through_two_databases_agree(
-    pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, database: Database, server_url: str
+    pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, database: Functions, server_url: str
 ) -> None:
     database.table("main.one", lambda: pa.table({"k": pa.array([1], pa.int64())}))
     pg.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
@@ -58,7 +58,7 @@ def test_two_scans_in_one_statement_agree(
     pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, server: Server, server_url: str
 ) -> None:
     """Two served databases and DataFusion joining them: scans interleave on one connection each."""
-    server.add("again", postgres(**GRANTS))
+    add_postgres(server, "again", **GRANTS)
     pg.execute(f"ATTACH 'n6k://{server_url}' AS again (TYPE n6k)")
     admin.execute("INSERT INTO public.users SELECT g, 'u' || g, 1 FROM generate_series(10, 30000) g")
     pg.execute("BEGIN")
@@ -163,7 +163,7 @@ def test_connection_closes_with_its_transaction(pg: duckdb.DuckDBPyConnection, a
 
 
 def test_python_only_transaction_opens_none(
-    pg: duckdb.DuckDBPyConnection, database: Database, server_url: str, admin: psycopg.Connection
+    pg: duckdb.DuckDBPyConnection, database: Functions, server_url: str, admin: psycopg.Connection
 ) -> None:
     database.table("main.t", lambda: pa.table({"x": [1]}))
     pg.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")

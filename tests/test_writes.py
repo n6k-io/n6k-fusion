@@ -2,7 +2,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import ITEMS, run_within
-from n6k_fusion import Database
+from n6k_fusion import Functions
 
 
 class Recorder:
@@ -15,7 +15,7 @@ class Recorder:
 
 
 @pytest.fixture
-def inserted(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> Recorder:
+def inserted(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> Recorder:
     recorder = Recorder()
     database.table("main.items", lambda: ITEMS.empty_table(), primary_keys=["id"], on_insert=recorder)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
@@ -58,14 +58,14 @@ def test_insert_listed_as_verb(client: duckdb.DuckDBPyConnection, inserted: Reco
     assert verbs == [(["select", "insert"],)]
 
 
-def test_insert_without_hook_is_refused(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_insert_without_hook_is_refused(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     database.table("main.items", lambda: ITEMS.empty_table())
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     with pytest.raises(duckdb.Error):
         run_within(client, "INSERT INTO db.main.items VALUES (9, 'z', 9.0, 'x')")
 
 
-def test_python_error_fails_the_insert(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_python_error_fails_the_insert(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     def refuse(rows: pa.Table) -> None:
         raise ValueError("no room for row 9")
 

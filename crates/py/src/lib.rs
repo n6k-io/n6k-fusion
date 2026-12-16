@@ -1,10 +1,11 @@
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use n6k_fusion_core::database::Database;
+use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::datafusion_common::ScalarValue;
-use n6k_fusion_core::grants::{Governed, GrantSpec, Include};
+use n6k_fusion_core::grants::{Governed, GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
@@ -72,18 +73,95 @@ fn event_to_python<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, P
     Ok(fields)
 }
 
-/// `(schema, table, verb, filter or None, check or None)`.
-type GrantTuple = (String, String, String, Option<String>, Option<String>);
+/// What each entry is of, `(schema, name)` or `None` for all, and its `(verb, filter or None, check or None)`s.
+type Grants = Vec<(Option<(String, String)>, Vec<(String, Option<String>, Option<String>)>)>;
 
-/// A Postgres database and the grants it is served under.
-type Refreshable = (Arc<SqlDatabase>, Vec<GrantTuple>);
+#[pyclass(name = "Database", frozen)]
+struct PyDatabase {
+    inner: Arc<dyn Database>,
+}
+
+impl PyDatabase {
+    fn of(database: impl Database) -> Self {
+        Self { inner: Arc::new(database) }
+    }
+}
+
+/// Runs what opens a database, which may take its time.
+fn opening<T: Send>(py: Python<'_>, work: impl Future<Output = Result<T, String>> + Send) -> PyResult<T> {
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    py.detach(|| runtime.block_on(work)).map_err(PyValueError::new_err)
+}
+
+#[pymethods]
+impl PyDatabase {
+    /// It as it is now, and what of it cannot be served: `(schema.name, why)`s.
+    fn reopened(&self, py: Python<'_>) -> PyResult<(Self, Problems)> {
+        let again = opening(py, self.inner.reopened())?;
+        let (inner, problems) = again.unwrap_or_else(|| (Arc::clone(&self.inner), Problems::new()));
+        Ok((Self { inner }, problems))
+    }
+
+    /// One of `open_files`, with one table more.
+    fn with_file(&self, py: Python<'_>, table: (String, String, String)) -> PyResult<Self> {
+        let files: Arc<dyn Any + Send + Sync> = Arc::clone(&self.inner) as _;
+        let files = files.downcast::<FilesDatabase>().map_err(|_| PyValueError::new_err("not a database of files"))?;
+        opening(py, files.added(table)).map(Self::of)
+    }
+
+    /// It as `grants` show it, and what of it they do not fit: `(schema.name, why)`s.
+    fn governed(&self, grants: Grants) -> (Self, Problems) {
+        let specs = grants.into_iter().map(|(on, verbs)| {
+            let verbs = verbs.into_iter().map(|(verb, filter, check)| VerbSpec { verb, filter, check });
+            GrantSpec { on, verbs: verbs.collect() }
+        });
+        let (governed, problems) = Governed::of_those_that_fit(&self.inner, specs.collect());
+        (Self::of(governed), problems)
+    }
+}
+
+/// Connects now; `params` are the Postgres `Connector`'s. `tables`: `(schema, table)`s, or `None` for all.
+#[pyfunction]
+#[pyo3(signature = (params, tables))]
+fn open_postgres(
+    py: Python<'_>,
+    params: HashMap<String, String>,
+    tables: Option<Vec<(String, String)>>,
+) -> PyResult<PyDatabase> {
+    opening(py, SqlDatabase::postgres(params, tables)).map(PyDatabase::of)
+}
+
+/// `tables`: `(schema, table, path)`s.
+#[pyfunction]
+fn open_files(py: Python<'_>, tables: Vec<(String, String, String)>) -> PyResult<PyDatabase> {
+    opening(py, FilesDatabase::open(tables)).map(PyDatabase::of)
+}
+
+/// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert`, `update`, `delete`
+/// and `merge` take committed writes, `None` for each it does not take. `tables` are `scan_database`'s.
+#[pyfunction]
+#[pyo3(signature = (tables, scan, insert, update, delete, merge))]
+fn open_scanning(
+    tables: Vec<(String, String, Vec<u8>, Vec<String>)>,
+    scan: Py<PyAny>,
+    insert: Option<Py<PyAny>>,
+    update: Option<Py<PyAny>>,
+    delete: Option<Py<PyAny>>,
+    merge: Option<Py<PyAny>>,
+) -> PyResult<PyDatabase> {
+    scan_database(tables, scan, insert, update, delete, merge).map(PyDatabase::of)
+}
+
+/// The tables and RPCs there are in it, and those added to it later.
+#[pyfunction]
+fn open_functions(functions: &PyFunctionDatabase) -> PyDatabase {
+    PyDatabase { inner: Arc::clone(&functions.inner) as _ }
+}
 
 #[pyclass(name = "Server")]
 struct PyServer {
     served: Arc<Served>,
     events: Option<Arc<Mutex<Receiver<Event>>>>,
-    /// Those `refresh` can read again.
-    postgres: StdMutex<HashMap<String, Refreshable>>,
 }
 
 #[pymethods]
@@ -102,85 +180,25 @@ impl PyServer {
         Self {
             served: Arc::new(Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events)),
             events: receiver,
-            postgres: StdMutex::default(),
         }
     }
 
-    /// `grants`: `GrantTuple`s; `None` for no grants, so everything is reachable.
     /// `include`: a condition on a client's context; `None` for a database that is there for all.
-    #[pyo3(signature = (name, database, grants = None, include = None))]
-    fn add(
-        &self,
-        name: &str,
-        database: &PyFunctionDatabase,
-        grants: Option<Vec<GrantTuple>>,
-        include: Option<&str>,
-    ) -> PyResult<()> {
-        self.serve(name, Arc::clone(&database.inner) as Arc<dyn Database>, grants, include)
+    #[pyo3(signature = (name, database, include))]
+    fn add(&self, name: &str, database: &PyDatabase, include: Option<&str>) -> PyResult<()> {
+        let include = include.map(Include::new).transpose();
+        let include = include.map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
+        let database = Arc::clone(&database.inner);
+        self.served.add(name, database, include).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    /// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert`,
-    /// `update`, `delete` and `merge` take committed writes, `None` for each it does not take.
-    /// `tables` are `scan_database`'s.
-    #[pyo3(signature = (name, tables, scan, insert = None, update = None, delete = None, merge = None, grants = None, include = None))]
-    #[allow(clippy::too_many_arguments)]
-    fn add_scanning(
-        &self,
-        name: &str,
-        tables: Vec<(String, String, Vec<u8>, Vec<String>)>,
-        scan: Py<PyAny>,
-        insert: Option<Py<PyAny>>,
-        update: Option<Py<PyAny>>,
-        delete: Option<Py<PyAny>>,
-        merge: Option<Py<PyAny>>,
-        grants: Option<Vec<GrantTuple>>,
-        include: Option<&str>,
-    ) -> PyResult<()> {
-        let database = scan_database(tables, scan, insert, update, delete, merge)?;
-        self.serve(name, Arc::new(database), grants, include)
-    }
-
-    /// Connects now and opens every granted table; `params` are the Postgres `Connector`'s.
-    fn add_postgres(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        params: HashMap<String, String>,
-        grants: Vec<GrantTuple>,
-        include: Option<&str>,
-    ) -> PyResult<()> {
-        let tables = granted(&grants);
-        let runtime = pyo3_async_runtimes::tokio::get_runtime();
-        let database = py
-            .detach(|| runtime.block_on(SqlDatabase::postgres(params, tables)))
-            .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
-        let database = Arc::new(database);
-        self.serve(name, Arc::clone(&database) as Arc<dyn Database>, Some(grants.clone()), include)?;
-        self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
-        Ok(())
-    }
-
-    /// `tables`: `(schema, table, path)`.
-    #[pyo3(signature = (name, tables, grants = None, include = None))]
-    fn add_files(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        tables: Vec<(String, String, String)>,
-        grants: Option<Vec<GrantTuple>>,
-        include: Option<&str>,
-    ) -> PyResult<()> {
-        let runtime = pyo3_async_runtimes::tokio::get_runtime();
-        let database = py
-            .detach(|| runtime.block_on(FilesDatabase::open(tables)))
-            .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
-        self.serve(name, Arc::new(database), grants, include)
+    /// Serves `database` as `name` from now on, to whom it was served before.
+    fn replace(&self, name: &str, database: &PyDatabase) -> PyResult<()> {
+        self.served.replace(name, Arc::clone(&database.inner)).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn remove(&self, name: &str) -> PyResult<()> {
-        self.served.remove(name).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        self.postgres.lock().expect("postgres lock poisoned").remove(name);
-        Ok(())
+        self.served.remove(name).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// A client was refused before it had a `Connection`.
@@ -197,56 +215,6 @@ impl PyServer {
                 None => Err(PyValueError::new_err("the server is gone")),
             }
         })
-    }
-
-    /// Reads a Postgres database's tables again. Returns why any that are granted are not served.
-    fn refresh(&self, py: Python<'_>, name: &str) -> PyResult<Vec<String>> {
-        let known = self.postgres.lock().expect("postgres lock poisoned").get(name).cloned();
-        let (before, grants) =
-            known.ok_or_else(|| PyValueError::new_err(format!("no Postgres database named {name} is served")))?;
-        let runtime = pyo3_async_runtimes::tokio::get_runtime();
-        let (database, mut problems) = py
-            .detach(|| runtime.block_on(before.reopened(granted(&grants))))
-            .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
-        let database = Arc::new(database);
-        let inner = Arc::clone(&database) as Arc<dyn Database>;
-        let (governed, misfits) = Governed::of_those_that_fit(&inner, specs(grants.clone()));
-        problems.extend(misfits);
-        self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
-        self.served.replace(name, Arc::new(governed)).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(problems)
-    }
-}
-
-fn granted(grants: &[GrantTuple]) -> Vec<(String, String)> {
-    let mut tables: Vec<(String, String)> = grants.iter().map(|(s, t, ..)| (s.clone(), t.clone())).collect();
-    tables.sort_unstable();
-    tables.dedup();
-    tables
-}
-
-fn specs(grants: Vec<GrantTuple>) -> Vec<GrantSpec> {
-    grants
-        .into_iter()
-        .map(|(schema, table, verb, filter, check)| GrantSpec { schema, table, verb, filter, check })
-        .collect()
-}
-
-impl PyServer {
-    fn serve(
-        &self,
-        name: &str,
-        inner: Arc<dyn Database>,
-        grants: Option<Vec<GrantTuple>>,
-        include: Option<&str>,
-    ) -> PyResult<()> {
-        let served: Arc<dyn Database> = match grants {
-            None => inner,
-            Some(grants) => Arc::new(Governed::new(inner, specs(grants)).map_err(PyValueError::new_err)?),
-        };
-        let include = include.map(Include::new).transpose();
-        let include = include.map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
-        self.served.add(name, served, include).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
 
@@ -336,8 +304,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime.enable_all().thread_stack_size(WORKER_STACK);
     pyo3_async_runtimes::tokio::init(runtime);
     m.add_class::<PyServer>()?;
+    m.add_class::<PyDatabase>()?;
     m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PyConnection>()?;
+    m.add_function(wrap_pyfunction!(open_postgres, m)?)?;
+    m.add_function(wrap_pyfunction!(open_files, m)?)?;
+    m.add_function(wrap_pyfunction!(open_scanning, m)?)?;
+    m.add_function(wrap_pyfunction!(open_functions, m)?)?;
     m.add_function(wrap_pyfunction!(token_of, m)?)?;
     m.add_function(wrap_pyfunction!(hello_pending, m)?)?;
     m.add_function(wrap_pyfunction!(hello_err, m)?)?;

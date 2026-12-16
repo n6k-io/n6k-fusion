@@ -5,7 +5,7 @@ from collections.abc import Callable
 import duckdb
 import psycopg
 import pytest
-from helpers import A, B, C, postgres, run_within
+from helpers import A, B, C, add_postgres, run_within
 from n6k_fusion import Server
 
 
@@ -74,7 +74,7 @@ def test_join(
 def test_bytes_and_infinity(tasks: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     tasks.execute("DROP TABLE IF EXISTS public.raw; CREATE TABLE public.raw (n integer, b bytea, f float8, r real)")
     tasks.execute(r"INSERT INTO public.raw VALUES (1, '\x00ff5c27', 'Infinity', '-Infinity'), (2, 'plain', 1, 1)")
-    server.add("raw", postgres(public__raw={"select": True}))
+    add_postgres(server, "raw", public__raw={"select": True})
     client.execute(f"ATTACH 'n6k://{server_url}' AS raw (TYPE n6k)")
     for where in [r"b = '\x00\xFF\x5C\x27'::BLOB", "f = 'inf'::DOUBLE", "r = '-inf'::FLOAT", "f > 5", "b <> 'plain'::BLOB"]:
         assert run_within(client, f"SELECT n FROM raw.public.raw WHERE {where}") == [(1,)], where
@@ -115,7 +115,7 @@ def test_same_table_name_in_two_schemas(
     tasks.execute("CREATE SCHEMA n6k_other")
     tasks.execute("CREATE TABLE n6k_other.tasks (n integer, id uuid)")
     tasks.execute("INSERT INTO n6k_other.tasks VALUES (7, %s)", [B])
-    server.add("two", postgres(public__tasks={"select": True}, n6k_other__tasks={"select": True}))
+    add_postgres(server, "two", public__tasks={"select": True}, n6k_other__tasks={"select": True})
     client.execute(f"ATTACH 'n6k://{server_url}' AS two (TYPE n6k)")
     sql = "SELECT a.n, b.n FROM two.public.tasks a JOIN two.n6k_other.tasks b ON a.id = b.id"
     assert run_within(client, sql) == [(2, 7)]

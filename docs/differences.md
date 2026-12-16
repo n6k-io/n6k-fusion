@@ -38,8 +38,9 @@ Types DuckDB or Arrow has no equal for are served as another:
 - They compare as that type: enums sort by label, `citext` is case-sensitive.
 - An array of more than one dimension, or `NaN` in a `numeric(p, s)`, fails the query, naming the column.
 
-- Tables are read when the database is added. After an `ALTER TABLE`, `server.refresh(name)` takes it up and tells
-  attached clients (`CATALOG_INVALIDATED`). A granted table that is gone, or whose filter names a column that is, is
+- Tables are read when the database is added. After an `ALTER TABLE`, its `sync()` takes it up and tells
+  attached clients (`CATALOG_INVALIDATED`). Without `tables=`, it then finds new tables too, and a grant of `"*"` shows
+  them. A granted table that is gone, or whose filter names a column that is, is
   logged and no longer served.
 
 ## Files
@@ -50,8 +51,8 @@ Tables that are Parquet files on the server's disk (`Files`). Clients only read 
 - `name=value` directories are columns, always `VARCHAR`: `year=2024` is compared as `'2024'`. If the files hold a column
   of the same name, the directory's value is served.
 - A grant or a condition on such a column keeps the files it rules out from being opened.
-- Columns are read when the database is added. Files are listed for each read, so two reads in one transaction may see
-  different files. A column that a later file lacks is null; one only it has is not served.
+- Columns are read when the database is added, and at each `sync()`. Files are listed for each read, so two reads in one transaction may see
+  different files. A column that a later file lacks is null; one only it has is not served until a `sync()`.
 - The database is not added if its files are not all in the same `name=value` directories. A file added later that is not is
   left out, without an error.
 

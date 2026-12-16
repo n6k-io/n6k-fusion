@@ -16,9 +16,9 @@ against it, and changes to the model are made here.
 
 ## Boundary
 
-- **With grants.** The client reaches only the granted tables, verbs and rows.
-- **Without grants.** The client reaches everything in the database.
-- **RPC.** Host code, not covered by grants. Any client of the database can call it.
+- **Grants.** The client reaches only the granted tables, verbs, rows and RPCs. A database is not served without any:
+  `"*"` grants every table and RPC that has no entry of its own, those added later too.
+- **RPC.** Host code. What it does for a client who may call it is up to it.
 
 - **`include`.** A client a database is not there for is told nothing of it: opening it says what opening a name that is
   not served does.
@@ -43,7 +43,7 @@ against it, and changes to the model are made here.
 A mistake by the trusted host. It is not a vulnerability. n6k-fusion should fail with a clear error where it
 can, but it does not have to stay safe. Examples:
 
-- Granting more than intended, or serving a database without grants.
+- Granting more than intended, such as with `"*"`.
 - Granting a view that exposes more than intended.
 - An RPC that does not check who is calling it.
 

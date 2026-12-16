@@ -6,7 +6,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from helpers import connect, run_within
+from helpers import EVERYTHING, connect, run_within
 from n6k_fusion import Files, Server
 
 MB = 1 << 20
@@ -23,8 +23,8 @@ def write(path: Path, **columns: Any) -> None:
 def serve(server: Server, host: str) -> Serve:
     """Serves ``main.events`` as ``d``, and gives a function that queries it as a tenant."""
 
-    def serve(path: Path | str, grants: dict[str, dict[str, Any]] | None = None) -> Callable[..., Any]:
-        server.add("d", Files({"main.events": str(path)}, grants=grants))
+    def serve(path: Path | str, grants: dict[str, dict[str, Any]] = EVERYTHING) -> Callable[..., Any]:
+        server.add("d", Files({"main.events": path}), grants=grants)
 
         def ask(sql: str, tenant: int = 1) -> list[tuple[object, ...]]:
             client = connect(host, f"ann/{tenant}")
@@ -73,8 +73,8 @@ def test_limit(tmp_path: Path, serve: Serve) -> None:
     assert ask("SELECT id FROM d.main.events WHERE id >= 10 LIMIT 3 OFFSET 2") == [(12,), (13,), (14,)]
 
 
-@pytest.mark.parametrize("grants", [None, {"main.events": {"select": True, "insert": True}}], ids=["none", "insert"])
-def test_write_is_refused(tmp_path: Path, serve: Serve, grants: dict[str, dict[str, Any]] | None) -> None:
+@pytest.mark.parametrize("grants", [{"main.events": {"select": True}}, EVERYTHING], ids=["select", "everything"])
+def test_write_is_refused(tmp_path: Path, serve: Serve, grants: dict[str, dict[str, Any]]) -> None:
     write(tmp_path / "a.parquet", id=[1])
     ask = serve(tmp_path / "*.parquet", grants)
     with pytest.raises(duckdb.Error):
@@ -88,14 +88,14 @@ def test_write_is_refused(tmp_path: Path, serve: Serve, grants: dict[str, dict[s
 def test_bad_path_fails_at_add(tmp_path: Path, server: Server, path: str, message: str) -> None:
     path = path if "://" in path else f"{tmp_path}/{path}"
     with pytest.raises(ValueError, match=f"main.events.*{message}"):
-        server.add("d", Files({"main.events": path}))
+        server.add("d", Files({"main.events": path}), grants=EVERYTHING)
 
 
 def test_table_over_the_memory_limit_streams(tmp_path: Path, web: Any) -> None:
     small = Server(client_memory_limit=4 * MB)
     for n in range(16):
         write(tmp_path / f"{n}.parquet", id=list(range(1024)), name=[f"{n}-{i}-{'x' * 1000}" for i in range(1024)])
-    small.add("d", Files({"main.events": f"{tmp_path}/"}))
+    small.add("d", Files({"main.events": f"{tmp_path}/"}), grants=EVERYTHING)
     n = next(web.numbers)
     web.servers[n] = small
     try:

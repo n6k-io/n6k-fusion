@@ -62,6 +62,14 @@ impl FunctionDatabase {
         insert_new(&self.rpcs, schema, name, Arc::new(rpc))
     }
 
+    pub fn remove_table(&self, schema: &str, name: &str) {
+        self.tables.write().expect("tables lock poisoned").remove(&(schema.to_owned(), name.to_owned()));
+    }
+
+    pub fn remove_rpc(&self, schema: &str, name: &str) {
+        self.rpcs.write().expect("rpcs lock poisoned").remove(&(schema.to_owned(), name.to_owned()));
+    }
+
     fn function_table(&self, schema: &str, name: &str) -> Option<Arc<FunctionTable>> {
         self.tables
             .read()

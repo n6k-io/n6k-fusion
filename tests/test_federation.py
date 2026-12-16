@@ -13,18 +13,18 @@ from helpers import (
     PG_DATABASE,
     SCAN,
     PgAttach,
-    postgres,
+    add_postgres,
     read_rel,
     run_plan,
     run_within,
 )
-from n6k_fusion import Database, Server
+from n6k_fusion import Functions, Server
 
 JOIN = "SELECT u.name, o.total FROM pg.public.users u JOIN pg.public.orders o ON o.user_id = u.id"
 
 
 def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: dict[str, object]) -> None:
-    server.add("pg", postgres(**grants))
+    add_postgres(server, "pg", **grants)
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
 
 
@@ -84,7 +84,7 @@ def test_literal_reaches_postgres_unchanged(
 def test_joined_values_reach_postgres_unchanged(
     pg_tables: None,
     server: Server,
-    database: Database,
+    database: Functions,
     server_url: str,
     client: duckdb.DuckDBPyConnection,
     value: str,
@@ -109,7 +109,7 @@ async def test_hostile_column_names_are_not_sql(
     pg_tables: None, server: Server, server_url: str, name: str, statements: Callable[[], list[str]]
 ) -> None:
     """A plan names its own output columns."""
-    server.add("pg", postgres(public__users={"select": True}))
+    add_postgres(server, "pg", public__users={"select": True})
     plan = copy.deepcopy(SCAN)
     read = read_rel(plan)
     read["namedTable"]["names"] = ["pg", "public", "users"]

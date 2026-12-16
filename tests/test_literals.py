@@ -6,7 +6,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import run_within
-from n6k_fusion import Database
+from n6k_fusion import Functions
 
 T = pa.table(
     {
@@ -19,7 +19,7 @@ T = pa.table(
 
 
 @pytest.fixture
-def updated(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[[str], object]:
+def updated(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[[str], object]:
     """What an UPDATE of one column hands to Python."""
     got: list[dict[str, object]] = []
     database.table("main.t", lambda: T, primary_keys=("id",), on_update=lambda rows, _: got.extend(rows.to_pylist()))

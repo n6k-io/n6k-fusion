@@ -1,10 +1,14 @@
-from n6k_fusion.database import Database, Grants
+from collections.abc import Sequence
+
+from n6k_fusion import _core
+from n6k_fusion.grants import split_name
+from n6k_fusion.provider import Provider
 
 
-class Postgres(Database):
-    """A Postgres database, read and written by clients as ``grants`` allow. Only the tables in ``grants`` are opened, so nothing
-    else in it is reachable; a grant's filter limits the rows a verb reaches, and ``include`` the clients, as for
-    ``Database``.
+class Postgres(Provider):
+    """A Postgres database. ``tables`` are those it has for a server to grant (``["schema.table"]``); without, all the
+    tables and views ``user`` may read, but no partition of another. Those are found when it is added and at each
+    ``sync``, so a grant of ``"*"`` then shows a table made since.
     Connects when added to a server. Each client transaction that reads or
     writes it has a connection of its own; a read outside one uses a shared pool."""
 
@@ -13,14 +17,25 @@ class Postgres(Database):
         *,
         host: str,
         database: str,
-        grants: Grants,
+        tables: Sequence[str] | None = None,
         user: str = "postgres",
         password: str = "",
         port: int = 5432,
         sslmode: str = "verify-full",
-        include: str | None = None,
     ) -> None:
-        super().__init__(grants=grants, include=include)
+        super().__init__()
+        if isinstance(tables, str):
+            raise TypeError(f"tables is a list of names, not {tables!r}")
+        self._tables = None if tables is None else [split_name(table) for table in tables]
         self._params = {"host": host, "port": str(port), "user": user, "db": database, "sslmode": sslmode}
         if password:
             self._params["pass"] = password
+
+    def _open(self) -> _core.Database:
+        return _core.open_postgres(self._params, self._tables)
+
+    def sync(self) -> None:
+        """Takes up changes to its tables, such as an ``ALTER TABLE``, wherever it is served. Attached clients are told,
+        and need not attach again; open transactions go on. A table that is gone, or that its grant no longer fits, is
+        logged and not served until a sync finds it whole. Blocks: from async code, use ``asyncio.to_thread``."""
+        self._sync()

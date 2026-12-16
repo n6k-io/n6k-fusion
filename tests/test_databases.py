@@ -7,8 +7,8 @@ import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import connect, hello, recv, run_within
-from n6k_fusion import Database, Server
+from helpers import EVERYTHING, connect, hello, recv, run_within
+from n6k_fusion import Functions, Postgres, Server
 from n6k_protocol import pack_frame, unpack_frame
 from providers import PROVIDERS, Grants, Provider, Row
 
@@ -17,11 +17,11 @@ B = pa.table({"id": pa.array([2], pa.int64())})
 
 
 @pytest.fixture
-def two(server: Server, database: Database) -> Server:
+def two(server: Server, database: Functions) -> Server:
     database.table("main.a", lambda: A)
-    other = Database()
+    other = Functions()
     other.table("main.b", lambda: B)
-    server.add("other", other)
+    server.add("other", other, grants=EVERYTHING)
     return server
 
 
@@ -51,7 +51,7 @@ def test_unknown_name_is_refused(two: Server, server_url: str, client: duckdb.Du
 
 def test_name_taken_twice_is_refused(server: Server) -> None:
     with pytest.raises(ValueError, match="already"):
-        server.add("db", Database())
+        server.add("db", Functions(), grants={})
 
 
 async def test_catalog_list(two: Server, server_url: str) -> None:
@@ -74,7 +74,7 @@ GRANTED: Grants = {"main.items": {"select": True}}
 
 
 def test_included_client_reads(provider: Provider, server: Server, host: str) -> None:
-    server.add("d", provider.make(ROWS, GRANTED, include="$sub = 'hr'"))
+    server.add("d", provider.make(ROWS), grants=GRANTED, include="$sub = 'hr'")
     assert ids(connect(host, "hr/1")) == [1, 2]
 
 
@@ -95,15 +95,15 @@ async def listed(host: str, path: str) -> tuple[list[str], list[str]]:
 
 @pytest.mark.parametrize("path", ["ann/1/ws", "anon/ws"], ids=["does not match", "not in the context"])
 async def test_excluded_client_is_told_nothing(provider: Provider, server: Server, host: str, path: str) -> None:
-    server.add("d", provider.make(ROWS, GRANTED, include="$sub = 'hr'"))
-    server.add("open", provider.make(ROWS, GRANTED))
+    server.add("d", provider.make(ROWS), grants=GRANTED, include="$sub = 'hr'")
+    server.add("open", provider.make(ROWS), grants=GRANTED)
     names, said = await listed(host, path)
     assert names == ["db", "open"]
     assert said[0] == said[1]
 
 
 async def test_included_client_is_told(provider: Provider, server: Server, host: str) -> None:
-    server.add("d", provider.make(ROWS, GRANTED, include="$sub = 'hr'"))
+    server.add("d", provider.make(ROWS), grants=GRANTED, include="$sub = 'hr'")
     names, said = await listed(host, "hr/1/ws")
     assert names == ["d", "db"] and said[0] == "None"
 
@@ -125,9 +125,9 @@ async def test_clients_a_database_is_for_are_told_of_it(server: Server, host: st
     async with websockets.connect(f"ws://{host}/hr/1/ws") as hr, websockets.connect(f"ws://{host}/ann/1/ws") as ann:
         await hello(hr)
         await hello(ann)
-        server.add("open", Database())
+        server.add("open", Functions(), grants={})
         assert (await told(hr), await told(ann)) == (["db", "open"], ["db", "open"])
-        server.add("staff", Database(include="$sub = 'hr'"))
+        server.add("staff", Functions(), grants={}, include="$sub = 'hr'")
         assert (await told(hr), await told(ann)) == (["db", "open", "staff"], None)
         server.remove("staff")
         assert (await told(hr), await told(ann)) == (["db", "open"], None)
@@ -138,7 +138,7 @@ async def test_clients_a_database_is_for_are_told_of_it(server: Server, host: st
 def test_removed_database_refuses_the_next_statement(
     provider: Provider, server: Server, host: str
 ) -> None:
-    server.add("d", provider.make(ROWS, {"main.items": {"select": True, "insert": True}}))
+    server.add("d", provider.make(ROWS), grants={"main.items": {"select": True, "insert": True}})
     client = connect(host, "ann/1")
     client.execute("BEGIN")
     run_within(client, "INSERT INTO d.main.items VALUES (3, 'cy', 3.0, 'x')")
@@ -151,24 +151,26 @@ def test_removed_database_refuses_the_next_statement(
     with pytest.raises(duckdb.Error, match="no database named d"):
         connect(host, "ann/1")
 
-    server.add("d", provider.make(ROWS, GRANTED))
+    server.add("d", provider.make(ROWS), grants=GRANTED)
     assert ids(client) == [1, 2]
 
 
 def test_database_put_back_for_others_is_gone(server: Server, host: str) -> None:
     provider = PROVIDERS["functions"]()
-    server.add("d", provider.make(ROWS, GRANTED))
+    server.add("d", provider.make(ROWS), grants=GRANTED)
     client = connect(host, "ann/1")
     assert ids(client) == [1, 2]
     server.remove("d")
-    server.add("d", provider.make(ROWS, GRANTED, include="$sub = 'hr'"))
+    server.add("d", provider.make(ROWS), grants=GRANTED, include="$sub = 'hr'")
     with pytest.raises(duckdb.Error, match="no database named d"):
         ids(client)
 
 
-def test_refresh_keeps_who_a_database_is_for(server: Server, host: str, pg_tables: None) -> None:
-    server.add("d", PROVIDERS["postgres"]().make(ROWS, GRANTED, include="$sub = 'hr'"))
-    server.refresh("d")
+def test_sync_keeps_who_a_database_is_for(server: Server, host: str, pg_tables: None) -> None:
+    upstream = PROVIDERS["postgres"]().make(ROWS)
+    assert isinstance(upstream, Postgres)
+    server.add("d", upstream, grants=GRANTED, include="$sub = 'hr'")
+    upstream.sync()
     assert ids(connect(host, "hr/1")) == [1, 2]
     with pytest.raises(duckdb.Error, match="no database named d"):
         connect(host, "ann/1")
@@ -182,7 +184,7 @@ def test_removing_what_is_not_served(server: Server) -> None:
 @pytest.mark.parametrize("include", ["$sub = ", "name = 'x'", "1", "'yes'"])
 def test_bad_include_fails_at_add(server: Server, include: str) -> None:
     with pytest.raises(ValueError, match="include"):
-        server.add("d", Database(include=include))
+        server.add("d", Functions(), grants={}, include=include)
 
 
 @pytest.mark.parametrize(
@@ -190,6 +192,6 @@ def test_bad_include_fails_at_add(server: Server, include: str) -> None:
     [("$tenant > 3", True), ("$tenant = 1 OR $sub LIKE 'a%'", True), ("$sub", False), ("$sub = NULL", False), ("$tenant / 0 = 1", False)],
 )
 async def test_include_conditions(server: Server, host: str, include: str, there: bool) -> None:
-    server.add("d", Database(include=include))
+    server.add("d", Functions(), grants={}, include=include)
     names, _ = await listed(host, "ann/4/ws")
     assert names == (["d", "db"] if there else ["db"])

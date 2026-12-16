@@ -6,7 +6,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import run_within
-from n6k_fusion import Database
+from n6k_fusion import Functions
 
 ITEMS = pa.table(
     {
@@ -67,7 +67,7 @@ QUERIES = {
 
 
 @pytest.fixture
-def db(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+def db(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
     database.table("main.items", lambda: ITEMS)
     database.table("main.orders", lambda: ORDERS)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
@@ -107,7 +107,7 @@ KNOWN_DIFFERENCES = [
 
 
 @pytest.fixture
-def edges(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+def edges(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
     database.table("main.edges", lambda: EDGES)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     return client

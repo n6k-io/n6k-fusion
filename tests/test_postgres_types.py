@@ -4,7 +4,7 @@
 import duckdb
 import psycopg
 import pytest
-from helpers import TYPES, PgAttach, postgres, quoted, run_within
+from helpers import TYPES, PgAttach, add_postgres, quoted, run_within
 from n6k_fusion import Server
 
 
@@ -22,7 +22,7 @@ def in_duckdb(name: str) -> str:
 
 
 def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: dict[str, object]) -> None:
-    server.add("pg", postgres(**grants))
+    add_postgres(server, "pg", **grants)
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
 
 

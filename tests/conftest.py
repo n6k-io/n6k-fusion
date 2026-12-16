@@ -12,6 +12,7 @@ import psycopg
 import pytest
 import uvicorn
 from helpers import (
+    EVERYTHING,
     PG,
     PG_DATABASE,
     PG_LOG,
@@ -19,10 +20,10 @@ from helpers import (
     TASKS,
     TYPES,
     PgAttach,
-    postgres,
+    add_postgres,
     quoted,
 )
-from n6k_fusion import Database, Server
+from n6k_fusion import Functions, Server
 from providers import PROVIDERS, Provider
 from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
@@ -30,8 +31,8 @@ from starlette.websockets import WebSocket
 
 
 @pytest.fixture
-def database() -> Database:
-    return Database()
+def database() -> Functions:
+    return Functions()
 
 
 @pytest.fixture(autouse=True)
@@ -42,10 +43,10 @@ def released() -> Iterator[None]:
 
 
 @pytest.fixture
-def server(database: Database) -> Server:
+def server(database: Functions) -> Server:
     """Serves ``database`` as ``db``."""
     server = Server()
-    server.add("db", database)
+    server.add("db", database, grants=EVERYTHING)
     return server
 
 
@@ -158,8 +159,13 @@ def admin(pg_tables: None) -> Iterator[psycopg.Connection]:
 
 
 @pytest.fixture
-def statements() -> Callable[[], list[str]]:
-    """The statements Postgres logged since the fixture began."""
+def statements(postgres_log: Callable[[], list[str]]) -> Callable[[], list[str]]:
+    """The statements Postgres logged since the fixture began, but those that describe its tables."""
+    return lambda: [line for line in postgres_log() if "pg_" not in line]
+
+
+@pytest.fixture
+def postgres_log() -> Callable[[], list[str]]:
     if not PG_LOG.exists():
         pytest.fail(f"{PG_LOG} is not readable; these tests read the statements Postgres logs")
     start = PG_LOG.stat().st_size
@@ -168,7 +174,7 @@ def statements() -> Callable[[], list[str]]:
         with PG_LOG.open(errors="replace") as log:
             log.seek(start)
             lines = log.read().splitlines()
-        return [line for line in lines if ("statement: " in line or "execute " in line) and "pg_" not in line]
+        return [line for line in lines if "statement: " in line or "execute " in line]
 
     return read
 
@@ -191,7 +197,7 @@ def pg_attach(admin: psycopg.Connection, server: Server, server_url: str, client
     """)
 
     def attach(**grants: dict[str, object]) -> duckdb.DuckDBPyConnection:
-        server.add("pg", postgres(**grants))
+        add_postgres(server, "pg", **grants)
         client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
         return client
 
@@ -219,7 +225,7 @@ def typed(pg_tables: None, server: Server, server_url: str, client: duckdb.DuckD
 def tasks(pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Iterator[psycopg.Connection]:
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
         conn.execute(TASKS)  # type: ignore[arg-type]
-        server.add("pg", postgres(public__tasks={"select": True}, public__notes={"select": True}))
+        add_postgres(server, "pg", public__tasks={"select": True}, public__notes={"select": True})
         client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
         client.execute("SET TimeZone = 'UTC'")
         yield conn

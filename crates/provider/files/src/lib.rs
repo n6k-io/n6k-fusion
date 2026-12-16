@@ -10,7 +10,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionConfig;
-use n6k_fusion_core::database::{Commits, Database, TableInfo};
+use n6k_fusion_core::database::{Commits, Database, DatabaseError, Problems, TableInfo};
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::held::scan_of;
 use n6k_fusion_core::memory;
@@ -19,20 +19,42 @@ use n6k_fusion_core::write::{Output, Plan};
 
 use crate::table::Table;
 
+/// `(schema, name, path)`: a path is a file, a directory, or a directory's files by a glob.
+pub type Asked = (String, String, String);
+
 pub struct FilesDatabase {
-    tables: Vec<Table>,
+    asked: Vec<Asked>,
+    tables: Vec<Arc<Table>>,
 }
 
 impl FilesDatabase {
-    /// `tables` are `(schema, name, path)`: a path is a file, a directory, or a directory's files by a glob.
-    pub async fn open(tables: Vec<(String, String, String)>) -> Result<Self, String> {
+    pub async fn open(asked: Vec<Asked>) -> Result<Self, String> {
+        let (opened, problems) = Self::open_those_there(asked).await?;
+        problems.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
+    }
+
+    async fn open_those_there(asked: Vec<Asked>) -> Result<(Self, Problems), String> {
         let state = session().map_err(|e| e.to_string())?;
-        let mut opened = Vec::new();
-        for (schema, name, path) in tables {
-            let table = Table::open(&state, &schema, &name, &path).await;
-            opened.push(table.map_err(|e| format!("{schema}.{name}: {e}"))?);
+        let mut tables = Vec::new();
+        let mut problems = Problems::new();
+        for (schema, name, path) in &asked {
+            match Table::open(&state, schema, name, path).await {
+                Ok(table) => tables.push(Arc::new(table)),
+                Err(why) => problems.push((format!("{schema}.{name}"), why)),
+            }
         }
-        Ok(Self { tables: opened })
+        Ok((Self { asked, tables }, problems))
+    }
+
+    /// This database with one table more.
+    pub async fn added(&self, table: Asked) -> Result<Self, String> {
+        if self.asked.iter().any(|(schema, name, _)| (schema, name) == (&table.0, &table.1)) {
+            return Err(DatabaseError::Duplicate { schema: table.0, name: table.1 }.to_string());
+        }
+        let mut one = Self::open(vec![table]).await?;
+        one.asked.splice(..0, self.asked.iter().cloned());
+        one.tables.splice(..0, self.tables.iter().cloned());
+        Ok(one)
     }
 }
 
@@ -84,6 +106,11 @@ impl Database for FilesDatabase {
         let table = self.tables.iter().find(|t| t.info.schema == schema && t.info.name == name);
         let table = table.ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{name}")))?;
         read::read(&session()?, table, scan, predicate).await.map(Output::Rows)
+    }
+
+    async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
+        let (opened, problems) = Self::open_those_there(self.asked.clone()).await?;
+        Ok(Some((Arc::new(opened), problems)))
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {

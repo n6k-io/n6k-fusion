@@ -303,6 +303,14 @@ impl PyFunctionDatabase {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    fn remove_table(&self, schema: &str, name: &str) {
+        self.inner.remove_table(schema, name);
+    }
+
+    fn remove_rpc(&self, schema: &str, name: &str) {
+        self.inner.remove_rpc(schema, name);
+    }
+
     /// `params`: `(name, DuckDB type, default SQL text or None)`.
     fn add_rpc(
         &self,

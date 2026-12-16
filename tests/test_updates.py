@@ -6,8 +6,8 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import ITEMS, run_within
-from n6k_fusion import Database, Server
+from helpers import EVERYTHING, ITEMS, run_within
+from n6k_fusion import CustomProvider, Functions, Server
 
 ROWS = pa.table(
     {
@@ -36,7 +36,7 @@ class Hooks:
 def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[..., Hooks]:
     def serve(grants: dict[str, dict[str, Any]] | None = None, primary_keys: tuple[str, ...] = ("id",)) -> Hooks:
         hooks = Hooks()
-        database = Database(grants=grants)
+        database = Functions()
         database.table(
             "main.items",
             lambda: ROWS,
@@ -44,7 +44,7 @@ def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) ->
             on_update=hooks.update,
             on_delete=hooks.delete,
         )
-        server.add("w", database)
+        server.add("w", database, grants=grants or EVERYTHING)
         client.execute(f"ATTACH 'n6k://{server_url}' AS w (TYPE n6k)")
         return hooks
 
@@ -90,7 +90,7 @@ def test_needs_a_primary_key(serve: Callable[..., Hooks], client: duckdb.DuckDBP
     assert hooks.deletes == []
 
 
-class Store(Database):
+class Store(CustomProvider):
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[tuple[str, str, object]] = []
@@ -113,7 +113,7 @@ class Store(Database):
 
 def test_subclass_update_and_delete(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     store = Store()
-    server.add("s", store)
+    server.add("s", store, grants=EVERYTHING)
     client.execute(f"ATTACH 'n6k://{server_url}' AS s (TYPE n6k)")
     assert run_within(client, "UPDATE s.main.items SET price = 9 WHERE id = 1") == [(1,)]
     assert run_within(client, "DELETE FROM s.main.items WHERE id = 4") == [(1,)]

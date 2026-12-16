@@ -9,8 +9,8 @@ import psycopg
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from helpers import PG, PG_DATABASE, connect, postgres, run_within
-from n6k_fusion import Database, Server
+from helpers import EVERYTHING, PG, PG_DATABASE, add_postgres, connect, run_within
+from n6k_fusion import CustomProvider, Functions, Server
 
 DOCS = pa.table(
     {
@@ -24,9 +24,9 @@ DOCS = pa.table(
 @pytest.fixture
 def owned(server: Server) -> Callable[[dict[str, dict[str, object]]], None]:
     def add(grants: dict[str, dict[str, object]]) -> None:
-        database = Database(grants=grants)
+        database = Functions()
         database.table("main.docs", lambda: DOCS)
-        server.add("d", database)
+        server.add("d", database, grants=grants)
 
     return add
 
@@ -47,15 +47,15 @@ def test_callbacks_see_the_context(server: Server, host: str) -> None:
         seen.append(n6k_fusion.context())
         return DOCS
 
-    database = Database()
+    database = Functions()
     database.table("main.docs", docs, arrow_schema=DOCS.schema)
-    server.add("d", database)
+    server.add("d", database, grants=EVERYTHING)
     run_within(connect(host, "ann/1"), "SELECT count(*) FROM d.main.docs")
     assert seen[-1] == {"sub": "ann", "tenant": 1}
 
 
 def test_subclass_scan_sees_the_context(server: Server, host: str) -> None:
-    class Mine(Database):
+    class Mine(CustomProvider):
         def tables(self) -> dict[str, pa.Schema]:
             return {"main.docs": DOCS.schema}
 
@@ -63,14 +63,14 @@ def test_subclass_scan_sees_the_context(server: Server, host: str) -> None:
             sub = n6k_fusion.context()["sub"]
             return DOCS.filter(pc.equal(DOCS["owner"], sub)).select(columns)
 
-    server.add("d", Mine())
+    server.add("d", Mine(), grants=EVERYTHING)
     assert ids(connect(host, "bob/1")) == [2]
 
 
 def test_postgres_grant_reads_the_context(
     pg_tables: None, server: Server, host: str, statements: Callable[[], list[str]]
 ) -> None:
-    server.add("d", postgres(public__users={"select": "tenant = $tenant"}))
+    add_postgres(server, "d", public__users={"select": "tenant = $tenant"})
     rows = run_within(connect(host, "ann/2"), "SELECT name FROM d.public.users")
     assert rows == [("bob",)]
     assert any('"tenant"' in s and "= 2)" in s for s in statements()), statements()
@@ -83,7 +83,7 @@ def test_postgres_grant_matches_only_the_exact_user(pg_tables: None, server: Ser
         conn.execute("DELETE FROM public.users")
         for i, name in enumerate(others):
             conn.execute("INSERT INTO public.users VALUES (%s, %s, 1)", [i, name])
-    server.add("d", postgres(public__users={"select": "name = $sub"}))
+    add_postgres(server, "d", public__users={"select": "name = $sub"})
     assert run_within(connect(host, f"{sub}/1"), "SELECT name FROM d.public.users") == [(sub,)]
 
 

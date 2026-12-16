@@ -5,12 +5,12 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import run_within
-from n6k_fusion import Database
+from n6k_fusion import Functions
 
 ITEMS = pa.table({"id": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
 
 
-def test_show_tables(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_show_tables(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     database.table("main.items", lambda: ITEMS, primary_keys=["id"])
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     tables = client.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'db'").fetchall()
@@ -19,13 +19,13 @@ def test_show_tables(database: Database, server_url: str, client: duckdb.DuckDBP
     assert [(c[0], c[1], c[3]) for c in columns] == [("id", "BIGINT", "PRI"), ("name", "VARCHAR", None)]
 
 
-def test_select_star(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_select_star(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     database.table("main.items", lambda: ITEMS, primary_keys=["id"])
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     assert run_within(client, "SELECT * FROM db.main.items") == [(1, "a"), (2, "b")]
 
 
-def test_select_calls_python_per_query(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_select_calls_python_per_query(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     rows = [ITEMS]
     database.table("main.items", lambda: rows[0], arrow_schema=ITEMS.schema)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
@@ -34,14 +34,14 @@ def test_select_calls_python_per_query(database: Database, server_url: str, clie
     assert run_within(client, "SELECT * FROM db.main.items") == [(2, "b")]
 
 
-def test_select_from_second_schema(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_select_from_second_schema(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     database.table("main.items", lambda: ITEMS)
     database.table("other.items", lambda: ITEMS.slice(0, 1))
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     assert run_within(client, "SELECT * FROM db.other.items") == [(1, "a")]
 
 
-def test_python_error_reaches_client(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_python_error_reaches_client(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     def broken() -> pa.Table:
         raise RuntimeError("source exploded")
 
@@ -52,7 +52,7 @@ def test_python_error_reaches_client(database: Database, server_url: str, client
 
 
 def test_interrupted_query_leaves_connection_usable(
-    database: Database, server_url: str, client: duckdb.DuckDBPyConnection
+    database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     release = threading.Event()
 
@@ -85,7 +85,7 @@ def test_interrupted_query_leaves_connection_usable(
     assert run_within(client, "SELECT * FROM db.main.items") == [(1, "a"), (2, "b")]
 
 
-def test_large_result_respects_credits(database: Database, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_large_result_respects_credits(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     n = 200_000
     big = pa.table({"id": pa.array(range(n), pa.int64()), "name": [f"n{i}" for i in range(n)]})
     database.table("main.big", lambda: big)

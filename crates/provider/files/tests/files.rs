@@ -110,3 +110,48 @@ fn what_cannot_be_served_is_refused() {
         opened("t", at("plain/")).await.unwrap();
     });
 }
+
+fn names(database: &dyn Database) -> Vec<String> {
+    database.tables().into_iter().map(|t| t.name).collect()
+}
+
+#[test]
+fn reopened_is_as_the_files_are_now() {
+    run(async {
+        let files = Files::make(&[row(1, "ann", 1.0, "x")]).await;
+        let hidden = files._directory.path().join("hidden.parquet");
+        let ids = batch(&[row(1, "ann", 1.0, "x")]).project(&[0]).unwrap();
+        let mut writer = ArrowWriter::try_new(File::create(&hidden).unwrap(), ids.schema(), None).unwrap();
+        writer.write(&ids).unwrap();
+        writer.close().unwrap();
+        let (changed, problems) = files.database().reopened().await.unwrap().unwrap();
+        assert_eq!(changed.table("main", "hidden").unwrap().arrow_schema.fields().len(), 1);
+        assert_eq!(problems, []);
+
+        std::fs::remove_file(&hidden).unwrap();
+        let (gone, problems) = changed.reopened().await.unwrap().unwrap();
+        assert_eq!(names(&*gone), ["items"]);
+        assert!(problems[0].0 == "main.hidden" && problems[0].1.contains("no files"), "{problems:?}");
+
+        write(&hidden, &[row(1, SECRET, 1.0, "x")]);
+        let (back, problems) = gone.reopened().await.unwrap().unwrap();
+        assert_eq!((names(&*back), problems), (names(&*files.database()), vec![]));
+    });
+}
+
+#[test]
+fn added_table_is_there_beside_the_rest() {
+    run(async {
+        let files = Files::make(&[row(1, "ann", 1.0, "x")]).await;
+        let path = files._directory.path().join("hidden.parquet").display().to_string();
+        let add = |name: &str, path: &str| ("main".to_owned(), name.to_owned(), path.to_owned());
+        let more = files.database.added(add("more", &path)).await.unwrap();
+        assert_eq!(names(&more), ["items", "hidden", "more"]);
+        let (again, _) = more.reopened().await.unwrap().unwrap();
+        assert_eq!(names(&*again), ["items", "hidden", "more"]);
+        for (bad, why) in [(add("more", &path), "already"), (add("none", "/none/*.parquet"), "no files")] {
+            let error = more.added(bad).await.err().expect(why);
+            assert!(error.contains(why), "{error}");
+        }
+    });
+}

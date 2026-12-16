@@ -23,7 +23,7 @@ SECRET = "tok-8c1f'5e\\2a"
 @pytest.fixture
 def server() -> Server:
     server = Server()
-    server.add("d", PROVIDERS["functions"]().make(ROWS, OWN))
+    server.add("d", PROVIDERS["functions"]().make(ROWS), grants=OWN)
     return server
 
 

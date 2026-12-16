@@ -7,7 +7,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import ITEMS, run_within
-from n6k_fusion import Database, Server
+from n6k_fusion import Functions, Server
 from test_writes import Recorder
 
 ROWS = pa.table(
@@ -27,10 +27,10 @@ def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) ->
 
     def serve(grants: dict[str, dict[str, Any]]) -> Recorder:
         recorder = Recorder()
-        database = Database(grants=grants)
+        database = Functions()
         database.table("main.items", lambda: ROWS, primary_keys=["id"], on_insert=recorder)
         database.table("main.hidden", lambda: ROWS)
-        server.add("g", database)
+        server.add("g", database, grants=grants)
         client.execute(f"ATTACH 'n6k://{server_url}' AS g (TYPE n6k)")
         return recorder
 
@@ -64,7 +64,7 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
     ],
 )
 def test_bad_grants_fail_at_add(server: Server, grants: dict[str, dict[str, Any]], message: str) -> None:
-    database = Database(grants=grants)
+    database = Functions()
     database.table("main.items", lambda: ROWS)
     with pytest.raises(ValueError, match=message):
-        server.add("g", database)
+        server.add("g", database, grants=grants)

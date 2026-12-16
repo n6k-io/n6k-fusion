@@ -17,7 +17,7 @@ import pyarrow as pa
 import pytest
 
 from helpers import PG, PG_DATABASE, run_within
-from n6k_fusion import Database, Postgres, Server
+from n6k_fusion import Functions, Postgres, Server
 
 Row = tuple[int, str | None, int | None, float | None]
 STOCK: list[Row] = [(1, "ann", 5, 1.0), (2, "bob", 8, 2.0), (3, "cy", 2, 3.0)]
@@ -36,7 +36,8 @@ class Python:
     def __init__(self, grants: dict[str, bool | str], merges: bool = True) -> None:
         self.rows = {row[0]: row for row in STOCK}
         self.calls: list[str] = []
-        self.database = Database(grants={"main.stock": grants, "main.deliveries": {"select": True}})
+        self.grants = {"main.stock": grants, "main.deliveries": {"select": True}}
+        self.database = Functions()
         hooks: dict[str, Any] = {"on_merge": self.merge} if merges else {}
         self.database.table(
             "main.stock",
@@ -101,8 +102,8 @@ class InPostgres:
             with conn.cursor() as cursor:
                 cursor.executemany("INSERT INTO public.stock VALUES (%s, %s, %s, %s)", STOCK)
                 cursor.executemany("INSERT INTO public.deliveries VALUES (%s, %s, %s, %s)", DELIVERIES)
-        grants_of = {"public.stock": grants, "public.deliveries": {"select": True}}
-        self.database = Postgres(**PG, sslmode="disable", grants=grants_of)
+        self.grants = {"public.stock": grants, "public.deliveries": {"select": True}}
+        self.database = Postgres(**PG, sslmode="disable", tables=list(self.grants))
 
     def connect(self) -> psycopg.Connection:
         return psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True)
@@ -121,7 +122,7 @@ class Served:
     def start(self, **grants: bool | str) -> "Served":
         made = {kind: {"PY": Python, "PG": InPostgres}[kind](grants or ALL) for kind in sorted(set(self.kinds))}
         for kind, held in made.items():
-            self.server.add(kind, held.database)
+            self.server.add(kind, held.database, grants=held.grants)
             self.client.execute(f"ATTACH 'n6k://{self.url}' AS {kind} (TYPE n6k)")
         self.held = made[self.kinds[0]]
         schema = {"PY": "main", "PG": "public"}
@@ -403,7 +404,7 @@ def test_update_from_does_not_reach_a_hidden_row(served: Served) -> None:
 def python(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[..., Python]:
     def start(merges: bool) -> Python:
         held = Python(ALL, merges)
-        server.add("PY", held.database)
+        server.add("PY", held.database, grants=held.grants)
         client.execute(f"ATTACH 'n6k://{server_url}' AS PY (TYPE n6k)")
         return held
 

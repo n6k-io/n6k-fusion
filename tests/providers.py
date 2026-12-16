@@ -2,11 +2,12 @@
 
 from typing import Any, Protocol
 
+import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pytest
 from helpers import ITEMS, PG, PG_DATABASE
-from n6k_fusion import Database, Postgres
+from n6k_fusion import CustomProvider, Functions, Postgres
 
 Row = tuple[int, str | None, float | None, str | None]
 Grants = dict[str, dict[str, Any]]
@@ -16,7 +17,7 @@ SECRET = "TOPSECRET-7f3a"
 class Provider(Protocol):
     transactional: bool
 
-    def make(self, rows: list[Row], grants: Grants, **options: Any) -> Database:
+    def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         """Serves `main.items`, holding `rows`, and `main.hidden`, holding SECRET."""
 
     def stored(self) -> list[Row]:
@@ -63,9 +64,9 @@ class OfHeld:
 
 
 class FunctionTables(OfHeld):
-    def make(self, rows: list[Row], grants: Grants, **options: Any) -> Database:
+    def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         held = self.held = Held(rows)
-        database = Database(grants=grants, **options)
+        database = Functions()
         database.table(
             "main.items",
             held.table,
@@ -78,9 +79,9 @@ class FunctionTables(OfHeld):
         return database
 
 
-class Computed(Database):
-    def __init__(self, held: Held, **options: Any) -> None:
-        super().__init__(**options)
+class Computed(CustomProvider):
+    def __init__(self, held: Held) -> None:
+        super().__init__()
         self.held = held
 
     def tables(self) -> dict[str, pa.Schema]:
@@ -106,9 +107,9 @@ class Computed(Database):
 
 
 class Subclass(OfHeld):
-    def make(self, rows: list[Row], grants: Grants, **options: Any) -> Database:
+    def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         self.held = Held(rows)
-        return Computed(self.held, grants=grants, **options)
+        return Computed(self.held)
 
 
 class InPostgres:
@@ -117,7 +118,7 @@ class InPostgres:
     def connect(self) -> psycopg.Connection:
         return psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True)
 
-    def make(self, rows: list[Row], grants: Grants, **options: Any) -> Database:
+    def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         with self.connect() as conn:
             conn.execute("""
                 SET client_min_messages = warning;
@@ -130,7 +131,7 @@ class InPostgres:
             with conn.cursor() as cursor:
                 cursor.executemany("INSERT INTO main.items VALUES (%s, %s, %s, %s)", rows)
                 cursor.execute("INSERT INTO main.hidden VALUES (1, %s, 1, 'x')", [SECRET])
-        return Postgres(**PG, sslmode="disable", grants=grants, **options)
+        return Postgres(**PG, sslmode="disable", tables=["main.items", "main.hidden"])
 
     def stored(self) -> list[Row]:
         with self.connect() as conn:

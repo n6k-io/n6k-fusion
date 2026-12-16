@@ -6,11 +6,12 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 
 import duckdb
+import n6k_fusion
 import pytest
 from conftest import Web
 from helpers import connect, run_within
-from n6k_fusion import Database, Event, Server
-from providers import PROVIDERS, Row
+from n6k_fusion import Event, Server
+from providers import PROVIDERS, Grants, Row
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y")]
 ALL = {"select": True, "insert": True, "update": True, "delete": True}
@@ -21,9 +22,9 @@ def hosted(web: Web) -> Iterator[Callable[..., str]]:
     """Serves ``d``, telling ``on_event``, and gives its host."""
     numbers = []
 
-    def hosted(on_event: object, database: Database) -> str:
+    def hosted(on_event: object, provider: n6k_fusion.Provider, grants: Grants) -> str:
         server = Server(on_event=on_event)  # type: ignore[arg-type]
-        server.add("d", database)
+        server.add("d", provider, grants=grants)
         numbers.append(next(web.numbers))
         web.servers[numbers[-1]] = server
         return f"127.0.0.1:{web.port}/{numbers[-1]}"
@@ -50,7 +51,7 @@ def test_statement_is_told_of(hosted: Callable[..., str], is_async: bool) -> Non
         await asyncio.sleep(0)
         events.append(event)
 
-    host = hosted(later if is_async else events.append, PROVIDERS["functions"]().make(ROWS, {"main.items": ALL}))
+    host = hosted(later if is_async else events.append, PROVIDERS["functions"]().make(ROWS), {"main.items": ALL})
     client = connect(host, "ann/7")
     before = datetime.now(UTC)
     run_within(client, "SELECT * FROM d.main.items")
@@ -66,7 +67,7 @@ def test_statement_is_told_of(hosted: Callable[..., str], is_async: bool) -> Non
 def test_merge_the_client_splits_is_one_statement(hosted: Callable[..., str], pg_tables: None) -> None:
     provider = PROVIDERS["postgres"]()
     events: list[Event] = []
-    client = connect(hosted(events.append, provider.make(ROWS, {"main.items": ALL})), "ann/7")
+    client = connect(hosted(events.append, provider.make(ROWS), {"main.items": ALL}), "ann/7")
     merge = """MERGE INTO d.main.items t USING (VALUES (1, 'new'), (9, 'nine')) s(id, name) ON t.id = s.id
                WHEN MATCHED THEN UPDATE SET name = md5(s.name) WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, md5(s.name))"""
     assert run_within(client, merge) == [(2,)]
@@ -84,7 +85,7 @@ def test_hook_that_raises_is_logged_and_called_again(
         events.append(event)
         raise RuntimeError("host's mistake")
 
-    client = connect(hosted(raises, PROVIDERS["functions"]().make(ROWS, {"main.items": ALL})), "ann/7")
+    client = connect(hosted(raises, PROVIDERS["functions"]().make(ROWS), {"main.items": ALL}), "ann/7")
     for _ in range(2):
         assert len(run_within(client, "SELECT * FROM d.main.items")) == 2
     assert len(of(events, "statement", 2)) == 2
@@ -95,7 +96,7 @@ def test_slow_hook_does_not_hold_up_a_client(hosted: Callable[..., str]) -> None
     async def slow(_: Event) -> None:
         await asyncio.sleep(30)
 
-    client = connect(hosted(slow, PROVIDERS["functions"]().make(ROWS, {"main.items": ALL})), "ann/7")
+    client = connect(hosted(slow, PROVIDERS["functions"]().make(ROWS), {"main.items": ALL}), "ann/7")
     since = time.monotonic()
     for _ in range(5):
         run_within(client, "SELECT * FROM d.main.items")
@@ -105,7 +106,7 @@ def test_slow_hook_does_not_hold_up_a_client(hosted: Callable[..., str]) -> None
 def test_refused_write_is_told_of_with_what_the_client_was_told(hosted: Callable[..., str]) -> None:
     events: list[Event] = []
     grants = {"main.items": {"select": True, "insert": "price > 0"}}
-    client = connect(hosted(events.append, PROVIDERS["functions"]().make(ROWS, grants)), "ann/7")
+    client = connect(hosted(events.append, PROVIDERS["functions"]().make(ROWS), grants), "ann/7")
     with pytest.raises(duckdb.Error, match="insert policy") as refused:
         run_within(client, "INSERT INTO d.main.items VALUES (9, 'n', -1, 'x')")
     [event] = [e for e in of(events, "statement") if e.verb == "insert"]

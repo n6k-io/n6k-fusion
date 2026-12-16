@@ -16,10 +16,12 @@ import psycopg
 import pyarrow as pa
 import pytest
 import websockets
-from n6k_fusion import Postgres
+from n6k_fusion import Postgres, Server
 from n6k_protocol import pack_frame, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from n6k_server.extension import load_n6k
+
+EVERYTHING = {"*": dict.fromkeys(["select", "insert", "update", "delete", "call"], True)}
 
 PgAttach = Callable[..., duckdb.DuckDBPyConnection]
 
@@ -161,8 +163,12 @@ INSERT INTO public.secret VALUES (1, 'TOPSECRET-7f3a', 1.0, 'x');
 """
 
 
-def postgres(**grants: dict[str, object]) -> Postgres:
-    return Postgres(**PG, sslmode="disable", grants={k.replace("__", "."): v for k, v in grants.items()})
+def add_postgres(server: Server, name: str, **grants: dict[str, object]) -> Postgres:
+    """Serves the tables granted, and no other."""
+    of = {table.replace("__", "."): verbs for table, verbs in grants.items()}
+    provider = Postgres(**PG, sslmode="disable", tables=list(of))
+    server.add(name, provider, grants=of)
+    return provider
 
 
 def in_transaction(admin: psycopg.Connection) -> int:

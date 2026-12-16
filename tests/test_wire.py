@@ -3,7 +3,7 @@
 import pytest
 import websockets
 from helpers import SCAN, hello, recv, run_plan
-from n6k_fusion import Database, _core
+from n6k_fusion import Functions, _core
 from n6k_protocol import pack_frame, protocol
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from providers import table_of
@@ -17,7 +17,7 @@ def test_constants_match_protocol() -> None:
         assert value == getattr(protocol, f"OP_{name}"), name
 
 
-async def test_captured_plan_is_served(database: Database, server_url: str) -> None:
+async def test_captured_plan_is_served(database: Functions, server_url: str) -> None:
     database.table("main.items", lambda: table_of([(1, "served", 1.0, "x")]))
     end, seen = await run_plan(server_url, SCAN)
     assert "exception_type" not in end, end

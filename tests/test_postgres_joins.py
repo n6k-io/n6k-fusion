@@ -5,7 +5,7 @@ from collections.abc import Callable
 import duckdb
 import psycopg
 import pytest
-from helpers import A, postgres, run_within
+from helpers import A, add_postgres, run_within
 from n6k_fusion import Server
 
 TABLES = {"users": "public.users", "orders": "public.orders", "tasks": "public.tasks", "notes": "public.notes"}
@@ -59,7 +59,7 @@ def copies(
     tasks: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> duckdb.DuckDBPyConnection:
     """``all``: every table; ``memory.<name>``: a copy DuckDB holds."""
-    server.add("all", postgres(**{t.replace(".", "__"): {"select": True} for t in TABLES.values()}))
+    add_postgres(server, "all", **{t.replace(".", "__"): {"select": True} for t in TABLES.values()})
     client.execute(f"ATTACH 'n6k://{server_url}' AS \"all\" (TYPE n6k)")
     for name, table in TABLES.items():
         client.execute(f'CREATE TABLE memory.{name} AS SELECT * FROM "all".{table}')

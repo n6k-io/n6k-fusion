@@ -7,7 +7,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 from helpers import TYPES, PgAttach, quoted, rows, run_within, settles
-from n6k_fusion import Database
+from n6k_fusion import Functions
 
 USERS = {"select": True, "insert": True}
 
@@ -190,7 +190,7 @@ def test_policy_compares_as_served(
     assert rows(admin, "SELECT count(*) FROM public.types") == [(1,)]
 
 
-def test_own_insert_is_seen_through_another_database(pg_attach: PgAttach, database: Database, server_url: str) -> None:
+def test_own_insert_is_seen_through_another_database(pg_attach: PgAttach, database: Functions, server_url: str) -> None:
     database.table("main.items", lambda: pa.table({"user_id": pa.array([4], pa.int64())}))
     client = pg_attach(public__users=USERS)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")

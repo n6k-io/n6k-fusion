@@ -6,14 +6,14 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import run_within
-from n6k_fusion import Database, Server
+from helpers import EVERYTHING, run_within
+from n6k_fusion import CustomProvider, Server
 
 PEOPLE = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
 ROWS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["ann", "bob", "cy"]}, schema=PEOPLE)
 
 
-class Crm(Database):
+class Crm(CustomProvider):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.scans: list[tuple[str, list[str], list[tuple[str, str, object]]]] = []
@@ -30,7 +30,7 @@ class Crm(Database):
         self.inserted.append((table, rows.to_pylist()))
 
 
-class ReadOnly(Database):
+class ReadOnly(CustomProvider):
     def tables(self) -> dict[str, pa.Schema]:
         return {"main.people": PEOPLE}
 
@@ -49,8 +49,8 @@ class Liar(ReadOnly):
         return pa.table({"other": [1]})
 
 
-def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, database: Database) -> None:
-    server.add("crm", database)
+def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, database: CustomProvider) -> None:
+    server.add("crm", database, grants=EVERYTHING)
     client.execute(f"ATTACH 'n6k://{server_url}' AS crm (TYPE n6k)")
 
 
@@ -97,8 +97,3 @@ def test_wrong_scan_result_is_an_error(server: Server, server_url: str, client: 
     attach(server, server_url, client, Liar())
     with pytest.raises(duckdb.Error, match="main.people"):
         run_within(client, "SELECT * FROM crm.main.people")
-
-
-def test_subclass_cannot_also_hold_function_tables() -> None:
-    with pytest.raises(TypeError, match="scan"):
-        Crm().table("main.extra", lambda: ROWS)

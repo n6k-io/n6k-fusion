@@ -5,18 +5,18 @@ from collections.abc import Iterator
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import run_within
-from n6k_fusion import Database, Server, context
-from n6k_fusion.database import Filter
+from helpers import EVERYTHING, run_within
+from n6k_fusion import CustomProvider, Functions, Server, context
+from n6k_fusion.custom import Filter
 
 MB = 1 << 20
 SCHEMA = pa.schema([("id", pa.int64()), ("name", pa.string())])
 
 
 @pytest.fixture
-def server(database: Database) -> Server:
+def server(database: Functions) -> Server:
     server = Server(client_memory_limit=16 * MB)
-    server.add("db", database)
+    server.add("db", database, grants=EVERYTHING)
     return server
 
 
@@ -39,7 +39,7 @@ class Batches:
         return pa.RecordBatchReader.from_batches(SCHEMA, iter(self))
 
 
-class Computed(Database):
+class Computed(CustomProvider):
     def __init__(self, batches: Batches) -> None:
         super().__init__()
         self.batches = batches
@@ -53,7 +53,7 @@ class Computed(Database):
 
 @pytest.mark.parametrize("kind", ["functions", "subclass"])
 def test_reader_is_read_only_to_the_limit(
-    server: Server, database: Database, server_url: str, client: duckdb.DuckDBPyConnection, kind: str
+    server: Server, database: Functions, server_url: str, client: duckdb.DuckDBPyConnection, kind: str
 ) -> None:
     small, large = Batches(4), Batches(1000)
     if kind == "functions":
@@ -62,8 +62,8 @@ def test_reader_is_read_only_to_the_limit(
         client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
         names = "db.main.small", "db.main.large"
     else:
-        server.add("small", Computed(small))
-        server.add("large", Computed(large))
+        server.add("small", Computed(small), grants=EVERYTHING)
+        server.add("large", Computed(large), grants=EVERYTHING)
         client.execute(f"ATTACH 'n6k://{server_url}' AS small (TYPE n6k)")
         client.execute(f"ATTACH 'n6k://{server_url}' AS large (TYPE n6k)")
         names = "small.main.t", "large.main.t"
@@ -76,7 +76,7 @@ def test_reader_is_read_only_to_the_limit(
 
 
 def test_insert_over_the_limit_saves_nothing(
-    database: Database, server_url: str, client: duckdb.DuckDBPyConnection
+    database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     saved: list[pa.Table] = []
     database.table("main.t", SCHEMA.empty_table, on_insert=saved.append)

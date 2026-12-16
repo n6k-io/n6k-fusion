@@ -1,5 +1,6 @@
 //! A database the server serves under a name: what a client `ATTACH`es.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -128,7 +129,7 @@ pub struct Rpc {
 }
 
 #[async_trait]
-pub trait Database: Send + Sync {
+pub trait Database: Any + Send + Sync {
     fn tables(&self) -> Vec<TableInfo>;
 
     /// Whether `execute` can run `read`, whose tables are all this database's. On a no, the server asks of its

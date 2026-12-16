@@ -11,7 +11,7 @@ from helpers import (
     B,
     C,
     PgAttach,
-    postgres,
+    add_postgres,
     quoted,
     rows,
     run_within,
@@ -105,7 +105,7 @@ CONDITIONS = [
 def test_changes_the_rows_a_select_returns(
     tasks: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, where: str
 ) -> None:
-    server.add("all", postgres(public__tasks=ALL))
+    add_postgres(server, "all", public__tasks=ALL)
     client.execute(f"ATTACH 'n6k://{server_url}' AS \"all\" (TYPE n6k)")
     table = '"all".public.tasks'
     selected = run_within(client, f"SELECT n FROM {table} WHERE {where} ORDER BY n")
@@ -157,7 +157,7 @@ def test_index_is_used_beside_a_grant_filter(
 ) -> None:
     tasks.execute("INSERT INTO public.tasks (n, id) SELECT g, gen_random_uuid() FROM generate_series(100, 20000) g")
     tasks.execute("ANALYZE public.tasks")
-    server.add("all", postgres(public__tasks={"select": "n < 30000", "update": "n > 0"}))
+    add_postgres(server, "all", public__tasks={"select": "n < 30000", "update": "n > 0"})
     client.execute(f"ATTACH 'n6k://{server_url}' AS \"all\" (TYPE n6k)")
     assert run_within(client, f"SELECT n FROM \"all\".public.tasks WHERE id = '{A}'") == [(1,)]
     assert run_within(client, f"UPDATE \"all\".public.tasks SET day = NULL WHERE id = '{A}'") == [(1,)]
