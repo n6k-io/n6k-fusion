@@ -13,7 +13,8 @@ use crate::idle::{ClientTransaction, OpenLink, Partial, Watched};
 use crate::served::{Attached, Served};
 use crate::rpc::{Call, bind_arguments};
 use crate::error::LinkError;
-use crate::statement::{Statement, commit};
+use crate::event::{Ending, Entry, Facts, Kind, Outcome};
+use crate::statement::{Logged, Statement, commit};
 use crate::stream::{
     Sent,
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, Uncredited, control_error, into_far,
@@ -110,6 +111,7 @@ impl LinkState {
             task.abort();
         }
         if !matches!(self.phase, Phase::Ended) && !self.link_ended.load(Ordering::SeqCst) {
+            self.transaction.log.end(Ending::rolled_back(Outcome::Cancelled, None));
             self.transaction.transactions.roll_back();
         }
     }
@@ -152,6 +154,7 @@ pub struct Connection {
     transactions: HashMap<String, Weak<ClientTransaction>>,
     watched: Watched,
     requests: HashMap<(i64, i64), InFlight>,
+    log: Entry,
 }
 
 struct InFlight {
@@ -170,6 +173,7 @@ struct Session {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.log.end(Outcome::Ok, None);
         for state in self.links.values() {
             if let Phase::Running(task) = &state.phase {
                 task.abort();
@@ -271,6 +275,29 @@ fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
     ])
 }
 
+fn verb_of(op: i64) -> Option<&'static str> {
+    Some(match op {
+        OP_CATALOG_LIST => "list databases",
+        OP_SCHEMA_LIST => "list schemas",
+        OP_TABLES_LIST => "list tables",
+        OP_TABLE_SCHEMA => "describe",
+        OP_HAS_FUNCTION => "has function",
+        OP_RPC_SCALAR => "call",
+        _ => return None,
+    })
+}
+
+/// The table or RPC a request names.
+fn asked_of(header: &Header, catalog: Option<&str>) -> Vec<String> {
+    let named = match header.int("op") {
+        Some(OP_TABLE_SCHEMA) => header.str("table"),
+        Some(OP_RPC_SCALAR) => header.str("function"),
+        _ => None,
+    };
+    let schema = header.str("schema").unwrap_or("main");
+    named.map(|name| format!("{}.{schema}.{name}", catalog.unwrap_or_default())).into_iter().collect()
+}
+
 fn resp_end(id: i64, ns: i64) -> Vec<u8> {
     encode(vec![("t", FT_RESP_END.into()), ("id", id.into()), ("ns", ns.into())], &[])
 }
@@ -280,6 +307,7 @@ impl Connection {
         let attached = Attached::default();
         let memory = Arc::new(ClientMemory::new(Arc::clone(&served.memory)));
         let outbound = Outbound::new(outbound, Arc::clone(&memory) as _);
+        let log = served.events.start(Kind::Connection, &context);
         let watched = Watched::new(served.idle_timeout, &runtime);
         served.connected(&attached, outbound.clone());
         Self {
@@ -295,6 +323,7 @@ impl Connection {
             transactions: HashMap::new(),
             watched,
             requests: HashMap::new(),
+            log,
         }
     }
 
@@ -342,6 +371,14 @@ impl Connection {
     }
 
     pub fn receive(&mut self, raw: &[u8]) -> Reply {
+        let reply = self.answer(raw);
+        if let Err((_, error)) = &reply {
+            self.log.end(Outcome::Error, Some(error.to_string()));
+        }
+        reply
+    }
+
+    fn answer(&mut self, raw: &[u8]) -> Reply {
         let (header, body) = match decode(raw) {
             Ok(decoded) => decoded,
             Err(e) if !self.greeted => return Err((vec![hello_err(&e.to_string())], e.into())),
@@ -364,7 +401,7 @@ impl Connection {
                 }
                 vec![encode(pong, &[])]
             }
-            FT_REQ => self.request(&header),
+            FT_REQ => self.logged_request(&header),
             FT_CREDIT => {
                 let key = (header.int("ns").unwrap_or(0), header.int("id").unwrap_or(0));
                 if let Some(request) = self.requests.get(&key) {
@@ -441,10 +478,14 @@ impl Connection {
             FT_LINK_CANCEL => match std::mem::take(&mut state.phase) {
                 Phase::Running(task) if task.is_finished() => state.phase = Phase::Ended,
                 Phase::Running(task) => {
+                    state.transaction.log.end(Ending::rolled_back(Outcome::Cancelled, None));
                     task.abort();
                     self.end_link(key, LinkError::interrupted("cancelled"));
                 }
-                Phase::Open => self.end_link(key, LinkError::interrupted("cancelled")),
+                Phase::Open => {
+                    state.transaction.log.end(Ending::rolled_back(Outcome::Cancelled, None));
+                    self.end_link(key, LinkError::interrupted("cancelled"));
+                }
                 Phase::Ended => state.phase = Phase::Ended,
             },
             FT_STREAM_CREDIT => {
@@ -546,6 +587,7 @@ impl Connection {
             state.partial.lock().expect("partial lock poisoned").clear();
             state.transaction.transactions.roll_back();
             state.incoming = None;
+            state.transaction.log.end(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
             state.outbound.end(link_end(key.0, key.1, Some(&error)));
         }
     }
@@ -555,6 +597,7 @@ impl Connection {
         if let Some(state) = self.links.get_mut(&key)
             && let Phase::Running(task) = &state.phase
         {
+            state.transaction.log.end(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
             task.abort();
             state.phase = Phase::Open;
         }
@@ -573,6 +616,7 @@ impl Connection {
                 return;
             };
             let transactions = Arc::clone(&state.transaction.transactions);
+            let transaction = Arc::clone(&state.transaction);
             let commits = header == CROSSING_COMMIT;
             state.done = Arc::default();
             state.link_ended.store(true, Ordering::SeqCst);
@@ -584,6 +628,11 @@ impl Connection {
                 if !commits || done.is_err() {
                     transactions.roll_back();
                 }
+                transaction.log.end(match &done {
+                    Ok(()) if commits => Ending::committed(),
+                    Ok(()) => Ending::rolled_back(Outcome::Ok, None),
+                    Err(error) => Ending { verb: "commit", outcome: Outcome::Error, error: Some(error.message.clone()) },
+                });
                 let reply = match done {
                     Ok(()) => CROSSING_DONE.to_owned(),
                     Err(error) => control_error(&error),
@@ -634,6 +683,11 @@ impl Connection {
         state.incoming = Some(incoming);
         state.done = Arc::default();
         state.uncredited = Arc::default();
+        state.transaction.log.start(&self.served.events, &self.context);
+        let facts = Arc::<Facts>::default();
+        let mut entry = self.served.events.start(Kind::Statement, &self.context);
+        entry.note(|event| event.catalog = Some(catalog.clone()));
+        let logged = Logged { entry, facts: Arc::clone(&facts), transaction: Arc::clone(&state.transaction) };
         let statement = Statement {
             ns,
             link,
@@ -647,13 +701,14 @@ impl Connection {
             transactions: Arc::clone(&state.transaction.transactions),
             transaction: Arc::clone(&state.transaction),
             _busy: busy,
+            facts: Arc::clone(&facts),
             continues: std::mem::replace(&mut state.used, true),
             wrote: AtomicBool::new(false),
             link_ended: Arc::clone(&state.link_ended),
             done: Arc::clone(&state.done),
             outbound: state.outbound.clone(),
         };
-        let task = self.runtime.spawn(context::scope(scope, statement.run()));
+        let task = self.runtime.spawn(context::scope(scope, statement.run(logged)));
         if let Some(open) = state.transaction.links().get_mut(&key) {
             open.running = Some(task.abort_handle());
         }
@@ -790,9 +845,44 @@ impl Connection {
             }
         };
         let credits = Arc::clone(&call.credits);
-        let task = self.runtime.spawn(context::scope(self.scope(), call.run()));
+        let mut entry = self.served.events.start(Kind::Request, &self.context);
+        entry.note(|event| {
+            event.verb = verb_of(OP_RPC_SCALAR);
+            event.catalog = Some(self.sessions[&ns].name.clone());
+            event.tables = asked_of(header, event.catalog.as_deref());
+        });
+        let task = self.runtime.spawn(context::scope(self.scope(), call.run(entry)));
         self.requests.insert((ns, id), InFlight { credits, task });
         Vec::new()
+    }
+
+    /// An RPC that runs is logged when it ends (`Call`), and the rest here.
+    fn logged_request(&mut self, header: &Header) -> Vec<Vec<u8>> {
+        if !self.served.events.wanted() {
+            return self.request(header);
+        }
+        let mut entry = self.served.events.start(Kind::Request, &self.context);
+        let session = self.sessions.get(&header.int("ns").unwrap_or(0));
+        let catalog = session.map(|session| session.name.clone());
+        let replies = self.request(header);
+        let op = header.int("op");
+        if op == Some(OP_RPC_SCALAR) && replies.is_empty() {
+            entry.forget();
+            return replies;
+        }
+        entry.note(|event| {
+            event.verb = op.and_then(verb_of);
+            event.tables = asked_of(header, catalog.as_deref());
+            event.catalog = catalog;
+        });
+        let refused = replies.first().and_then(|frame| decode(frame).ok()).filter(|(h, _)| h.frame_type() == FT_ERR);
+        match refused {
+            Some((header, _)) => {
+                entry.end(Outcome::Error, Some(header.str("exception_message").unwrap_or_default().to_owned()));
+            }
+            None => entry.end(Outcome::Ok, None),
+        }
+        replies
     }
 
     fn request(&mut self, header: &Header) -> Vec<Vec<u8>> {

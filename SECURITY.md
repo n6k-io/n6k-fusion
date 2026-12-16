@@ -5,7 +5,8 @@ against it, and changes to the model are made here.
 
 ## Trusted
 
-- **Host.** Authenticates each client, chooses what it is served, and writes the grants and the context.
+- **Host.** Authenticates each client, chooses what it is served, and writes the grants and the context. Limits how
+  many connections a client opens: memory is limited for each.
 - **Provider code.** Python tables, write hooks and RPCs are the host's code.
 - **Upstream databases.** Such as the Postgres server behind a provider.
 
@@ -28,7 +29,9 @@ against it, and changes to the model are made here.
 - Never reveal a hidden row through results, row counts, or an expression that fails on it.
 - Keep clients apart: one client's context and transactions never affect another's.
 - Never give a client the host's filesystem, network or credentials.
-- Survive hostile frames and plans: no crash, no hang, no unbounded memory.
+- Survive hostile frames and plans: no crash, no hang, no unbounded memory. What is held for clients is counted, for each
+  connection and for all (`client_memory_limit` and `memory_limit`); a statement that needs more fails. What Python code
+  builds before it returns it is not counted.
 
 ## User error
 

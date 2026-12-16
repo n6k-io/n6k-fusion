@@ -21,4 +21,4 @@ futures = "0.3.34"
 pyo3 = "0.30.1"
 rmpv = "1.3.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time"] }

@@ -44,7 +44,8 @@ pub fn call_for_batches<'py, A: IntoPyObject<'py, Target = PyTuple>>(
     in_context(py, || batches_of(&function.bind(py).call1(args)?))
 }
 
-fn scalar_to_python<'py>(py: Python<'py>, value: &ScalarValue) -> PyResult<Bound<'py, PyAny>> {
+/// A context's value.
+pub fn scalar_to_python<'py>(py: Python<'py>, value: &ScalarValue) -> PyResult<Bound<'py, PyAny>> {
     Ok(match value {
         ScalarValue::Null => py.None().into_bound(py),
         ScalarValue::Boolean(Some(v)) => PyBool::new(py, *v).to_owned().into_any(),

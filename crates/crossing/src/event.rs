@@ -116,6 +116,11 @@ impl Entry {
         }
     }
 
+    /// The host is not told.
+    pub fn forget(&mut self) {
+        self.event = None;
+    }
+
     pub fn end(&mut self, outcome: Outcome, error: Option<String>) {
         if let Some(mut event) = self.event.take() {
             (event.outcome, event.error, event.duration) = (outcome, error, self.since.elapsed());

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -23,8 +23,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 
 use crate::error::LinkError;
+use crate::event::{Ending, Entry, Facts, Outcome};
 use crate::idle::{Busy, ClientTransaction};
-use crate::plan::{Slice, WriteSpec, camel_cased, catalogs_read, expanded, named_row_ids, null_aware_in, readable, slices, unwrap_slices, write_of};
+use crate::plan::{Slice, WriteSpec, camel_cased, catalogs_read, expanded, named_row_ids, null_aware_in, readable, slices, tables_read, unwrap_slices, write_of, writes};
 use crate::security::{Reachable, check_functions, check_logical, check_plan};
 use crate::session::{SEAMS, session};
 use crate::stream::{
@@ -127,7 +128,7 @@ pub struct Statement {
     pub transactions: Arc<Transactions>,
     pub transaction: Arc<ClientTransaction>,
     pub _busy: Busy,
-    pub log: Logged,
+    pub facts: Arc<Facts>,
     /// The link has run another statement before this one.
     pub continues: bool,
     /// This statement has written.
@@ -169,16 +170,22 @@ impl Drop for Logged {
 }
 
 impl Statement {
-    pub async fn run(self) {
+    pub async fn run(self, mut logged: Logged) {
         let (ns, link) = (self.ns, self.link);
         let transaction = Arc::clone(&self.transaction);
-        let Self { log: mut logged, .. } = self;
         let outbound = self.outbound.clone();
         let link_ended = Arc::clone(&self.link_ended);
         let transactions = Arc::clone(&self.transactions);
         // A plan DataFusion panics on would otherwise leave the client waiting.
         let executed = AssertUnwindSafe(self.execute()).catch_unwind().await;
         let executed = executed.unwrap_or_else(|_| Err(LinkError::invalid_input("n6k-fusion failed on this plan")));
+        match &executed {
+            Ok(()) => logged.end(Outcome::Ok, None),
+            Err(error) => {
+                transaction.log.end(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
+                drop(logged);
+            }
+        }
         if let Err(error) = executed {
             transactions.roll_back();
             link_ended.store(true, Ordering::SeqCst);
@@ -188,6 +195,29 @@ impl Statement {
 
     fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {
         self.outbound.send(frame)
+    }
+
+    fn note(&self, plan: &Json) {
+        let written = writes(plan);
+        let mut tables: Vec<String> = Vec::new();
+        let named = |catalog: Option<&str>, schema: &str, table: &str| {
+            format!("{}.{schema}.{table}", catalog.unwrap_or(&self.catalog))
+        };
+        let written_tables = written.iter().map(|w| named(w.catalog, w.schema, w.table));
+        let read = tables_read(plan).into_iter().map(|(catalog, schema, table)| named(catalog, schema, table));
+        for table in written_tables.chain(read) {
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        }
+        let mut verbs: Vec<&'static str> = written.iter().map(|w| w.verb).collect();
+        verbs.dedup();
+        let _ = self.facts.tables.set(tables);
+        let _ = self.facts.verb.set(match verbs[..] {
+            [] => "select",
+            [verb] => verb,
+            _ => "merge",
+        });
     }
 
     /// `None` for a statement that is all of its client's transaction.
@@ -232,6 +262,7 @@ impl Statement {
         let mut json = camel_cased(json)?;
         readable(&mut json)?;
         check_plan(&json, &self.reachable())?;
+        self.note(&json);
         for catalog in catalogs_read(&json, &self.catalog) {
             self.transactions.may_read(catalog)?;
         }
@@ -382,8 +413,11 @@ impl Statement {
         let transaction = self.transactions.of(&catalog, &*database).await?;
         self.wrote.store(true, Ordering::SeqCst);
         match database.execute(transaction, Plan::Write(Box::new(write))).await? {
-            Output::Count(count) => self.send_count(slice.id, count).await,
-            Output::Rows(rows) => self.send_rows(slice.id, rows).await,
+            Output::Count(count) => {
+                self.facts.written.fetch_add(count as u64, Ordering::SeqCst);
+                self.send_count(slice.id, count).await
+            }
+            Output::Rows(rows) => self.send_rows(slice.id, rows, &self.facts.written).await,
         }
     }
 
@@ -445,13 +479,20 @@ impl Statement {
         let _busy = self.transaction.work()?;
         let ctx = session(&self.databases(), self.transactions(), seams)?;
         let logical = self.logical(&ctx, json, seams).await?;
-        self.send_rows(slice, ctx.execute_logical_plan(logical).await?.execute_stream().await?).await
+        self.send_rows(slice, ctx.execute_logical_plan(logical).await?.execute_stream().await?, &self.facts.sent).await
     }
 
-    async fn send_rows(&self, slice: i64, mut batches: SendableRecordBatchStream) -> Result<(), LinkError> {
+    async fn send_rows(
+        &self,
+        slice: i64,
+        mut batches: SendableRecordBatchStream,
+        count: &AtomicU64,
+    ) -> Result<(), LinkError> {
         let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {
-            rows.send(&positional(&batch?)?).await?;
+            let batch = positional(&batch?)?;
+            rows.send(&batch).await?;
+            count.fetch_add(batch.num_rows() as u64, Ordering::SeqCst);
         }
         self.send(stream_end(self.ns, self.link, slice_stream(slice, false, 0)))
     }
@@ -468,6 +509,9 @@ impl Statement {
         // Otherwise any transaction open is another link's, which commits it.
         if self.continues || self.wrote.load(Ordering::SeqCst) {
             commit(&self.transactions).await?;
+        }
+        if self.transactions.is_empty() {
+            self.transaction.log.end(Ending::committed());
         }
         self.link_ended.store(true, Ordering::SeqCst);
         self.send(stream_end(self.ns, self.link, CONTROL_STREAM))?;

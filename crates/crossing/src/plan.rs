@@ -627,6 +627,58 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// What a plan says it writes, for the log.
+pub struct Written<'a> {
+    pub catalog: Option<&'a str>,
+    pub schema: &'a str,
+    pub table: &'a str,
+    pub verb: &'static str,
+}
+
+pub fn writes(plan: &Json) -> Vec<Written<'_>> {
+    let relations = plan["relations"].as_array().into_iter().flatten();
+    relations
+        .filter_map(|relation| {
+            let write = &relation["root"]["input"]["extensionSingle"]["input"];
+            let write = extension(write, "extensionSingle", WRITE_TYPE).or_else(|| extension(write, "extensionLeaf", WRITE_TYPE))?;
+            let detail = &write["detail"];
+            let verb = match (detail["merge"].as_bool(), detail["verb"].as_i64()) {
+                (Some(true), _) => "merge",
+                (_, Some(1)) => "insert",
+                (_, Some(2)) => "update",
+                (_, Some(3)) => "delete",
+                _ => "create",
+            };
+            Some(Written {
+                catalog: detail["catalog"].as_str().filter(|c| !c.is_empty()),
+                schema: detail["schema"].as_str().unwrap_or("main"),
+                table: detail["table"].as_str().unwrap_or_default(),
+                verb,
+            })
+        })
+        .collect()
+}
+
+/// The `(catalog, schema, table)` of each table a plan reads, as it names them.
+pub fn tables_read(plan: &Json) -> Vec<(Option<&str>, &str, &str)> {
+    match plan {
+        Json::Object(map) => {
+            let mut tables: Vec<_> = map.values().flat_map(tables_read).collect();
+            if let Some(names) = map.get("namedTable").and_then(|t| t.get("names")).and_then(Json::as_array) {
+                let names: Vec<&str> = names.iter().filter_map(Json::as_str).collect();
+                match names[..] {
+                    [catalog, schema, table] => tables.push((Some(catalog), schema, table)),
+                    [schema, table] => tables.push((None, schema, table)),
+                    _ => {}
+                }
+            }
+            tables
+        }
+        Json::Array(items) => items.iter().flat_map(tables_read).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The catalogs of the tables a plan reads; `own` for a name without one.
 pub fn catalogs_read<'a>(plan: &'a Json, own: &'a str) -> Vec<&'a str> {
     match plan {

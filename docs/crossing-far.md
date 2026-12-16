@@ -108,6 +108,11 @@ session without a reply.
 
 ## Limits not in the protocol doc
 
+- A plan is at most 16 MB of text, and names at most 1,024 streams and as many slices.
+- A frame of rows is at most half of what its client may use (`client_memory_limit`).
+- 64 links may be open on a socket, and 64 requests running. One more is refused, with `LINK_END` or `ERR`.
+- `CREDIT` and `STREAM_CREDIT` top a stream up to the 8 it starts with, never more.
+- n6k-fusion sends wide rows in frames of about 1 MB.
 - At most 2048 rows (DuckDB's `STANDARD_VECTOR_SIZE`) per row frame; the client fails the link otherwise
   (`src/common/n6k_link.cpp`, "rows in one frame").
 - `exception_type` on `LINK_END`/`STREAM_END` is DuckDB's `ExceptionTypeToString` spelling (`Invalid Input`,

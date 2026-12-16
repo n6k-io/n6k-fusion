@@ -1,22 +1,23 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::datafusion_common::ScalarValue;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::connection::Connection;
+use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_crossing::Sent;
 use n6k_fusion_provider_postgres::SqlDatabase;
-use n6k_fusion_provider_python::{PyFunctionDatabase, scan_database};
+use n6k_fusion_provider_python::{PyFunctionDatabase, scalar_to_python, scan_database};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict};
 use tokio::sync::Mutex;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
 
 /// A context value from the host: `str`, `int`, `float`, `bool` or `None`.
 fn scalar_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
@@ -38,6 +39,38 @@ fn scalar_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ScalarVa
     }
 }
 
+fn event_to_python<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, PyDict>> {
+    let context = PyDict::new(py);
+    for (name, value) in event.context.iter() {
+        context.set_item(name, scalar_to_python(py, value)?)?;
+    }
+    let fields = PyDict::new(py);
+    let kind = match event.kind {
+        Kind::Connection => "connection",
+        Kind::Transaction => "transaction",
+        Kind::Statement => "statement",
+        Kind::Request => "request",
+    };
+    let outcome = match event.outcome {
+        Outcome::Ok => "ok",
+        Outcome::Error => "error",
+        Outcome::Cancelled => "cancelled",
+        Outcome::Idle => "idle",
+    };
+    fields.set_item("kind", kind)?;
+    fields.set_item("context", context)?;
+    fields.set_item("catalog", event.catalog.as_deref())?;
+    fields.set_item("verb", event.verb)?;
+    fields.set_item("tables", &event.tables)?;
+    fields.set_item("rows", event.rows)?;
+    fields.set_item("started", event.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64())?;
+    fields.set_item("duration", event.duration.as_secs_f64())?;
+    fields.set_item("outcome", outcome)?;
+    fields.set_item("error", event.error.as_deref())?;
+    fields.set_item("dropped", event.dropped)?;
+    Ok(fields)
+}
+
 /// `(schema, table, verb, filter or None, check or None)`.
 type GrantTuple = (String, String, String, Option<String>, Option<String>);
 
@@ -47,18 +80,27 @@ type Refreshable = (Arc<SqlDatabase>, Vec<GrantTuple>);
 #[pyclass(name = "Server")]
 struct PyServer {
     served: Arc<Served>,
+    events: Option<Arc<Mutex<Receiver<Event>>>>,
     /// Those `refresh` can read again.
     postgres: StdMutex<HashMap<String, Refreshable>>,
 }
 
 #[pymethods]
 impl PyServer {
-    /// The limits are in bytes: for all clients together, and for each. `idle_timeout` is in seconds.
+    /// The limits are in bytes: for all clients together, and for each. `idle_timeout` is in seconds. With `events`,
+    /// `next_event` is to be awaited over and over.
     #[new]
-    fn new(memory_limit: usize, client_memory_limit: usize, idle_timeout: Option<f64>) -> Self {
+    fn new(memory_limit: usize, client_memory_limit: usize, idle_timeout: Option<f64>, events: bool) -> Self {
         let memory = ServerMemory::new(memory_limit, client_memory_limit);
+        let (events, receiver) = if events {
+            let (events, receiver) = Events::new();
+            (events, Some(Arc::new(Mutex::new(receiver))))
+        } else {
+            (Events::default(), None)
+        };
         Self {
-            served: Arc::new(Served::within(memory, idle_timeout.map(Duration::from_secs_f64))),
+            served: Arc::new(Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events)),
+            events: receiver,
             postgres: StdMutex::default(),
         }
     }
@@ -106,6 +148,17 @@ impl PyServer {
         self.serve(name, Arc::clone(&database) as Arc<dyn Database>, Some(grants.clone()))?;
         self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
         Ok(())
+    }
+
+    /// Awaits the next `Event`, as its fields by name.
+    fn next_event<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let events = self.events.clone().ok_or_else(|| PyValueError::new_err("this server keeps no events"))?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            match events.lock().await.recv().await {
+                Some(event) => Python::attach(|py| event_to_python(py, &event).map(Bound::unbind)),
+                None => Err(PyValueError::new_err("the server is gone")),
+            }
+        })
     }
 
     /// Reads a Postgres database's tables again. Returns why any that are granted are not served.

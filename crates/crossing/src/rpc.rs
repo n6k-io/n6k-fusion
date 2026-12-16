@@ -6,6 +6,7 @@ use tokio::sync::Semaphore;
 
 use n6k_fusion_core::database::{Rpc, RpcFunction};
 use crate::frame::*;
+use crate::event::{Entry, Outcome};
 use crate::stream::{Outbound, frame_rows};
 
 pub struct RpcError {
@@ -89,20 +90,30 @@ pub struct Call {
 }
 
 impl Call {
-    pub async fn run(self) {
+    pub async fn run(self, mut entry: Entry) {
         let (ns, id, outbound) = (self.ns, self.id, self.outbound.clone());
-        if let Err(error) = self.respond().await {
+        let done = self.respond().await;
+        match &done {
+            Ok(rows) => {
+                entry.note(|event| event.rows = Some(*rows));
+                entry.end(Outcome::Ok, None);
+            }
+            Err(error) => entry.end(Outcome::Error, Some(error.message.clone())),
+        }
+        if let Err(error) = done {
             let _ = outbound.send(err_frame(id, ns, error.exception_type, &error.message));
         }
     }
 
-    async fn respond(self) -> Result<(), RpcError> {
+    /// How many rows it sent.
+    async fn respond(self) -> Result<u64, RpcError> {
         let function = Arc::clone(&self.function);
         let args = self.args;
         let batches = n6k_fusion_core::context::blocking(move || function.call(args))
             .await
             .map_err(|e| RpcError::invalid_input(e.to_string()))?
             .map_err(|e| RpcError::invalid_input(format!("{}: {e}", self.function_name)))?;
+        let rows = batches.iter().map(|batch| batch.num_rows() as u64).sum();
         let _kept = n6k_fusion_core::memory::Kept::of(&batches).map_err(out_of_memory)?;
         let encode_error = |e: datafusion::arrow::error::ArrowError| RpcError::invalid_input(e.to_string());
         let mut writer = StreamWriter::try_new(Vec::new(), &self.returns).map_err(encode_error)?;
@@ -134,6 +145,7 @@ impl Call {
         send(chunk(&std::mem::take(writer.get_mut())))?;
         let mut end = vec![("t", Value::from(FT_RESP_END))];
         end.extend(header(vec![("rowcount", Value::Nil)]));
-        send(encode(end, &[]))
+        send(encode(end, &[]))?;
+        Ok(rows)
     }
 }

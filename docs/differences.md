@@ -55,6 +55,17 @@ table is, if one database holds all of both, and otherwise by the server, which 
 - `RETURNING` from a Python table answers with the rows its hook will be given at `COMMIT`. An INSERT that leaves a column
   out cannot have one.
 
+## Memory
+
+A connection may use 256 MB and the server 1 GB, unless the host says otherwise
+(`Server(client_memory_limit=..., memory_limit=...)`). A statement that needs more fails, and its transaction rolls back.
+
+- A read streams, so its size does not matter. What must hold rows counts them: a sort, a join, an aggregate, a window, and
+  a Python table's scan.
+- An INSERT is one statement at any size, so its rows are held. Into Postgres they take about three times their size while
+  they are sent, and into a Python table they are held until `COMMIT`.
+- `INSERT … SELECT` within one Postgres database runs there, and holds nothing here.
+
 ## Transactions
 
 A client transaction that reads or writes Postgres is one Postgres transaction, on a connection of its own. Pinned in

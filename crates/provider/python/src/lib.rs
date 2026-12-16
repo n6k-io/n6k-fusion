@@ -8,3 +8,4 @@ mod function;
 mod scan;
 
 pub use callbacks::{PyFunctionDatabase, scan_database};
+pub use convert::scalar_to_python;
