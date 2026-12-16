@@ -2,12 +2,29 @@
 name = "n6k-fusion"
 version = "0.0.1"
 description = "n6k server on DataFusion"
+readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Sean Ross-Ross" }]
 requires-python = ">=3.14"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+]
 dependencies = [
     "pyarrow>=23",
     "starlette>=0.48",
 ]
+
+[project.urls]
+Repository = "https://github.com/n6k-io/n6k-fusion"
+Issues = "https://github.com/n6k-io/n6k-fusion/issues"
 
 [dependency-groups]
 dev = [
@@ -22,16 +39,16 @@ dev = [
 ]
 
 [build-system]
-requires = ["maturin>=1.9,<2"]
+requires = ["maturin>=1.16,<2"]
 build-backend = "maturin"
 
 [tool.maturin]
 manifest-path = "crates/py/Cargo.toml"
 python-source = "python"
 module-name = "n6k_fusion._core"
-# `uv sync` builds the editable install; a release build of the DataFusion crates takes many minutes.
-# Wheels for distribution: `maturin build --release`.
-profile = "dev"
+strip = true
+# A release build of the DataFusion crates takes many minutes.
+editable-profile = "dev"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
