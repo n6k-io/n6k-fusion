@@ -86,12 +86,9 @@ pub struct Call {
 impl Call {
     pub async fn run(self, mut entry: Entry) {
         let (ns, id, outbound) = (self.ns, self.id, self.outbound.clone());
-        let done = self.respond().await;
+        let done = self.respond(&mut entry).await;
         match &done {
-            Ok(rows) => {
-                entry.note(|event| event.rows = Some(*rows));
-                entry.end(Outcome::Ok, None);
-            }
+            Ok(()) => entry.end(Outcome::Ok, None),
             Err(error) => entry.end(Outcome::Error, Some(error.message.clone())),
         }
         if let Err(error) = done {
@@ -99,16 +96,11 @@ impl Call {
         }
     }
 
-    /// How many rows it sent.
-    async fn respond(self) -> Result<u64, RpcError> {
-        let function = Arc::clone(&self.function);
-        let args = self.args;
-        let (returns, batches) = n6k_fusion_core::context::blocking(move || function.call(args))
-            .await
-            .map_err(|e| RpcError::invalid_input(e.to_string()))?
-            .map_err(|e| RpcError::invalid_input(format!("{}: {e}", self.function_name)))?;
-        let rows = batches.iter().map(|batch| batch.num_rows() as u64).sum();
-        let _kept = n6k_fusion_core::memory::Kept::of(&batches).map_err(out_of_memory)?;
+    /// Notes the rows as it sends them.
+    async fn respond(self, entry: &mut Entry) -> Result<(), RpcError> {
+        let raised = |e: String| RpcError::invalid_input(format!("{}: {e}", self.function_name));
+        let (returns, mut answer) = self.function.call(self.args).await.map_err(raised)?;
+        let mut sent = 0;
         let encode_error = |e: datafusion::arrow::error::ArrowError| RpcError::invalid_input(e.to_string());
         let mut writer = StreamWriter::try_new(Vec::new(), &returns).map_err(encode_error)?;
         let header = |extra: Vec<(&'static str, Value)>| {
@@ -125,21 +117,27 @@ impl Call {
             fields.extend(header(vec![("arrow", Value::from(true))]));
             encode(fields, body)
         };
-        for batch in batches {
-            let most = frame_rows(&batch);
-            for offset in (0..batch.num_rows()).step_by(most) {
-                self.credits.acquire().await.map_err(|_| RpcError::invalid_input("request ended"))?.forget();
-                let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
-                writer.write(&rows).map_err(encode_error)?;
-                let frame = chunk(&std::mem::take(writer.get_mut()));
-                self.outbound.send_rows(vec![frame]).await.map_err(|e| RpcError::invalid_input(e.message))?;
+        while let Some(batches) = answer.next().await {
+            let batches = batches.map_err(raised)?;
+            let _kept = Kept::of(&batches).map_err(out_of_memory)?;
+            for batch in &batches {
+                let most = frame_rows(batch);
+                for offset in (0..batch.num_rows()).step_by(most) {
+                    self.credits.acquire().await.map_err(|_| RpcError::invalid_input("request ended"))?.forget();
+                    let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
+                    writer.write(&rows).map_err(encode_error)?;
+                    let frame = chunk(&std::mem::take(writer.get_mut()));
+                    self.outbound.send_rows(vec![frame]).await.map_err(|e| RpcError::invalid_input(e.message))?;
+                    sent += rows.num_rows() as u64;
+                    entry.note(|event| event.rows = Some(sent));
+                }
             }
         }
         writer.finish().map_err(encode_error)?;
         send(chunk(&std::mem::take(writer.get_mut())))?;
         let mut end = vec![("t", Value::from(FT_RESP_END))];
         end.extend(header(vec![("rowcount", Value::Nil)]));
-        send(encode(end, &[]))?;
-        Ok(rows)
+        entry.note(|event| event.rows = Some(sent));
+        send(encode(end, &[]))
     }
 }

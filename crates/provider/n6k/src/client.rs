@@ -2,6 +2,7 @@
 //! memory and links of each.
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -289,47 +290,63 @@ impl Socket {
         fields: Vec<(&str, Value)>,
         mut room: impl FnMut(usize) -> Result<(), DataFusionError>,
     ) -> Result<(Vec<Header>, Vec<u8>), DataFusionError> {
-        let id = self.number();
-        let of = Of::Request(ns, id);
-        let mut asked = Asked { socket: self, ns, id, over: false };
-        let mut answers = self.answers(of)?;
-        let mut header = vec![("t", FT_REQ.into()), ("ns", ns.into()), ("id", id.into()), ("op", op.into())];
-        header.extend(fields);
-        self.send(encode(header, &[]))?;
+        let mut reply = Reply::to(self, ns, op, fields)?;
         let (mut headers, mut arrow) = (Vec::new(), Vec::new());
-        loop {
-            let Frame { header, body } = answers.recv().await.ok_or_else(|| self.lost())?;
-            match header.frame_type() {
-                FT_ERR => {
-                    asked.over = true;
-                    return Err(RemoteError::said(&header).into());
-                }
-                FT_RESP_CHUNK if header.bool("arrow") == Some(true) => {
-                    let credit = vec![("t", FT_CREDIT.into()), ("ns", ns.into()), ("id", id.into()), ("n", 1.into())];
-                    self.send(encode(credit, &[]))?;
-                }
-                _ => {}
-            }
+        while let Some(Frame { header, body }) = reply.next().await? {
             room(body.len())?;
             arrow.extend_from_slice(&body);
-            asked.over = header.frame_type() == FT_RESP_END;
             headers.push(header);
-            if asked.over {
-                return Ok((headers, arrow));
-            }
         }
+        Ok((headers, arrow))
     }
 }
 
-/// A request, cancelled if it is let go of before its end.
-struct Asked<'a> {
-    socket: &'a Socket,
+/// What a remote answers a request with. The request is cancelled if this is let go of before its end.
+pub struct Reply<S: Deref<Target = Socket>> {
+    socket: S,
     ns: i64,
     id: i64,
+    answers: UnboundedReceiver<Frame>,
+    /// The frame last given has a credit to give back, once another is wanted.
+    owes: bool,
     over: bool,
 }
 
-impl Drop for Asked<'_> {
+impl<S: Deref<Target = Socket>> Reply<S> {
+    fn to(socket: S, ns: i64, op: i64, fields: Vec<(&str, Value)>) -> Result<Self, RemoteError> {
+        let id = socket.number();
+        let answers = socket.answers(Of::Request(ns, id))?;
+        let reply = Self { socket, ns, id, answers, owes: false, over: false };
+        let mut header = vec![("t", FT_REQ.into()), ("ns", ns.into()), ("id", id.into()), ("op", op.into())];
+        header.extend(fields);
+        reply.socket.send(encode(header, &[]))?;
+        Ok(reply)
+    }
+
+    /// `None` after its end, which is given too.
+    pub async fn next(&mut self) -> Result<Option<Frame>, DataFusionError> {
+        if self.over {
+            return Ok(None);
+        }
+        if std::mem::take(&mut self.owes) {
+            let credit = vec![("t", FT_CREDIT.into()), ("ns", self.ns.into()), ("id", self.id.into()), ("n", 1.into())];
+            self.socket.send(encode(credit, &[]))?;
+        }
+        let frame = self.answers.recv().await.ok_or_else(|| self.socket.lost())?;
+        match frame.header.frame_type() {
+            FT_ERR => {
+                self.over = true;
+                return Err(RemoteError::said(&frame.header).into());
+            }
+            FT_RESP_END => self.over = true,
+            FT_RESP_CHUNK => self.owes = frame.header.bool("arrow") == Some(true),
+            _ => {}
+        }
+        Ok(Some(frame))
+    }
+}
+
+impl<S: Deref<Target = Socket>> Drop for Reply<S> {
     fn drop(&mut self) {
         self.socket.forget(Of::Request(self.ns, self.id));
         if !self.over {
@@ -449,7 +466,14 @@ pub struct Lent {
     remote: Arc<Remote>,
 }
 
-impl std::ops::Deref for Lent {
+impl Lent {
+    /// Lent until the answer is let go of.
+    pub fn ask(self, ns: i64, op: i64, fields: Vec<(&str, Value)>) -> Result<Reply<Self>, RemoteError> {
+        Reply::to(self, ns, op, fields)
+    }
+}
+
+impl Deref for Lent {
     type Target = Socket;
 
     fn deref(&self) -> &Socket {

@@ -1,32 +1,15 @@
-import inspect
 from collections.abc import Callable, Sequence
 from typing import Any, overload
 
 import pyarrow as pa
 
 from n6k_fusion import _core
+from n6k_fusion._arguments import Parameters
 from n6k_fusion.grants import Verbs, specs_of, split_name
 from n6k_fusion.provider import Provider
 
-_SQL_TYPES: dict[type, str] = {bool: "BOOLEAN", int: "BIGINT", float: "DOUBLE", str: "VARCHAR"}
-
 TableFn = Callable[[], pa.Table | pa.RecordBatchReader]
 RpcFn = Callable[..., pa.Table]
-
-
-def _sql_literal(value: object) -> str:
-    """A Python default as `duckdb_functions()` spells a parameter default."""
-    if value is None:
-        return "NULL"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if isinstance(value, str):
-        return "'" + value.replace("'", "''") + "'"
-    raise ValueError(f"default {value!r} has no SQL literal")
-
-
 InsertFn = Callable[[pa.Table], object]
 UpdateFn = Callable[[pa.Table, list[str]], object]
 DeleteFn = Callable[[pa.Table], object]
@@ -34,8 +17,8 @@ MergeFn = Callable[[pa.Table, pa.Table, list[str], pa.Table], object]
 
 
 class Functions(Provider):
-    """Tables and RPCs made from Python functions. Those added where it is served already are told to attached clients,
-    and see one if the grants of the server, where it has any, are for it. One that those do not fit is not added.
+    """Tables and RPCs made from Python functions. Attached clients are told of one added where it is served already, if
+    the grants of the server, where it has any, are for it. One that those do not fit is not added.
 
     ``grants`` are those of the one table or RPC, ``{verb: ...}``. Without, every client reaches all of it: each verb it
     has a hook for, or ``call``.
@@ -170,27 +153,20 @@ class Functions(Provider):
     ) -> Callable[[RpcFn], RpcFn]: ...
 
     def rpc(self, name: str, fn: RpcFn | None = None, *, returns: pa.Schema, grants: Verbs | None = None) -> Any:
-        """``fn``'s parameters, each annotated ``int``, ``float``, ``str`` or ``bool``, are the SQL
-        arguments; a Python default makes one optional. It must return a table of ``returns``.
-        Without ``fn``, a decorator."""
+        """``fn``'s parameters are the SQL arguments; a Python default makes one optional. Each is annotated ``bool``,
+        ``int``, ``float``, ``str``, ``date``, ``time``, ``datetime`` (without an offset) or ``UUID``, or a ``list`` of one
+        of those. Only one annotated ``T | None`` too, or whose default is ``None``, takes ``NULL``. One annotated ``Any``
+        takes what the client sends, as it comes: dates, times, UUIDs and lists as text. A value of another type is
+        refused before ``fn`` is called.
+
+        It must return a table of ``returns``. Without ``fn``, a decorator."""
         if fn is None:
             return lambda f: self.rpc(name, f, returns=returns, grants=grants)
         schema, function = split_name(name)
-        params = []
-        for param in inspect.signature(fn).parameters.values():
-            if param.annotation is inspect.Parameter.empty:
-                raise ValueError(f"{name}: parameter {param.name!r} has no type annotation")
-            sql_type = _SQL_TYPES.get(param.annotation)
-            if sql_type is None:
-                raise ValueError(
-                    f"{name}: parameter {param.name!r} is {param.annotation!r}; "
-                    f"expected one of {[t.__name__ for t in _SQL_TYPES]}"
-                )
-            default = None if param.default is inspect.Parameter.empty else _sql_literal(param.default)
-            params.append((param.name, sql_type, default))
+        params = Parameters(name, fn)
 
-        def call(kwargs: dict[str, object]) -> pa.Table:
-            result = fn(**kwargs)
+        def call(sent: dict[str, object]) -> pa.Table:
+            result = fn(**params.values(sent))
             if not isinstance(result, pa.Table):
                 raise TypeError(f"rpc {name} returned {type(result).__name__}, not a pyarrow Table")
             if result.schema.equals(returns):
@@ -201,6 +177,6 @@ class Functions(Provider):
                 raise ValueError(f"rpc {name} returned {result.schema}, not {returns}") from exc
 
         with self._lock:
-            self._core.add_rpc(schema, function, params, returns.serialize().to_pybytes(), call)
+            self._core.add_rpc(schema, function, params.listed, returns.serialize().to_pybytes(), call)
             self._added(schema, function, {"call": True} if grants is None else grants, self._core.remove_rpc)
         return fn

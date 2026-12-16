@@ -11,6 +11,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 pub use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::LogicalPlan;
+use futures::stream::BoxStream;
 
 use crate::context::Context;
 use crate::transaction::Transaction;
@@ -124,10 +125,14 @@ impl Grant {
     }
 }
 
-/// Called once per request with the arguments the client passed, by parameter name; blocking.
+/// An RPC's rows, some at a time, as they are asked for. Dropped, it stops the function.
+pub type Answer = BoxStream<'static, Result<Vec<RecordBatch>, String>>;
+
+/// Called once per request with the arguments the client passed, by parameter name.
 /// Omitted arguments are absent, so the function's own defaults apply. Its rows are of the schema it gives.
+#[async_trait]
 pub trait RpcFunction: Send + Sync {
-    fn call(&self, args: Vec<(String, rmpv::Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String>;
+    async fn call(&self, args: Vec<(String, rmpv::Value)>) -> Result<(SchemaRef, Answer), String>;
 }
 
 pub struct Param {

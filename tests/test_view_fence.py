@@ -20,8 +20,7 @@ VIEWS: dict[str, tuple[str, bool | str]] = {
     "context": (SQL, "cat = $sub"),
     "where": (f"{SQL} WHERE cat = 'x'", True),
     "join": (
-        "SELECT i.id, i.name, i.price, i.cat FROM main.items i JOIN (SELECT id FROM main.items WHERE cat = 'x') o"
-        " ON i.id = o.id",
+        "SELECT i.* FROM main.items i JOIN (SELECT id FROM main.items WHERE cat = 'x') o ON i.id = o.id",
         True,
     ),
     "limit": (f"{SQL} ORDER BY id LIMIT 2", True),

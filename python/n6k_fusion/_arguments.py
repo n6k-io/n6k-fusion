@@ -1,0 +1,194 @@
+"""An RPC's parameters: what SQL type each is listed as, and the Python value of what a client sends for it.
+
+The client casts an argument to the listed type only where the parameter has no default, so every value is checked here.
+Dates, times, UUIDs and lists come as the text DuckDB prints them as."""
+
+import inspect
+import math
+import re
+import types
+import typing
+from collections.abc import Callable
+from datetime import date, datetime, time
+from typing import Annotated, Any, NamedTuple, Union
+from uuid import UUID
+
+_SQL_TYPES: dict[Any, str] = {
+    bool: "BOOLEAN",
+    int: "BIGINT",
+    float: "DOUBLE",
+    str: "VARCHAR",
+    date: "DATE",
+    time: "TIME",
+    datetime: "TIMESTAMP",
+    UUID: "UUID",
+}
+
+_DATE = r"\d{4}-\d\d-\d\d"
+# Python would drop digits past the sixth, and take 24:00:00 for midnight.
+_TIME = r"(?!24)\d\d:\d\d:\d\d(\.\d{1,6}0*)?"
+_FORMS = {date: _DATE, time: _TIME, datetime: rf"{_DATE}([ T]{_TIME})?"}
+
+_ITEM = re.compile(r"'((?:[^'\\]|\\.)*)'|([^',\[\]]+)", re.DOTALL)
+
+
+class Type(NamedTuple):
+    of: object
+    """A key of `_SQL_TYPES`, `Any`, or the `Type` of a list's items."""
+    optional: bool = False
+
+    @property
+    def sql(self) -> str:
+        if self.of is Any:
+            return "ANY"
+        return f"{self.of.sql}[]" if isinstance(self.of, Type) else _SQL_TYPES[self.of]
+
+    def value(self, sent: object) -> object:
+        """Of what came for it; a ``ValueError`` if it is not one."""
+        if sent is None:
+            if self.optional or self.of is Any:
+                return None
+            raise ValueError("it cannot be NULL")
+        if self.of is Any:
+            return sent
+        if isinstance(self.of, Type):
+            return self._list(self.of, sent)
+        found = _scalar(self.of, sent)
+        if found is None:
+            raise ValueError(f"{sent!r} is not a {self.sql}")
+        return found
+
+    def _list(self, item: Type, sent: object) -> list[object]:
+        if isinstance(sent, str):
+            return [item.value(None if text is None else _of_text(item.of, text)) for text in _items(sent)]
+        if isinstance(sent, list):
+            return [item.value(each) for each in sent]
+        raise ValueError(f"{sent!r} is not a {self.sql}")
+
+
+def _scalar(of: object, sent: object) -> object:
+    """``None`` if ``sent`` is not one."""
+    if of in (bool, str):
+        return sent if type(sent) is of else None
+    if of in (int, float):
+        if isinstance(sent, bool) or not isinstance(sent, (int, float)):
+            return None
+        if of is float:
+            return float(sent)
+        # A DECIMAL comes as a float, whole or not.
+        return int(sent) if sent % 1 == 0 and -(2**63) <= sent < 2**63 else None
+    if not isinstance(sent, str):
+        return None
+    try:
+        if of is UUID:
+            return UUID(sent)
+        return of.fromisoformat(sent) if re.fullmatch(_FORMS[of], sent) else None  # type: ignore[attr-defined, index]
+    except ValueError:
+        return None
+
+
+def _of_text(of: object, text: str) -> object:
+    """An item of a printed list as it would have come on its own; the text, if it is none."""
+    try:
+        if of is bool:
+            return {"true": True, "false": False}.get(text, text)
+        return of(text) if of in (int, float) else text
+    except ValueError:
+        return text
+
+
+def _items(printed: str) -> list[str | None]:
+    """Those of a list as DuckDB prints it, ``[a, 'b c', NULL]``: ``'`` and ``\\`` are escaped within quotes."""
+    wrong = ValueError(f"{printed!r} is not a list")
+    if not (printed.startswith("[") and printed.endswith("]")):
+        raise wrong
+    items: list[str | None] = []
+    at, end = 1, len(printed) - 1
+    while at < end:
+        if items:
+            if not printed.startswith(", ", at):
+                raise wrong
+            at += 2
+        found = _ITEM.match(printed, at, end)
+        if found is None:
+            raise wrong
+        quoted, bare = found.groups()
+        items.append(
+            re.sub(r"\\(.)", r"\1", quoted, flags=re.DOTALL) if bare is None else None if bare == "NULL" else bare
+        )
+        at = found.end()
+    return items
+
+
+def _type(annotation: object) -> Type | None:
+    origin, args = typing.get_origin(annotation), typing.get_args(annotation)
+    if origin is Annotated:
+        return _type(args[0])
+    if origin in (Union, types.UnionType):
+        some = [arg for arg in args if arg is not types.NoneType]
+        inner = _type(some[0]) if len(some) == 1 else None
+        return None if inner is None else inner._replace(optional=True)
+    if origin is list:
+        item = _type(args[0])
+        return Type(item) if item is not None and item.of in _SQL_TYPES else None
+    return Type(annotation) if annotation is Any or annotation in _SQL_TYPES else None
+
+
+def literal(value: object) -> str:
+    """A Python default as `duckdb_functions()` spells a parameter default."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"'{value}'::DOUBLE"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return f"TIMESTAMP '{value}'"
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return f"DATE '{value}'"
+    if isinstance(value, time) and value.tzinfo is None:
+        return f"TIME '{value}'"
+    if isinstance(value, UUID):
+        return f"'{value}'::UUID"
+    if isinstance(value, (list, tuple)):
+        return f"[{', '.join(map(literal, value))}]"
+    raise ValueError(f"default {value!r} has no SQL literal")
+
+
+class Parameters:
+    """Those of ``fn``, by their annotations."""
+
+    def __init__(self, name: str, fn: Callable[..., object]) -> None:
+        self._name = name
+        self._types: dict[str, Type] = {}
+        self.listed: list[tuple[str, str, str | None]] = []
+        """Each one's name, SQL type, and default as SQL."""
+        for param in inspect.signature(fn, eval_str=True).parameters.values():
+            if param.annotation is inspect.Parameter.empty:
+                raise ValueError(f"{name}: parameter {param.name!r} has no type annotation")
+            of = _type(param.annotation)
+            if of is None:
+                names = ", ".join(t.__name__ for t in _SQL_TYPES)
+                raise ValueError(
+                    f"{name}: parameter {param.name!r} is {param.annotation!r}; expected one of {names}, a list of one, "
+                    "any of those or None, or Any"
+                )
+            default = None
+            if param.default is not inspect.Parameter.empty:
+                default = literal(param.default)
+                of = of._replace(optional=of.optional or param.default is None)
+            self._types[param.name] = of
+            self.listed.append((param.name, of.sql, default))
+
+    def values(self, sent: dict[str, object]) -> dict[str, object]:
+        values = {}
+        for name, value in sent.items():
+            try:
+                values[name] = self._types[name].value(value)
+            except ValueError as exc:
+                raise ValueError(f"{self._name}: {name}: {exc}") from None
+        return values
