@@ -79,7 +79,7 @@ impl Memory {
 
     /// With `main.<name>()`, an RPC that returns rows of `main.items`.
     pub fn with_rpc(mut self, name: &str, function: Arc<dyn RpcFunction>) -> Self {
-        self.rpcs.push((name.to_owned(), Arc::new(Rpc { params: Vec::new(), returns: items(), function })));
+        self.rpcs.push((name.to_owned(), Arc::new(Rpc { params: Vec::new(), function })));
         self
     }
 

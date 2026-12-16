@@ -1,0 +1,738 @@
+//! Writes DataFusion's plans as the n6k client writes its own: Substrait, as JSON, every column by its place. What is
+//! not known to mean the same on every remote is refused, and runs here instead. A remote may not say that it does not
+//! know a field: n6k's own server reads past a filter in a `read`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::{AggregateFunction, InList, NullTreatment, WindowFunctionDefinition};
+use datafusion::logical_expr::{
+    BinaryExpr, Distinct, Expr, ExprSchemable, FetchType, Join, LogicalPlan, Operator, SkipType, SortExpr, TableScan,
+    WindowFrameBound, WindowFrameUnits,
+};
+use n6k_fusion_core::functions::undeclared;
+use n6k_fusion_core::split::visible;
+use n6k_fusion_core::visible::typed;
+use n6k_fusion_core::write::ROW_ID;
+use serde_json::{Value as Json, json};
+
+use crate::types::{self, is_text, nullable, substrait};
+
+/// The calls a remote has, as `(name, argument types)`, in DuckDB's spelling.
+pub type Calls = HashSet<(String, Vec<String>)>;
+
+/// The columns of a remote's tables, by `(schema, table)`.
+pub type Tables = HashMap<(String, String), Vec<types::Column>>;
+
+/// How deep a plan may be: a remote reads no more than 128.
+const DEEPEST: usize = 110;
+
+fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
+    Err(DataFusionError::NotImplemented(format!("{what} on a remote n6k server")))
+}
+
+pub fn schema_of(columns: &[types::Column]) -> SchemaRef {
+    let field = |c: &types::Column| Field::new(&c.name, c.data_type.clone(), true);
+    Arc::new(Schema::new(columns.iter().map(field).collect::<Vec<_>>()))
+}
+
+#[derive(Debug)]
+pub struct Relation {
+    pub json: Json,
+    /// How many columns it has: those of its plan come first.
+    pub width: usize,
+}
+
+pub fn field(i: usize) -> Json {
+    json!({ "selection": { "directReference": { "structField": { "field": i } }, "rootReference": {} } })
+}
+
+/// The column at `i` as it is served: through its cast, if it has one.
+pub fn field_as(i: usize, column: Option<&types::Column>) -> Result<Json> {
+    match column {
+        Some(column) if column.cast => Ok(cast(field(i), &type_of(&column.data_type)?)),
+        _ => Ok(field(i)),
+    }
+}
+
+fn cast(input: Json, to: &Json) -> Json {
+    json!({ "cast": { "type": to, "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
+}
+
+fn text(value: impl Into<String>) -> Json {
+    json!({ "literal": { "string": value.into() } })
+}
+
+fn project(input: Relation, mut expressions: Vec<Json>) -> Relation {
+    if expressions.is_empty() {
+        // There are still rows to count.
+        expressions.push(field(0));
+    }
+    let width = expressions.len();
+    let places: Vec<usize> = (input.width..input.width + width).collect();
+    let json = json!({ "project": {
+        "common": { "emit": { "outputMapping": places } }, "input": input.json, "expressions": expressions
+    } });
+    Relation { json, width }
+}
+
+fn filter(input: Relation, condition: Json) -> Relation {
+    Relation { json: json!({ "filter": { "input": input.json, "condition": condition } }), width: input.width }
+}
+
+fn limit(input: Relation, skip: usize, fetch: Option<usize>) -> Relation {
+    let count = fetch.map_or(-1, |fetch| i64::try_from(fetch).unwrap_or(i64::MAX));
+    let json = json!({ "fetch": { "input": input.json, "offset": skip.to_string(), "count": count.to_string() } });
+    Relation { json, width: input.width }
+}
+
+fn depth(node: &Json) -> usize {
+    1 + match node {
+        Json::Object(map) => map.values().map(depth).max().unwrap_or(0),
+        Json::Array(items) => items.iter().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+type Places<'a> = dyn Fn(&Column) -> Result<Json> + 'a;
+
+/// Where an expression finds its columns.
+pub struct Scope<'a> {
+    /// What a column is in the plan, where that is not its place in `schema`.
+    pub place: Option<&'a Places<'a>>,
+    pub schema: &'a DFSchema,
+}
+
+pub struct Writer<'a> {
+    pub tables: &'a Tables,
+    pub calls: &'a Calls,
+    /// Those the plan calls: each is declared, and then called by its number.
+    functions: Vec<String>,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(tables: &'a Tables, calls: &'a Calls) -> Self {
+        Self { tables, calls, functions: Vec::new() }
+    }
+
+    fn table(&self, scan: &TableScan) -> Result<&'a [types::Column]> {
+        let name = (scan.table_name.schema().unwrap_or("main").to_owned(), scan.table_name.table().to_owned());
+        let table = self.tables.get(&name).map(Vec::as_slice);
+        table.ok_or_else(|| DataFusionError::Plan(format!("the remote has no table {}", scan.table_name)))
+    }
+
+    /// A statement whose slices are `roots`: the id of each, what it is, and how many columns it answers with.
+    pub fn statement(self, roots: Vec<(i64, Json, usize)>) -> Result<Json> {
+        let relations = roots.into_iter().map(|(id, input, width)| {
+            let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+            let detail = json!({ "@type": "type.googleapis.com/crossing.Slice", "id": id, "ordered": true });
+            json!({ "root": { "input": { "extensionSingle": { "input": input, "detail": detail } }, "names": names } })
+        });
+        let declared = self.functions.iter().zip(1..).map(|(name, anchor)| {
+            json!({ "extensionFunction": { "extensionUriReference": 1, "functionAnchor": anchor, "name": name } })
+        });
+        let plan = json!({
+            "version": { "minorNumber": 98, "producer": "n6k-fusion" },
+            "extensionUris": [{ "extensionUriAnchor": 1, "uri": "https://github.com/substrait-io/substrait" }],
+            "extensions": declared.collect::<Vec<_>>(),
+            "relations": relations.collect::<Vec<_>>(),
+        });
+        if depth(&plan) > DEEPEST { unsupported("so deep a plan") } else { Ok(plan) }
+    }
+
+    fn anchor(&mut self, name: &str) -> usize {
+        let known = self.functions.iter().position(|n| n == name);
+        1 + known.unwrap_or_else(|| {
+            self.functions.push(name.to_owned());
+            self.functions.len() - 1
+        })
+    }
+
+    pub fn call(&mut self, name: &str, returns: &DataType, arguments: Vec<Json>) -> Result<Json> {
+        let arguments: Vec<Json> = arguments.into_iter().map(|a| json!({ "value": a })).collect();
+        let reference = self.anchor(name);
+        Ok(json!({ "scalarFunction": {
+            "functionReference": reference, "outputType": type_of(returns)?, "arguments": arguments
+        } }))
+    }
+
+    fn holds(&mut self, name: &str, arguments: Vec<Json>) -> Result<Json> {
+        self.call(name, &DataType::Boolean, arguments)
+    }
+
+    pub fn all_of(&mut self, mut conditions: Vec<Json>) -> Result<Json> {
+        match conditions.len() {
+            0 => Ok(json!({ "literal": { "boolean": true } })),
+            1 => Ok(conditions.remove(0)),
+            _ => self.holds("and", conditions),
+        }
+    }
+
+    pub fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+        match plan {
+            LogicalPlan::TableScan(scan) => self.scan(scan),
+            LogicalPlan::SubqueryAlias(alias) => self.relation(&alias.input),
+            LogicalPlan::Repartition(repartition) => self.relation(&repartition.input),
+            LogicalPlan::Projection(projection) => {
+                let input = self.relation(&projection.input)?;
+                let items = self.over(&projection.expr, &projection.input)?;
+                Ok(project(input, items))
+            }
+            LogicalPlan::Filter(f) => {
+                let input = self.relation(&f.input)?;
+                let condition = self.over(std::slice::from_ref(&f.predicate), &f.input)?.remove(0);
+                Ok(filter(input, condition))
+            }
+            LogicalPlan::Sort(sort) => {
+                let input = self.relation(&sort.input)?;
+                let sorts = self.sorts(&sort.expr, &scope_of(&sort.input))?;
+                let sorted = Relation { json: json!({ "sort": { "input": input.json, "sorts": sorts } }), width: input.width };
+                Ok(if sort.fetch.is_some() { limit(sorted, 0, sort.fetch) } else { sorted })
+            }
+            LogicalPlan::Limit(l) => {
+                let (FetchType::Literal(fetch), SkipType::Literal(skip)) = (l.get_fetch_type()?, l.get_skip_type()?) else {
+                    return unsupported("a computed LIMIT");
+                };
+                Ok(limit(self.relation(&l.input)?, skip, fetch))
+            }
+            LogicalPlan::Distinct(Distinct::All(input)) => {
+                let width = input.schema().fields().len();
+                let input = self.relation(input)?;
+                aggregate(input, (0..width).map(field).collect(), Vec::new())
+            }
+            LogicalPlan::Aggregate(a) => {
+                let input = self.relation(&a.input)?;
+                let groups = self.over(&a.group_expr, &a.input)?;
+                let scope = scope_of(&a.input);
+                let measures = a.aggr_expr.iter().map(|e| self.measure(e, &scope)).collect::<Result<_>>()?;
+                aggregate(input, groups, measures)
+            }
+            LogicalPlan::Window(window) => {
+                let input = self.relation(&window.input)?;
+                if input.width != window.input.schema().fields().len() {
+                    return unsupported("a window over no columns");
+                }
+                let scope = scope_of(&window.input);
+                let windows = window.window_expr.iter().map(|e| self.window(e, &scope)).collect::<Result<Vec<_>>>()?;
+                let width = input.width + windows.len();
+                Ok(Relation { json: json!({ "project": { "input": input.json, "expressions": windows } }), width })
+            }
+            LogicalPlan::Union(union) => {
+                let width = plan.schema().fields().len();
+                let inputs = union.inputs.iter().map(|i| self.relation(i)).collect::<Result<Vec<_>>>()?;
+                if width == 0 || inputs.iter().any(|i| i.width != width) {
+                    return unsupported("a union of no columns");
+                }
+                let inputs: Vec<Json> = inputs.into_iter().map(|i| i.json).collect();
+                Ok(Relation { json: json!({ "set": { "inputs": inputs, "op": "SET_OP_UNION_ALL" } }), width })
+            }
+            LogicalPlan::Join(join) => self.join(join),
+            other => unsupported(format!("a {} node", other.display())),
+        }
+    }
+
+    /// The rows a client may see of a scan's table, then its filters, then its columns.
+    fn scan(&mut self, scan: &TableScan) -> Result<Relation> {
+        let mut names: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
+        let projected = names.len();
+        for column in scan.filters.iter().flat_map(Expr::column_refs) {
+            if !names.contains(&column.name) {
+                names.push(column.name.clone());
+            }
+        }
+        let table = self.table(scan)?;
+        let mut read = self.read(&scan.table_name, table, &names, visible(scan)?.as_ref())?;
+        if !scan.filters.is_empty() {
+            let schema = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?;
+            let place = |c: &Column| place_of(&names, &c.name);
+            let scope = Scope { place: Some(&place), schema: &schema };
+            let conditions = scan.filters.iter().map(|f| self.expression(f, &scope)).collect::<Result<_>>()?;
+            let condition = self.all_of(conditions)?;
+            read = filter(read, condition);
+        }
+        if names.len() > projected && projected > 0 {
+            read = project(read, (0..projected).map(field).collect());
+        }
+        if scan.fetch.is_some() || scan.skip.is_some() {
+            read = limit(read, scan.skip.unwrap_or(0), scan.fetch);
+        }
+        Ok(read)
+    }
+
+    /// `names` of the rows of `table` that meet `visible`. With no names, it still has a column, for the rows to count.
+    pub fn read(
+        &mut self,
+        name: &datafusion::common::TableReference,
+        table: &[types::Column],
+        names: &[String],
+        visible: Option<&Expr>,
+    ) -> Result<Relation> {
+        let visible = visible.map(|v| typed(v, &schema_of(table))).transpose()?;
+        let mut read: Vec<String> = names.to_vec();
+        for column in visible.iter().flat_map(Expr::column_refs) {
+            if !read.contains(&column.name) {
+                read.push(column.name.clone());
+            }
+        }
+        if read.is_empty() {
+            read.extend(table.first().map(|c| c.name.clone()));
+        }
+        let mut places = Vec::new();
+        let mut casts = false;
+        let mut items = Vec::new();
+        for (i, column) in read.iter().enumerate() {
+            match table.iter().position(|c| c.name == *column) {
+                Some(place) => {
+                    places.push(json!({ "field": place }));
+                    casts |= table[place].cast;
+                    items.push(if table[place].cast { cast(field(i), &type_of(&table[place].data_type)?) } else { field(i) });
+                }
+                None if column == ROW_ID => {
+                    places.push(json!({ "field": table.len() }));
+                    items.push(field(i));
+                }
+                None => return Err(DataFusionError::Plan(format!("{name} has no column {column}"))),
+            }
+        }
+        let names_of: Vec<&str> = table.iter().map(|c| c.name.as_str()).collect();
+        let types: Vec<&Json> = table.iter().map(|c| &c.remote).collect();
+        let json = json!({ "read": {
+            "baseSchema": { "names": names_of, "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" } },
+            "projection": { "select": { "structItems": places } },
+            "namedTable": { "names": [name.schema().unwrap_or("main"), name.table()] },
+        } });
+        let mut relation = Relation { json, width: read.len() };
+        if casts {
+            relation = project(relation, items);
+        }
+        if let Some(visible) = visible {
+            let schema = DFSchema::try_from(schema_of(table).as_ref().clone())?;
+            let place = |c: &Column| place_of(&read, &c.name);
+            let condition = self.expression(&visible, &Scope { place: Some(&place), schema: &schema })?;
+            relation = filter(relation, condition);
+            if read.len() > names.len().max(1) {
+                relation = project(relation, (0..names.len().max(1)).map(field).collect());
+            }
+        }
+        Ok(relation)
+    }
+
+    fn join(&mut self, join: &Join) -> Result<Relation> {
+        let (left, right) = (self.relation(&join.left)?, self.relation(&join.right)?);
+        // Those that keep the right side's rows are the same with the sides changed over.
+        let (kind, swapped) = match join.join_type {
+            JoinType::Inner => ("INNER", false),
+            JoinType::Left => ("LEFT", false),
+            JoinType::Right => ("RIGHT", false),
+            JoinType::Full => ("OUTER", false),
+            JoinType::LeftSemi => ("LEFT_SEMI", false),
+            JoinType::RightSemi => ("LEFT_SEMI", true),
+            JoinType::LeftAnti => ("LEFT_ANTI", false),
+            JoinType::RightAnti => ("LEFT_ANTI", true),
+            JoinType::LeftMark => ("LEFT_MARK", false),
+            JoinType::RightMark => ("LEFT_MARK", true),
+        };
+        let mark = matches!(join.join_type, JoinType::LeftMark | JoinType::RightMark);
+        // A remote marks a row as `IN` does, null where it cannot tell, if it compares by `=`.
+        let marks_as_in = join.null_equality == NullEquality::NullEqualsNothing;
+        if join.null_aware != (mark && marks_as_in) || join.null_aware && (join.on.len() != 1 || join.filter.is_some()) {
+            return unsupported("this comparison with nulls");
+        }
+        if mark && !join.null_aware && join.filter.is_some() {
+            return unsupported("this EXISTS");
+        }
+        let (kept, other) = if swapped { (&join.right, &join.left) } else { (&join.left, &join.right) };
+        let (first, second) = if swapped { (right, left) } else { (left, right) };
+        let keeps_one = !matches!(join.join_type, JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full);
+        if (first.width != kept.schema().fields().len() && (mark || !keeps_one))
+            || (second.width != other.schema().fields().len() && !keeps_one)
+        {
+            return unsupported("a join of no columns");
+        }
+        let offset = first.width;
+        let place = |c: &Column| match (kept.schema().maybe_index_of_column(c), other.schema().maybe_index_of_column(c)) {
+            (Some(_), Some(_)) => unsupported("a column both sides of a join have"),
+            (Some(i), None) => Ok(field(i)),
+            (None, Some(i)) => Ok(field(offset + i)),
+            (None, None) => Err(DataFusionError::Plan(format!("no column {c}"))),
+        };
+        let mut conditions = Vec::new();
+        let equal = match join.null_equality {
+            NullEquality::NullEqualsNothing => "equal",
+            NullEquality::NullEqualsNull => "is_not_distinct_from",
+        };
+        for (l, r) in &join.on {
+            same_type(&l.get_type(join.left.schema())?, &r.get_type(join.right.schema())?)?;
+            let l = self.over(std::slice::from_ref(l), &join.left)?.remove(0);
+            let r = self.over(std::slice::from_ref(r), &join.right)?.remove(0);
+            let (near, mut far) = if swapped { (r, l) } else { (l, r) };
+            shift(&mut far, offset);
+            conditions.push(self.holds(equal, vec![near, far])?);
+        }
+        if let Some(condition) = &join.filter {
+            let schema = join.left.schema().join(join.right.schema())?;
+            conditions.push(self.expression(condition, &Scope { place: Some(&place), schema: &schema })?);
+        }
+        let width = match (keeps_one, mark) {
+            (true, true) => first.width + 1,
+            (true, false) => first.width,
+            _ => first.width + second.width,
+        };
+        if conditions.is_empty() && join.join_type == JoinType::Inner {
+            return Ok(Relation { json: json!({ "cross": { "left": first.json, "right": second.json } }), width });
+        }
+        let on = self.all_of(conditions)?;
+        let json = json!({ "join": {
+            "left": first.json, "right": second.json, "expression": on, "type": format!("JOIN_TYPE_{kind}")
+        } });
+        Ok(Relation { json, width })
+    }
+
+    /// Expressions over the columns of `input`.
+    fn over(&mut self, exprs: &[Expr], input: &LogicalPlan) -> Result<Vec<Json>> {
+        let scope = scope_of(input);
+        exprs.iter().map(|e| self.expression(e, &scope)).collect()
+    }
+
+    fn sorts(&mut self, keys: &[SortExpr], scope: &Scope) -> Result<Vec<Json>> {
+        let key = |key: &SortExpr| {
+            let order = if key.asc { "ASC" } else { "DESC" };
+            let nulls = if key.nulls_first { "FIRST" } else { "LAST" };
+            let expr = self.expression(&key.expr, scope)?;
+            Ok(json!({ "expr": expr, "direction": format!("SORT_DIRECTION_{order}_NULLS_{nulls}") }))
+        };
+        keys.iter().map(key).collect()
+    }
+
+    /// The call an aggregate is: its name's number, its arguments and its type.
+    fn aggregated(&mut self, call: &AggregateFunction, scope: &Scope) -> Result<Json> {
+        self.check(&Expr::AggregateFunction(call.clone()), scope)?;
+        let params = &call.params;
+        if !params.order_by.is_empty() || params.null_treatment.is_some_and(|n| n != NullTreatment::RespectNulls) {
+            return unsupported("an ordered aggregate");
+        }
+        let name = call.func.name();
+        let counts_rows = name == "count" && matches!(&params.args[..], [Expr::Literal(value, _)] if !value.is_null());
+        let arguments = if counts_rows && !params.distinct {
+            Vec::new()
+        } else {
+            params.args.iter().map(|a| self.expression(a, scope)).collect::<Result<Vec<_>>>()?
+        };
+        let returns = Expr::AggregateFunction(call.clone()).get_type(scope.schema)?;
+        let reference = self.anchor(name);
+        Ok(json!({
+            "functionReference": reference,
+            "outputType": type_of(&returns)?,
+            "invocation": if params.distinct { "AGGREGATION_INVOCATION_DISTINCT" } else { "AGGREGATION_INVOCATION_ALL" },
+            "arguments": arguments.into_iter().map(|a| json!({ "value": a })).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn measure(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
+        match expr {
+            Expr::Alias(alias) => self.measure(&alias.expr, scope),
+            Expr::AggregateFunction(call) => {
+                let mut measure = self.aggregated(call, scope)?;
+                measure["phase"] = "AGGREGATION_PHASE_INITIAL_TO_RESULT".into();
+                let mut whole = json!({ "measure": measure });
+                if let Some(condition) = &call.params.filter {
+                    whole["filter"] = self.expression(condition, scope)?;
+                }
+                Ok(whole)
+            }
+            other => unsupported(format!("the aggregate {other}")),
+        }
+    }
+
+    fn window(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
+        let call = match expr {
+            Expr::Alias(alias) => return self.window(&alias.expr, scope),
+            Expr::WindowFunction(call) => call,
+            other => return unsupported(format!("the window {other}")),
+        };
+        let params = &call.params;
+        if params.filter.is_some() || params.distinct || params.null_treatment.is_some_and(|n| n != NullTreatment::RespectNulls) {
+            return unsupported("this window");
+        }
+        let mut window = match &call.fun {
+            WindowFunctionDefinition::AggregateUDF(function) => {
+                self.aggregated(&AggregateFunction::new_udf(Arc::clone(function), params.args.clone(), false, None, vec![], None), scope)?
+            }
+            WindowFunctionDefinition::WindowUDF(function)
+                if ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist"].contains(&function.name()) =>
+            {
+                let reference = self.anchor(function.name());
+                let fraction = ["percent_rank", "cume_dist"].contains(&function.name());
+                json!({
+                    "functionReference": reference,
+                    "outputType": nullable(if fraction { "fp64" } else { "i64" }),
+                    "invocation": "AGGREGATION_INVOCATION_ALL",
+                    "arguments": [],
+                })
+            }
+            other => return unsupported(format!("the window function {other}")),
+        };
+        let bound = |bound: &WindowFrameBound| match bound {
+            WindowFrameBound::CurrentRow => Ok(json!({ "currentRow": {} })),
+            WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) if v.is_null() => Ok(json!({ "unbounded": {} })),
+            _ => unsupported("a window of so many rows"),
+        };
+        let frame = &params.window_frame;
+        window["boundsType"] = match frame.units {
+            WindowFrameUnits::Rows => "BOUNDS_TYPE_ROWS".into(),
+            WindowFrameUnits::Range => "BOUNDS_TYPE_RANGE".into(),
+            WindowFrameUnits::Groups => return unsupported("a window of groups"),
+        };
+        window["lowerBound"] = bound(&frame.start_bound)?;
+        window["upperBound"] = bound(&frame.end_bound)?;
+        let partitions = params.partition_by.iter().map(|e| self.expression(e, scope)).collect::<Result<Vec<_>>>()?;
+        window["partitions"] = partitions.into();
+        window["sorts"] = self.sorts(&params.order_by, scope)?.into();
+        Ok(json!({ "windowFunction": window }))
+    }
+
+    fn check(&self, expr: &Expr, scope: &Scope) -> Result<()> {
+        let has = |name: &str, args: &[String]| {
+            // Whatever it counts.
+            let args = if name == "count" { vec!["BIGINT".to_owned()] } else { args.to_vec() };
+            self.calls.contains(&(name.to_owned(), args))
+        };
+        match undeclared(expr, scope.schema, has)? {
+            Some(call) => unsupported(format!("the function {call}")),
+            None => Ok(()),
+        }
+    }
+
+    pub fn expression(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
+        self.check(expr, scope)?;
+        self.written(expr, scope)
+    }
+
+    fn written(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
+        let of = |e: &Expr| e.get_type(scope.schema);
+        match expr {
+            Expr::Alias(alias) => self.written(&alias.expr, scope),
+            Expr::Column(column) => match scope.place {
+                Some(place) => place(column),
+                None => Ok(field(scope.schema.index_of_column(column)?)),
+            },
+            Expr::Literal(value, _) => literal(value),
+            Expr::Not(e) => {
+                let e = self.written(e, scope)?;
+                self.holds("not", vec![e])
+            }
+            Expr::IsNull(e) => {
+                let e = self.written(e, scope)?;
+                self.holds("is_null", vec![e])
+            }
+            Expr::IsNotNull(e) => {
+                let e = self.written(e, scope)?;
+                self.holds("is_not_null", vec![e])
+            }
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                let name = match op {
+                    Operator::Eq => "equal",
+                    Operator::NotEq => "not_equal",
+                    Operator::Lt => "lt",
+                    Operator::LtEq => "lte",
+                    Operator::Gt => "gt",
+                    Operator::GtEq => "gte",
+                    Operator::And => "and",
+                    Operator::Or => "or",
+                    Operator::IsDistinctFrom => "is_distinct_from",
+                    Operator::IsNotDistinctFrom => "is_not_distinct_from",
+                    Operator::Plus => "add",
+                    Operator::Minus => "subtract",
+                    Operator::Multiply => "multiply",
+                    Operator::Divide => "divide",
+                    other => return unsupported(format!("the operator {other}")),
+                };
+                same_type(&of(left)?, &of(right)?)?;
+                let sides = vec![self.written(left, scope)?, self.written(right, scope)?];
+                self.call(name, &of(expr)?, sides)
+            }
+            Expr::Like(like) => {
+                // Whether `\` escapes is not the same everywhere.
+                let plain = matches!(&*like.pattern, Expr::Literal(v, _) if v.try_as_str().flatten().is_some_and(|p| !p.contains('\\')));
+                if like.negated || like.case_insensitive || like.escape_char.is_some() || !plain {
+                    return unsupported("this LIKE");
+                }
+                let sides = vec![self.written(&like.expr, scope)?, self.written(&like.pattern, scope)?];
+                self.holds("like", sides)
+            }
+            Expr::InList(InList { expr: value, list, negated }) => {
+                let kind = of(value)?;
+                list.iter().try_for_each(|option| same_type(&kind, &of(option)?))?;
+                let value = self.written(value, scope)?;
+                let options = list.iter().map(|o| self.written(o, scope)).collect::<Result<Vec<_>>>()?;
+                let found = json!({ "singularOrList": { "value": value, "options": options } });
+                if *negated { self.holds("not", vec![found]) } else { Ok(found) }
+            }
+            Expr::Case(case) => {
+                let mut ifs = Vec::new();
+                for (when, then) in &case.when_then_expr {
+                    let when = match &case.expr {
+                        None => self.written(when, scope)?,
+                        Some(value) => {
+                            same_type(&of(value)?, &of(when)?)?;
+                            let sides = vec![self.written(value, scope)?, self.written(when, scope)?];
+                            self.holds("equal", sides)?
+                        }
+                    };
+                    ifs.push(json!({ "if": when, "then": self.written(then, scope)? }));
+                }
+                let mut whole = json!({ "ifs": ifs });
+                whole["else"] = match &case.else_expr {
+                    Some(otherwise) => self.written(otherwise, scope)?,
+                    None => json!({ "literal": { "null": type_of(&of(expr)?)? } }),
+                };
+                Ok(json!({ "ifThen": whole }))
+            }
+            Expr::Cast(c) => {
+                let (from, to) = (of(&c.expr)?, c.field.data_type());
+                let input = self.written(&c.expr, scope)?;
+                if from == *to || is_text(&from) && is_text(to) {
+                    return Ok(input);
+                }
+                if !widens(&from, to) {
+                    return unsupported(format!("a cast of {from} to {to}"));
+                }
+                Ok(cast(input, &type_of(to)?))
+            }
+            Expr::ScalarFunction(call) if ["upper", "lower", "coalesce"].contains(&call.name()) => {
+                let kinds = call.args.iter().map(of).collect::<Result<Vec<_>>>()?;
+                kinds.windows(2).try_for_each(|pair| same_type(&pair[0], &pair[1]))?;
+                let arguments = call.args.iter().map(|a| self.written(a, scope)).collect::<Result<_>>()?;
+                self.call(call.name(), &of(expr)?, arguments)
+            }
+            other => unsupported(format!("the expression {other}")),
+        }
+    }
+}
+
+fn type_of(data_type: &DataType) -> Result<Json> {
+    match substrait(data_type) {
+        Some(json) => Ok(json),
+        None => unsupported(format!("the type {data_type}")),
+    }
+}
+
+fn place_of(names: &[String], name: &str) -> Result<Json> {
+    let place = names.iter().position(|n| n == name);
+    place.map(field).ok_or_else(|| DataFusionError::Plan(format!("no column {name}")))
+}
+
+fn scope_of(input: &LogicalPlan) -> Scope<'_> {
+    Scope { place: None, schema: input.schema() }
+}
+
+fn same_type(left: &DataType, right: &DataType) -> Result<()> {
+    if left == right || is_text(left) && is_text(right) {
+        return Ok(());
+    }
+    unsupported(format!("{left} beside {right}"))
+}
+
+/// A cast that fails on no value, and gives the same one everywhere.
+fn widens(from: &DataType, to: &DataType) -> bool {
+    use DataType::{Float32, Float64, Int8, Int16, Int32, Int64};
+    let whole = |t: &DataType| [Int8, Int16, Int32, Int64].iter().position(|i| i == t);
+    match (whole(from), whole(to)) {
+        (Some(from), Some(to)) => from < to,
+        (Some(_), None) => *to == Float64 || is_text(to),
+        _ => *from == Float32 && *to == Float64,
+    }
+}
+
+fn aggregate(input: Relation, groups: Vec<Json>, measures: Vec<Json>) -> Result<Relation> {
+    let width = groups.len() + measures.len();
+    if width == 0 {
+        return unsupported("an aggregate of nothing");
+    }
+    let groupings = if groups.is_empty() { json!([]) } else { json!([{ "groupingExpressions": groups }]) };
+    let json = json!({ "aggregate": { "input": input.json, "groupings": groupings, "measures": measures } });
+    Ok(Relation { json, width })
+}
+
+/// The columns an expression names, `offset` places further on.
+fn shift(node: &mut Json, offset: usize) {
+    match node {
+        Json::Object(map) => {
+            if let Some(place) = map.get_mut("structField").and_then(|f| f.get_mut("field")) {
+                *place = (place.as_u64().unwrap_or(0) + offset as u64).into();
+                return;
+            }
+            map.values_mut().for_each(|v| shift(v, offset));
+        }
+        Json::Array(items) => items.iter_mut().for_each(|v| shift(v, offset)),
+        _ => {}
+    }
+}
+
+fn literal(value: &ScalarValue) -> Result<Json> {
+    let data_type = value.data_type();
+    if value.is_null() {
+        return Ok(json!({ "literal": { "null": type_of(&data_type)? } }));
+    }
+    let plain = |kind: &str, value: Json| Ok(json!({ "literal": { kind: value } }));
+    match value {
+        ScalarValue::Boolean(Some(v)) => plain("boolean", (*v).into()),
+        ScalarValue::Int8(Some(v)) => plain("i8", (*v).into()),
+        ScalarValue::Int16(Some(v)) => plain("i16", (*v).into()),
+        ScalarValue::Int32(Some(v)) => plain("i32", (*v).into()),
+        ScalarValue::Int64(Some(v)) => plain("i64", v.to_string().into()),
+        ScalarValue::Date32(Some(v)) => plain("date", (*v).into()),
+        ScalarValue::Float32(Some(v)) if v.is_finite() => plain("fp32", (*v).into()),
+        ScalarValue::Float64(Some(v)) if v.is_finite() => plain("fp64", (*v).into()),
+        ScalarValue::Utf8(Some(v)) | ScalarValue::LargeUtf8(Some(v)) | ScalarValue::Utf8View(Some(v)) => Ok(text(v)),
+        ScalarValue::Float32(Some(v)) => Ok(cast(text(v.to_string()), &type_of(&data_type)?)),
+        ScalarValue::Float64(Some(v)) => Ok(cast(text(v.to_string()), &type_of(&data_type)?)),
+        ScalarValue::Binary(Some(v)) | ScalarValue::LargeBinary(Some(v)) | ScalarValue::BinaryView(Some(v)) => {
+            let escaped: String = v.iter().map(|byte| format!("\\x{byte:02X}")).collect();
+            Ok(cast(text(escaped), &type_of(&data_type)?))
+        }
+        ScalarValue::Decimal128(..) | ScalarValue::TimestampMicrosecond(_, None) => {
+            let written = array_value_to_string(&value.to_array()?, 0)?;
+            Ok(cast(text(written.replace('T', " ")), &type_of(&data_type)?))
+        }
+        _ => unsupported(format!("a {data_type} literal")),
+    }
+}
+
+/// Whether `expr` may fail on some row. Of what is written at all, only whole numbers may, where a sum is too large.
+fn can_fail(expr: &Expr) -> Result<bool> {
+    let arithmetic = |op: &Operator| matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply);
+    expr.exists(|e| Ok(matches!(e, Expr::BinaryExpr(b) if arithmetic(&b.op))))
+}
+
+/// An error if `plan`, or one of `beside`, which are over its rows, may fail on a row the client may not see: the remote
+/// may try it on one before it hides it, and what it says would tell of it.
+pub fn tells_of_none(plan: &LogicalPlan, beside: &[&Expr]) -> Result<()> {
+    let (mut hides, mut fails) = (false, false);
+    for expr in beside {
+        fails |= can_fail(expr)?;
+    }
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            hides |= visible(scan)?.is_some();
+        }
+        node.apply_expressions(|e| {
+            fails |= can_fail(e)?;
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    if hides && fails { unsupported("what may fail on a hidden row") } else { Ok(()) }
+}
+
+/// A read, whole; an error if any part of it is not for the remote.
+pub fn read(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Json> {
+    tells_of_none(plan, &[])?;
+    let mut writer = Writer::new(tables, calls);
+    let relation = writer.relation(plan)?;
+    writer.statement(vec![(0, relation.json, relation.width)])
+}

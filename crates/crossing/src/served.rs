@@ -21,15 +21,15 @@ struct Client {
     outbound: Outbound,
 }
 
-/// A database, and which clients it is there for; `None` for all.
+/// A database, there for the clients that every `include` allows.
 pub struct Entry {
     pub database: Arc<dyn Database>,
-    include: Option<Arc<Include>>,
+    include: Arc<[Include]>,
 }
 
 impl Entry {
     fn is_for(&self, context: &Context) -> bool {
-        self.include.as_ref().is_none_or(|include| include.allows(context))
+        self.include.iter().all(|include| include.allows(context))
     }
 }
 
@@ -69,9 +69,9 @@ impl Served {
         &self,
         name: &str,
         database: Arc<dyn Database>,
-        include: Option<Include>,
+        include: Vec<Include>,
     ) -> Result<(), DatabaseError> {
-        let entry = Arc::new(Entry { database, include: include.map(Arc::new) });
+        let entry = Arc::new(Entry { database, include: include.into() });
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
             if databases.contains_key(name) {
@@ -124,7 +124,7 @@ impl Served {
             let mut databases = self.databases.write().expect("databases lock poisoned");
             let served = databases.get_mut(name).ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
             schemas.extend(served.database.schemas());
-            *served = Arc::new(Entry { database, include: served.include.clone() });
+            *served = Arc::new(Entry { database, include: Arc::clone(&served.include) });
         }
         schemas.sort_unstable();
         schemas.dedup();

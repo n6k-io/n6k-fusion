@@ -1,0 +1,486 @@
+//! Sockets to a remote n6k server. One is lent to a transaction, or a read on its own, at a time: a remote limits the
+//! memory and links of each.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use datafusion::error::DataFusionError;
+use futures::{SinkExt, StreamExt};
+use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_crossing::frame::*;
+use rmpv::Value;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::{Instant, timeout};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+/// How long the remote may say nothing while it is greeted, or opens a catalog.
+const STALL: Duration = Duration::from_secs(10);
+/// How long a socket is quiet before it is asked whether it is there, and before it is taken for lost.
+const QUIET: Duration = Duration::from_secs(15);
+const SILENT: Duration = Duration::from_secs(45);
+const IDLE_SOCKETS: usize = 8;
+const MOST_MESSAGE: usize = 256 << 20;
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum RemoteError {
+    /// What the remote said, under its name for the kind of error.
+    #[error("{message}")]
+    Said { kind: String, message: String },
+    #[error("the remote n6k server cannot be reached: {0}")]
+    Lost(String),
+}
+
+impl RemoteError {
+    pub fn said(header: &Header) -> Self {
+        Self::Said {
+            kind: header.str("exception_type").unwrap_or_default().to_owned(),
+            message: header.str("exception_message").unwrap_or("the remote n6k server gave no reason").to_owned(),
+        }
+    }
+
+    pub fn unexpected(what: impl std::fmt::Display) -> Self {
+        Self::Said { kind: String::new(), message: format!("the remote n6k server answered with {what}") }
+    }
+}
+
+impl From<RemoteError> for DataFusionError {
+    fn from(error: RemoteError) -> Self {
+        let kind = match &error {
+            // Spelled one way on a link, and another in a reply.
+            RemoteError::Said { kind, .. } => match kind.trim_end_matches("Exception") {
+                "Constraint" => ErrorKind::Constraint,
+                "TransactionContext" | "Transaction" => ErrorKind::Transaction,
+                "Permission" => ErrorKind::Permission,
+                "Not implemented" | "NotImplemented" => ErrorKind::NotImplemented,
+                _ => ErrorKind::Other,
+            },
+            RemoteError::Lost(_) => ErrorKind::Other,
+        };
+        ProviderError::of(kind, error.to_string())
+    }
+}
+
+/// Frames to and from a remote. It is gone once either end is dropped.
+pub struct Wire {
+    pub send: UnboundedSender<Vec<u8>>,
+    pub receive: UnboundedReceiver<Vec<u8>>,
+}
+
+#[async_trait]
+pub trait Dial: Send + Sync + 'static {
+    async fn dial(&self) -> Result<Wire, String>;
+}
+
+pub struct WebSocket(String);
+
+impl WebSocket {
+    /// `url` as the n6k client takes it: `n6k://host:port/path`, or `n6ks://` for TLS.
+    pub fn new(url: &str) -> Result<Self, String> {
+        let schemes = [("n6k://", "ws"), ("n6ks://", "wss"), ("ws://", "ws"), ("wss://", "wss")];
+        let found = schemes.iter().find_map(|(prefix, scheme)| Some((scheme, url.strip_prefix(prefix)?)));
+        let (scheme, rest) = found.ok_or("an n6k url starts with n6k:// or n6ks://")?;
+        if rest.contains(['?', '#', '@']) {
+            return Err("an n6k url is only a host, a port and a path".to_owned());
+        }
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() || rest.starts_with(['/', ':']) {
+            return Err("an n6k url names a host".to_owned());
+        }
+        Ok(Self(format!("{scheme}://{rest}/ws")))
+    }
+}
+
+#[async_trait]
+impl Dial for WebSocket {
+    async fn dial(&self) -> Result<Wire, String> {
+        let config = WebSocketConfig::default().max_message_size(Some(MOST_MESSAGE)).max_frame_size(Some(MOST_MESSAGE));
+        let connected = timeout(STALL, tokio_tungstenite::connect_async_with_config(&self.0, Some(config), true));
+        let (socket, _) = connected.await.map_err(|_| "it does not answer".to_owned())?.map_err(|e| e.to_string())?;
+        let (mut sink, mut stream) = socket.split();
+        let (send, mut outbound) = unbounded_channel::<Vec<u8>>();
+        let (inbound, receive) = unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(frame) = outbound.recv().await {
+                if sink.send(Message::Binary(frame.into())).await.is_err() {
+                    return;
+                }
+            }
+            let _ = sink.close().await;
+        });
+        tokio::spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    message = stream.next() => message,
+                    () = inbound.closed() => return,
+                };
+                match message {
+                    Some(Ok(Message::Binary(frame))) => {
+                        if inbound.send(frame.into()).is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        });
+        Ok(Wire { send, receive })
+    }
+}
+
+pub struct Frame {
+    pub header: Header,
+    pub body: Vec<u8>,
+}
+
+impl Frame {
+    fn read(raw: &[u8]) -> Result<Self, RemoteError> {
+        let (header, body) = decode(raw).map_err(RemoteError::unexpected)?;
+        Ok(Self { header, body: body.to_vec() })
+    }
+}
+
+/// What a frame answers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Of {
+    Open(i64),
+    Request(i64, i64),
+    Link(i64, i64),
+}
+
+#[derive(Default)]
+struct Waiting {
+    by: HashMap<Of, UnboundedSender<Frame>>,
+    pushes: Option<UnboundedSender<Frame>>,
+    opened: HashMap<String, Opened>,
+    lost: Option<String>,
+}
+
+/// A catalog open on a socket.
+#[derive(Clone)]
+pub struct Opened {
+    pub ns: i64,
+    pub capabilities: Vec<String>,
+}
+
+pub struct Socket {
+    send: UnboundedSender<Vec<u8>>,
+    waiting: Arc<Mutex<Waiting>>,
+    numbers: AtomicI64,
+}
+
+impl Socket {
+    async fn connect(dial: &dyn Dial, token: &str) -> Result<Self, RemoteError> {
+        let Wire { send, mut receive } = dial.dial().await.map_err(RemoteError::Lost)?;
+        let hello = vec![
+            ("t", FT_HELLO.into()),
+            ("token", token.into()),
+            ("protocol_version", PROTOCOL_VERSION.into()),
+            ("capabilities", strings(&["crossing"])),
+        ];
+        let _ = send.send(encode(hello, &[]));
+        loop {
+            let raw = timeout(STALL, receive.recv()).await.map_err(|_| RemoteError::Lost("it does not greet".into()))?;
+            let raw = raw.ok_or_else(|| RemoteError::Lost("it closed the connection".into()))?;
+            let header = Frame::read(&raw)?.header;
+            match header.frame_type() {
+                FT_HELLO_PENDING => {}
+                FT_HELLO_ACK if header.strings("capabilities").iter().any(|c| c == "crossing") => break,
+                FT_HELLO_ACK => return Err(RemoteError::unexpected("no support for links")),
+                FT_HELLO_ERR => {
+                    let RemoteError::Said { kind, mut message } = RemoteError::said(&header) else { unreachable!() };
+                    if !token.is_empty() {
+                        message = message.replace(token, "<token>");
+                    }
+                    return Err(RemoteError::Said { kind, message });
+                }
+                t => return Err(RemoteError::unexpected(format!("frame {t} before its greeting"))),
+            }
+        }
+        let waiting = Arc::<Mutex<Waiting>>::default();
+        tokio::spawn(route(receive, send.downgrade(), Arc::clone(&waiting)));
+        Ok(Self { send, waiting, numbers: AtomicI64::new(0) })
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.waiting.lock().expect("waiting lock poisoned").lost.is_some()
+    }
+
+    pub fn lost(&self) -> RemoteError {
+        let lost = self.waiting.lock().expect("waiting lock poisoned").lost.clone();
+        RemoteError::Lost(lost.unwrap_or_else(|| "the connection was lost".to_owned()))
+    }
+
+    /// Never used again on this socket.
+    pub fn number(&self) -> i64 {
+        self.numbers.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn send(&self, frame: Vec<u8>) -> Result<(), RemoteError> {
+        self.send.send(frame).map_err(|_| self.lost())
+    }
+
+    /// What answers `of` from now on.
+    pub fn answers(&self, of: Of) -> Result<UnboundedReceiver<Frame>, RemoteError> {
+        let (sender, receiver) = unbounded_channel();
+        let mut waiting = self.waiting.lock().expect("waiting lock poisoned");
+        if let Some(lost) = &waiting.lost {
+            return Err(RemoteError::Lost(lost.clone()));
+        }
+        waiting.by.insert(of, sender);
+        Ok(receiver)
+    }
+
+    pub fn forget(&self, of: Of) {
+        self.waiting.lock().expect("waiting lock poisoned").by.remove(&of);
+    }
+
+    pub fn pushes(&self) -> UnboundedReceiver<Frame> {
+        let (sender, receiver) = unbounded_channel();
+        let mut waiting = self.waiting.lock().expect("waiting lock poisoned");
+        if waiting.lost.is_none() {
+            waiting.pushes = Some(sender);
+        }
+        receiver
+    }
+
+    /// `catalog`, opened on this socket if it is not yet.
+    pub async fn open(&self, catalog: &str) -> Result<Opened, RemoteError> {
+        if let Some(opened) = self.waiting.lock().expect("waiting lock poisoned").opened.get(catalog) {
+            return Ok(opened.clone());
+        }
+        let ns = self.number();
+        let mut answers = self.answers(Of::Open(ns))?;
+        self.send(encode(
+            vec![
+                ("t", FT_OPEN.into()),
+                ("ns", ns.into()),
+                ("catalog", catalog.into()),
+                ("capabilities", strings(&["has_function", "rpc_signatures"])),
+            ],
+            &[],
+        ))?;
+        let opened = loop {
+            let answer = timeout(STALL, answers.recv()).await;
+            let answer = answer.map_err(|_| RemoteError::Lost(format!("it does not open {catalog:?}")))?;
+            let header = answer.ok_or_else(|| self.lost())?.header;
+            match header.frame_type() {
+                FT_OPEN_PENDING => {}
+                FT_OPEN_ACK => break Ok(Opened { ns, capabilities: header.strings("capabilities") }),
+                _ => break Err(RemoteError::said(&header)),
+            }
+        };
+        self.forget(Of::Open(ns));
+        let opened = opened?;
+        self.waiting.lock().expect("waiting lock poisoned").opened.insert(catalog.to_owned(), opened.clone());
+        Ok(opened)
+    }
+
+    /// Everything the remote answers a request with, up to its end: each header, and the Arrow parts as one.
+    pub async fn request(
+        &self,
+        ns: i64,
+        op: i64,
+        fields: Vec<(&str, Value)>,
+        mut room: impl FnMut(usize) -> Result<(), DataFusionError>,
+    ) -> Result<(Vec<Header>, Vec<u8>), DataFusionError> {
+        let id = self.number();
+        let of = Of::Request(ns, id);
+        let mut asked = Asked { socket: self, ns, id, over: false };
+        let mut answers = self.answers(of)?;
+        let mut header = vec![("t", FT_REQ.into()), ("ns", ns.into()), ("id", id.into()), ("op", op.into())];
+        header.extend(fields);
+        self.send(encode(header, &[]))?;
+        let (mut headers, mut arrow) = (Vec::new(), Vec::new());
+        loop {
+            let Frame { header, body } = answers.recv().await.ok_or_else(|| self.lost())?;
+            match header.frame_type() {
+                FT_ERR => {
+                    asked.over = true;
+                    return Err(RemoteError::said(&header).into());
+                }
+                FT_RESP_CHUNK if header.bool("arrow") == Some(true) => {
+                    let credit = vec![("t", FT_CREDIT.into()), ("ns", ns.into()), ("id", id.into()), ("n", 1.into())];
+                    self.send(encode(credit, &[]))?;
+                }
+                _ => {}
+            }
+            room(body.len())?;
+            arrow.extend_from_slice(&body);
+            asked.over = header.frame_type() == FT_RESP_END;
+            headers.push(header);
+            if asked.over {
+                return Ok((headers, arrow));
+            }
+        }
+    }
+}
+
+/// A request, cancelled if it is let go of before its end.
+struct Asked<'a> {
+    socket: &'a Socket,
+    ns: i64,
+    id: i64,
+    over: bool,
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.socket.forget(Of::Request(self.ns, self.id));
+        if !self.over {
+            let cancel = vec![("t", FT_CANCEL.into()), ("ns", self.ns.into()), ("id", self.id.into())];
+            let _ = self.socket.send(encode(cancel, &[]));
+        }
+    }
+}
+
+/// Gives each frame to what waits for it, until the socket is lost or let go of.
+async fn route(
+    mut receive: UnboundedReceiver<Vec<u8>>,
+    send: tokio::sync::mpsc::WeakUnboundedSender<Vec<u8>>,
+    waiting: Arc<Mutex<Waiting>>,
+) {
+    let mut heard = Instant::now();
+    let mut quiet = tokio::time::interval(QUIET);
+    let reply = |t: i64, id: Option<i64>| {
+        let mut header = vec![("t", t.into())];
+        header.extend(id.map(|id| ("id", id.into())));
+        send.upgrade().is_some_and(|send| send.send(encode(header, &[])).is_ok())
+    };
+    let lost = loop {
+        let raw = tokio::select! {
+            raw = receive.recv() => match raw {
+                Some(raw) => raw,
+                None => break "the connection was closed".to_owned(),
+            },
+            _ = quiet.tick() => {
+                if heard.elapsed() > SILENT {
+                    break format!("it has said nothing for {} seconds", SILENT.as_secs());
+                }
+                if heard.elapsed() >= QUIET && !reply(FT_PING, None) {
+                    break "the connection was closed".to_owned();
+                }
+                continue;
+            }
+        };
+        heard = Instant::now();
+        let frame = match Frame::read(&raw) {
+            Ok(frame) => frame,
+            Err(error) => break error.to_string(),
+        };
+        let header = &frame.header;
+        let (ns, int) = (header.int("ns").unwrap_or(0), |key| header.int(key).unwrap_or(0));
+        let of = match header.frame_type() {
+            FT_PING => {
+                reply(FT_PONG, header.int("id"));
+                continue;
+            }
+            FT_OPEN_ACK | FT_OPEN_ERR | FT_OPEN_PENDING => Of::Open(ns),
+            FT_RESP_SCHEMA | FT_RESP_CHUNK | FT_RESP_END | FT_ERR => Of::Request(ns, int("id")),
+            FT_LINK_END | FT_STREAM_DATA | FT_STREAM_END | FT_STREAM_CREDIT => Of::Link(ns, int("link")),
+            FT_PUSH => {
+                let mut waiting = waiting.lock().expect("waiting lock poisoned");
+                if header.int("op") == Some(OP_CATALOGS_CHANGED) {
+                    // One that is served again later is opened anew.
+                    let listed = header.strings("catalogs");
+                    waiting.opened.retain(|catalog, _| listed.contains(catalog));
+                }
+                if let Some(pushes) = &waiting.pushes {
+                    let _ = pushes.send(frame);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        // One it does not know is of something already let go of.
+        if let Some(to) = waiting.lock().expect("waiting lock poisoned").by.get(&of) {
+            let _ = to.send(frame);
+        }
+    };
+    let mut waiting = waiting.lock().expect("waiting lock poisoned");
+    *waiting = Waiting { lost: Some(lost), ..Waiting::default() };
+}
+
+/// A remote n6k server, and the sockets to it.
+pub struct Remote {
+    dial: Box<dyn Dial>,
+    token: String,
+    idle: Mutex<Vec<Socket>>,
+}
+
+impl Remote {
+    pub fn new(dial: impl Dial, token: &str) -> Arc<Self> {
+        Arc::new(Self { dial: Box::new(dial), token: token.to_owned(), idle: Mutex::default() })
+    }
+
+    /// A socket of its own, which is not shared.
+    pub async fn connect(&self) -> Result<Socket, RemoteError> {
+        Socket::connect(&*self.dial, &self.token).await
+    }
+
+    fn idle(&self) -> Option<Socket> {
+        let mut idle = self.idle.lock().expect("idle lock poisoned");
+        idle.retain(|socket| !socket.is_lost());
+        idle.pop()
+    }
+
+    /// A socket with `catalog` open, until what is lent is dropped.
+    pub async fn lend(self: &Arc<Self>, catalog: &str) -> Result<(Lent, Opened), RemoteError> {
+        while let Some(socket) = self.idle() {
+            let mut lent = Lent { socket: Some(socket), remote: Arc::clone(self) };
+            match lent.open(catalog).await {
+                Err(RemoteError::Lost(_)) => drop(lent.socket.take()),
+                opened => return opened.map(|opened| (lent, opened)),
+            }
+        }
+        let lent = Lent { socket: Some(self.connect().await?), remote: Arc::clone(self) };
+        let opened = lent.open(catalog).await?;
+        Ok((lent, opened))
+    }
+}
+
+pub struct Lent {
+    socket: Option<Socket>,
+    remote: Arc<Remote>,
+}
+
+impl std::ops::Deref for Lent {
+    type Target = Socket;
+
+    fn deref(&self) -> &Socket {
+        self.socket.as_ref().expect("held until it is dropped")
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut idle = self.remote.idle.lock().expect("idle lock poisoned");
+        let socket = self.socket.take().filter(|socket| !socket.is_lost());
+        if idle.len() < IDLE_SOCKETS {
+            idle.extend(socket);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        for (url, expected) in [
+            ("n6k://host", "ws://host/ws"),
+            ("n6ks://host:8443/some/path/", "wss://host:8443/some/path/ws"),
+            ("ws://host", "ws://host/ws"),
+        ] {
+            assert_eq!(WebSocket::new(url).unwrap().0, expected);
+        }
+        for bad in ["host", "http://host", "n6k://", "n6k://:80", "n6k:///path", "n6k://host?x=1", "n6k://me:pw@host"] {
+            assert!(WebSocket::new(bad).is_err(), "{bad}");
+        }
+    }
+}

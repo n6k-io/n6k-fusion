@@ -208,7 +208,7 @@ impl<S: Store> Database for S {
     }
 }
 
-fn output(rows: Rows) -> Output {
+pub fn output(rows: Rows) -> Output {
     let kept = rows.kept;
     let batches = futures::stream::iter(rows.batches).map(move |batch| {
         let _ = &kept;
@@ -372,7 +372,7 @@ fn takes_no<T>(name: &str, what: &str) -> Result<T> {
 }
 
 /// Whether every row of `batch`, of the table's schema, meets `filter`.
-fn all_meet(batch: &RecordBatch, filter: Option<&Expr>) -> Result<bool> {
+pub fn all_meet(batch: &RecordBatch, filter: Option<&Expr>) -> Result<bool> {
     Ok(meeting(batch, filter)?.true_count() == batch.num_rows())
 }
 
@@ -390,10 +390,61 @@ fn meeting(batch: &RecordBatch, filter: Option<&Expr>) -> Result<BooleanArray> {
 
 /// Rows of the table, whole, and what becomes of them.
 #[derive(Default)]
-struct Changes {
-    inserts: Vec<RecordBatch>,
-    updates: Vec<RecordBatch>,
-    deletes: Vec<RecordBatch>,
+pub struct Changes {
+    pub inserts: Vec<RecordBatch>,
+    pub updates: Vec<RecordBatch>,
+    pub deletes: Vec<RecordBatch>,
+    /// The columns each of `inserts` was given; the others are null.
+    pub given: Vec<Vec<String>>,
+}
+
+impl Changes {
+    /// What a write that is no INSERT does to `rows` of a table: those its client may see, with their `ROW_ID` if they
+    /// have one, which the changes then have too. `merges`: to change one twice is an error.
+    pub async fn of(
+        rows: &RecordBatch,
+        source: Option<&Rows>,
+        condition: Option<Expr>,
+        whens: &[When],
+        merges: bool,
+        grants: (Option<&Expr>, Option<&Expr>),
+    ) -> Result<Self> {
+        Pairs::find(rows, source, condition, whens).await?.changes(rows, whens, merges, grants)
+    }
+
+    /// Without any column but the first so many.
+    pub fn only(mut self, columns: usize) -> Result<Self> {
+        let places: Vec<usize> = (0..columns).collect();
+        for batch in [&mut self.inserts, &mut self.updates, &mut self.deletes].into_iter().flatten() {
+            *batch = batch.project(&places)?;
+        }
+        Ok(self)
+    }
+
+    /// An error, if a new row is not what its grants say it must be, or is one its client asks back and may not see.
+    pub fn check(&self, write: &Policies) -> Result<()> {
+        for (batches, verb, policy) in [(&self.inserts, "insert", write.insert), (&self.updates, "update", write.update)] {
+            for batch in batches {
+                if !all_meet(batch, policy)? {
+                    return Err(ProviderError::broken_policy(verb, write.schema, write.table));
+                }
+                if !all_meet(batch, write.shown)? {
+                    return Err(ProviderError::hidden_returned(write.schema, write.table));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the new rows of a table must be.
+pub struct Policies<'a> {
+    pub schema: &'a str,
+    pub table: &'a str,
+    pub insert: Option<&'a Expr>,
+    pub update: Option<&'a Expr>,
+    /// Of a write that answers with its rows.
+    pub shown: Option<&'a Expr>,
 }
 
 async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output> {
@@ -483,9 +534,8 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
             kept.add(&readable)?;
             drop(rows);
             kept.only([&readable])?;
-            let old = readable.project(&(0..all.len()).collect::<Vec<_>>())?;
-            let pairs = Pairs::find(&readable, source.as_ref(), write.condition, &whens).await?;
-            pairs.changes(&old, &whens, merges, (write.update.filter(), write.delete.filter()))?
+            let grants = (write.update.filter(), write.delete.filter());
+            Changes::of(&readable, source.as_ref(), write.condition, &whens, merges, grants).await?.only(all.len())?
         }
     };
     let mut kept = Kept::beside(&statement.kept);
@@ -493,18 +543,13 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         kept.add(batch)?;
     }
     statement.kept.push(Arc::new(kept));
-    for (batches, verb, policy) in
-        [(&own.inserts, "insert", write.insert_check.filter()), (&own.updates, "update", write.update_check.filter())]
-    {
-        for batch in batches {
-            if !all_meet(batch, policy)? {
-                return Err(ProviderError::broken_policy(verb, schema, named));
-            }
-            if write.returning && !all_meet(batch, write.select.filter())? {
-                return Err(ProviderError::hidden_returned(schema, named));
-            }
-        }
-    }
+    own.check(&Policies {
+        schema,
+        table: named,
+        insert: write.insert_check.filter(),
+        update: write.update_check.filter(),
+        shown: if write.returning { write.select.filter() } else { None },
+    })?;
     let answer =
         if write.returning { output(own.returned(&table.arrow_schema, merges, &statement.kept)?) } else { Output::Count(own.count()) };
     statement.changes.inserts.extend(own.inserts);
@@ -515,11 +560,12 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
 }
 
 impl Changes {
-    fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         [&self.inserts, &self.updates, &self.deletes].into_iter().flatten().map(RecordBatch::num_rows).sum()
     }
 
-    fn returned(&self, table: &SchemaRef, merges: bool, kept: &[Arc<Kept>]) -> Result<Rows> {
+    /// What a write that returns its rows answers with: these, which have the columns of `table`.
+    pub fn returned(&self, table: &SchemaRef, merges: bool, kept: &[Arc<Kept>]) -> Result<Rows> {
         let mut fields = table.fields().to_vec();
         if merges {
             fields.push(Arc::new(Field::new(MERGE_ACTION, DataType::Utf8, true)));
@@ -718,6 +764,7 @@ impl Pairs {
                 Then::Insert(set) => {
                     let null = |i: usize| new_null_array(schema.field(i).data_type(), pairs.num_rows());
                     changes.inserts.push(with(set, &null)?);
+                    changes.given.push(set.iter().map(|(column, _)| column.clone()).collect());
                 }
                 Then::Update(set) => {
                     let before = before()?;

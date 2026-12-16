@@ -302,7 +302,9 @@ impl Statement {
             let _busy = self.transaction.work()?;
             let mut read = Some(read);
             let mut written: Option<WriteSpec> = None;
-            for slice in fed.into_iter().chain(last) {
+            let slices: Vec<Slice> = fed.into_iter().chain(last).collect();
+            let mut writes = slices.iter().map(|s| write_of(&s.plan).map(|w| usize::from(w.is_some()))).sum::<Result<usize, _>>()?;
+            for slice in slices {
                 // The client may send a slice's rows only once the one before has been answered.
                 let rows = self.receive(&mut feed, &slice).await?;
                 // A statement reads tables as they were before it.
@@ -314,7 +316,8 @@ impl Statement {
                         if written.as_ref().is_some_and(|w| !w.same_table(&write)) {
                             return Err(LinkError::not_implemented("n6k-fusion serves writes of one table per statement"));
                         }
-                        self.write(&slice, &write, written.is_some(), rows).await?;
+                        writes -= 1;
+                        self.write(&slice, &write, (written.is_some(), writes > 0), rows).await?;
                         written = Some(write);
                     }
                     None => self.read(slice.id, slice.plan.clone(), &rows).await?,
@@ -377,7 +380,7 @@ impl Statement {
         &self,
         slice: &Slice,
         spec: &WriteSpec,
-        continues: bool,
+        (continues, more): (bool, bool),
         seams: HashMap<i64, Rows>,
     ) -> Result<(), LinkError> {
         let (catalog, database) = self.written(spec)?;
@@ -395,6 +398,7 @@ impl Statement {
             schema: spec.schema.clone(),
             table: spec.table.clone(),
             continues,
+            more,
             action,
             condition,
             source: source.map(|(source, _)| source),

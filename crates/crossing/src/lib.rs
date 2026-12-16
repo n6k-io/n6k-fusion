@@ -1,5 +1,5 @@
 pub mod connection;
-mod error;
+pub mod error;
 pub mod event;
 pub mod frame;
 mod idle;
@@ -9,6 +9,6 @@ mod security;
 pub mod served;
 mod session;
 mod statement;
-mod stream;
+pub mod stream;
 
 pub use stream::Sent;

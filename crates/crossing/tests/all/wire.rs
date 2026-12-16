@@ -4,6 +4,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
@@ -125,9 +126,9 @@ fn has_function_answers() {
 struct Waits(Mutex<Receiver<()>>);
 
 impl RpcFunction for Waits {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<Vec<RecordBatch>, String> {
+    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
         let _ = self.0.lock().unwrap().recv();
-        Ok(Vec::new())
+        Ok((items(), Vec::new()))
     }
 }
 

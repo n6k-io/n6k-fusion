@@ -2,20 +2,21 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{Database, RpcFunction};
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, batch, row};
+use n6k_fusion_testing::memory::{self, Memory, batch, row};
 use n6k_fusion_testing::{run, serving};
 use rmpv::Value;
 
 struct Answers;
 
 impl RpcFunction for Answers {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<Vec<RecordBatch>, String> {
-        Ok(vec![batch(&[row(1, "a", 1.0, "x")])])
+    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+        Ok((memory::items(), vec![batch(&[row(1, "a", 1.0, "x")])]))
     }
 }
 

@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
 n6k-fusion-provider-files.workspace = true
+n6k-fusion-provider-n6k.workspace = true
 n6k-fusion-provider-postgres.workspace = true
 n6k-fusion-provider-python.workspace = true
 pyo3 = { workspace = true, features = ["extension-module"] }

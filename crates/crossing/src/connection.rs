@@ -887,7 +887,6 @@ impl Connection {
                     id,
                     function_name: function_name.to_owned(),
                     function: Arc::clone(&rpc.function),
-                    returns: Arc::clone(&rpc.returns),
                     args: bound,
                     credits: Arc::new(Semaphore::new(DEFAULT_BATCH_CREDITS as usize)),
                     outbound: self.outbound.clone(),

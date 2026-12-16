@@ -62,6 +62,8 @@ pub struct Write {
     /// It is of one statement with the write before it, of the same table: a MERGE whose values the client works out
     /// comes as a write for each clause. They change different rows.
     pub continues: bool,
+    /// Another write of the same statement comes after it.
+    pub more: bool,
     pub action: Action,
     /// UPDATE and DELETE: which rows, or which pairs of a row and a source's. MERGE: its `ON`.
     pub condition: Option<Expr>,

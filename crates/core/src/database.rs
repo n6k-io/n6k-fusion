@@ -106,12 +106,21 @@ impl Grant {
     pub fn given(&self) -> bool {
         !matches!(self, Grant::No)
     }
+
+    /// The rows both reach.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Grant::No, _) | (_, Grant::No) => Grant::No,
+            (Grant::All, rows) | (rows, Grant::All) => rows,
+            (Grant::Where(a), Grant::Where(b)) => Grant::Where(a.and(b)),
+        }
+    }
 }
 
 /// Called once per request with the arguments the client passed, by parameter name; blocking.
-/// Omitted arguments are absent, so the function's own defaults apply.
+/// Omitted arguments are absent, so the function's own defaults apply. Its rows are of the schema it gives.
 pub trait RpcFunction: Send + Sync {
-    fn call(&self, args: Vec<(String, rmpv::Value)>) -> Result<Vec<RecordBatch>, String>;
+    fn call(&self, args: Vec<(String, rmpv::Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String>;
 }
 
 pub struct Param {
@@ -124,7 +133,6 @@ pub struct Param {
 
 pub struct Rpc {
     pub params: Vec<Param>,
-    pub returns: SchemaRef,
     pub function: Arc<dyn RpcFunction>,
 }
 

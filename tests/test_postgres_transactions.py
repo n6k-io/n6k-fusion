@@ -40,7 +40,6 @@ def test_reads_in_a_transaction_agree(pg: duckdb.DuckDBPyConnection, admin: psyc
     assert settles(admin)
 
 
-@pytest.mark.xfail(strict=True, reason="the released client does not send `txn` on LINK_OPEN yet")
 def test_reads_through_two_databases_agree(
     pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, database: Functions, server_url: str
 ) -> None:

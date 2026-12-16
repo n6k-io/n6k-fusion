@@ -257,7 +257,6 @@ def test_delete_where_the_client_says(served: Served) -> None:
     assert served.stored() == [(2, "bob", 8, 2.0), (3, "cy", 2, 3.0)]
 
 
-@pytest.mark.xfail(raises=duckdb.InternalException, strict=True, reason="the client filters on `name`, but asks only for `id` and `rowid`")
 def test_delete_where_the_client_says_returning(served: Served) -> None:
     assert served.start().run(f"DELETE FROM {{stock}} WHERE md5(name) = '{ANN}' RETURNING id") == [(1,)]
 

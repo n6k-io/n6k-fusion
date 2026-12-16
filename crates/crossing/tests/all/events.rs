@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::common::ScalarValue;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::RpcFunction;
 use n6k_fusion_core::memory::ServerMemory;
@@ -28,7 +30,7 @@ fn ann() -> Context {
 struct Fails;
 
 impl RpcFunction for Fails {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>, String> {
+    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
         Err("no such luck".to_owned())
     }
 }

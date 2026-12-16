@@ -13,6 +13,7 @@ use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INT
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_crossing::Sent;
 use n6k_fusion_provider_files::FilesDatabase;
+use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::SqlDatabase;
 use n6k_fusion_provider_python::{PyFunctionDatabase, scalar_to_python, scan_database};
 use pyo3::exceptions::PyValueError;
@@ -131,6 +132,42 @@ fn open_postgres(
     opening(py, SqlDatabase::postgres(params, tables)).map(PyDatabase::of)
 }
 
+/// A remote n6k server. It is connected to when something is opened.
+#[pyclass(name = "Remote", frozen)]
+struct PyRemote {
+    remote: Arc<Remote>,
+    listener: Arc<Listener>,
+}
+
+#[pymethods]
+impl PyRemote {
+    #[new]
+    fn new(url: &str, token: &str) -> PyResult<Self> {
+        let remote = Remote::new(WebSocket::new(url).map_err(PyValueError::new_err)?, token);
+        let _runtime = pyo3_async_runtimes::tokio::get_runtime().enter();
+        let listener = Arc::new(Listener::new(&remote));
+        Ok(Self { remote, listener })
+    }
+
+    /// And what of it cannot be served: `(schema.name, why)`s. From now on `next_change` tells of it.
+    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<(PyDatabase, Problems)> {
+        let opened = opening(py, async {
+            self.listener.add(catalog).await.map_err(|e| e.to_string())?;
+            N6kDatabase::open(&self.remote, catalog).await.map_err(|e| e.to_string())
+        });
+        opened.map(|(database, problems)| (PyDatabase::of(database), problems))
+    }
+
+    /// Waits for a catalog to change, and names it; `None` once this is closed.
+    fn next_change(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(self.listener.next()))
+    }
+
+    fn close(&self) {
+        self.listener.close();
+    }
+}
+
 /// `tables`: `(schema, table, path)`s.
 #[pyfunction]
 fn open_files(py: Python<'_>, tables: Vec<(String, String, String)>) -> PyResult<PyDatabase> {
@@ -183,10 +220,9 @@ impl PyServer {
         }
     }
 
-    /// `include`: a condition on a client's context; `None` for a database that is there for all.
-    #[pyo3(signature = (name, database, include))]
-    fn add(&self, name: &str, database: &PyDatabase, include: Option<&str>) -> PyResult<()> {
-        let include = include.map(Include::new).transpose();
+    /// `include`: conditions on a client's context, which must all hold for the database to be there.
+    fn add(&self, name: &str, database: &PyDatabase, include: Vec<String>) -> PyResult<()> {
+        let include = include.iter().map(|sql| Include::new(sql)).collect::<Result<_, _>>();
         let include = include.map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
         let database = Arc::clone(&database.inner);
         self.served.add(name, database, include).map_err(|e| PyValueError::new_err(e.to_string()))
@@ -305,6 +341,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_async_runtimes::tokio::init(runtime);
     m.add_class::<PyServer>()?;
     m.add_class::<PyDatabase>()?;
+    m.add_class::<PyRemote>()?;
     m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PyConnection>()?;
     m.add_function(wrap_pyfunction!(open_postgres, m)?)?;

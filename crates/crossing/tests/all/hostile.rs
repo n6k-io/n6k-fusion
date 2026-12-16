@@ -3,6 +3,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::RpcFunction;
@@ -10,7 +11,7 @@ use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, ipc, payload};
-use n6k_fusion_testing::memory::{Memory, Row, batch, row};
+use n6k_fusion_testing::memory::{Memory, Row, batch, items, row};
 use n6k_fusion_testing::{plans, run, serving};
 use rmpv::Value;
 use serde_json::{Value as Json, json};
@@ -114,9 +115,9 @@ fn huge_credit_is_harmless() {
 struct Waits(Mutex<Receiver<()>>);
 
 impl RpcFunction for Waits {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<Vec<RecordBatch>, String> {
+    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
         let _ = self.0.lock().unwrap().recv();
-        Ok(Vec::new())
+        Ok((items(), Vec::new()))
     }
 }
 

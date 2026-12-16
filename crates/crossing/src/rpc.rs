@@ -83,7 +83,6 @@ pub struct Call {
     pub id: i64,
     pub function_name: String,
     pub function: Arc<dyn RpcFunction>,
-    pub returns: datafusion::arrow::datatypes::SchemaRef,
     pub args: Vec<(String, Value)>,
     pub credits: Arc<Semaphore>,
     pub outbound: Outbound,
@@ -109,14 +108,14 @@ impl Call {
     async fn respond(self) -> Result<u64, RpcError> {
         let function = Arc::clone(&self.function);
         let args = self.args;
-        let batches = n6k_fusion_core::context::blocking(move || function.call(args))
+        let (returns, batches) = n6k_fusion_core::context::blocking(move || function.call(args))
             .await
             .map_err(|e| RpcError::invalid_input(e.to_string()))?
             .map_err(|e| RpcError::invalid_input(format!("{}: {e}", self.function_name)))?;
         let rows = batches.iter().map(|batch| batch.num_rows() as u64).sum();
         let _kept = n6k_fusion_core::memory::Kept::of(&batches).map_err(out_of_memory)?;
         let encode_error = |e: datafusion::arrow::error::ArrowError| RpcError::invalid_input(e.to_string());
-        let mut writer = StreamWriter::try_new(Vec::new(), &self.returns).map_err(encode_error)?;
+        let mut writer = StreamWriter::try_new(Vec::new(), &returns).map_err(encode_error)?;
         let header = |extra: Vec<(&'static str, Value)>| {
             let mut fields = vec![("id", Value::from(self.id)), ("ns", Value::from(self.ns))];
             fields.extend(extra);

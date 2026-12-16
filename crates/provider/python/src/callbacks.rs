@@ -205,18 +205,19 @@ impl Scanner for PyScanner {
 /// `function(kwargs: dict) -> pa.Table`.
 struct PyRpc {
     function: Py<PyAny>,
+    returns: SchemaRef,
 }
 
 impl RpcFunction for PyRpc {
-    fn call(&self, args: Vec<(String, Value)>) -> Result<Vec<RecordBatch>, String> {
-        Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
+    fn call(&self, args: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+        let batches = Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
             let kwargs = PyDict::new(py);
             for (name, value) in &args {
                 kwargs.set_item(name, to_python(py, value)?)?;
             }
             call_for_batches(py, &self.function, (kwargs,))
-        })
-        .map_err(|e| e.to_string())
+        });
+        Ok((Arc::clone(&self.returns), batches.map_err(|e| e.to_string())?))
     }
 }
 
@@ -330,8 +331,7 @@ impl PyFunctionDatabase {
                     default,
                 })
                 .collect(),
-            returns: Arc::new(returns),
-            function: Arc::new(PyRpc { function }),
+            function: Arc::new(PyRpc { function, returns: Arc::new(returns) }),
         };
         self.inner
             .add_rpc(schema, name, rpc)

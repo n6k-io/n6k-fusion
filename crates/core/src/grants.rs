@@ -174,7 +174,8 @@ struct Granted {
 
 type Verbs = HashMap<&'static str, Granted>;
 
-/// A database seen through grants: only granted tables and RPCs, only granted verbs, only reachable rows.
+/// A database seen through grants: only granted tables and RPCs, only granted verbs, only reachable rows. `inner` may
+/// have grants of its own, which hold too.
 pub struct Governed {
     inner: Arc<dyn Database>,
     grants: HashMap<(String, String), Verbs>,
@@ -269,10 +270,11 @@ impl Governed {
         (fitting, problems)
     }
 
-    /// These grants with every `$name` bound to `context`; `None` when no filter names one.
+    /// These grants, and those beneath, with every `$name` bound to `context`; `None` when no filter names one.
     fn bound(&self, context: &Context) -> Result<Option<Self>, String> {
+        let inner = self.inner.bind(context)?;
         let mut all = self.grants.values().flat_map(HashMap::values);
-        if all.all(|granted| granted.filter.is_bound() && granted.check.is_bound()) {
+        if inner.is_none() && all.all(|granted| granted.filter.is_bound() && granted.check.is_bound()) {
             return Ok(None);
         }
         let ctx = SessionContext::new();
@@ -289,7 +291,7 @@ impl Governed {
             grants.insert((schema.clone(), table.clone()), bound_verbs);
         }
         Ok(Some(Self {
-            inner: Arc::clone(&self.inner),
+            inner: inner.unwrap_or_else(|| Arc::clone(&self.inner)),
             grants,
             calls: self.calls.clone(),
         }))
@@ -327,11 +329,13 @@ impl Database for Governed {
     }
 
     fn grant(&self, schema: &str, table: &str, verb: &str) -> Grant {
-        self.granted(schema, table, verb).map_or(Grant::No, |granted| granted.filter.grant())
+        let own = self.granted(schema, table, verb).map_or(Grant::No, |granted| granted.filter.grant());
+        self.inner.grant(schema, table, verb).and(own)
     }
 
     fn check(&self, schema: &str, table: &str, verb: &str) -> Grant {
-        self.granted(schema, table, verb).map_or(Grant::No, |granted| granted.check.grant())
+        let own = self.granted(schema, table, verb).map_or(Grant::No, |granted| granted.check.grant());
+        self.inner.check(schema, table, verb).and(own)
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {

@@ -1,8 +1,5 @@
 import gc
 import itertools
-import socket
-import threading
-import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -10,7 +7,6 @@ import duckdb
 import helpers
 import psycopg
 import pytest
-import uvicorn
 from helpers import (
     EVERYTHING,
     PG,
@@ -25,7 +21,6 @@ from helpers import (
 )
 from n6k_fusion import Functions, Server
 from providers import PROVIDERS, Provider
-from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
@@ -56,9 +51,7 @@ class Web:
     def __init__(self) -> None:
         self.servers: dict[int, Server | Hosted] = {}
         self.numbers = itertools.count(1)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = int(s.getsockname()[1])
+        self.port = helpers.free_port()
 
     async def plain(self, websocket: WebSocket) -> None:
         await self.servers[websocket.path_params["n"]].serve(websocket)
@@ -103,17 +96,9 @@ def web() -> Iterator[Web]:
         WebSocketRoute("/{n:int}/anon/ws", web.plain),
         WebSocketRoute("/{n:int}/{sub}/{tenant}/ws", web.authenticated),
     ]
-    uv = uvicorn.Server(uvicorn.Config(Starlette(routes=routes), host="127.0.0.1", port=web.port, log_level="warning"))
-    thread = threading.Thread(target=uv.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10
-    while not uv.started:
-        if time.monotonic() > deadline:
-            raise RuntimeError("uvicorn did not start")
-        time.sleep(0.01)
+    stop = helpers.hosted(routes, web.port)
     yield web
-    uv.should_exit = True
-    thread.join(timeout=10)
+    stop()
 
 
 @pytest.fixture

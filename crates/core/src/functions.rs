@@ -36,6 +36,25 @@ pub fn has_function(name: &str, args: &[String]) -> bool {
     }
 }
 
+/// Each call `has_function` knows, as `(name, argument types)`. `count`, which takes any type, is here once.
+pub fn calls() -> Vec<(&'static str, Vec<&'static str>)> {
+    let pairs = |names: &[&'static str], types: &[&'static str]| -> Vec<_> {
+        names.iter().flat_map(|name| types.iter().map(|t| (*name, vec![*t, *t]))).collect()
+    };
+    let singles = |names: &[&'static str], types: &[&'static str]| -> Vec<_> {
+        names.iter().flat_map(|name| types.iter().map(|t| (*name, vec![*t]))).collect()
+    };
+    [
+        pairs(&["+", "-", "*", "/"], FLOATS),
+        pairs(&["+", "-", "*"], INTEGERS),
+        vec![("count_star", vec![]), ("count", vec!["BIGINT"]), ("~~", vec!["VARCHAR", "VARCHAR"])],
+        singles(&["sum", "avg"], FLOATS),
+        singles(&["min", "max"], ORDERED),
+        singles(&["upper", "lower"], &["VARCHAR"]),
+    ]
+    .concat()
+}
+
 /// The client sends these without asking.
 const WINDOWS: &[&str] = &[
     "row_number",
@@ -183,5 +202,12 @@ mod tests {
         assert!(!has("sum", &["BIGINT"]));
         assert!(has("count_star", &[]));
         assert!(!has("count_star", &["INTEGER"]));
+    }
+
+    #[test]
+    fn knows_every_call_it_lists() {
+        for (name, args) in calls() {
+            assert!(has(name, &args), "{name}({args:?})");
+        }
     }
 }

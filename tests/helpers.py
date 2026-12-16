@@ -3,6 +3,7 @@
 import asyncio
 import getpass
 import json
+import socket
 import struct
 import threading
 import time
@@ -15,11 +16,14 @@ import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
+import uvicorn
 import websockets
 from n6k_fusion import Postgres, Server
 from n6k_protocol import pack_frame, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from n6k_server.extension import load_n6k
+from starlette.applications import Starlette
+from starlette.routing import WebSocketRoute
 
 EVERYTHING = {"*": dict.fromkeys(["select", "insert", "update", "delete", "call"], True)}
 
@@ -108,6 +112,30 @@ async def run_plan(server_url: str, plan: dict[str, Any] | str, catalog: str = "
             seen += body
             if header["t"] == 23:
                 return header, seen
+
+
+def hosted(routes: list[WebSocketRoute], port: int) -> Callable[[], None]:
+    """Runs a web server on a thread of its own, and gives what stops it."""
+    uv = uvicorn.Server(uvicorn.Config(Starlette(routes=routes), host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=uv.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not uv.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("uvicorn did not start")
+        time.sleep(0.01)
+
+    def stop() -> None:
+        uv.should_exit = True
+        thread.join(timeout=10)
+
+    return stop
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def client() -> duckdb.DuckDBPyConnection:

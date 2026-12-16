@@ -1,13 +1,16 @@
 """Each kind of provider, holding `main.items`, and what it holds afterwards."""
 
-from typing import Any, Protocol
+from functools import cache
+from typing import Any, ClassVar, Protocol
 
 import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import ITEMS, PG, PG_DATABASE
-from n6k_fusion import CustomProvider, Functions, Postgres
+from helpers import EVERYTHING, ITEMS, PG, PG_DATABASE, free_port, hosted
+from n6k_fusion import ConnectN6k, CustomProvider, Functions, Postgres, Server
+from starlette.routing import WebSocketRoute
+from starlette.websockets import WebSocket
 
 Row = tuple[int, str | None, float | None, str | None]
 Grants = dict[str, dict[str, Any]]
@@ -138,4 +141,57 @@ class InPostgres:
             return conn.execute("SELECT * FROM main.items ORDER BY id").fetchall()  # type: ignore[return-value]
 
 
-PROVIDERS = {"functions": FunctionTables, "subclass": Subclass, "postgres": InPostgres}
+class OfServer:
+    """What a server serves, served again by the test's."""
+
+    def __init__(self, held: Provider) -> None:
+        self.held = held
+        self.transactional = held.transactional
+
+    def make(self, rows: list[Row]) -> n6k_fusion.Provider:
+        inner = Server()
+        inner.add("inner", self.held.make(rows), grants=EVERYTHING)
+        return inner.provider("inner")
+
+    def stored(self) -> list[Row]:
+        return self.held.stored()
+
+
+class OfN6k:
+    """What a server serves, served again by the test's, which reaches it as any client does."""
+
+    remotes: ClassVar[dict[int, Server]] = {}
+
+    def __init__(self, held: Provider) -> None:
+        self.held = held
+        self.transactional = held.transactional
+
+    @classmethod
+    @cache
+    def port(cls) -> int:
+        async def serve(websocket: WebSocket) -> None:
+            await cls.remotes[websocket.path_params["n"]].serve(websocket)
+
+        port = free_port()
+        hosted([WebSocketRoute("/{n:int}/ws", serve)], port)
+        return port
+
+    def make(self, rows: list[Row]) -> n6k_fusion.Provider:
+        remote, n = Server(), len(self.remotes)
+        remote.add("remote", self.held.make(rows), grants=EVERYTHING)
+        self.remotes[n] = remote
+        return ConnectN6k(f"n6k://127.0.0.1:{self.port()}/{n}").provider("remote")
+
+    def stored(self) -> list[Row]:
+        return self.held.stored()
+
+
+PROVIDERS = {
+    "functions": FunctionTables,
+    "subclass": Subclass,
+    "postgres": InPostgres,
+    "server of functions": lambda: OfServer(FunctionTables()),
+    "server of postgres": lambda: OfServer(InPostgres()),
+    "n6k of functions": lambda: OfN6k(FunctionTables()),
+    "n6k of postgres": lambda: OfN6k(InPostgres()),
+}

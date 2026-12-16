@@ -1,0 +1,88 @@
+import logging
+import threading
+import weakref
+
+from n6k_fusion import _core
+from n6k_fusion.provider import Provider, warn
+
+_log = logging.getLogger(__name__)
+
+
+class ConnectN6k:
+    """A remote n6k server: ``url`` is ``n6k://host:port/path``, or ``n6ks://`` for TLS. ``provider`` gives what it serves,
+    for a ``Server`` to ``add``.
+
+    ``token`` is what this server says it is there, as a client's ``TOKEN`` is. All clients are the same to the remote:
+    what each may do is for the grants of ``Server.add``, which can only narrow those the remote has for the token."""
+
+    def __init__(self, url: str, *, token: str = "") -> None:
+        self._core = _core.Remote(url, token)
+        self._providers: weakref.WeakSet[N6k] = weakref.WeakSet()
+        self._lock = threading.Lock()
+        self._listening = False
+        weakref.finalize(self, self._core.close)
+
+    def provider(self, catalog: str) -> Provider:
+        """What the remote serves as ``catalog``. Connects when it is added to a server, and blocks: from async code, use
+        ``asyncio.to_thread``. A table or RPC that cannot be served is logged, and not served.
+
+        Changes to it are taken up as the remote tells of them, and attached clients are told: a table that is gone, or
+        that its grant no longer fits, is logged and not served until it is whole again. So are all of them while the
+        remote does not serve the catalog."""
+        provider = N6k(self, catalog)
+        with self._lock:
+            self._providers.add(provider)
+        return provider
+
+    def _open(self, catalog: str) -> _core.Database:
+        database, problems = self._core.open(catalog)
+        for of, why in problems:
+            _log.warning("%s: not serving %s: %s", catalog, of, why)
+        with self._lock:
+            if not self._listening:
+                self._listening = True
+                threading.Thread(target=_listen, args=(self._core, weakref.ref(self)), daemon=True).start()
+        return database
+
+    def _changed(self, catalog: str) -> None:
+        with self._lock:
+            providers = [provider for provider in self._providers if provider._catalog == catalog]
+        for provider in providers:
+            try:
+                provider.sync()
+            except ValueError as exc:
+                _log.warning("%s: not brought up to date: %s", catalog, exc)
+            except Exception:
+                _log.exception("%s: not brought up to date", catalog)
+
+
+def _listen(core: _core.Remote, of: weakref.ref[ConnectN6k]) -> None:
+    while (catalog := core.next_change()) is not None:
+        if (remote := of()) is None:
+            return
+        remote._changed(catalog)
+        del remote
+
+
+class N6k(Provider):
+    """What ``ConnectN6k.provider`` gives."""
+
+    def __init__(self, remote: ConnectN6k, catalog: str) -> None:
+        super().__init__()
+        self._remote = remote
+        self._catalog = catalog
+        self._syncing = threading.Lock()
+
+    def _open(self) -> _core.Database:
+        return self._remote._open(self._catalog)
+
+    def sync(self) -> None:
+        """Takes up changes at once, wherever it is served, as happens by itself soon after. Blocks: from async code, use
+        ``asyncio.to_thread``."""
+        with self._syncing:
+            if (before := self._current()) is None:
+                return
+            # The remote may take its time, and a host's event loop may wait for the lock.
+            database, gone = before.reopened()
+            with self._lock:
+                warn(self._replace(database), gone)

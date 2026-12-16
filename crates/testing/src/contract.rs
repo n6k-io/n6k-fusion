@@ -21,6 +21,10 @@ pub trait Provider: Sized + Send + Sync + 'static {
     fn database(&self) -> Arc<dyn Database>;
     /// What `main.items` holds, by id.
     fn stored(&self) -> impl Future<Output = Vec<Row>> + Send;
+    /// `database` under `grants`.
+    fn governed(&self, grants: Vec<GrantSpec>) -> Arc<dyn Database> {
+        Arc::new(Governed::new(self.database(), grants).unwrap())
+    }
 }
 
 #[macro_export]
@@ -62,8 +66,7 @@ fn granting(provider: &impl Provider, grants: &[(&str, &str)]) -> Arc<Served> {
 }
 
 fn governing(provider: &impl Provider, grants: Vec<GrantSpec>) -> Arc<Served> {
-    let governed = Governed::new(provider.database(), grants).unwrap();
-    serving([("d", Arc::new(governed))])
+    serving([("d", provider.governed(grants))])
 }
 
 /// `select` of every row, and `update` of those that meet `using`, to what meets `check`.

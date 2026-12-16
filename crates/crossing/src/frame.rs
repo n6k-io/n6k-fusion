@@ -26,6 +26,7 @@ pub const FT_HELLO_ERR: i64 = 13;
 pub const FT_OPEN: i64 = 15;
 pub const FT_OPEN_ACK: i64 = 16;
 pub const FT_OPEN_ERR: i64 = 17;
+pub const FT_OPEN_PENDING: i64 = 18;
 pub const FT_HELLO_PENDING: i64 = 19;
 pub const FT_LINK_OPEN: i64 = 20;
 pub const FT_LINK_CANCEL: i64 = 21;
@@ -95,6 +96,11 @@ pub enum FrameError {
 pub struct Header(Vec<(Value, Value)>);
 
 impl Header {
+    /// Of a map within another header.
+    pub fn of(fields: Vec<(Value, Value)>) -> Self {
+        Self(fields)
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v)
     }

@@ -8,7 +8,9 @@ against it, and changes to the model are made here.
 - **Host.** Authenticates each client, before it serves one or in `authenticate`, chooses what it is served, and writes the grants and the context. Limits how
   many connections a client opens: memory is limited for each.
 - **Provider code.** Python tables, write hooks and RPCs are the host's code.
-- **Upstream databases.** Such as the Postgres server behind a provider.
+- **Upstream databases.** Such as the Postgres server behind a provider, or a remote n6k server (`ConnectN6k`). To a
+  remote, all clients are the one its token names: what each may do is for the grants here. New rows are checked before
+  they are sent, so a trigger there can still change one afterwards.
 
 ## Attacker
 
@@ -22,6 +24,8 @@ against it, and changes to the model are made here.
 
 - **`include`.** A client a database is not there for is told nothing of it: opening it says what opening a name that is
   not served does.
+- **A server's provider.** What one server serves of another (`Server.provider`) keeps the grants and `include` it has
+  there. Those it is given here can only narrow them.
 - **Text frames.** For the host's handler, which n6k-fusion passes them to unread.
 
 ## n6k-fusion must

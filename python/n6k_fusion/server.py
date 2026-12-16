@@ -15,7 +15,7 @@ from n6k_fusion._core import Connection
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._text import TextHandler, TextSession
 from n6k_fusion.grants import Grants, Specs, specs_of
-from n6k_fusion.provider import Provider
+from n6k_fusion.provider import Provider, apply, warn
 
 _log = logging.getLogger(__name__)
 
@@ -27,6 +27,33 @@ class _Served:
     provider: Provider
     database: _core.Database
     grants: Specs
+    governed: _core.Database
+    includes: list[str]
+    # A weak reference, or nothing: what serves it again holds this server.
+    again: Callable[[], _Again | None] = lambda: None
+
+
+class _Again(Provider):
+    """What ``server`` serves as ``name``, under its grants."""
+
+    def __init__(self, server: Server, name: str, served: _Served) -> None:
+        super().__init__()
+        self._lock = served.provider._lock
+        self._server = server
+        self._name = name
+        self._of = served
+
+    def _open(self) -> _core.Database:
+        if self._server._databases.get(self._name) is not self._of:
+            raise ValueError(f"the server it is of no longer serves {self._name}")
+        return self._of.governed
+
+    def _includes(self) -> list[str]:
+        return self._of.includes
+
+    def _add_server(self, server: weakref.ref[Server]) -> None:
+        super()._add_server(server)
+        self._of.provider._add_server(server)
 
 
 def _governed(name: str, database: _core.Database, grants: Specs) -> _core.Database:
@@ -93,27 +120,51 @@ class Server:
                 database = provider._current() or provider._open()
             except ValueError as exc:
                 raise ValueError(f"{name}: {exc}") from exc
-            self._core.add(name, _governed(name, database, specs), include)
-            self._databases[name] = _Served(provider, database, specs)
+            governed = _governed(name, database, specs)
+            includes = [*provider._includes(), *([] if include is None else [include])]
+            self._core.add(name, governed, includes)
+            self._databases[name] = _Served(provider, database, specs, governed, includes)
             here = weakref.ref(self)
             provider._serving.append((here, name))
-            if here not in provider._servers:
-                provider._servers.append(here)
+            provider._add_server(here)
+
+    def provider(self, name: str) -> Provider:
+        """What this server serves as ``name``, for another server to ``add``. The grants and ``include`` here hold there
+        too: those given there can only narrow them. Both read the context of the other server's client, and its memory
+        limits, ``idle_timeout`` and ``on_event`` apply, not this one's. This server need not serve any client itself.
+
+        What changes here changes there: ``set_grants``, a ``sync``, a table added. ``remove`` removes it there."""
+        with self._entry(name).provider._lock:
+            served = self._entry(name)
+            if (again := served.again()) is None:
+                again = _Again(self, name, served)
+                served.again = weakref.ref(again)
+            return again
 
     def set_grants(self, name: str, grants: Grants) -> None:
         """Replaces all the grants of the database served as ``name``, from each client's next statement on. Attached
-        clients are told."""
+        clients are told. Where another server serves it too, a table its grants there no longer fit is logged and not
+        served."""
         specs = specs_of(grants)
         with self._entry(name).provider._lock:
             served = self._entry(name)
-            self._core.replace(name, _governed(name, served.database, specs))
-            served.grants = specs
+            governed = _governed(name, served.database, specs)
+            again = served.again()
+            changes = [] if again is None else list(again._changes(governed))
+            self._core.replace(name, governed)
+            served.grants, served.governed = specs, governed
+            apply(changes)
+            warn(changes, [])
 
     def remove(self, name: str) -> None:
         """Stops serving ``name``, and tells the clients it was there for. A statement that runs on it finishes, and a
-        transaction that has used it may still commit. The next statement on it is refused."""
+        transaction that has used it may still commit. The next statement on it is refused. So too wherever it is served
+        by way of ``provider``."""
         provider = self._entry(name).provider
         with provider._lock:
+            again = self._entry(name).again()
+            for server, as_name in [] if again is None else again._served():
+                server.remove(as_name)
             self._core.remove(name)
             del self._databases[name]
             provider._serving = [(ref, n) for ref, n in provider._serving if (ref(), n) != (self, name)]
