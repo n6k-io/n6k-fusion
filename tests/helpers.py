@@ -64,8 +64,13 @@ async def recv(ws: Any) -> tuple[dict[str, Any], bytes]:
     return header, bytes(body)
 
 
+def hello_frame(token: str = "", capabilities: tuple[str, ...] = ("crossing", "jsonrpc")) -> bytes:
+    header = {"t": 11, "token": token, "protocol_version": N6K_PROTOCOL_VERSION, "capabilities": list(capabilities)}
+    return pack_frame(header)
+
+
 async def hello(ws: Any) -> None:
-    await ws.send(pack_frame({"t": 11, "token": "", "protocol_version": N6K_PROTOCOL_VERSION, "capabilities": ["crossing", "jsonrpc"]}))
+    await ws.send(hello_frame())
     header, _ = await recv(ws)
     assert header == {"t": 12, "protocol_version": N6K_PROTOCOL_VERSION, "capabilities": ["crossing"]}
 

@@ -3,6 +3,10 @@ use rmpv::Value;
 pub const PROTOCOL_VERSION: i64 = 13;
 pub const MAX_CONCURRENT_REQS: i64 = 64;
 pub const DEFAULT_BATCH_CREDITS: i64 = 8;
+/// How often a client that waits to be authenticated is told to go on waiting.
+pub const PENDING_INTERVAL_MS: u64 = 2000;
+/// How long a socket may say nothing before its hello.
+pub const HELLO_TIMEOUT_MS: u64 = 5000;
 /// Open at once on a socket, as n6k's own server has it.
 pub const MAX_LINKS: usize = 64;
 
@@ -22,6 +26,7 @@ pub const FT_HELLO_ERR: i64 = 13;
 pub const FT_OPEN: i64 = 15;
 pub const FT_OPEN_ACK: i64 = 16;
 pub const FT_OPEN_ERR: i64 = 17;
+pub const FT_HELLO_PENDING: i64 = 19;
 pub const FT_LINK_OPEN: i64 = 20;
 pub const FT_LINK_CANCEL: i64 = 21;
 pub const FT_LINK_CLOSE: i64 = 22;
@@ -47,6 +52,7 @@ pub const FRAME_TYPES: &[(&str, i64)] = &[
     ("OPEN", FT_OPEN),
     ("OPEN_ACK", FT_OPEN_ACK),
     ("OPEN_ERR", FT_OPEN_ERR),
+    ("HELLO_PENDING", FT_HELLO_PENDING),
     ("LINK_OPEN", FT_LINK_OPEN),
     ("LINK_CANCEL", FT_LINK_CANCEL),
     ("LINK_CLOSE", FT_LINK_CLOSE),
@@ -63,6 +69,7 @@ pub const OP_RPC_SCALAR: i64 = 8;
 pub const OP_CATALOG_LIST: i64 = 19;
 pub const OP_HAS_FUNCTION: i64 = 23;
 pub const OP_CATALOG_INVALIDATED: i64 = 12;
+pub const OP_CATALOGS_CHANGED: i64 = 20;
 
 pub const OPS: &[(&str, i64)] = &[
     ("SCHEMA_LIST", OP_SCHEMA_LIST),
@@ -72,6 +79,7 @@ pub const OPS: &[(&str, i64)] = &[
     ("CATALOG_LIST", OP_CATALOG_LIST),
     ("HAS_FUNCTION", OP_HAS_FUNCTION),
     ("CATALOG_INVALIDATED", OP_CATALOG_INVALIDATED),
+    ("CATALOGS_CHANGED", OP_CATALOGS_CHANGED),
 ];
 
 #[derive(Debug, thiserror::Error)]

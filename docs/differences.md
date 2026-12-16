@@ -47,6 +47,7 @@ Types DuckDB or Arrow has no equal for are served as another:
 Any statement may read any databases and write a table of one (`tests/test_statements.py`). Its source is read where the
 table is, if one database holds all of both, and otherwise by the server, which hands over the rows.
 
+- An `update` grant can have a filter for the rows it reaches (`using`) and another for what they become (`check`).
 - A `MERGE` clause that takes a row its grant does not let it reach leaves the row as it is; no later clause gets it.
 - A `MERGE` that would change a row twice is an error.
 - `RETURNING` needs the `select` grant, and fails the statement if that grant hides a row it wrote.
@@ -67,6 +68,9 @@ A connection may use 256 MB and the server 1 GB, unless the host says otherwise
 - `INSERT … SELECT` within one Postgres database runs there, and holds nothing here.
 
 ## Transactions
+
+A transaction that waits for its client longer than `Server(idle_timeout=...)` is rolled back. By default it waits for ever,
+and keeps its Postgres connection and locks.
 
 A client transaction that reads or writes Postgres is one Postgres transaction, on a connection of its own. Pinned in
 `tests/test_postgres_transactions.py`:

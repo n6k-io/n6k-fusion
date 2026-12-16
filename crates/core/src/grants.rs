@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::DFSchema;
+use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
@@ -92,6 +94,40 @@ fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
             Ok(Transformed::yes(Expr::Literal(value, None)))
         })
         .map(|t| t.data)
+}
+
+/// Which clients a database is there for: a condition on the context alone.
+pub struct Include {
+    sql: String,
+    expr: Expr,
+}
+
+impl Include {
+    pub fn new(sql: &str) -> Result<Self, String> {
+        let explain = |e: DataFusionError| format!("include {sql:?}: {e}");
+        let expr = SessionContext::new().parse_sql_expr(sql, &DFSchema::empty()).map_err(explain)?;
+        let include = Self { sql: sql.to_owned(), expr };
+        if !has_placeholders(&include.expr) {
+            include.evaluate(&Context::default()).map_err(explain)?;
+        }
+        Ok(include)
+    }
+
+    /// Not for a client whose context lacks a name, or has a value the condition fails on.
+    pub fn allows(&self, context: &Context) -> bool {
+        self.evaluate(context).unwrap_or(false)
+    }
+
+    fn evaluate(&self, context: &Context) -> Result<bool, DataFusionError> {
+        let nothing = DFSchema::empty();
+        let check = SessionContext::new().create_physical_expr(bind(&self.expr, context)?, &nothing)?;
+        let one = RecordBatchOptions::new().with_row_count(Some(1));
+        let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one)?;
+        match ScalarValue::try_from_array(&check.evaluate(&row)?.into_array(1)?, 0)? {
+            ScalarValue::Boolean(holds) => Ok(holds.unwrap_or(false)),
+            other => Err(DataFusionError::Plan(format!("{} is {}, not a condition", self.sql, other.data_type()))),
+        }
+    }
 }
 
 /// One grant as configured: `filter` is of the rows the verb reaches, and `check` of what those it writes must be;

@@ -80,6 +80,11 @@ impl Events {
         }
     }
 
+    /// A client that got no connection.
+    pub fn refused(&self, error: String) {
+        self.start(Kind::Connection, &Context::default()).end(Outcome::Error, Some(error));
+    }
+
     pub fn start(&self, kind: Kind, context: &Context) -> Entry {
         Entry {
             events: self.clone(),

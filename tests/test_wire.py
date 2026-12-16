@@ -24,7 +24,7 @@ async def test_captured_plan_is_served(database: Database, server_url: str) -> N
     assert b"served" in seen
 
 
-@pytest.mark.parametrize("junk", [b"", "a text message", pack_frame({"t": 4, "id": 1, "ns": 1})])
+@pytest.mark.parametrize("junk", [b"", pack_frame({"t": 4, "id": 1, "ns": 1})])
 async def test_junk_closes_only_its_own_socket(server_url: str, junk: bytes | str) -> None:
     async with websockets.connect(f"ws://{server_url}/ws") as other, websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(other)
@@ -34,3 +34,15 @@ async def test_junk_closes_only_its_own_socket(server_url: str, junk: bytes | st
             await recv(ws)
         await other.send(pack_frame({"t": 9, "id": 1}))
         assert (await recv(other))[0] == {"t": 10, "id": 1}
+
+
+async def test_text_without_a_handler_is_ignored(server_url: str) -> None:
+    async with websockets.connect(f"ws://{server_url}/ws") as ws:
+        await hello(ws)
+        await ws.send("a text message")
+        await ws.send(pack_frame({"t": 9, "id": 1}))
+        assert (await recv(ws))[0] == {"t": 10, "id": 1}
+
+
+def test_times_match_protocol() -> None:
+    assert protocol.OPEN_PENDING_INTERVAL_MS == _core.PENDING_INTERVAL_MS

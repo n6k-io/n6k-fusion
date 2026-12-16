@@ -10,10 +10,10 @@ use n6k_fusion_core::context::{self, Context};
 use n6k_fusion_core::database::{Database, Rpc};
 use crate::frame::*;
 use crate::idle::{ClientTransaction, OpenLink, Partial, Watched};
-use crate::served::{Attached, Served};
+use crate::served::{Attached, Entry, Served};
 use crate::rpc::{Call, bind_arguments};
 use crate::error::LinkError;
-use crate::event::{Ending, Entry, Facts, Kind, Outcome};
+use crate::event::{self, Ending, Facts, Kind, Outcome};
 use crate::statement::{Logged, Statement, commit};
 use crate::stream::{
     Sent,
@@ -148,13 +148,15 @@ pub struct Connection {
     runtime: Handle,
     outbound: Outbound,
     greeted: bool,
+    /// What the host answers text frames with, `mcp` or `jsonrpc`, and whether the client offered it.
+    text: Option<(String, bool)>,
     sessions: BTreeMap<i64, Session>,
     links: HashMap<(i64, i64), LinkState>,
     /// By the `txn` its links were opened with.
     transactions: HashMap<String, Weak<ClientTransaction>>,
     watched: Watched,
     requests: HashMap<(i64, i64), InFlight>,
-    log: Entry,
+    log: event::Entry,
 }
 
 struct InFlight {
@@ -166,9 +168,11 @@ struct InFlight {
 struct Session {
     name: String,
     /// As served when `database` was bound from it.
-    source: Arc<dyn Database>,
+    source: Arc<Entry>,
     /// For this connection's context.
     database: Arc<dyn Database>,
+    /// It is no longer served.
+    gone: bool,
 }
 
 impl Drop for Connection {
@@ -195,11 +199,33 @@ fn intersect(offered: &[String], ours: &[&str]) -> Vec<String> {
     ours.iter().filter(|c| offered.iter().any(|o| o == *c)).map(|c| (*c).to_owned()).collect()
 }
 
-fn hello_err(message: &str) -> Vec<u8> {
+fn check_hello(header: &Header) -> Result<(), String> {
+    if header.frame_type() != FT_HELLO {
+        return Err("first frame must be FT_HELLO".to_owned());
+    }
+    match header.int("protocol_version") {
+        Some(PROTOCOL_VERSION) => Ok(()),
+        Some(v) => Err(format!("protocol_version {v} is not {PROTOCOL_VERSION}")),
+        None => Err("FT_HELLO has no protocol_version".to_owned()),
+    }
+}
+
+/// What a client's first frame says it is; `None` if a `Connection` will refuse that frame.
+pub fn token_of(first: &[u8]) -> Option<String> {
+    let (header, _) = decode(first).ok()?;
+    check_hello(&header).ok()?;
+    Some(header.str("token").unwrap_or_default().to_owned())
+}
+
+pub fn hello_pending() -> Vec<u8> {
+    encode(vec![("t", FT_HELLO_PENDING.into())], &[])
+}
+
+pub fn hello_err(exception_type: &str, message: &str) -> Vec<u8> {
     encode(
         vec![
             ("t", FT_HELLO_ERR.into()),
-            ("exception_type", "IOException".into()),
+            ("exception_type", exception_type.into()),
             ("exception_message", message.into()),
         ],
         &[],
@@ -275,6 +301,10 @@ fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
     ])
 }
 
+fn not_served(name: &str) -> String {
+    format!("this server has no database named {name}")
+}
+
 fn verb_of(op: i64) -> Option<&'static str> {
     Some(match op {
         OP_CATALOG_LIST => "list databases",
@@ -309,7 +339,6 @@ impl Connection {
         let outbound = Outbound::new(outbound, Arc::clone(&memory) as _);
         let log = served.events.start(Kind::Connection, &context);
         let watched = Watched::new(served.idle_timeout, &runtime);
-        served.connected(&attached, outbound.clone());
         Self {
             served,
             attached,
@@ -318,6 +347,7 @@ impl Connection {
             runtime,
             outbound,
             greeted: false,
+            text: None,
             sessions: BTreeMap::new(),
             links: HashMap::new(),
             transactions: HashMap::new(),
@@ -325,6 +355,17 @@ impl Connection {
             requests: HashMap::new(),
             log,
         }
+    }
+
+    /// Text frames are for the host to answer, as the capability `name` says.
+    pub fn with_text(mut self, name: &str) -> Self {
+        self.text = Some((name.to_owned(), false));
+        self
+    }
+
+    /// Whether the client has offered what `with_text` named.
+    pub fn takes_text(&self) -> bool {
+        self.text.as_ref().is_some_and(|(_, offered)| *offered)
     }
 
     fn scope(&self) -> Scope {
@@ -381,7 +422,7 @@ impl Connection {
     fn answer(&mut self, raw: &[u8]) -> Reply {
         let (header, body) = match decode(raw) {
             Ok(decoded) => decoded,
-            Err(e) if !self.greeted => return Err((vec![hello_err(&e.to_string())], e.into())),
+            Err(e) if !self.greeted => return Err((vec![hello_err("IOException", &e.to_string())], e.into())),
             Err(e) => return Err((Vec::new(), e.into())),
         };
         if !self.greeted {
@@ -392,7 +433,7 @@ impl Connection {
             return Err((Vec::new(), ProtocolError::NotReading));
         }
         Ok(match header.frame_type() {
-            FT_HELLO => vec![hello_err("second FT_HELLO on this connection")],
+            FT_HELLO => vec![hello_err("IOException", "second FT_HELLO on this connection")],
             FT_OPEN => vec![self.open(&header)],
             FT_PING => {
                 let mut pong = vec![("t", FT_PONG.into())];
@@ -658,10 +699,14 @@ impl Connection {
         }
         let (ns, link) = key;
         let session = &self.sessions[&ns];
+        if session.gone {
+            let error = not_served(&session.name);
+            return self.end_link(key, LinkError::invalid_input(error));
+        }
         let (catalog, database) = (session.name.clone(), Arc::clone(&session.database));
         let mut others: Vec<(String, Arc<dyn Database>)> = Vec::new();
         for other in self.sessions.values() {
-            if other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
+            if !other.gone && other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
                 others.push((other.name.clone(), Arc::clone(&other.database)));
             }
         }
@@ -716,17 +761,19 @@ impl Connection {
     }
 
     fn hello(&mut self, header: &Header) -> Reply {
-        let reject = |message: String| Err((vec![hello_err(&message)], ProtocolError::HandshakeRejected));
-        if header.frame_type() != FT_HELLO {
-            return reject("first frame must be FT_HELLO".into());
+        if let Err(message) = check_hello(header) {
+            return Err((vec![hello_err("IOException", &message)], ProtocolError::HandshakeRejected));
         }
-        match header.int("protocol_version") {
-            Some(PROTOCOL_VERSION) => {}
-            Some(v) => return reject(format!("protocol_version {v} is not {PROTOCOL_VERSION}")),
-            None => return reject("FT_HELLO has no protocol_version".into()),
-        }
+        self.served.connected(&self.attached, Arc::clone(&self.context), self.outbound.clone());
         self.greeted = true;
-        let caps = intersect(&header.strings("capabilities"), SERVER_HELLO_CAPS);
+        let offered = header.strings("capabilities");
+        let mut caps = intersect(&offered, SERVER_HELLO_CAPS);
+        if let Some((name, taken)) = &mut self.text
+            && offered.contains(name)
+        {
+            *taken = true;
+            caps.push(name.clone());
+        }
         Ok(vec![encode(
             vec![
                 ("t", FT_HELLO_ACK.into()),
@@ -741,17 +788,21 @@ impl Connection {
         Ok(source.bind(&self.context)?.unwrap_or_else(|| Arc::clone(source)))
     }
 
-    /// Takes up what is served now in place of each session's database, where that has been replaced.
+    /// Takes up what is served now in place of each session's database, where that has been replaced or removed.
     fn refresh_sessions(&mut self) -> Result<(), String> {
-        let replaced: Vec<(i64, String, Arc<dyn Database>)> = self
-            .sessions
-            .iter()
-            .filter_map(|(ns, session)| Some((*ns, session.name.clone(), self.served.get(&session.name)?)))
-            .filter(|(ns, _, source)| !Arc::ptr_eq(source, &self.sessions[ns].source))
-            .collect();
+        let mut replaced = Vec::new();
+        for (ns, session) in &mut self.sessions {
+            let now = self.served.entry(&session.name);
+            if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, &session.source)) {
+                continue;
+            }
+            let now = self.served.get(&session.name, &self.context);
+            session.gone = now.is_none();
+            replaced.extend(now.map(|source| (*ns, session.name.clone(), source)));
+        }
         for (ns, name, source) in replaced {
-            let database = self.bound(&source).map_err(|e| format!("{name}: {e}"))?;
-            self.sessions.insert(ns, Session { name, source, database });
+            let database = self.bound(&source.database).map_err(|e| format!("{name}: {e}"))?;
+            self.sessions.insert(ns, Session { name, source, database, gone: false });
         }
         Ok(())
     }
@@ -778,15 +829,15 @@ impl Connection {
         if self.sessions.contains_key(&ns) {
             return open_err("ns is already open");
         }
-        let Some(source) = self.served.get(catalog) else {
-            return open_err(&format!("this server has no database named {catalog}"));
+        let Some(source) = self.served.get(catalog, &self.context) else {
+            return open_err(&not_served(catalog));
         };
-        let database = match self.bound(&source) {
+        let database = match self.bound(&source.database) {
             Ok(database) => database,
             Err(e) => return open_err(&format!("{catalog}: {e}")),
         };
         self.attached.lock().expect("attached lock poisoned").insert(ns, catalog.to_owned());
-        self.sessions.insert(ns, Session { name: catalog.to_owned(), source, database });
+        self.sessions.insert(ns, Session { name: catalog.to_owned(), source, database, gone: false });
         let caps = intersect(&header.strings("capabilities"), SERVER_OPEN_CAPS);
         encode(
             vec![
@@ -888,7 +939,7 @@ impl Connection {
     fn request(&mut self, header: &Header) -> Vec<Vec<u8>> {
         let id = header.int("id").unwrap_or(0);
         if header.int("op") == Some(OP_CATALOG_LIST) {
-            let names: Vec<String> = self.served.names();
+            let names: Vec<String> = self.served.names(&self.context);
             return vec![
                 encode(
                     vec![("t", FT_RESP_CHUNK.into()), ("id", id.into()), ("catalogs", strings(&names))],
@@ -903,6 +954,9 @@ impl Connection {
         }
         if let Err(error) = self.refresh_sessions() {
             return vec![err(id, ns, "PermissionException", &error)];
+        }
+        if self.sessions[&ns].gone {
+            return vec![err(id, ns, "IOException", &not_served(&self.sessions[&ns].name))];
         }
         if header.int("op") == Some(OP_RPC_SCALAR) {
             return self.call_rpc(header, id, ns);

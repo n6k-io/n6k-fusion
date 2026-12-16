@@ -4,6 +4,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import duckdb
 import helpers
@@ -52,7 +53,7 @@ class Web:
     """One web server for every test's `Server`, each under a path of its own."""
 
     def __init__(self) -> None:
-        self.servers: dict[int, Server] = {}
+        self.servers: dict[int, Server | Hosted] = {}
         self.numbers = itertools.count(1)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -65,6 +66,32 @@ class Web:
         params = websocket.path_params
         context = {"sub": params["sub"], "tenant": int(params["tenant"])}
         await self.servers[params["n"]].serve(websocket, context=context)
+
+
+class Hosted:
+    """A server whose host calls ``serve`` with ``options``."""
+
+    def __init__(self, server: Server, **options: Any) -> None:
+        self.server = server
+        self.options = options
+
+    async def serve(self, websocket: WebSocket) -> None:
+        await self.server.serve(websocket, **self.options)
+
+
+@pytest.fixture
+def hosting(web: Web, server: Server) -> Iterator[Callable[..., str]]:
+    """Serves ``server`` with options for ``serve``, and gives where."""
+    numbers: list[int] = []
+
+    def hosting(**options: Any) -> str:
+        numbers.append(next(web.numbers))
+        web.servers[numbers[-1]] = Hosted(server, **options)
+        return f"127.0.0.1:{web.port}/{numbers[-1]}"
+
+    yield hosting
+    for number in numbers:
+        del web.servers[number]
 
 
 @pytest.fixture(scope="session")

@@ -4,11 +4,11 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::datafusion_common::ScalarValue;
-use n6k_fusion_core::grants::{Governed, GrantSpec};
+use n6k_fusion_core::grants::{Governed, GrantSpec, Include};
 use n6k_fusion_core::memory::ServerMemory;
-use n6k_fusion_crossing::connection::Connection;
+use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
-use n6k_fusion_crossing::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
+use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_crossing::Sent;
 use n6k_fusion_provider_postgres::SqlDatabase;
@@ -106,15 +106,22 @@ impl PyServer {
     }
 
     /// `grants`: `GrantTuple`s; `None` for no grants, so everything is reachable.
-    #[pyo3(signature = (name, database, grants = None))]
-    fn add(&self, name: &str, database: &PyFunctionDatabase, grants: Option<Vec<GrantTuple>>) -> PyResult<()> {
-        self.serve(name, Arc::clone(&database.inner) as Arc<dyn Database>, grants)
+    /// `include`: a condition on a client's context; `None` for a database that is there for all.
+    #[pyo3(signature = (name, database, grants = None, include = None))]
+    fn add(
+        &self,
+        name: &str,
+        database: &PyFunctionDatabase,
+        grants: Option<Vec<GrantTuple>>,
+        include: Option<&str>,
+    ) -> PyResult<()> {
+        self.serve(name, Arc::clone(&database.inner) as Arc<dyn Database>, grants, include)
     }
 
     /// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert`,
     /// `update`, `delete` and `merge` take committed writes, `None` for each it does not take.
     /// `tables` are `scan_database`'s.
-    #[pyo3(signature = (name, tables, scan, insert = None, update = None, delete = None, merge = None, grants = None))]
+    #[pyo3(signature = (name, tables, scan, insert = None, update = None, delete = None, merge = None, grants = None, include = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_scanning(
         &self,
@@ -126,9 +133,10 @@ impl PyServer {
         delete: Option<Py<PyAny>>,
         merge: Option<Py<PyAny>>,
         grants: Option<Vec<GrantTuple>>,
+        include: Option<&str>,
     ) -> PyResult<()> {
         let database = scan_database(tables, scan, insert, update, delete, merge)?;
-        self.serve(name, Arc::new(database), grants)
+        self.serve(name, Arc::new(database), grants, include)
     }
 
     /// Connects now and opens every granted table; `params` are the Postgres `Connector`'s.
@@ -138,6 +146,7 @@ impl PyServer {
         name: &str,
         params: HashMap<String, String>,
         grants: Vec<GrantTuple>,
+        include: Option<&str>,
     ) -> PyResult<()> {
         let tables = granted(&grants);
         let runtime = pyo3_async_runtimes::tokio::get_runtime();
@@ -145,9 +154,20 @@ impl PyServer {
             .detach(|| runtime.block_on(SqlDatabase::postgres(params, tables)))
             .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
         let database = Arc::new(database);
-        self.serve(name, Arc::clone(&database) as Arc<dyn Database>, Some(grants.clone()))?;
+        self.serve(name, Arc::clone(&database) as Arc<dyn Database>, Some(grants.clone()), include)?;
         self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
         Ok(())
+    }
+
+    fn remove(&self, name: &str) -> PyResult<()> {
+        self.served.remove(name).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        self.postgres.lock().expect("postgres lock poisoned").remove(name);
+        Ok(())
+    }
+
+    /// A client was refused before it had a `Connection`.
+    fn refused(&self, error: String) {
+        self.served.events.refused(error);
     }
 
     /// Awaits the next `Event`, as its fields by name.
@@ -175,7 +195,7 @@ impl PyServer {
         let (governed, misfits) = Governed::of_those_that_fit(&inner, specs(grants.clone()));
         problems.extend(misfits);
         self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
-        self.served.replace(name, Arc::new(governed));
+        self.served.replace(name, Arc::new(governed)).map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(problems)
     }
 }
@@ -195,12 +215,20 @@ fn specs(grants: Vec<GrantTuple>) -> Vec<GrantSpec> {
 }
 
 impl PyServer {
-    fn serve(&self, name: &str, inner: Arc<dyn Database>, grants: Option<Vec<GrantTuple>>) -> PyResult<()> {
+    fn serve(
+        &self,
+        name: &str,
+        inner: Arc<dyn Database>,
+        grants: Option<Vec<GrantTuple>>,
+        include: Option<&str>,
+    ) -> PyResult<()> {
         let served: Arc<dyn Database> = match grants {
             None => inner,
             Some(grants) => Arc::new(Governed::new(inner, specs(grants)).map_err(PyValueError::new_err)?),
         };
-        self.served.add(name, served).map_err(|e| PyValueError::new_err(e.to_string()))
+        let include = include.map(Include::new).transpose();
+        let include = include.map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
+        self.served.add(name, served, include).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
 
@@ -213,8 +241,9 @@ struct PyConnection {
 #[pymethods]
 impl PyConnection {
     #[new]
-    /// `context`: what the host knows of this client after its own auth.
-    fn new(server: &PyServer, context: &Bound<'_, PyDict>) -> PyResult<Self> {
+    /// `context`: what the host knows of this client after its own auth. `text`: `mcp` or `jsonrpc`, if the host
+    /// answers it.
+    fn new(server: &PyServer, context: &Bound<'_, PyDict>, text: Option<&str>) -> PyResult<Self> {
         let mut values = BTreeMap::new();
         for (name, value) in context.iter() {
             let name: String = name.extract()?;
@@ -223,8 +252,12 @@ impl PyConnection {
         }
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
+        let connection = Connection::new(Arc::clone(&server.served), Arc::new(values), runtime, sender);
         Ok(Self {
-            inner: Some(Connection::new(Arc::clone(&server.served), Arc::new(values), runtime, sender)),
+            inner: Some(match text {
+                Some(name) => connection.with_text(name),
+                None => connection,
+            }),
             outbound: Arc::new(Mutex::new(receiver)),
         })
     }
@@ -237,6 +270,11 @@ impl PyConnection {
             Err((frames, _)) => (frames, true),
         };
         Ok((frames.iter().map(|f| PyBytes::new(py, f)).collect(), close))
+    }
+
+    /// Whether the client offered `text`, once it has said hello.
+    fn takes_text(&self) -> bool {
+        self.inner.as_ref().is_some_and(Connection::takes_text)
     }
 
     /// Awaits the next frame to send that `receive` did not return; `None` once the connection is closed.
@@ -254,6 +292,22 @@ impl PyConnection {
     }
 }
 
+/// What a client's first frame says it is; `None` if a `Connection` will refuse that frame.
+#[pyfunction]
+fn token_of(first: &[u8]) -> Option<String> {
+    connection::token_of(first)
+}
+
+#[pyfunction]
+fn hello_pending(py: Python<'_>) -> Bound<'_, PyBytes> {
+    PyBytes::new(py, &connection::hello_pending())
+}
+
+#[pyfunction]
+fn hello_err<'py>(py: Python<'py>, exception_type: &str, message: &str) -> Bound<'py, PyBytes> {
+    PyBytes::new(py, &connection::hello_err(exception_type, message))
+}
+
 /// Planning recurses into a client's plan, and an overflow kills the process. A plan nests at most 128
 /// deep (serde_json's limit), which a debug build's frames carry well past tokio's 2 MiB.
 const WORKER_STACK: usize = 64 * 1024 * 1024;
@@ -266,7 +320,12 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyServer>()?;
     m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PyConnection>()?;
+    m.add_function(wrap_pyfunction!(token_of, m)?)?;
+    m.add_function(wrap_pyfunction!(hello_pending, m)?)?;
+    m.add_function(wrap_pyfunction!(hello_err, m)?)?;
     m.add("PROTOCOL_VERSION", PROTOCOL_VERSION)?;
+    m.add("PENDING_INTERVAL_MS", PENDING_INTERVAL_MS)?;
+    m.add("HELLO_TIMEOUT_MS", HELLO_TIMEOUT_MS)?;
     m.add("FRAME_TYPES", FRAME_TYPES.iter().copied().collect::<HashMap<_, _>>())?;
     m.add("OPS", OPS.iter().copied().collect::<HashMap<_, _>>())?;
     Ok(())

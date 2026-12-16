@@ -106,6 +106,14 @@ keeps to the row limit below), each taking one `CREDIT`, a final
 `CANCEL {id}` gets `RESP_END {cancelled: true}` unless the request already ended; `CANCEL {ns, id: 0}` closes the
 session without a reply.
 
+## Hello
+
+The client's token is in its `HELLO`. While the host's `authenticate` runs, the client is sent `HELLO_PENDING` every 2
+seconds; it gives up after 6 without one. A refusal is `HELLO_ERR`, then a close: 1008 when the host refused the token, 1011
+when `authenticate` failed, 1002 for a bad `HELLO` or none within 5 seconds.
+
+`CATALOGS_CHANGED` is sent to a client when a database it may see is added or removed, with all it may see.
+
 ## Limits not in the protocol doc
 
 - A plan is at most 16 MB of text, and names at most 1,024 streams and as many slices.

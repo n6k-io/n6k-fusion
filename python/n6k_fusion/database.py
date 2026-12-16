@@ -95,11 +95,15 @@ class Database:
     the rows it reaches, and what they must be afterwards. Without ``check``, ``using`` is for both; without
     ``using``, it reaches every row. An ``insert`` may be ``{"check": "filter"}``. ``update`` and ``delete`` need ``select`` granted too, and reach only
     the rows its filter keeps as well. Without ``grants``, every table and verb is reachable.
-    ``grants`` do not limit RPCs: any client can call them all."""
+    ``grants`` do not limit RPCs: any client can call them all.
 
-    def __init__(self, grants: Grants | None = None) -> None:
+    ``include`` is a SQL condition on a client's context, such as ``"$sub = 'hr'"``. For a client it does not hold
+    for, or whose context lacks a name in it, the database is not there: it is not listed, and cannot be opened."""
+
+    def __init__(self, grants: Grants | None = None, include: str | None = None) -> None:
         self._core = FunctionDatabase()
         self._grants = grants
+        self._include = include
 
     def tables(self) -> dict[str, pa.Schema]:
         """``{"schema.table": schema}``; read once, when the database is added to a server."""

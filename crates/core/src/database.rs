@@ -19,6 +19,8 @@ pub enum DatabaseError {
     Duplicate { schema: String, name: String },
     #[error("a database named {0} is already added")]
     Served(String),
+    #[error("no database named {0} is served")]
+    NotServed(String),
 }
 
 /// What `TABLES_LIST` and `TABLE_SCHEMA` say about a table.

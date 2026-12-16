@@ -5,7 +5,7 @@ against it, and changes to the model are made here.
 
 ## Trusted
 
-- **Host.** Authenticates each client, chooses what it is served, and writes the grants and the context. Limits how
+- **Host.** Authenticates each client, before it serves one or in `authenticate`, chooses what it is served, and writes the grants and the context. Limits how
   many connections a client opens: memory is limited for each.
 - **Provider code.** Python tables, write hooks and RPCs are the host's code.
 - **Upstream databases.** Such as the Postgres server behind a provider.
@@ -20,8 +20,13 @@ against it, and changes to the model are made here.
 - **Without grants.** The client reaches everything in the database.
 - **RPC.** Host code, not covered by grants. Any client of the database can call it.
 
+- **`include`.** A client a database is not there for is told nothing of it: opening it says what opening a name that is
+  not served does.
+- **Text frames.** For the host's handler, which n6k-fusion passes them to unread.
+
 ## n6k-fusion must
 
+- Serve nothing before the client is authenticated, and never repeat its token: not in an error, a log or an event.
 - Serve only what the host served to that client.
 - Check every plan on the server, and refuse any table, operation or function it does not allow.
 - Never let client input change the structure of the SQL it runs.
@@ -44,6 +49,7 @@ can, but it does not have to stay safe. Examples:
 
 ## Accepted leaks
 
-- **Error text** from upstream databases and provider code reaches the client.
+- **Error text** from upstream databases and provider code reaches the client, and the host's `on_event`. It can quote a
+  value.
 - **Constraints reveal that a hidden row exists.** A write that breaks a unique or foreign key fails, even when the
   row it conflicts with is hidden.
