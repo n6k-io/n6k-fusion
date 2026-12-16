@@ -3,6 +3,7 @@
 mod changes;
 mod contract;
 mod idle;
+mod opening;
 mod several;
 mod shared;
 mod two_phase;

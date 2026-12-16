@@ -50,6 +50,29 @@ pub fn arrow_schema(columns: &[Column]) -> SchemaRef {
     ))
 }
 
+pub struct Described {
+    pub schema: String,
+    pub name: String,
+    pub columns: Vec<Column>,
+    /// Empty without one.
+    pub primary_key: Vec<String>,
+    pub unique_keys: Vec<Vec<String>>,
+    /// Whether a row's `ctid` tells it from every other: not where a table has others beneath it.
+    pub row_ids: bool,
+}
+
+/// Those named, or all the user may read.
+const TABLES: &str = "
+SELECT c.oid, n.nspname::text, c.relname::text,
+       c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = c.oid)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND CASE
+  WHEN $1::text[] IS NOT NULL THEN (n.nspname::text, c.relname::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+  ELSE NOT c.relispartition AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+       AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+  END
+ORDER BY n.nspname, c.relname";
+
 /// A domain is described by its base type.
 const COLUMNS: &str = "
 SELECT a.attname::text,
@@ -57,67 +80,70 @@ SELECT a.attname::text,
        t.typtype = 'd',
        CASE WHEN b.typnamespace = 'pg_catalog'::regnamespace THEN b.typname::text ELSE '' END,
        CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END,
-       c.oid,
+       a.attrelid,
        a.attnum,
        pg_catalog.format_type(a.atttypid, -1)
-FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
-WHERE n.nspname::text = $1 AND c.relname::text = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-ORDER BY a.attnum";
-
-/// `None` when there is no such table or view, or it has no columns.
-pub async fn columns(client: &Client, schema: &str, table: &str) -> Result<Option<Vec<Column>>, tokio_postgres::Error> {
-    let rows = client.query(COLUMNS, &[&schema, &table]).await?;
-    let columns: Vec<Column> = rows
-        .iter()
-        .map(|row| {
-            let base: String = row.get(3);
-            let uuid = base == "uuid";
-            let (data_type, cast) = if uuid { (DataType::Utf8, None) } else { served(&base, row.get(4)) };
-            Column {
-                name: row.get(0),
-                origin: (row.get(5), row.get(6)),
-                data_type,
-                pg_type: row.get(7),
-                cast: cast.or_else(|| if row.get(2) { base_name(&base) } else { None }),
-                uuid,
-                nullable: !row.get::<_, bool>(1),
-            }
-        })
-        .collect();
-    Ok((!columns.is_empty()).then_some(columns))
-}
+WHERE a.attrelid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY a.attrelid, a.attnum";
 
 const KEYS: &str = "
-SELECT i.indisprimary, array_agg(a.attname::text ORDER BY k.n)
+SELECT i.indisprimary, array_agg(a.attname::text ORDER BY k.n), i.indrelid
 FROM pg_catalog.pg_index i
-JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
-JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace
 CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, n)
-JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
-WHERE s.nspname::text = $1 AND c.relname::text = $2 AND i.indisunique AND i.indisvalid AND i.indimmediate
+JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+WHERE i.indrelid = ANY($1) AND i.indisunique AND i.indisvalid AND i.indimmediate
   AND i.indpred IS NULL AND i.indexprs IS NULL AND k.n <= i.indnkeyatts
-GROUP BY i.indexrelid, i.indisprimary
+GROUP BY i.indexrelid, i.indisprimary, i.indrelid
 ORDER BY i.indexrelid";
 
-/// A table's primary key, empty without one, and its other unique keys.
-pub async fn keys(client: &Client, schema: &str, table: &str) -> Result<(Vec<String>, Vec<Vec<String>>), tokio_postgres::Error> {
-    let rows = client.query(KEYS, &[&schema, &table]).await?;
-    let (primary, unique): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.get::<_, bool>(0));
-    Ok((primary.first().map(|r| r.get(1)).unwrap_or_default(), unique.iter().map(|r| r.get(1)).collect()))
+fn column(row: &Row) -> Column {
+    let base: String = row.get(3);
+    let uuid = base == "uuid";
+    let (data_type, cast) = if uuid { (DataType::Utf8, None) } else { served(&base, row.get(4)) };
+    Column {
+        name: row.get(0),
+        origin: (row.get(5), row.get(6)),
+        data_type,
+        pg_type: row.get(7),
+        cast: cast.or_else(|| if row.get(2) { base_name(&base) } else { None }),
+        uuid,
+        nullable: !row.get::<_, bool>(1),
+    }
 }
 
-const ROW_IDS: &str = "
-SELECT c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = c.oid)
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace
-WHERE s.nspname::text = $1 AND c.relname::text = $2";
-
-/// Whether a row's `ctid` tells it from every other: not where a table has others beneath it.
-pub async fn row_ids(client: &Client, schema: &str, table: &str) -> Result<bool, tokio_postgres::Error> {
-    Ok(client.query_opt(ROW_IDS, &[&schema, &table]).await?.is_some_and(|r| r.get(0)))
+/// `asked` (`(schema, table)`), or all the user may read, in three queries however many they are. Those that are not
+/// there or have no columns are left out.
+pub async fn describe(
+    client: &Client,
+    asked: Option<&[(String, String)]>,
+) -> Result<Vec<Described>, tokio_postgres::Error> {
+    let (schemas, names): (Option<Vec<&str>>, Option<Vec<&str>>) =
+        asked.map(|asked| asked.iter().map(|(s, t)| (s.as_str(), t.as_str())).unzip()).unzip();
+    let tables = client.query(TABLES, &[&schemas, &names]).await?;
+    let oids: Vec<u32> = tables.iter().map(|row| row.get(0)).collect();
+    let mut columns: HashMap<u32, Vec<Column>> = HashMap::new();
+    for row in client.query(COLUMNS, &[&oids]).await? {
+        columns.entry(row.get(5)).or_default().push(column(&row));
+    }
+    let mut keys: HashMap<u32, (Vec<String>, Vec<Vec<String>>)> = HashMap::new();
+    for row in client.query(KEYS, &[&oids]).await? {
+        let (primary, unique) = keys.entry(row.get(2)).or_default();
+        if row.get(0) {
+            *primary = row.get(1);
+        } else {
+            unique.push(row.get(1));
+        }
+    }
+    let described = tables.iter().filter_map(|row| {
+        let oid: u32 = row.get(0);
+        let (primary_key, unique_keys) = keys.remove(&oid).unwrap_or_default();
+        let columns = columns.remove(&oid)?;
+        Some(Described { schema: row.get(1), name: row.get(2), columns, primary_key, unique_keys, row_ids: row.get(3) })
+    });
+    Ok(described.collect())
 }
 
 /// What Postgres calls the type `encode` gives values of `data_type`.

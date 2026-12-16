@@ -83,6 +83,9 @@ pub enum Commits {
     TwoPhase,
 }
 
+/// The tables and RPCs of a database that cannot be served, as `schema.name`, and why.
+pub type Problems = Vec<(String, String)>;
+
 /// The rows of a table a verb reaches. Filters are over its columns, unqualified.
 #[derive(Clone, Debug)]
 pub enum Grant {
@@ -139,6 +142,12 @@ pub trait Database: Send + Sync {
 
     /// `transaction` may have been begun by the database this one has replaced.
     async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output, DataFusionError>;
+
+    /// This database as it is now, where it is kept elsewhere and may have changed; `None` where it is not. A transaction
+    /// begun by this one goes on in that one.
+    async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
+        Ok(None)
+    }
 
     /// What a client may do with a table: the rows `verb` reaches.
     fn grant(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {

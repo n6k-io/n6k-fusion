@@ -33,17 +33,26 @@ pub struct InPostgres {
 
 /// `tables` of `main`, as the server opens them.
 pub async fn open(database: &str, port: u16, tables: &[&str]) -> Arc<SqlDatabase> {
+    let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
+    opened(&std::env::var("USER").unwrap(), database, port, Some(tables)).await
+}
+
+/// All that `user` may read.
+pub async fn open_all(user: &str) -> Arc<SqlDatabase> {
+    opened(user, DATABASE, PORT, None).await
+}
+
+async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<SqlDatabase> {
     let params = HashMap::from(
         [
             ("host", "localhost"),
             ("port", &port.to_string()),
-            ("user", &std::env::var("USER").unwrap()),
+            ("user", user),
             ("db", database),
             ("sslmode", "disable"),
         ]
         .map(|(name, value)| (name.to_owned(), value.to_owned())),
     );
-    let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
     Arc::new(SqlDatabase::postgres(params, tables).await.unwrap())
 }
 

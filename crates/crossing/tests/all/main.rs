@@ -3,6 +3,7 @@
 mod catalogs;
 mod contract;
 mod events;
+mod grants;
 mod hostile;
 mod memory;
 mod pieces;

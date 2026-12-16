@@ -1,4 +1,4 @@
-//! A database backed by an upstream SQL server (Postgres): only the tables its grants name are opened, so nothing else in the upstream is reachable.
+//! A database backed by an upstream SQL server (Postgres).
 
 mod connector;
 mod sql;
@@ -16,80 +16,61 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
-use n6k_fusion_core::database::{Commits, Database, TableInfo};
+use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
 use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::write::{Output, Plan, ROW_ID};
-use crate::connector::Connector;
+use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
 use crate::transaction::{Transaction, stream};
-use crate::types::{Tables, arrow_schema, columns, keys, row_ids};
+use crate::types::{Described, Tables, arrow_schema, describe};
 use crate::write::Writer;
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
 pub struct SqlDatabase {
+    /// `(schema, table)`; `None` for all the user may read.
+    asked: Option<Vec<(String, String)>>,
     tables: Vec<TableInfo>,
     connector: Arc<Connector>,
     described: Arc<Tables>,
 }
 
 impl SqlDatabase {
-    /// Connects and opens `tables` (`(schema, table)`); `params` are `Connector`'s.
-    pub async fn postgres(params: HashMap<String, String>, tables: Vec<(String, String)>) -> Result<Self, String> {
+    /// Connects, and opens `tables` (`(schema, table)`) or all the user may read; `params` are `Connector`'s.
+    pub async fn postgres(params: HashMap<String, String>, tables: Option<Vec<(String, String)>>) -> Result<Self, String> {
         let connector = Arc::new(Connector::new(params).await.map_err(|e| e.to_string())?);
-        let (opened, mut missing) = Self::open(connector, tables).await?;
-        missing.pop().map_or(Ok(opened), Err)
+        let (opened, missing) = Self::open(connector, tables).await?;
+        missing.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
     }
 
-    /// This database with `tables` as they are now, and what keeps any from being opened. Transactions open
-    /// on this one go on in that one.
-    pub async fn reopened(&self, tables: Vec<(String, String)>) -> Result<(Self, Vec<String>), String> {
-        Self::open(Arc::clone(&self.connector), tables).await
-    }
-
-    async fn open(
-        connector: Arc<Connector>,
-        mut tables: Vec<(String, String)>,
-    ) -> Result<(Self, Vec<String>), String> {
-        let mut described = Tables::new();
-        let mut missing = Vec::new();
-        let mut keyed = HashMap::new();
-        {
+    async fn open(connector: Arc<Connector>, asked: Option<Vec<(String, String)>>) -> Result<(Self, Problems), String> {
+        let found = {
             let connection = connector.pooled().await.map_err(|e| e.to_string())?;
-            for (schema, name) in &tables {
-                let columns = columns(&connection.conn, schema, name)
-                    .await
-                    .map_err(|e| format!("{schema}.{name}: {e}"))?;
-                let found = keys(&connection.conn, schema, name).await.map_err(|e| format!("{schema}.{name}: {e}"))?;
-                let ids = row_ids(&connection.conn, schema, name).await.map_err(|e| format!("{schema}.{name}: {e}"))?;
-                keyed.insert((schema.clone(), name.clone()), (found, ids));
-                match columns {
-                    Some(columns) => drop(described.insert((schema.clone(), name.clone()), columns)),
-                    None => missing.push(format!("{schema}.{name}: no such table, or it has no columns")),
-                }
-            }
-        }
-        tables.retain(|table| described.contains_key(table));
-        let described = Arc::new(described);
-        let mut infos = Vec::new();
-        for (schema, name) in tables {
-            let arrow_schema = arrow_schema(&described[&(schema.clone(), name.clone())]);
+            describe(&connection.conn, asked.as_deref()).await.map_err(|e| postgres_error(e).to_string())?
+        };
+        let mut described = Tables::new();
+        let mut tables = Vec::new();
+        for Described { schema, name, columns, primary_key, unique_keys, row_ids } in found {
+            let arrow_schema = arrow_schema(&columns);
             let mut writer = StreamWriter::try_new(Vec::new(), &arrow_schema).map_err(|e| e.to_string())?;
             let schema_ipc = std::mem::take(writer.get_mut());
-            let ((primary_keys, unique_keys), ids) = keyed.remove(&(schema.clone(), name.clone())).unwrap_or_default();
-            let row_ids = ids && !arrow_schema.fields().iter().any(|f| f.name().eq_ignore_ascii_case(ROW_ID));
-            infos.push(TableInfo {
+            let row_ids = row_ids && !arrow_schema.fields().iter().any(|f| f.name().eq_ignore_ascii_case(ROW_ID));
+            described.insert((schema.clone(), name.clone()), columns);
+            tables.push(TableInfo {
                 schema,
                 name,
                 arrow_schema,
                 schema_ipc,
-                primary_keys,
+                primary_keys: primary_key,
                 unique_keys,
                 row_ids,
                 verbs: VERBS.to_vec(),
             });
         }
-        Ok((Self { tables: infos, connector, described }, missing))
+        let missing = asked.iter().flatten().filter(|table| !described.contains_key(*table));
+        let missing = missing.map(|(s, t)| (format!("{s}.{t}"), "no such table, or it has no columns".to_owned()));
+        let missing = missing.collect();
+        Ok((Self { asked, tables, connector, described: Arc::new(described) }, missing))
     }
 }
 
@@ -129,6 +110,11 @@ impl Database for SqlDatabase {
                 Writer::new(&self.described, &write, source)?.run(&transaction).await
             }
         }
+    }
+
+    async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
+        let (opened, problems) = Self::open(Arc::clone(&self.connector), self.asked.clone()).await?;
+        Ok(Some((Arc::new(opened), problems)))
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {

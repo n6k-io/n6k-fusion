@@ -68,7 +68,8 @@ fn governing(provider: &impl Provider, grants: Vec<GrantSpec>) -> Arc<Served> {
 
 /// `select` of every row, and `update` of those that meet `using`, to what meets `check`.
 fn updating(provider: &impl Provider, using: &str, check: &str) -> Arc<Served> {
-    let update = GrantSpec { check: Some(check.to_owned()), ..GrantSpec::new("main", "items", "update", Some(using)) };
+    let mut update = GrantSpec::new("main", "items", "update", Some(using));
+    update.verbs[0].check = Some(check.to_owned());
     governing(provider, vec![GrantSpec::new("main", "items", "select", None), update])
 }
 

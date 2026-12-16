@@ -1,7 +1,7 @@
-//! Grants: which tables and verbs a database exposes, and which rows each verb reaches.
+//! Grants: which tables, RPCs and verbs a database exposes, and which rows each verb reaches.
 //! Filters are SQL expressions written by the server's owner, never by a client.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,11 +14,13 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
 
 use crate::context::Context;
-use crate::database::{Commits, Database, Grant, Rpc, TableInfo};
+use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo};
 use crate::transaction::Transaction;
 use crate::write::{Output, Plan};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
+/// Of an RPC.
+const CALL: &str = "call";
 
 /// Rows a verb reaches: all of them, or those the filter keeps. A filter naming `$name` holds
 /// placeholders until `bound` to a connection's context.
@@ -130,11 +132,19 @@ impl Include {
     }
 }
 
-/// One grant as configured: `filter` is of the rows the verb reaches, and `check` of what those it writes must be;
-/// `None` for every row. An `insert` has only a check, and `select` and `delete` only a filter: theirs are the same.
+/// What is granted of one table or RPC, or of all that have no entry of their own.
+#[derive(Clone)]
 pub struct GrantSpec {
-    pub schema: String,
-    pub table: String,
+    /// `(schema, name)`; `None` for all.
+    pub on: Option<(String, String)>,
+    /// None of them is an entry too: nothing is granted, whatever all are.
+    pub verbs: Vec<VerbSpec>,
+}
+
+/// `filter` is of the rows the verb reaches, and `check` of what those it writes must be; `None` for every row. An
+/// `insert` has only a check, and `select` and `delete` only a filter: theirs are the same. A `call` has neither.
+#[derive(Clone)]
+pub struct VerbSpec {
     pub verb: String,
     pub filter: Option<String>,
     pub check: Option<String>,
@@ -142,9 +152,17 @@ pub struct GrantSpec {
 
 impl GrantSpec {
     /// Of which `filter` is the check too.
-    pub fn new(schema: &str, table: &str, verb: &str, filter: Option<&str>) -> Self {
+    pub fn new(schema: &str, name: &str, verb: &str, filter: Option<&str>) -> Self {
+        Self { on: Some((schema.to_owned(), name.to_owned())), ..Self::everything(verb, filter) }
+    }
+
+    pub fn everything(verb: &str, filter: Option<&str>) -> Self {
         let filter = filter.map(str::to_owned);
-        Self { schema: schema.to_owned(), table: table.to_owned(), verb: verb.to_owned(), check: filter.clone(), filter }
+        Self { on: None, verbs: vec![VerbSpec { verb: verb.to_owned(), check: filter.clone(), filter }] }
+    }
+
+    pub fn nothing(schema: &str, name: &str) -> Self {
+        Self { on: Some((schema.to_owned(), name.to_owned())), verbs: Vec::new() }
     }
 }
 
@@ -154,11 +172,38 @@ struct Granted {
     check: Rows,
 }
 
-/// A database seen through grants: only granted tables, only granted verbs, only reachable rows. RPCs are
-/// not governed: every client can call them all.
+type Verbs = HashMap<&'static str, Granted>;
+
+/// A database seen through grants: only granted tables and RPCs, only granted verbs, only reachable rows.
 pub struct Governed {
     inner: Arc<dyn Database>,
-    grants: HashMap<(String, String), HashMap<&'static str, Granted>>,
+    grants: HashMap<(String, String), Verbs>,
+    calls: HashSet<(String, String)>,
+}
+
+/// The verbs `specs` grant of `table`.
+fn granted(ctx: &SessionContext, table: &TableInfo, specs: &[VerbSpec]) -> Result<Verbs, String> {
+    let mut verbs = Verbs::new();
+    for spec in specs {
+        let Some(verb) = VERBS.iter().find(|v| **v == spec.verb) else {
+            continue;
+        };
+        let reads = |sql: &Option<String>| Rows::new(ctx, table, sql.clone()).map_err(|e| format!("{verb} {e}"));
+        verbs.insert(verb, Granted { filter: reads(&spec.filter)?, check: reads(&spec.check)? });
+    }
+    Ok(verbs)
+}
+
+fn known(specs: &[VerbSpec]) -> Result<(), String> {
+    for VerbSpec { verb, filter, check } in specs {
+        if verb == CALL && (filter.is_some() || check.is_some()) {
+            return Err(format!("{CALL} is granted or not: it has no rows to filter"));
+        }
+        if verb != CALL && !VERBS.contains(&verb.as_str()) {
+            return Err(format!("{verb:?} is not {CALL:?} or one of {VERBS:?}"));
+        }
+    }
+    Ok(())
 }
 
 impl Governed {
@@ -167,37 +212,58 @@ impl Governed {
     }
 
     pub fn new(inner: Arc<dyn Database>, specs: Vec<GrantSpec>) -> Result<Self, String> {
-        let ctx = SessionContext::new();
-        let mut grants: HashMap<(String, String), HashMap<&'static str, Granted>> = HashMap::new();
-        for spec in specs {
-            let name = format!("{}.{}", spec.schema, spec.table);
-            let verb = *VERBS
-                .iter()
-                .find(|v| **v == spec.verb)
-                .ok_or_else(|| format!("{name}: {:?} is not one of {VERBS:?}", spec.verb))?;
-            let table = inner
-                .table(&spec.schema, &spec.table)
-                .ok_or_else(|| format!("{name}: no such table to grant"))?;
-            let reads = |sql: Option<String>| Rows::new(&ctx, &table, sql).map_err(|e| format!("{name}: {verb} {e}"));
-            let granted = Granted { filter: reads(spec.filter)?, check: reads(spec.check)? };
-            grants.entry((spec.schema, spec.table)).or_default().insert(verb, granted);
+        let (governed, problems) = Self::of_those_that_fit(&inner, specs);
+        match problems.into_iter().next() {
+            Some((name, why)) => Err(format!("{name}: {why}")),
+            None => Ok(governed),
         }
-        Ok(Self { inner, grants })
     }
 
-    /// As `new`, but without the tables whose grants do not fit them, and why each does not. Granted tables
-    /// that `inner` does not have are left out without a reason: reporting them is up to the caller.
-    pub fn of_those_that_fit(inner: &Arc<dyn Database>, specs: Vec<GrantSpec>) -> (Self, Vec<String>) {
-        let mut by_table: BTreeMap<(String, String), Vec<GrantSpec>> = BTreeMap::new();
-        for spec in specs.into_iter().filter(|s| inner.table(&s.schema, &s.table).is_some()) {
-            by_table.entry((spec.schema.clone(), spec.table.clone())).or_default().push(spec);
+    /// As `new`, but without the tables and RPCs whose grants do not fit them, or that are not there.
+    pub fn of_those_that_fit(inner: &Arc<dyn Database>, specs: Vec<GrantSpec>) -> (Self, Problems) {
+        let mut all = Vec::new();
+        let mut own: BTreeMap<(String, String), Vec<VerbSpec>> = BTreeMap::new();
+        for GrantSpec { on, verbs } in specs {
+            match on {
+                None => all.extend(verbs),
+                Some(name) => own.entry(name).or_default().extend(verbs),
+            }
         }
-        let mut fitting = Self { inner: Arc::clone(inner), grants: HashMap::new() };
-        let mut problems = Vec::new();
-        for specs in by_table.into_values() {
-            match Self::new(Arc::clone(inner), specs) {
-                Ok(governed) => fitting.grants.extend(governed.grants),
-                Err(problem) => problems.push(problem),
+        let ctx = SessionContext::new();
+        let mut fitting = Self { inner: Arc::clone(inner), grants: HashMap::new(), calls: HashSet::new() };
+        let mut problems = Problems::new();
+        if let Err(why) = known(&all) {
+            problems.push(("*".to_owned(), why));
+            all.clear();
+        }
+        let tables: BTreeMap<_, _> = inner.tables().into_iter().map(|t| ((t.schema.clone(), t.name.clone()), t)).collect();
+        let rpcs: BTreeSet<_> = inner.rpcs().into_iter().map(|(schema, name, _)| (schema, name)).collect();
+        let there = tables.keys().chain(&rpcs).cloned();
+        let names: BTreeSet<(String, String)> = own.keys().cloned().chain(there).collect();
+        for name in names {
+            let (named, specs) = own.get(&name).map_or((false, &all), |own| (true, own));
+            let calls = specs.iter().any(|s| s.verb == CALL);
+            let reaches = specs.iter().any(|s| s.verb != CALL);
+            let (table, rpc) = (tables.get(&name), rpcs.contains(&name));
+            let fits = known(specs).and_then(|()| {
+                if named && (table.is_none() && !rpc || reaches && table.is_none()) {
+                    return Err("no such table to grant".to_owned());
+                }
+                if named && calls && !rpc {
+                    return Err("no such RPC to grant".to_owned());
+                }
+                table.map(|table| granted(&ctx, table, specs)).transpose()
+            });
+            match fits {
+                Ok(verbs) => {
+                    if calls && rpc {
+                        fitting.calls.insert(name.clone());
+                    }
+                    if let Some(verbs) = verbs.filter(|verbs| !verbs.is_empty()) {
+                        fitting.grants.insert(name, verbs);
+                    }
+                }
+                Err(why) => problems.push((format!("{}.{}", name.0, name.1), why)),
             }
         }
         (fitting, problems)
@@ -225,6 +291,7 @@ impl Governed {
         Ok(Some(Self {
             inner: Arc::clone(&self.inner),
             grants,
+            calls: self.calls.clone(),
         }))
     }
 }
@@ -268,7 +335,9 @@ impl Database for Governed {
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
-        self.inner.rpcs()
+        let mut rpcs = self.inner.rpcs();
+        rpcs.retain(|(schema, name, _)| self.calls.contains(&(schema.clone(), name.clone())));
+        rpcs
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {
