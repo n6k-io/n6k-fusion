@@ -42,7 +42,7 @@ class Batches:
 
 class Computed(CustomProvider):
     def __init__(self, batches: Batches) -> None:
-        super().__init__()
+        super().__init__(grants=EVERYTHING)
         self.batches = batches
 
     def tables(self) -> dict[str, pa.Schema]:
@@ -63,8 +63,8 @@ def test_reader_is_read_only_to_the_limit(
         client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
         names = "db.main.small", "db.main.large"
     else:
-        server.add("small", Computed(small), grants=EVERYTHING)
-        server.add("large", Computed(large), grants=EVERYTHING)
+        server.add("small", Computed(small))
+        server.add("large", Computed(large))
         client.execute(f"ATTACH 'n6k://{server_url}' AS small (TYPE n6k)")
         client.execute(f"ATTACH 'n6k://{server_url}' AS large (TYPE n6k)")
         names = "small.main.t", "large.main.t"

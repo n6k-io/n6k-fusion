@@ -5,7 +5,7 @@ from typing import Any, overload
 import pyarrow as pa
 
 from n6k_fusion import _core
-from n6k_fusion.grants import split_name
+from n6k_fusion.grants import Verbs, specs_of, split_name
 from n6k_fusion.provider import Provider
 
 _SQL_TYPES: dict[type, str] = {bool: "BOOLEAN", int: "BIGINT", float: "DOUBLE", str: "VARCHAR"}
@@ -35,22 +35,30 @@ MergeFn = Callable[[pa.Table, pa.Table, list[str], pa.Table], object]
 
 class Functions(Provider):
     """Tables and RPCs made from Python functions. Those added where it is served already are told to attached clients,
-    who see one if a grant of ``"*"`` is for it or ``Server.set_grants`` names it. One that the grant of ``"*"`` does not fit
-    is not added.
+    and see one if the grants of the server, where it has any, are for it. One that those do not fit is not added.
+
+    ``grants`` are those of the one table or RPC, ``{verb: ...}``. Without, every client reaches all of it: each verb it
+    has a hook for, or ``call``.
 
     It has no transactions: a client's transaction may write to it once, and then write nothing else."""
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__({})
         self._core = _core.FunctionDatabase()
 
     def _open(self) -> _core.Database:
         return _core.open_functions(self._core)
 
-    def _added(self, schema: str, name: str, remove: Callable[[str, str], None]) -> None:
+    def _current(self) -> _core.Database:
+        return self._open()
+
+    def _added(self, schema: str, name: str, verbs: Verbs, remove: Callable[[str, str], None]) -> None:
+        before = self._grants
         try:
+            self._grants = [*(before or []), *specs_of({f"{schema}.{name}": verbs})]
             self._replace(self._open(), added=f"{schema}.{name}")
         except ValueError:
+            self._grants = before
             remove(schema, name)
             raise
 
@@ -66,6 +74,7 @@ class Functions(Provider):
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
+        grants: Verbs | None = None,
     ) -> TableFn: ...
 
     @overload
@@ -80,6 +89,7 @@ class Functions(Provider):
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
+        grants: Verbs | None = None,
     ) -> Callable[[TableFn], TableFn]: ...
 
     def table(
@@ -93,10 +103,12 @@ class Functions(Provider):
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
+        grants: Verbs | None = None,
     ) -> Any:
         """``fn`` is called for each scan of the table, so twice by a query that joins it to itself. It returns a
         table, or a reader, which is read only as far as the client's memory goes.
         Without ``arrow_schema``, it is also called once here to learn the schema. Without ``fn``, a decorator.
+        Text of any Arrow type, dictionaries too, is served as ``VARCHAR``, and hooks get it as ``string``.
 
         A transaction writes once to a database of Python tables. The write hook is called at
         COMMIT; raising fails the commit. ``on_insert(rows)`` gets the rows in the table's schema, columns the
@@ -117,11 +129,17 @@ class Functions(Provider):
                 on_update=on_update,
                 on_delete=on_delete,
                 on_merge=on_merge,
+                grants=grants,
             )
         schema, table = split_name(name)
         resolved = arrow_schema if arrow_schema is not None else fn().schema
         if missing := [k for k in primary_keys if k not in resolved.names]:
             raise ValueError(f"{name}: primary keys {missing} are not columns of {resolved.names}")
+        hooks = {"insert": on_insert, "update": on_update, "delete": on_delete}
+        there = {"select": True, **{verb: True for verb, hook in hooks.items() if hook is not None}}
+        for verb, rows in (grants or {}).items():
+            if verb in hooks and verb not in there and rows is not False:
+                raise ValueError(f"{name}: {verb} is granted, but there is no on_{verb}")
         with self._lock:
             self._core.add_table(
                 schema,
@@ -140,21 +158,23 @@ class Functions(Provider):
                     )
                 ),
             )
-            self._added(schema, table, self._core.remove_table)
+            self._added(schema, table, there if grants is None else grants, self._core.remove_table)
         return fn
 
     @overload
-    def rpc(self, name: str, fn: RpcFn, *, returns: pa.Schema) -> RpcFn: ...
+    def rpc(self, name: str, fn: RpcFn, *, returns: pa.Schema, grants: Verbs | None = None) -> RpcFn: ...
 
     @overload
-    def rpc(self, name: str, fn: None = None, *, returns: pa.Schema) -> Callable[[RpcFn], RpcFn]: ...
+    def rpc(
+        self, name: str, fn: None = None, *, returns: pa.Schema, grants: Verbs | None = None
+    ) -> Callable[[RpcFn], RpcFn]: ...
 
-    def rpc(self, name: str, fn: RpcFn | None = None, *, returns: pa.Schema) -> Any:
+    def rpc(self, name: str, fn: RpcFn | None = None, *, returns: pa.Schema, grants: Verbs | None = None) -> Any:
         """``fn``'s parameters, each annotated ``int``, ``float``, ``str`` or ``bool``, are the SQL
         arguments; a Python default makes one optional. It must return a table of ``returns``.
         Without ``fn``, a decorator."""
         if fn is None:
-            return lambda f: self.rpc(name, f, returns=returns)
+            return lambda f: self.rpc(name, f, returns=returns, grants=grants)
         schema, function = split_name(name)
         params = []
         for param in inspect.signature(fn).parameters.values():
@@ -182,5 +202,5 @@ class Functions(Provider):
 
         with self._lock:
             self._core.add_rpc(schema, function, params, returns.serialize().to_pybytes(), call)
-            self._added(schema, function, self._core.remove_rpc)
+            self._added(schema, function, {"call": True} if grants is None else grants, self._core.remove_rpc)
         return fn

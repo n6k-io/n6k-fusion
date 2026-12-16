@@ -24,7 +24,7 @@ def serve(server: Server, host: str) -> Serve:
     """Serves ``main.events`` as ``d``, and gives a function that queries it as a tenant."""
 
     def serve(path: Path | str, grants: dict[str, dict[str, Any]] = EVERYTHING) -> Callable[..., Any]:
-        server.add("d", Files({"main.events": path}), grants=grants)
+        server.add("d", Files({"main.events": path}, grants=grants))
 
         def ask(sql: str, tenant: int = 1) -> list[tuple[object, ...]]:
             client = connect(host, f"ann/{tenant}")
@@ -88,14 +88,14 @@ def test_write_is_refused(tmp_path: Path, serve: Serve, grants: dict[str, dict[s
 def test_bad_path_fails_at_add(tmp_path: Path, server: Server, path: str, message: str) -> None:
     path = path if "://" in path else f"{tmp_path}/{path}"
     with pytest.raises(ValueError, match=f"main.events.*{message}"):
-        server.add("d", Files({"main.events": path}), grants=EVERYTHING)
+        server.add("d", Files({"main.events": path}, grants=EVERYTHING))
 
 
 def test_table_over_the_memory_limit_streams(tmp_path: Path, web: Any) -> None:
     small = Server(client_memory_limit=4 * MB)
     for n in range(16):
         write(tmp_path / f"{n}.parquet", id=list(range(1024)), name=[f"{n}-{i}-{'x' * 1000}" for i in range(1024)])
-    small.add("d", Files({"main.events": f"{tmp_path}/"}), grants=EVERYTHING)
+    small.add("d", Files({"main.events": f"{tmp_path}/"}, grants=EVERYTHING))
     n = next(web.numbers)
     web.servers[n] = small
     try:

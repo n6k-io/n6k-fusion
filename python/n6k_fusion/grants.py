@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 
-Grants = Mapping[str, Mapping[str, bool | str | Mapping[str, bool | str]]]
+Verbs = Mapping[str, bool | str | Mapping[str, bool | str]]
+Grants = Mapping[str, Verbs]
 
 Verb = tuple[str, str | None, str | None]
 Specs = list[tuple[tuple[str, str] | None, list[Verb]]]

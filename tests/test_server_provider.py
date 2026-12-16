@@ -81,7 +81,7 @@ class Later(CustomProvider):
     """Async, and told the context."""
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(grants=EVERYTHING)
         self.inserted: list[dict[str, Any]] = []
 
     def tables(self) -> dict[str, pa.Schema]:
@@ -98,7 +98,7 @@ class Later(CustomProvider):
 
 def test_async_provider_of_a_server_that_never_serves(server: Server, host: str) -> None:
     later, first, second = Later(), Server(), Server()
-    first.add("a", later, grants=EVERYTHING)
+    first.add("a", later)
     second.add("b", first.provider("a"), grants=EVERYTHING)
     server.add("d", second.provider("b"), grants=EVERYTHING)
     client = connect(host, "ann/1")

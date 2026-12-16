@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 from conftest import Web
 from helpers import EVERYTHING, PG, connect, run_within
-from n6k_fusion import CustomProvider, Files, Functions, Postgres, Server
+from n6k_fusion import ConnectN6k, CustomProvider, Files, Functions, Postgres, Server
 from n6k_fusion.custom import Filter
 from providers import Provider, Row
 
@@ -55,9 +55,118 @@ def hosts(web: Web) -> Iterator[Callable[[Server], str]]:
 # Grants
 
 
-def test_grants_are_required(provider: Provider, server: Server) -> None:
-    with pytest.raises(TypeError, match="grants"):
-        server.add("d", provider.make(ROWS))  # type: ignore[call-arg]
+def test_grants_are_required() -> None:
+    for make in (
+        lambda: Files({}),  # type: ignore[call-arg]
+        lambda: Postgres(**PG),  # type: ignore[call-arg]
+        CustomProvider,
+        lambda: ConnectN6k("n6k://h").provider("d"),  # type: ignore[call-arg]
+    ):
+        with pytest.raises(TypeError, match="grants"):
+            make()  # type: ignore[call-arg]
+
+
+def test_server_without_grants_gives_what_the_provider_does(provider: Provider, server: Server, host: str) -> None:
+    made = provider.make(ROWS)
+    server.add("d", made)
+    client = connect(host, "ann/1")
+    assert tables(client) == ["hidden", "items"]
+    made.set_grants({"main.items": {"select": "name = $sub"}})
+    soon(lambda: tables(client), ["items"])
+    assert ids(client) == [1]
+    for bad in ({"main.items": {"select": "nope = 1"}}, {"main.nope": {"select": True}}, {"*": {"drop": True}}):
+        with pytest.raises(ValueError, match="nope|drop"):
+            made.set_grants(bad)
+        assert ids(client) == [1]
+    made.set_grants({})
+    soon(lambda: tables(client), [])
+
+
+def test_both_grants_hold(provider: Provider, server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
+    made = provider.make([*ROWS, (3, "ann", 3.0, "z")])
+    made.set_grants({"main.items": {"select": "name = $sub"}})
+    server.add("d", made, grants={"*": {"select": "id > 1"}})
+    client = connect(host, "ann/1")
+    assert (tables(client), ids(client)) == (["items"], [3])
+    server.set_grants("d", {"main.items": {"select": "id = 1"}})
+    assert ids(client) == [1]
+    with pytest.raises(ValueError, match="main.hidden"):
+        server.set_grants("d", {"main.hidden": {"select": True}})
+    made.set_grants({"main.hidden": {"select": True}})
+    assert "main.items" in caplog.text
+    soon(lambda: tables(client), [])
+
+
+def test_misfit_of_the_provider_fails_at_add(provider: Provider, server: Server) -> None:
+    made = provider.make(ROWS)
+    made._grants = [(("main", "items"), [("select", "nope = 1", "nope = 1")])]
+    with pytest.raises(ValueError, match="d: main.items.*nope"):
+        server.add("d", made)
+
+
+def test_grants_of_a_function(server: Server, host: str) -> None:
+    functions = Functions()
+    saved: list[pa.Table] = []
+    served = pa.table({"id": [1, 2]}, schema=IDS)
+    functions.table("main.open", lambda: served, on_insert=saved.append)
+    functions.table("main.own", lambda: served, on_insert=saved.append, grants={"select": "id = $tenant"})
+    functions.table("main.shut", lambda: served, grants={})
+
+    @functions.rpc("main.call", returns=IDS)
+    def call() -> pa.Table:
+        return served
+
+    functions.rpc("main.uncalled", call, returns=IDS, grants={"call": False})
+    server.add("d", functions)
+    client = connect(host, "ann/2")
+    assert tables(client) == ["open", "own"]
+    assert (ids(client, "d.main.open"), ids(client, "d.main.own")) == ([1, 2], [2])
+    assert run_within(client, "INSERT INTO d.main.open VALUES (3)") == [(1,)]
+    with pytest.raises(duckdb.Error):
+        run_within(client, "INSERT INTO d.main.own VALUES (3)")
+    assert len(run_within(client, "SELECT * FROM d.call()")) == 2
+    with pytest.raises(duckdb.Error, match="uncalled"):
+        run_within(client, "SELECT * FROM d.uncalled()")
+
+    @functions.table("main.later", grants={"select": "id > 1"})
+    def later() -> pa.Table:
+        return served
+
+    soon(lambda: tables(client), ["later", "open", "own"])
+    assert ids(client, "d.main.later") == [2]
+
+
+@pytest.mark.parametrize("is_served", [False, True])
+def test_bad_grant_of_a_function_adds_nothing(server: Server, host: str, is_served: bool) -> None:
+    functions = Functions()
+    if is_served:
+        server.add("d", functions)
+    served = pa.table({"id": [1]}, schema=IDS)
+    for bad in ({"select": "nope = 1"}, {"insert": True}, {"call": True}, {"drop": True}, {"select": 3}):
+        with pytest.raises(ValueError, match="main.items"):
+            functions.table("main.items", lambda: served, grants=bad)  # type: ignore[arg-type]
+    for bad in ({"select": True}, {"call": "1 = 1"}):
+        with pytest.raises(ValueError, match="main.items"):
+            functions.rpc("main.items", lambda: served, returns=IDS, grants=bad)
+    functions.table("main.items", lambda: served)
+    if not is_served:
+        server.add("d", functions)
+    assert tables(connect(host, "ann/1")) == ["items"]
+
+
+def test_grants_of_a_file(tmp_path: Path, server: Server, host: str) -> None:
+    a, b = write(tmp_path / "a.parquet", id=[1, 2]), write(tmp_path / "b.parquet", name=["x"])
+    files = Files({"main.items": a}, grants={"main.items": {"select": True}})
+    server.add("d", files)
+    client = connect(host, "ann/1")
+    files.add_table("main.shut", a)
+    files.add_table("main.own", a, grants={"select": "id > 1"})
+    soon(lambda: tables(client), ["items", "own"])
+    assert ids(client, "d.main.own") == [2]
+    with pytest.raises(ValueError, match="main.bad"):
+        files.add_table("main.bad", b, grants={"select": "id > 1"})
+    files.add_table("main.bad", b, grants={"select": True})
+    soon(lambda: tables(client), ["bad", "items", "own"])
 
 
 def test_no_grants_show_nothing(provider: Provider, server: Server, host: str) -> None:
@@ -151,7 +260,7 @@ def write(path: Path, **columns: Any) -> Path:
 
 
 def test_file_table_added_while_served(tmp_path: Path, server: Server, host: str) -> None:
-    files = Files({"main.items": write(tmp_path / "a.parquet", id=[1])})
+    files = Files({"main.items": write(tmp_path / "a.parquet", id=[1])}, grants=EVERYTHING)
     server.add("d", files, grants={"main.items": {"select": True}})
     client = connect(host, "ann/1")
     assert tables(client) == ["items"]
@@ -175,7 +284,7 @@ def test_file_table_added_while_served(tmp_path: Path, server: Server, host: str
 
 
 def test_misfit_on_one_server_adds_to_none(tmp_path: Path, hosts: Callable[[Server], str]) -> None:
-    files = Files({"main.items": write(tmp_path / "a.parquet", id=[1])})
+    files = Files({"main.items": write(tmp_path / "a.parquet", id=[1])}, grants=EVERYTHING)
     one, two = Server(), Server()
     one.add("d", files, grants=READ)
     two.add("d", files, grants={"*": {"select": "id > 0"}})
@@ -191,7 +300,7 @@ def test_misfit_on_one_server_adds_to_none(tmp_path: Path, hosts: Callable[[Serv
 
 def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
     items, more = tmp_path / "a.parquet", tmp_path / "b.parquet"
-    files = Files({"main.items": write(items, id=[1], tenant=[1]), "main.more": write(more, id=[2])})
+    files = Files({"main.items": write(items, id=[1], tenant=[1]), "main.more": write(more, id=[2])}, grants=EVERYTHING)
     server.add("d", files, grants={"main.items": {"select": "tenant = $tenant"}, "main.more": {"select": True}})
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT * FROM d.main.items") == [(1, 1)]
@@ -233,7 +342,7 @@ def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture
         async def scan(self, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:
             return pa.table({"id": [len(table)]}, schema=IDS).select(columns)
 
-    changing = Changing()
+    changing = Changing(grants=EVERYTHING)
     server.add("d", changing, grants={**READ, "main.items": {"select": True}})
     client = connect(host, "ann/1")
     assert tables(client) == ["items"]
@@ -245,7 +354,7 @@ def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture
 
 
 def test_sync_before_it_is_served(tmp_path: Path) -> None:
-    files = Files({"main.items": tmp_path / "none.parquet"})
+    files = Files({"main.items": tmp_path / "none.parquet"}, grants=EVERYTHING)
     files.sync()
     files.add_table("main.more", tmp_path / "none.parquet")
 
@@ -263,7 +372,7 @@ def test_all_tables_are_opened_in_as_many_statements_as_one(
 ) -> None:
     def opened(**options: Any) -> int:
         before = len(postgres_log())
-        server.add("d", Postgres(**PG, sslmode="disable", **options), grants=READ)
+        server.add("d", Postgres(**PG, sslmode="disable", grants=READ, **options))
         return len(postgres_log()) - before
 
     admin.execute("DROP SCHEMA IF EXISTS n6k_many CASCADE; CREATE SCHEMA n6k_many")

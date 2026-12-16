@@ -1,5 +1,8 @@
 use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::ScalarValue;
 use n6k_fusion_core::context;
 use n6k_fusion_core::memory::Kept;
@@ -8,6 +11,28 @@ use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use rmpv::Value;
+
+/// What a column is served as: a client reads text, but not each way Arrow holds it.
+fn served_type(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
+        DataType::Dictionary(_, values) => served_type(values),
+        other => other.clone(),
+    }
+}
+
+pub fn served_schema(schema: &Schema) -> Schema {
+    let fields = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(served_type(f.data_type())));
+    Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone())
+}
+
+fn served_batch(batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+    let schema = served_schema(&batch.schema());
+    let columns = batch.columns().iter().zip(schema.fields()).map(|(values, field)| cast(values, field.data_type()));
+    let columns = columns.collect::<Result<Vec<_>, _>>()?;
+    let count = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.into(), columns, &count)
+}
 
 /// `work` with the running statement's connection context current, for `n6k_fusion.context()`.
 fn in_context<T>(py: Python<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
@@ -67,7 +92,7 @@ fn batches_of(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     let mut kept = Kept::default();
     let mut batches = Vec::new();
     for batch in reader {
-        let batch = batch.map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let batch = batch.and_then(|batch| served_batch(&batch)).map_err(|e| PyValueError::new_err(e.to_string()))?;
         kept.add(&batch).map_err(|e| PyMemoryError::new_err(e.to_string()))?;
         batches.push(batch);
     }

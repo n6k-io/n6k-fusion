@@ -15,7 +15,7 @@ ROWS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["ann", "bob", "
 
 class Crm(CustomProvider):
     def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+        super().__init__(grants=EVERYTHING, **kwargs)
         self.scans: list[tuple[str, list[str], list[tuple[str, str, object]]]] = []
         self.inserted: list[tuple[str, list[dict[str, object]]]] = []
 
@@ -50,7 +50,7 @@ class Liar(ReadOnly):
 
 
 def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, database: CustomProvider) -> None:
-    server.add("crm", database, grants=EVERYTHING)
+    server.add("crm", database)
     client.execute(f"ATTACH 'n6k://{server_url}' AS crm (TYPE n6k)")
 
 
@@ -83,17 +83,17 @@ def test_insert(server: Server, server_url: str, client: duckdb.DuckDBPyConnecti
 
 
 def test_without_insert_is_read_only(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    attach(server, server_url, client, ReadOnly())
+    attach(server, server_url, client, ReadOnly(grants=EVERYTHING))
     with pytest.raises(duckdb.Error):
         run_within(client, "INSERT INTO crm.main.people VALUES (9, 'zed')")
 
 
 def test_async_scan(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    attach(server, server_url, client, AsyncCrm())
+    attach(server, server_url, client, AsyncCrm(grants=EVERYTHING))
     assert run_within(client, "SELECT count(*) FROM crm.main.people") == [(3,)]
 
 
 def test_wrong_scan_result_is_an_error(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    attach(server, server_url, client, Liar())
+    attach(server, server_url, client, Liar(grants=EVERYTHING))
     with pytest.raises(duckdb.Error, match="main.people"):
         run_within(client, "SELECT * FROM crm.main.people")

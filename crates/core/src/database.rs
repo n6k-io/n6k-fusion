@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 pub use datafusion::logical_expr::Expr;
@@ -22,6 +24,11 @@ pub enum DatabaseError {
     Served(String),
     #[error("no database named {0} is served")]
     NotServed(String),
+}
+
+/// `schema` as `TableInfo::schema_ipc` holds it.
+pub fn schema_ipc(schema: &Schema) -> Result<Vec<u8>, ArrowError> {
+    Ok(std::mem::take(StreamWriter::try_new(Vec::new(), schema)?.get_mut()))
 }
 
 /// What `TABLES_LIST` and `TABLE_SCHEMA` say about a table.

@@ -92,7 +92,7 @@ def test_needs_a_primary_key(serve: Callable[..., Hooks], client: duckdb.DuckDBP
 
 class Store(CustomProvider):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(grants=EVERYTHING)
         self.calls: list[tuple[str, str, object]] = []
 
     def tables(self) -> dict[str, pa.Schema]:
@@ -113,7 +113,7 @@ class Store(CustomProvider):
 
 def test_subclass_update_and_delete(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     store = Store()
-    server.add("s", store, grants=EVERYTHING)
+    server.add("s", store)
     client.execute(f"ATTACH 'n6k://{server_url}' AS s (TYPE n6k)")
     assert run_within(client, "UPDATE s.main.items SET price = 9 WHERE id = 1") == [(1,)]
     assert run_within(client, "DELETE FROM s.main.items WHERE id = 4") == [(1,)]

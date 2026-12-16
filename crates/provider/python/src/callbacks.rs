@@ -4,16 +4,24 @@ use arrow::ffi_stream::FFI_ArrowArrayStream;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator};
-use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, RpcFunction, Updater};
+use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, RpcFunction, Updater, schema_ipc};
 use n6k_fusion_core::write::Rows;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyString};
 use rmpv::Value;
 
-use crate::convert::{call, call_for_batches, to_python};
+use crate::convert::{call, call_for_batches, served_schema, to_python};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
 use crate::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
+
+/// The host's schema as it is served, and that encoded.
+fn served(ipc: &[u8]) -> PyResult<(SchemaRef, Vec<u8>)> {
+    let schema = try_schema_from_ipc_buffer(ipc).map(|schema| served_schema(&schema));
+    let encoded = schema.and_then(|schema| Ok((schema_ipc(&schema)?, schema)));
+    let (ipc, schema) = encoded.map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((Arc::new(schema), ipc))
+}
 
 struct PyTableFunction {
     function: Py<PyAny>,
@@ -228,9 +236,8 @@ pub fn scan_database(
     let tables = tables
         .into_iter()
         .map(|(schema, name, schema_ipc, primary_keys)| {
-            let arrow_schema =
-                try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
-            Ok(ScanTable { schema, name, arrow_schema: Arc::new(arrow_schema), schema_ipc, primary_keys })
+            let (arrow_schema, schema_ipc) = served(&schema_ipc)?;
+            Ok(ScanTable { schema, name, arrow_schema, schema_ipc, primary_keys })
         })
         .collect::<PyResult<Vec<_>>>()?;
     let writes =
@@ -265,10 +272,10 @@ impl PyFunctionDatabase {
         on_delete: Option<Py<PyAny>>,
         on_merge: Option<Py<PyAny>>,
     ) -> PyResult<()> {
-        let arrow_schema = try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let (arrow_schema, schema_ipc) = served(&schema_ipc)?;
         let table = FunctionTable {
             schema_ipc,
-            schema: Arc::new(arrow_schema),
+            schema: arrow_schema,
             primary_keys,
             function: Arc::new(PyTableFunction { function }),
             inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
@@ -296,10 +303,10 @@ impl PyFunctionDatabase {
         returns_ipc: Vec<u8>,
         function: Py<PyAny>,
     ) -> PyResult<()> {
-        let returns = try_schema_from_ipc_buffer(&returns_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let (returns, _) = served(&returns_ipc)?;
         let rpc = Rpc {
             params: params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect(),
-            function: Arc::new(PyRpc { function, returns: Arc::new(returns) }),
+            function: Arc::new(PyRpc { function, returns }),
         };
         self.inner.add_rpc(schema, name, rpc).map_err(|e| PyValueError::new_err(e.to_string()))
     }

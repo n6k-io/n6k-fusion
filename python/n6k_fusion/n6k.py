@@ -3,6 +3,7 @@ import threading
 import weakref
 
 from n6k_fusion import _core
+from n6k_fusion.grants import Grants
 from n6k_fusion.provider import Provider, warn
 
 _log = logging.getLogger(__name__)
@@ -13,7 +14,7 @@ class ConnectN6k:
     for a ``Server`` to ``add``.
 
     ``token`` is what this server says it is there, as a client's ``TOKEN`` is. All clients are the same to the remote:
-    what each may do is for the grants of ``Server.add``, which can only narrow those the remote has for the token."""
+    what each may do is for the grants of ``provider``, which can only narrow those the remote has for the token."""
 
     def __init__(self, url: str, *, token: str = "") -> None:
         self._core = _core.Remote(url, token)
@@ -22,14 +23,14 @@ class ConnectN6k:
         self._listening = False
         weakref.finalize(self, self._core.close)
 
-    def provider(self, catalog: str) -> Provider:
+    def provider(self, catalog: str, *, grants: Grants) -> Provider:
         """What the remote serves as ``catalog``. Connects when it is added to a server, and blocks: from async code, use
         ``asyncio.to_thread``. A table or RPC that cannot be served is logged, and not served.
 
         Changes to it are taken up as the remote tells of them, and attached clients are told: a table that is gone, or
         that its grant no longer fits, is logged and not served until it is whole again. So are all of them while the
         remote does not serve the catalog."""
-        provider = N6k(self, catalog)
+        provider = N6k(self, catalog, grants)
         with self._lock:
             self._providers.add(provider)
         return provider
@@ -67,8 +68,8 @@ def _listen(core: _core.Remote, of: weakref.ref[ConnectN6k]) -> None:
 class N6k(Provider):
     """What ``ConnectN6k.provider`` gives."""
 
-    def __init__(self, remote: ConnectN6k, catalog: str) -> None:
-        super().__init__()
+    def __init__(self, remote: ConnectN6k, catalog: str, grants: Grants) -> None:
+        super().__init__(grants)
         self._remote = remote
         self._catalog = catalog
         self._syncing = threading.Lock()

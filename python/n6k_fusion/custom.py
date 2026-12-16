@@ -6,7 +6,7 @@ from typing import Any
 import pyarrow as pa
 
 from n6k_fusion import _context, _core
-from n6k_fusion.grants import split_name
+from n6k_fusion.grants import Grants, split_name
 from n6k_fusion.provider import Problems, Provider
 
 Filter = tuple[str, str, object]
@@ -18,6 +18,9 @@ class CustomProvider(Provider):
     server that serves it.
 
     It has no transactions: a client's transaction may write to it once, and then write nothing else."""
+
+    def __init__(self, *, grants: Grants) -> None:
+        super().__init__(grants)
 
     def tables(self) -> dict[str, pa.Schema]:
         """``{"schema.table": schema}``; read when it is added to a server, and at each ``sync``."""

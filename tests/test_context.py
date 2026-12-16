@@ -64,7 +64,7 @@ def test_subclass_scan_sees_the_context(server: Server, host: str) -> None:
             sub = n6k_fusion.context()["sub"]
             return DOCS.filter(pc.equal(DOCS["owner"], sub)).select(columns)
 
-    server.add("d", Mine(), grants=EVERYTHING)
+    server.add("d", Mine(grants=EVERYTHING))
     assert ids(connect(host, "bob/1")) == [2]
 
 

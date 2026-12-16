@@ -103,7 +103,7 @@ class InPostgres:
                 cursor.executemany("INSERT INTO public.stock VALUES (%s, %s, %s, %s)", STOCK)
                 cursor.executemany("INSERT INTO public.deliveries VALUES (%s, %s, %s, %s)", DELIVERIES)
         self.grants: Grants = {"public.stock": grants, "public.deliveries": {"select": True}}
-        self.database = Postgres(**PG, sslmode="disable", tables=list(self.grants))
+        self.database = Postgres(**PG, sslmode="disable", tables=list(self.grants), grants=self.grants)
 
     def connect(self) -> psycopg.Connection:
         return psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True)

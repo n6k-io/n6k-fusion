@@ -2,7 +2,7 @@ import os
 from collections.abc import Mapping
 
 from n6k_fusion import _core
-from n6k_fusion.grants import split_name
+from n6k_fusion.grants import Grants, Verbs, specs_of, split_name
 from n6k_fusion.provider import Provider
 
 
@@ -15,8 +15,8 @@ class Files(Provider):
 
     The columns are read when it is added to a server, and at each ``sync``. The files are found for each read."""
 
-    def __init__(self, tables: Mapping[str, str | os.PathLike[str]]) -> None:
-        super().__init__()
+    def __init__(self, tables: Mapping[str, str | os.PathLike[str]], *, grants: Grants) -> None:
+        super().__init__(grants)
         self._paths: dict[tuple[str, str], str] = {}
         for name, path in tables.items():
             self._paths[self._new(name)] = os.fspath(path)
@@ -29,13 +29,20 @@ class Files(Provider):
     def _open(self) -> _core.Database:
         return _core.open_files([(*of, path) for of, path in self._paths.items()])
 
-    def add_table(self, name: str, path: str | os.PathLike[str]) -> None:
-        """Where it is served, attached clients are told, and see it if a grant of ``"*"`` is for it or
-        ``Server.set_grants`` names it. If that of ``"*"`` does not fit it, it is not added."""
+    def add_table(self, name: str, path: str | os.PathLike[str], *, grants: Verbs | None = None) -> None:
+        """``grants`` are this table's, ``{verb: ...}``. Without, a grant of ``"*"`` is for it, or it is not served until
+        ``set_grants`` names it. Where it is served, attached clients are told. If its grants do not fit it, it is not
+        added."""
+        own = [] if grants is None else specs_of({name: grants})
         with self._lock:
             of, path = self._new(name), os.fspath(path)
-            if (database := self._current()) is not None:
-                self._replace(database.with_file((*of, path)), added=".".join(of))
+            before, self._grants = self._grants, [*(self._grants or []), *own]
+            try:
+                if (database := self._current()) is not None:
+                    self._replace(database.with_file((*of, path)), added=".".join(of))
+            except ValueError:
+                self._grants = before
+                raise
             self._paths[of] = path
 
     def sync(self) -> None:

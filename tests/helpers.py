@@ -206,8 +206,8 @@ INSERT INTO public.secret VALUES (1, 'TOPSECRET-7f3a', 1.0, 'x');
 def add_postgres(server: Server, name: str, **grants: Verbs) -> Postgres:
     """Serves the tables granted, and no other."""
     of = {table.replace("__", "."): verbs for table, verbs in grants.items()}
-    provider = Postgres(**PG, sslmode="disable", tables=list(of))
-    server.add(name, provider, grants=of)
+    provider = Postgres(**PG, sslmode="disable", tables=list(of), grants=of)
+    server.add(name, provider)
     return provider
 
 

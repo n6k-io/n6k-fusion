@@ -15,7 +15,7 @@ from n6k_fusion._core import Connection
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._text import TextHandler, TextSession
 from n6k_fusion.grants import Grants, Specs, specs_of
-from n6k_fusion.provider import Provider, apply, warn
+from n6k_fusion.provider import Problems, Provider, apply, warn
 
 _log = logging.getLogger(__name__)
 
@@ -26,18 +26,22 @@ Authenticate = Callable[[str], Awaitable[dict[str, object]] | dict[str, object]]
 class _Served:
     provider: Provider
     database: _core.Database
-    grants: Specs
+    # The server's own, over the provider's.
+    grants: Specs | None
     governed: _core.Database
     includes: list[str]
     # A weak reference, or nothing: what serves it again holds this server.
     again: Callable[[], _Again | None] = lambda: None
+
+    def govern(self, database: _core.Database) -> tuple[_core.Database, Problems]:
+        return (database, []) if self.grants is None else database.governed(self.grants)
 
 
 class _Again(Provider):
     """What ``server`` serves as ``name``, under its grants."""
 
     def __init__(self, server: Server, name: str, served: _Served) -> None:
-        super().__init__()
+        super().__init__(None)
         self._lock = served.provider._lock
         self._server = server
         self._name = name
@@ -56,8 +60,10 @@ class _Again(Provider):
         self._of.provider._add_server(server)
 
 
-def _governed(name: str, database: _core.Database, grants: Specs) -> _core.Database:
-    governed, problems = database.governed(grants)
+def _governed(name: str, provider: Provider, database: _core.Database, grants: Specs | None) -> _core.Database:
+    governed, problems = provider._govern(database)
+    if not problems and grants is not None:
+        governed, problems = governed.governed(grants)
     for of, why in problems:
         raise ValueError(f"{name}: {of}: {why}")
     return governed
@@ -96,31 +102,22 @@ class Server:
         self._telling: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
-    def add(self, name: str, provider: Provider, *, grants: Grants, include: str | None = None) -> None:
+    def add(self, name: str, provider: Provider, *, grants: Grants | None = None, include: str | None = None) -> None:
         """``name`` is what a client's ``ATTACH … AS name`` (or its ``catalog`` option) names. Clients it is there for are
         told of it, if any are connected.
 
-        ``grants`` (``{"schema.name": {verb: True | False | "filter"}}``) are all that a client reaches: ``select``,
-        ``insert``, ``update`` and ``delete`` of a table, and ``call`` of an RPC, which takes no filter. ``"*"`` is for every
-        table and RPC that has no entry of its own.
-
-        A filter is a SQL expression over the table's columns. ``select``,
-        ``update`` and ``delete`` reach only the rows it keeps; ``insert`` and ``update`` refuse new
-        rows it does not keep. An ``update`` may have one for each, ``{"using": "filter", "check": "filter"}``:
-        the rows it reaches, and what they must be afterwards. Without ``check``, ``using`` is for both; without
-        ``using``, it reaches every row. An ``insert`` may be ``{"check": "filter"}``. ``update`` and ``delete`` need
-        ``select`` granted too, and reach only the rows its filter keeps as well.
-        What they name must exist already, and their filters fit it.
+        ``grants`` are as a ``Provider``'s, and narrow those it has: a client reaches what both allow. Without, it reaches
+        what the provider grants.
 
         ``include`` is a SQL condition on a client's context, such as ``"$sub = 'hr'"``. For a client it does not hold
         for, or whose context lacks a name in it, the database is not there: it is not listed, and cannot be opened."""
-        specs = specs_of(grants)
+        specs = None if grants is None else specs_of(grants)
         with provider._lock:
             try:
                 database = provider._current() or provider._open()
             except ValueError as exc:
                 raise ValueError(f"{name}: {exc}") from exc
-            governed = _governed(name, database, specs)
+            governed = _governed(name, provider, database, specs)
             includes = [*provider._includes(), *([] if include is None else [include])]
             self._core.add(name, governed, includes)
             self._databases[name] = _Served(provider, database, specs, governed, includes)
@@ -142,13 +139,13 @@ class Server:
             return again
 
     def set_grants(self, name: str, grants: Grants) -> None:
-        """Replaces all the grants of the database served as ``name``, from each client's next statement on. Attached
-        clients are told. Where another server serves it too, a table its grants there no longer fit is logged and not
+        """Replaces all the grants this server has of its own for the database served as ``name``, from each client's next
+        statement on. Those of its provider still hold (``Provider.set_grants``). Attached clients are told. Where another server serves it too, a table its grants there no longer fit is logged and not
         served."""
         specs = specs_of(grants)
         with self._entry(name).provider._lock:
             served = self._entry(name)
-            governed = _governed(name, served.database, specs)
+            governed = _governed(name, served.provider, served.database, specs)
             again = served.again()
             changes = [] if again is None else list(again._changes(governed))
             self._core.replace(name, governed)

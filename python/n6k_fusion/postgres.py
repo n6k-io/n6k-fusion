@@ -1,12 +1,12 @@
 from collections.abc import Sequence
 
 from n6k_fusion import _core
-from n6k_fusion.grants import split_name
+from n6k_fusion.grants import Grants, split_name
 from n6k_fusion.provider import Provider
 
 
 class Postgres(Provider):
-    """A Postgres database. ``tables`` are those it has for a server to grant (``["schema.table"]``); without, all the
+    """A Postgres database. ``tables`` are those it has to grant (``["schema.table"]``); without, all the
     tables and views ``user`` may read, but no partition of another. Those are found when it is added and at each
     ``sync``, so a grant of ``"*"`` then shows a table made since.
     Connects when added to a server. Each client transaction that reads or
@@ -17,13 +17,14 @@ class Postgres(Provider):
         *,
         host: str,
         database: str,
+        grants: Grants,
         tables: Sequence[str] | None = None,
         user: str = "postgres",
         password: str = "",
         port: int = 5432,
         sslmode: str = "verify-full",
     ) -> None:
-        super().__init__()
+        super().__init__(grants)
         if isinstance(tables, str):
             raise TypeError(f"tables is a list of names, not {tables!r}")
         self._tables = None if tables is None else [split_name(table) for table in tables]

@@ -9,7 +9,7 @@ from providers import table_of
 
 class Asked(CustomProvider):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(grants={"main.items": {"select": "cat = 'y'"}})
         self.asked: list[tuple[list[str], list[tuple[str, str, object]]]] = []
 
     def tables(self) -> dict[str, pa.Schema]:
@@ -23,7 +23,7 @@ class Asked(CustomProvider):
 def test_filter_column_need_not_be_read(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     """The grant's column is asked of `scan`, though the client wants another."""
     database = Asked()
-    server.add("d", database, grants={"main.items": {"select": "cat = 'y'"}})
+    server.add("d", database)
     client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k)")
     assert run_within(client, "SELECT name FROM d.main.items") == [("5",), ("7",)]
     [(columns, filters)] = database.asked

@@ -29,6 +29,6 @@ def test_grant_for_missing_table_fails_at_add(pg_tables: None, server: Server) -
 
 
 def test_unreachable_server_fails_at_add(server: Server) -> None:
-    bad = Postgres(host=PG["host"], port=1, user=PG["user"], database=PG["database"], sslmode="disable")
+    bad = Postgres(host=PG["host"], port=1, user=PG["user"], database=PG["database"], sslmode="disable", grants={})
     with pytest.raises(ValueError, match="pg"):
         server.add("pg", bad, grants={})

@@ -85,7 +85,7 @@ class FunctionTables(OfHeld):
 
 class Computed(CustomProvider):
     def __init__(self, held: Held) -> None:
-        super().__init__()
+        super().__init__(grants=EVERYTHING)
         self.held = held
 
     def tables(self) -> dict[str, pa.Schema]:
@@ -135,7 +135,7 @@ class InPostgres:
             with conn.cursor() as cursor:
                 cursor.executemany("INSERT INTO main.items VALUES (%s, %s, %s, %s)", rows)
                 cursor.execute("INSERT INTO main.hidden VALUES (1, %s, 1, 'x')", [SECRET])
-        return Postgres(**PG, sslmode="disable", tables=["main.items", "main.hidden"])
+        return Postgres(**PG, sslmode="disable", tables=["main.items", "main.hidden"], grants=EVERYTHING)
 
     def stored(self) -> list[Row]:
         with self.connect() as conn:
@@ -151,7 +151,7 @@ class OfServer:
 
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         inner = Server()
-        inner.add("inner", self.held.make(rows), grants=EVERYTHING)
+        inner.add("inner", self.held.make(rows))
         return inner.provider("inner")
 
     def stored(self) -> list[Row]:
@@ -181,7 +181,7 @@ class OfN6k:
         remote, n = Server(), len(self.remotes)
         remote.add("remote", self.held.make(rows), grants=EVERYTHING)
         self.remotes[n] = remote
-        return ConnectN6k(f"n6k://127.0.0.1:{self.port()}/{n}").provider("remote")
+        return ConnectN6k(f"n6k://127.0.0.1:{self.port()}/{n}").provider("remote", grants=EVERYTHING)
 
     def stored(self) -> list[Row]:
         return self.held.stored()
