@@ -1,11 +1,10 @@
 import asyncio
 import inspect
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from typing import Any
 
-import pyarrow as pa
-
 from n6k_fusion import _context, _core
+from n6k_fusion._rows import Rows
 from n6k_fusion.grants import Grants, split_name
 from n6k_fusion.provider import Problems, Provider
 
@@ -22,12 +21,12 @@ class CustomProvider(Provider):
     def __init__(self, *, grants: Grants) -> None:
         super().__init__(grants)
 
-    def tables(self) -> dict[str, pa.Schema]:
-        """``{"schema.table": schema}``; read when it is added to a server, and at each ``sync``."""
+    def tables(self) -> Mapping[str, Any]:
+        """``{"schema.table": columns}``, each as ``returns`` of a ``PythonDatabase`` table is; read when it is added to a server, and at each ``sync``."""
         raise NotImplementedError
 
-    def scan(self, table: str, columns: list[str], filters: list[Filter]) -> pa.Table | pa.RecordBatchReader:
-        """``table``'s rows, ``columns`` only. ``filters`` (``(column, op, value)``) may be used to
+    def scan(self, table: str, columns: list[str], filters: list[Filter]) -> Any:
+        """``table``'s rows, ``columns`` only, as a ``PythonDatabase`` table's function returns them. ``filters`` (``(column, op, value)``) may be used to
         read less; every row returned is filtered again, so ignoring them is correct. May be async.
         A reader is read only as far as the client's memory goes (``Server(client_memory_limit=...)``)."""
         raise NotImplementedError
@@ -36,22 +35,22 @@ class CustomProvider(Provider):
         """``{"schema.table": [column, ...]}``; UPDATE and DELETE address rows by them."""
         return {}
 
-    def insert(self, table: str, rows: pa.Table) -> Awaitable[None] | None:
+    def insert(self, table: str, rows: Rows) -> Awaitable[None] | None:
         """Rows a transaction inserted, at COMMIT; raising fails the commit. May be async.
         Called for an INSERT of no rows too; ``update`` and ``delete`` are not called for none.
         Not overridden: the database takes no inserts. Likewise ``update`` and ``delete``."""
         raise NotImplementedError
 
-    def update(self, table: str, rows: pa.Table, columns: list[str]) -> Awaitable[None] | None:
+    def update(self, table: str, rows: Rows, columns: list[str]) -> Awaitable[None] | None:
         """An UPDATE, at COMMIT: ``rows`` holds the primary key, then the ``columns`` it set, new values."""
         raise NotImplementedError
 
-    def delete(self, table: str, keys: pa.Table) -> Awaitable[None] | None:
+    def delete(self, table: str, keys: Rows) -> Awaitable[None] | None:
         """A DELETE, at COMMIT: the primary keys of the rows it deleted."""
         raise NotImplementedError
 
     def merge(
-        self, table: str, inserts: pa.Table, updates: pa.Table, columns: list[str], deletes: pa.Table
+        self, table: str, inserts: Rows, updates: Rows, columns: list[str], deletes: Rows
     ) -> Awaitable[None] | None:
         """One statement that changes rows in more than one way (``MERGE``, ``ON CONFLICT DO UPDATE``), at COMMIT:
         ``inserts`` is what ``insert`` is given, ``updates`` and ``columns`` what ``update`` is, and ``deletes`` what
@@ -74,43 +73,30 @@ class CustomProvider(Provider):
         """``value``, awaited on the event loop of a server that serves if it is awaitable. Runs off that loop."""
         if not inspect.isawaitable(value):
             return value
-        values = _context._current.get({})
-        return asyncio.run_coroutine_threadsafe(_awaited(value, values), self._loop()).result()
+        current = _context._current.get()
+        return asyncio.run_coroutine_threadsafe(_awaited(value, current), self._loop()).result()
 
     def _open(self) -> _core.Database:
-        schemas = {split_name(table): schema for table, schema in self.tables().items()}
+        schemas = {split_name(table): _core.Schema(schema) for table, schema in self.tables().items()}
         keys = {split_name(table): list(columns) for table, columns in self.primary_keys().items()}
         if unknown := sorted(f"{s}.{t}" for s, t in keys.keys() - schemas.keys()):
             raise ValueError(f"primary_keys names tables that tables() does not: {unknown}")
-        tables = [(s, t, schema.serialize().to_pybytes(), keys.get((s, t), [])) for (s, t), schema in schemas.items()]
+        tables = [(s, t, schema, keys.get((s, t), [])) for (s, t), schema in schemas.items()]
 
-        def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> pa.Table | pa.RecordBatchReader:
-            result = self._resolve(self.scan(f"{schema}.{table}", columns, filters))
-            wanted = pa.schema([schemas[(schema, table)].field(c) for c in columns])
-            if not isinstance(result, (pa.Table, pa.RecordBatchReader)):
-                raise TypeError(f"{schema}.{table}: scan returned {type(result).__name__}, not a pyarrow Table")
-            if result.schema.equals(wanted):
-                return result
-            try:
-                if isinstance(result, pa.RecordBatchReader):
-                    result.schema.empty_table().select(columns).cast(wanted)
-                    return pa.RecordBatchReader.from_batches(wanted, (b.select(columns).cast(wanted) for b in result))
-                return result.select(columns).cast(wanted)
-            except (KeyError, pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
-                raise ValueError(f"{schema}.{table}: scan returned {result.schema}, not {wanted}") from exc
+        def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> Any:
+            return self._resolve(self.scan(f"{schema}.{table}", columns, filters))
 
         def insert(schema: str, table: str, rows: Any) -> None:
-            self._resolve(self.insert(f"{schema}.{table}", pa.table(rows)))
+            self._resolve(self.insert(f"{schema}.{table}", rows))
 
         def update(schema: str, table: str, rows: Any, columns: list[str]) -> None:
-            self._resolve(self.update(f"{schema}.{table}", pa.table(rows), columns))
+            self._resolve(self.update(f"{schema}.{table}", rows, columns))
 
         def delete(schema: str, table: str, keys: Any) -> None:
-            self._resolve(self.delete(f"{schema}.{table}", pa.table(keys)))
+            self._resolve(self.delete(f"{schema}.{table}", keys))
 
         def merge(schema: str, table: str, inserts: Any, updates: Any, columns: list[str], deletes: Any) -> None:
-            rows = pa.table(inserts), pa.table(updates), columns, pa.table(deletes)
-            self._resolve(self.merge(f"{schema}.{table}", *rows))
+            self._resolve(self.merge(f"{schema}.{table}", inserts, updates, columns, deletes))
 
         return _core.open_scanning(
             tables,
@@ -122,9 +108,9 @@ class CustomProvider(Provider):
         )
 
 
-async def _awaited(value: Any, values: dict[str, object]) -> Any:
+async def _awaited(value: Any, current: _context.Current | str) -> Any:
     """Awaits on the serving loop, where the caller's context is not current: set it again."""
-    token = _context._current.set(values)
+    token = _context._current.set(current)
     try:
         return await value
     finally:

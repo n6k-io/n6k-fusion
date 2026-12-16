@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from helpers import EVERYTHING, PG, PG_DATABASE, add_postgres, connect, run_within
-from n6k_fusion import CustomProvider, Functions, Server
+from n6k_fusion import CustomProvider, PythonDatabase, Server
 from n6k_fusion.grants import Grants
 
 DOCS = pa.table(
@@ -25,7 +25,7 @@ DOCS = pa.table(
 @pytest.fixture
 def owned(server: Server) -> Callable[[Grants], None]:
     def add(grants: Grants) -> None:
-        database = Functions()
+        database = PythonDatabase()
         database.table("main.docs", lambda: DOCS)
         server.add("d", database, grants=grants)
 
@@ -48,8 +48,8 @@ def test_callbacks_see_the_context(server: Server, host: str) -> None:
         seen.append(n6k_fusion.context())
         return DOCS
 
-    database = Functions()
-    database.table("main.docs", docs, arrow_schema=DOCS.schema)
+    database = PythonDatabase()
+    database.table("main.docs", docs, returns=DOCS.schema, cache=False)
     server.add("d", database, grants=EVERYTHING)
     run_within(connect(host, "ann/1"), "SELECT count(*) FROM d.main.docs")
     assert seen[-1] == {"sub": "ann", "tenant": 1}

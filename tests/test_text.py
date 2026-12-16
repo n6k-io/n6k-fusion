@@ -6,7 +6,7 @@ import json
 import pytest
 import websockets
 from helpers import SCAN, control_frame, hello_frame, recv
-from n6k_fusion import Functions, Server, TextSession
+from n6k_fusion import PythonDatabase, Server, TextSession
 from n6k_protocol import pack_frame
 from providers import table_of
 from test_authenticate import Hosting
@@ -28,7 +28,7 @@ async def said(ws: websockets.ClientConnection) -> str | bytes:
     return await asyncio.wait_for(ws.recv(), 5)
 
 
-async def test_text_and_sql_at_once(hosting: Hosting, database: Functions) -> None:
+async def test_text_and_sql_at_once(hosting: Hosting, database: PythonDatabase) -> None:
     database.table("main.items", lambda: table_of([(1, "served", 1.0, "x")] * 5000))
     host = hosting(authenticate=lambda token: {"sub": token}, text={"mcp": echo})
     async with websockets.connect(f"ws://{host}/ws") as ws:

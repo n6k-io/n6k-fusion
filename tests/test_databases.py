@@ -7,7 +7,7 @@ import pyarrow as pa
 import pytest
 import websockets
 from helpers import EVERYTHING, connect, hello, recv, run_within
-from n6k_fusion import Functions, Postgres, Server
+from n6k_fusion import Postgres, PythonDatabase, Server
 from n6k_protocol import pack_frame, unpack_frame
 from providers import PROVIDERS, Grants, Provider, Row
 
@@ -16,9 +16,9 @@ B = pa.table({"id": pa.array([2], pa.int64())})
 
 
 @pytest.fixture
-def two(server: Server, database: Functions) -> Server:
+def two(server: Server, database: PythonDatabase) -> Server:
     database.table("main.a", lambda: A)
-    other = Functions()
+    other = PythonDatabase()
     other.table("main.b", lambda: B)
     server.add("other", other, grants=EVERYTHING)
     return server
@@ -50,7 +50,7 @@ def test_unknown_name_is_refused(two: Server, server_url: str, client: duckdb.Du
 
 def test_name_taken_twice_is_refused(server: Server) -> None:
     with pytest.raises(ValueError, match="already"):
-        server.add("db", Functions(), grants={})
+        server.add("db", PythonDatabase(), grants={})
 
 
 async def test_catalog_list(two: Server, server_url: str) -> None:
@@ -124,9 +124,9 @@ async def test_clients_a_database_is_for_are_told_of_it(server: Server, host: st
     async with websockets.connect(f"ws://{host}/hr/1/ws") as hr, websockets.connect(f"ws://{host}/ann/1/ws") as ann:
         await hello(hr)
         await hello(ann)
-        server.add("open", Functions(), grants={})
+        server.add("open", PythonDatabase(), grants={})
         assert (await told(hr), await told(ann)) == (["db", "open"], ["db", "open"])
-        server.add("staff", Functions(), grants={}, include="$sub = 'hr'")
+        server.add("staff", PythonDatabase(), grants={}, include="$sub = 'hr'")
         assert (await told(hr), await told(ann)) == (["db", "open", "staff"], None)
         server.remove("staff")
         assert (await told(hr), await told(ann)) == (["db", "open"], None)
@@ -181,7 +181,7 @@ def test_removing_what_is_not_served(server: Server) -> None:
 @pytest.mark.parametrize("include", ["$sub = ", "name = 'x'", "1", "'yes'"])
 def test_bad_include_fails_at_add(server: Server, include: str) -> None:
     with pytest.raises(ValueError, match="include"):
-        server.add("d", Functions(), grants={}, include=include)
+        server.add("d", PythonDatabase(), grants={}, include=include)
 
 
 @pytest.mark.parametrize(
@@ -195,6 +195,6 @@ def test_bad_include_fails_at_add(server: Server, include: str) -> None:
     ],
 )
 async def test_include_conditions(server: Server, host: str, include: str, there: bool) -> None:
-    server.add("d", Functions(), grants={}, include=include)
+    server.add("d", PythonDatabase(), grants={}, include=include)
     names, _ = await listed(host, "ann/4/ws")
     assert names == (["d", "db"] if there else ["db"])

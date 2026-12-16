@@ -14,7 +14,7 @@ import pyarrow as pa
 import pytest
 import websockets
 from helpers import EVERYTHING, ITEMS, add_postgres, connect, hello, recv, run_within
-from n6k_fusion import CustomProvider, Functions, Server, context
+from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
 from n6k_protocol import pack_frame
 from providers import PROVIDERS, Grants, Provider, Row, table_of
 
@@ -39,8 +39,8 @@ def soon(value: Callable[[], object], expected: object) -> None:
         time.sleep(0.02)
 
 
-def items(rows: list[Row] = ROWS) -> Functions:
-    functions = Functions()
+def items(rows: list[Row] = ROWS) -> PythonDatabase:
+    functions = PythonDatabase()
     functions.table("main.items", lambda: table_of(rows), primary_keys=["id"])
     return functions
 
@@ -91,7 +91,7 @@ class Later(CustomProvider):
         await asyncio.sleep(0)
         return table_of([(1, str(context()["sub"]), 1.0, "x")]).select(columns)
 
-    async def insert(self, table: str, rows: pa.Table) -> None:
+    async def insert(self, table: str, rows: Rows) -> None:
         await asyncio.sleep(0)
         self.inserted += rows.to_pylist()
 
@@ -111,7 +111,7 @@ def test_async_provider_of_a_server_that_never_serves(server: Server, host: str)
 
 
 def test_rpc(server: Server, host: str) -> None:
-    functions, inner = Functions(), Server()
+    functions, inner = PythonDatabase(), Server()
     for name in ("one", "two"):
         functions.rpc(f"main.{name}", lambda: table_of(ROWS), returns=ITEMS)
     inner.add("a", functions, grants={"main.one": {"call": True}})

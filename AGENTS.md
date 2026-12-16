@@ -1,0 +1,1 @@
+Be smart with testing - tests take a long time to run

@@ -8,7 +8,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import connect, run_within, soon
-from n6k_fusion import Functions, Server
+from n6k_fusion import PythonDatabase, Server
 from providers import SECRET, InPostgres, Provider, Row, table_of
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y"), (3, "ann", 3.0, "y"), (4, "cy", None, None)]
@@ -164,14 +164,14 @@ def test_client_is_held_to_its_own_functions(provider: Provider, server: Server,
         ("SELECT", "SELECT|xpected"),
     ],
 )
-def test_what_is_not_a_view(database: Functions, server: Server, sql: str, why: str) -> None:
+def test_what_is_not_a_view(database: PythonDatabase, server: Server, sql: str, why: str) -> None:
     database.table("main.items", lambda: table_of(ROWS))
     with pytest.raises(ValueError, match=f"(?s)main.v: .*({why})"):
         database.add_view("main.v", sql)
     database.add_view("main.v", "SELECT id FROM main.items")
 
 
-def test_names_and_grants_that_do_not_fit(database: Functions) -> None:
+def test_names_and_grants_that_do_not_fit(database: PythonDatabase) -> None:
     database.table("main.items", lambda: table_of(ROWS))
     database.add_view("main.v", "SELECT id FROM main.items")
     for name in ("main.items", "main.v"):
@@ -191,7 +191,9 @@ def test_names_and_grants_that_do_not_fit(database: Functions) -> None:
     database.view("main.w")(lambda: "SELECT id FROM main.v")
 
 
-def test_added_while_served(database: Functions, server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
+def test_added_while_served(
+    database: PythonDatabase, server: Server, host: str, caplog: pytest.LogCaptureFixture
+) -> None:
     server.add("d", database)
     client = connect(host, "ann/1")
     assert tables(client) == []
@@ -376,7 +378,7 @@ DEMO2 = {
 
 
 @pytest.mark.parametrize("name", DEMO2)
-def test_demo2(database: Functions, server: Server, host: str, name: str) -> None:
+def test_demo2(database: PythonDatabase, server: Server, host: str, name: str) -> None:
     for table, rows in SOURCES.items():
         database.table(table, rows.combine_chunks)
     database.add_view(name, DEMO2[name], grants={"select": True})
@@ -419,7 +421,7 @@ def test_types(
         assert run_within(client, "SELECT id FROM d.main.v WHERE x IS NOT NULL") == [(1,)]
 
 
-def test_of_no_table(database: Functions, server: Server, host: str) -> None:
+def test_of_no_table(database: PythonDatabase, server: Server, host: str) -> None:
     database.view("main.one")(lambda: "SELECT 1 AS a UNION ALL SELECT 2")
     server.add("d", database)
     assert run_within(connect(host, "ann/1"), "SELECT sum(a) FROM d.main.one") == [(3,)]

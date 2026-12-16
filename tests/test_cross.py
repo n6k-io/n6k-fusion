@@ -4,7 +4,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import add_postgres, run_within
-from n6k_fusion import Functions, Server
+from n6k_fusion import PythonDatabase, Server
 from test_pushdown import explain
 
 TENANTS = pa.table({"id": pa.array([1, 2], pa.int64()), "label": ["acme", "globex"]})
@@ -13,7 +13,7 @@ JOIN = "SELECT u.name, t.label FROM pg.public.users u JOIN db.main.tenants t ON 
 
 @pytest.fixture
 def both(
-    pg_tables: None, server: Server, database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
+    pg_tables: None, server: Server, database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> duckdb.DuckDBPyConnection:
     database.table("main.tenants", lambda: TENANTS)
     add_postgres(server, "pg", public__users={"select": "tenant <> 2"})

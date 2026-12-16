@@ -7,7 +7,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import EVERYTHING, run_within
-from n6k_fusion import CustomProvider, Server
+from n6k_fusion import CustomProvider, Rows, Server
 
 PEOPLE = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
 ROWS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["ann", "bob", "cy"]}, schema=PEOPLE)
@@ -26,7 +26,7 @@ class Crm(CustomProvider):
         self.scans.append((table, columns, filters))
         return ROWS.select(columns)
 
-    def insert(self, table: str, rows: pa.Table) -> None:
+    def insert(self, table: str, rows: Rows) -> None:
         self.inserted.append((table, rows.to_pylist()))
 
 

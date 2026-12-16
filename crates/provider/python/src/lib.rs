@@ -1,12 +1,17 @@
 //! Databases whose tables, writes and RPCs are Python functions.
 
 mod callbacks;
+mod column;
 #[cfg(test)]
 mod contract;
 mod convert;
 mod function;
+mod rows;
 mod rpc;
 mod scan;
+mod schema;
 
 pub use callbacks::{PyFunctionDatabase, scan_database};
-pub use convert::scalar_to_python;
+pub use convert::{PyLoaded, Session, scalar_to_python};
+pub use rows::PyRows;
+pub use schema::PySchema;

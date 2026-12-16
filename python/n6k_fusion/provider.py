@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, NamedTuple
 
 from n6k_fusion import _core
+from n6k_fusion._members import View
 from n6k_fusion.grants import Grants, Specs, Verbs, specs_of, split_name
 
 if TYPE_CHECKING:
@@ -17,6 +18,16 @@ Problems = list[tuple[str, str]]
 ViewFn = Callable[[], str]
 
 _ALL: Specs = [(None, [(verb, None, None) for verb in ("select", "insert", "update", "delete", "call")])]
+
+
+class Description(NamedTuple):
+    """What a provider has, by ``schema.name``."""
+
+    tables: dict[str, dict[str, str]]
+    """The SQL type of each column."""
+    views: dict[str, dict[str, str]]
+    rpcs: dict[str, list[str]]
+    """The names of the parameters."""
 
 
 class Change(NamedTuple):
@@ -43,7 +54,7 @@ def warn(changes: list[Change], gone: Problems) -> None:
 
 
 class Provider:
-    """What ``Server.add`` serves: ``Postgres``, ``Files``, ``Functions``, a ``CustomProvider`` of your own, or what
+    """What ``Server.add`` serves: ``Postgres``, ``Files``, ``PythonDatabase``, a ``CustomProvider`` of your own, or what
     another server serves (``Server.provider``). One may be added to several servers, or to one under several names.
 
     Its grants (``{"schema.name": {verb: True | False | "filter"}}``) are all that a client reaches: ``select``,
@@ -108,7 +119,7 @@ class Provider:
         # That there is no such table to grant says less than why the view is not there.
         return governed, list({**dict(problems), **dict(unfit)}.items())
 
-    def view(self, name: str, *, grants: Verbs | None = None) -> Callable[[ViewFn], ViewFn]:
+    def view(self, name: str, *, grants: Verbs | None = None) -> Callable[[ViewFn], View]:
         """A decorator of a function that gives the SQL of a view: one ``SELECT``, as DataFusion reads it, over the tables
         of this and the views before it, as ``schema.name`` or, in ``main``, ``name``. It is called once, here. A view is
         read only, and its columns are those of its ``SELECT``.
@@ -120,11 +131,11 @@ class Provider:
         another server serves (``Server.provider``) shows here only what that server grants.
 
         Where it is served already, attached clients are told. SQL or a grant that does not fit fails here; where it is
-        not yet served, when it is added to a server (``Functions``: here)."""
+        not yet served, when it is added to a server (``PythonDatabase``: here)."""
 
-        def add(fn: ViewFn) -> ViewFn:
+        def add(fn: ViewFn) -> View:
             self._add_view(name, fn(), {"select": True} if grants is None else grants)
-            return fn
+            return View(self, *split_name(name))
 
         return add
 
@@ -151,6 +162,18 @@ class Provider:
             except ValueError:
                 self._views, self._grants = before
                 raise
+
+    def describe(self) -> Description:
+        """All it has, whatever its grants; of ``Server.provider``, what that server grants. One not yet served is opened to find out, so ``Postgres`` and ``ConnectN6k``
+        connect. That blocks: from async code, use ``asyncio.to_thread``."""
+        with self._lock:
+            database, _ = (self._current() or self._open()).viewed(self._views)
+        listed, rpcs = database.described()
+        tables: dict[str, dict[str, str]] = {}
+        views: dict[str, dict[str, str]] = {}
+        for schema, name, is_view, columns in listed:
+            (views if is_view else tables)[f"{schema}.{name}"] = dict(columns)
+        return Description(tables, views, {f"{schema}.{name}": names for schema, name, names in rpcs})
 
     def set_grants(self, grants: Grants) -> None:
         """Replaces all the grants of this, those given with a table or an RPC too, from each client's next statement on.

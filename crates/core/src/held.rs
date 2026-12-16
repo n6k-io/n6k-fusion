@@ -37,13 +37,26 @@ use crate::write::{
     Action, MERGE_ACTION, Matched, Output, Plan, ROW_ID, Rows, SOURCE, Source, TARGET, Then, When, Write, fitted,
 };
 
+/// What a `Store` reads.
+pub struct Scan {
+    pub batches: Vec<RecordBatch>,
+    /// The store holds them for all clients: they count against none.
+    pub shared: bool,
+}
+
+impl From<Vec<RecordBatch>> for Scan {
+    fn from(batches: Vec<RecordBatch>) -> Self {
+        Self { batches, shared: false }
+    }
+}
+
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Their `verbs` are those the store has an `Inserter`, `Updater` and `Deleter` for, and `select`.
     fn tables(&self) -> Vec<TableInfo>;
 
     /// `columns` of a table's rows, in that order. `filters` may be used to read less: every row is filtered again.
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<Vec<RecordBatch>>;
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<Scan>;
 
     fn inserter(&self, _schema: &str, _table: &str) -> Option<Arc<dyn Inserter>> {
         None
@@ -343,8 +356,8 @@ async fn visible_rows<S: Store>(
     if columns.is_empty() {
         columns.extend(all.fields().first().map(|f| f.name().clone()));
     }
-    let batches = store.scan(&table.schema, &table.name, &columns, &filters).await?;
-    let mut kept = Kept::of(&batches)?;
+    let Scan { batches, shared } = store.scan(&table.schema, &table.name, &columns, &filters).await?;
+    let mut kept = if shared { Kept::sharing(batches.clone()) } else { Kept::of(&batches)? };
     let fields = columns.iter().map(|c| all.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>()?;
     let schema = Arc::new(Schema::new(fields));
     let check = visible

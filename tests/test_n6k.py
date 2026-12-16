@@ -16,7 +16,7 @@ import pyarrow as pa
 import pytest
 from conftest import Hosted, Web
 from helpers import EVERYTHING, ITEMS, add_postgres, connect, free_port, run_within
-from n6k_fusion import ConnectN6k, Event, Functions, Server
+from n6k_fusion import ConnectN6k, Event, PythonDatabase, Rows, Server
 from n6k_fusion.grants import Grants
 from n6k_fusion.n6k import _listen
 from n6k_server.extension import load_n6k_server
@@ -129,7 +129,7 @@ class Kept:
 
     def __init__(self) -> None:
         self.rows = {name: {row[rows.column_names[0]]: row for row in rows.to_pylist()} for name, rows in DATA.items()}
-        self.functions = Functions()
+        self.functions = PythonDatabase()
         self.calls: list[str] = []
         for name, rows in DATA.items():
             self.add(name, rows.schema)
@@ -137,22 +137,22 @@ class Kept:
     def add(self, name: str, schema: pa.Schema) -> None:
         key, held = schema.names[0], self.rows[name]
 
-        def put(rows: pa.Table) -> None:
+        def put(rows: Rows) -> None:
             held.update({row[key]: row for row in rows.to_pylist()})
 
-        def change(rows: pa.Table) -> None:
+        def change(rows: Rows) -> None:
             for row in rows.to_pylist():
                 held[row[key]] = held[row[key]] | row
 
-        def drop(keys: pa.Table) -> None:
+        def drop(keys: Rows) -> None:
             for row in keys.to_pylist():
                 del held[row[key]]
 
-        def insert(rows: pa.Table) -> None:
+        def insert(rows: Rows) -> None:
             self.calls.append("insert")
             put(rows)
 
-        def merge(inserts: pa.Table, updates: pa.Table, columns: list[str], deletes: pa.Table) -> None:
+        def merge(inserts: Rows, updates: Rows, columns: list[str], deletes: Rows) -> None:
             self.calls.append("merge")
             drop(deletes)
             change(updates)
@@ -169,8 +169,8 @@ class Kept:
         )
 
 
-def functions() -> Functions:
-    functions = Functions()
+def functions() -> PythonDatabase:
+    functions = PythonDatabase()
     for name, rows in DATA.items():
         key = rows.column_names[0]
 
@@ -626,7 +626,7 @@ def test_rpc(server: Server, host: str, hosts: Callable[[Server], str]) -> None:
             raise RuntimeError("too few")
         return pa.table({"i": list(range(n)), "v": [i * factor for i in range(n)]}, schema=SCALED)
 
-    functions, remote = Functions(), Server()
+    functions, remote = PythonDatabase(), Server()
     functions.rpc("main.scaled", scaled, returns=SCALED)
     remote.add("src", functions, grants=EVERYTHING)
     server.add("d", ConnectN6k(hosts(remote)).provider("src", grants=EVERYTHING), grants={"*": {"call": True}})

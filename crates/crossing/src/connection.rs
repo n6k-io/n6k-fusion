@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
@@ -139,6 +140,8 @@ pub struct Connection {
     attached: Attached,
     /// From the host that accepted the socket: who the client is.
     context: Context,
+    /// What the host keeps for it.
+    kept: Option<Arc<dyn Any + Send + Sync>>,
     memory: Arc<ClientMemory>,
     runtime: Handle,
     outbound: Outbound,
@@ -332,6 +335,7 @@ impl Connection {
             served,
             attached,
             context,
+            kept: None,
             memory,
             runtime,
             outbound,
@@ -346,6 +350,12 @@ impl Connection {
         }
     }
 
+    /// `kept` is there for the callbacks of this connection, and dropped after the last.
+    pub fn with_kept(mut self, kept: Arc<dyn Any + Send + Sync>) -> Self {
+        self.kept = Some(kept);
+        self
+    }
+
     /// Text frames are for the host to answer, as the capabilities `names` say.
     pub fn with_text(mut self, names: Vec<String>) -> Self {
         self.text = names;
@@ -358,7 +368,7 @@ impl Connection {
     }
 
     fn scope(&self) -> Scope {
-        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory) as _ }
+        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory) as _, kept: self.kept.clone() }
     }
 
     fn cancel_request(&mut self, key: (i64, i64)) {

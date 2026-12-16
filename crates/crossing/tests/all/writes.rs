@@ -8,7 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::Expr;
 use n6k_fusion_core::database::{TableInfo, Updater};
-use n6k_fusion_core::held::Store;
+use n6k_fusion_core::held::{Scan, Store};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::info;
 use n6k_fusion_testing::plans::{captured, literal};
@@ -37,18 +37,12 @@ impl Store for Small {
         vec![info("items", &self.schema, &["select", "update"])]
     }
 
-    async fn scan(
-        &self,
-        _: &str,
-        _: &str,
-        columns: &[String],
-        _: &[Expr],
-    ) -> Result<Vec<RecordBatch>, DataFusionError> {
+    async fn scan(&self, _: &str, _: &str, columns: &[String], _: &[Expr]) -> Result<Scan, DataFusionError> {
         let held: Vec<Arc<dyn datafusion::arrow::array::Array>> =
             vec![Arc::new(Int64Array::from(vec![1])), Arc::new(Int8Array::from(vec![5]))];
         let held = RecordBatch::try_new(Arc::clone(&self.schema), held).unwrap();
         let wanted: Vec<usize> = columns.iter().map(|c| self.schema.index_of(c).unwrap()).collect();
-        Ok(vec![held.project(&wanted)?])
+        Ok(vec![held.project(&wanted)?].into())
     }
 
     fn updater(&self, _: &str, _: &str) -> Option<Arc<dyn Updater>> {

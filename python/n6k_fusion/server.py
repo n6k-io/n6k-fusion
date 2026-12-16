@@ -10,7 +10,7 @@ from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from n6k_fusion import _core
+from n6k_fusion import _context, _core
 from n6k_fusion._core import Connection
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._text import TextHandler, TextSession
@@ -208,6 +208,7 @@ class Server:
         await websocket.accept()
         tasks: list[asyncio.Task[Any]] = []
         connection: Connection | None = None
+        kept: dict[str, Any] = {}
         sending = asyncio.Lock()
 
         async def send(frame: bytes | str) -> None:
@@ -236,11 +237,11 @@ class Server:
             if authenticate is not None and (token := _core.token_of(hello)) is not None:
                 context = await _authenticated(authenticate, token, following, send)
                 try:
-                    connection = Connection(self._core, context, names)
+                    connection = Connection(self._core, context, names, kept)
                 except Exception as exc:
                     raise _broken(exc, token) from None
             else:
-                connection = Connection(self._core, context or {}, names)
+                connection = Connection(self._core, context or {}, names, kept)
             tasks.append(asyncio.create_task(forward_link_frames(connection)))
             message: bytes | str = hello
             while True:
@@ -253,7 +254,7 @@ class Server:
                         return
                     if session is None and (granted := connection.text()):
                         session = TextSession(dict(context or {}), frozenset(granted), _unless_gone(send))
-                        tasks.append(asyncio.create_task(_converse(handlers[0], session)))
+                        tasks.append(asyncio.create_task(_converse(handlers[0], session, kept)))
                 elif session is not None and not session._take(message):
                     await websocket.close(code=1008)
                     return
@@ -351,7 +352,9 @@ def _unless_gone(send: Callable[[str], Awaitable[None]]) -> Callable[[str], Awai
     return unless_gone
 
 
-async def _converse(handler: TextHandler, session: TextSession) -> None:
+async def _converse(handler: TextHandler, session: TextSession, kept: dict[str, Any]) -> None:
+    # For its task, which is all this is.
+    _context.enter(dict(session.context), kept)
     try:
         await handler(session)
     except ConnectionError:

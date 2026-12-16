@@ -5,12 +5,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::Expr;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Answer, RpcFunction, TableInfo};
-use n6k_fusion_core::held::Store;
+use n6k_fusion_core::held::{Scan, Store};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::{CONTROL, Client, payload};
 use n6k_fusion_testing::memory::{Memory, info, items};
@@ -203,7 +202,7 @@ impl Store for Endless {
         vec![info("items", &items(), &["select"])]
     }
 
-    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr]) -> Result<Vec<RecordBatch>, DataFusionError> {
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr]) -> Result<Scan, DataFusionError> {
         std::future::pending().await
     }
 }

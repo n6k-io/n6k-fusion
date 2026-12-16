@@ -22,7 +22,7 @@ from helpers import (
     add_postgres,
     quoted,
 )
-from n6k_fusion import Functions, Server
+from n6k_fusion import PythonDatabase, Server
 from providers import PROVIDERS, Provider
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
@@ -34,8 +34,8 @@ os.environ.setdefault(
 
 
 @pytest.fixture
-def database() -> Functions:
-    return Functions()
+def database() -> PythonDatabase:
+    return PythonDatabase()
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +46,7 @@ def released() -> Iterator[None]:
 
 
 @pytest.fixture
-def server(database: Functions) -> Server:
+def server(database: PythonDatabase) -> Server:
     """Serves ``database`` as ``db``."""
     server = Server()
     server.add("db", database, grants=EVERYTHING)

@@ -15,7 +15,7 @@ from helpers import (
     run_within,
     settles,
 )
-from n6k_fusion import Functions, Server
+from n6k_fusion import PythonDatabase, Server
 
 GRANTS = {"public__users": {"select": True}, "public__orders": {"select": True}}
 COUNT = "SELECT count(*) FROM pg.public.users"
@@ -43,7 +43,7 @@ def test_reads_in_a_transaction_agree(pg: duckdb.DuckDBPyConnection, admin: psyc
 
 
 def test_reads_through_two_databases_agree(
-    pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, database: Functions, server_url: str
+    pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, database: PythonDatabase, server_url: str
 ) -> None:
     database.table("main.one", lambda: pa.table({"k": pa.array([1], pa.int64())}))
     pg.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
@@ -167,7 +167,7 @@ def test_connection_closes_with_its_transaction(pg: duckdb.DuckDBPyConnection, a
 
 
 def test_python_only_transaction_opens_none(
-    pg: duckdb.DuckDBPyConnection, database: Functions, server_url: str, admin: psycopg.Connection
+    pg: duckdb.DuckDBPyConnection, database: PythonDatabase, server_url: str, admin: psycopg.Connection
 ) -> None:
     database.table("main.t", lambda: pa.table({"x": [1]}))
     pg.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")

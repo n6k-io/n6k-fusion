@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 from conftest import Web
 from helpers import EVERYTHING, PG, connect, run_within, soon
-from n6k_fusion import ConnectN6k, CustomProvider, Files, Functions, Postgres, Server
+from n6k_fusion import ConnectN6k, CustomProvider, Files, Postgres, PythonDatabase, Server
 from n6k_fusion.custom import Filter
 from providers import Provider, Row
 
@@ -96,7 +96,7 @@ def test_misfit_of_the_provider_fails_at_add(provider: Provider, server: Server)
 
 
 def test_grants_of_a_function(server: Server, host: str) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     saved: list[pa.Table] = []
     served = pa.table({"id": [1, 2]}, schema=IDS)
     functions.table("main.open", lambda: served, on_insert=saved.append)
@@ -129,7 +129,7 @@ def test_grants_of_a_function(server: Server, host: str) -> None:
 
 @pytest.mark.parametrize("is_served", [False, True])
 def test_bad_grant_of_a_function_adds_nothing(server: Server, host: str, is_served: bool) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     if is_served:
         server.add("d", functions)
     served = pa.table({"id": [1]}, schema=IDS)
@@ -176,11 +176,11 @@ def test_entry_of_its_own_replaces_everything(provider: Provider, server: Server
 
 def test_verbs_without_a_table_are_refused(server: Server) -> None:
     with pytest.raises(ValueError, match="schema.name"):
-        server.add("d", Functions(), grants={"select": True})  # type: ignore[dict-item]
+        server.add("d", PythonDatabase(), grants={"select": True})  # type: ignore[dict-item]
 
 
 def test_rpc_needs_a_grant(server: Server, host: str) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     for name in ("main.open", "main.closed"):
         functions.rpc(name, lambda: pa.table({"id": [1]}, schema=IDS), returns=IDS)
     with pytest.raises(ValueError, match="main.open.*call"):
@@ -224,7 +224,7 @@ def test_one_provider_on_two_servers(provider: Provider, hosts: Callable[[Server
 
 
 def test_functions_added_while_served(server: Server, host: str) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     functions.table("main.items", lambda: pa.table({"id": [1]}, schema=IDS))
     server.add("d", functions, grants={"*": {"select": "id > 1", "call": True}})
     client = connect(host, "ann/1")

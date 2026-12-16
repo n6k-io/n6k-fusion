@@ -14,18 +14,19 @@ use rmpv::Value;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use crate::convert::{batches_of, call, to_python};
+use crate::convert::{Expected, call, to_python};
 
 /// `function(kwargs: dict)` gives the call's `Steps` or `AsyncSteps`.
 pub struct PyRpc {
     pub function: Arc<Py<PyAny>>,
-    pub returns: SchemaRef,
+    pub returns: Arc<Expected>,
 }
 
 #[async_trait]
 impl RpcFunction for PyRpc {
     async fn call(&self, args: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
         let function = Arc::clone(&self.function);
+        let returns = Arc::clone(&self.returns);
         let begin = move || {
             Python::attach(|py| {
                 let kwargs = PyDict::new(py);
@@ -34,19 +35,20 @@ impl RpcFunction for PyRpc {
                 }
                 let steps = call(py, &function, (kwargs,))?;
                 let is_async = steps.getattr("is_async")?.extract()?;
-                Ok(Steps { steps: Arc::new(steps.unbind()), is_async, over: false })
+                Ok(Steps { steps: Arc::new(steps.unbind()), is_async, returns, over: false })
             })
         };
         let steps = blocking(begin).await.map_err(|e| e.to_string())?.map_err(|e: PyErr| e.to_string())?;
         let answer =
             stream::try_unfold(steps, |mut steps| async { Ok(steps.next().await?.map(|batches| (batches, steps))) });
-        Ok((Arc::clone(&self.returns), answer.boxed()))
+        Ok((Arc::clone(&self.returns.schema), answer.boxed()))
     }
 }
 
 struct Steps {
     steps: Arc<Py<PyAny>>,
     is_async: bool,
+    returns: Arc<Expected>,
     over: bool,
 }
 
@@ -59,7 +61,8 @@ impl Steps {
 
     async fn stepped(&self) -> Result<Option<Vec<RecordBatch>>, String> {
         let steps = Arc::clone(&self.steps);
-        let step = move || Python::attach(|py| read(steps.bind(py).call_method0("next")?));
+        let returns = Arc::clone(&self.returns);
+        let step = move || Python::attach(|py| read(&returns, steps.bind(py).call_method0("next")?));
         blocking(step).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
     }
 
@@ -69,12 +72,12 @@ impl Steps {
         let answered = Answered(Mutex::new(Some(sender)));
         Python::attach(|py| self.steps.call_method1(py, "ask", (answered,))).map_err(|e| e.to_string())?;
         let rows = receiver.await.map_err(|_| "its event loop has stopped")?;
-        Python::attach(|py| read(rows?.into_bound(py))).map_err(|e| e.to_string())
+        Python::attach(|py| read(&self.returns, rows?.into_bound(py))).map_err(|e| e.to_string())
     }
 }
 
-fn read(rows: Bound<'_, PyAny>) -> PyResult<Option<Vec<RecordBatch>>> {
-    if rows.is_none() { Ok(None) } else { batches_of(&rows).map(Some) }
+fn read(returns: &Expected, rows: Bound<'_, PyAny>) -> PyResult<Option<Vec<RecordBatch>>> {
+    if rows.is_none() { Ok(None) } else { returns.batches_of(&rows).map(Some) }
 }
 
 impl Drop for Steps {

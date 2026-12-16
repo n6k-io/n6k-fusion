@@ -40,7 +40,8 @@ against it, and changes to the model are made here.
 - Never give a client the host's filesystem, network or credentials.
 - Survive hostile frames and plans: no crash, no hang, no unbounded memory. What is held for clients is counted, for each
   connection and for all (`client_memory_limit` and `memory_limit`); a statement that needs more fails. What Python code
-  builds before it returns it is not counted, nor is what the Parquet reader decodes: each scan reads one file at a time.
+  builds before it returns it is not counted, nor are the rows kept of a cached Python table, nor is what the Parquet
+  reader decodes: each scan reads one file at a time.
 
 ## User error
 

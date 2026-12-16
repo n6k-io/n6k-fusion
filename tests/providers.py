@@ -9,7 +9,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 from helpers import EVERYTHING, ITEMS, PG, PG_DATABASE, free_port, hosted
-from n6k_fusion import ConnectN6k, CustomProvider, Functions, Postgres, Server
+from n6k_fusion import ConnectN6k, CustomProvider, Postgres, PythonDatabase, Rows, Server
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
@@ -42,14 +42,14 @@ class Held:
     def table(self) -> pa.Table:
         return pa.Table.from_pylist(list(self.rows.values()), schema=ITEMS)
 
-    def insert(self, rows: pa.Table) -> None:
+    def insert(self, rows: Rows) -> None:
         self.rows.update({row["id"]: row for row in rows.to_pylist()})
 
-    def update(self, rows: pa.Table, columns: list[str]) -> None:
+    def update(self, rows: Rows, columns: list[str]) -> None:
         for row in rows.to_pylist():
             self.rows[row["id"]].update({c: row[c] for c in columns})
 
-    def delete(self, keys: pa.Table) -> None:
+    def delete(self, keys: Rows) -> None:
         for key in keys.to_pylist():
             del self.rows[key["id"]]
 
@@ -70,7 +70,7 @@ class OfHeld:
 class FunctionTables(OfHeld):
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         held = self.held = Held(rows)
-        database = Functions()
+        database = PythonDatabase()
         database.table(
             "main.items",
             held.table,
@@ -97,15 +97,15 @@ class Computed(CustomProvider):
     def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> pa.Table:
         return (self.held.table() if table == "main.items" else HIDDEN).select(columns)
 
-    def insert(self, table: str, rows: pa.Table) -> None:
+    def insert(self, table: str, rows: Rows) -> None:
         assert table == "main.items"
         self.held.insert(rows)
 
-    def update(self, table: str, rows: pa.Table, columns: list[str]) -> None:
+    def update(self, table: str, rows: Rows, columns: list[str]) -> None:
         assert table == "main.items"
         self.held.update(rows, columns)
 
-    def delete(self, table: str, keys: pa.Table) -> None:
+    def delete(self, table: str, keys: Rows) -> None:
         assert table == "main.items"
         self.held.delete(keys)
 

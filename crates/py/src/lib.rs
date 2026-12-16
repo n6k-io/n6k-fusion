@@ -5,6 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::datafusion_common::ScalarValue;
+use n6k_fusion_core::functions::sql_type;
 use n6k_fusion_core::grants::{Governed, GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_core::view::Viewed;
@@ -16,7 +17,9 @@ use n6k_fusion_crossing::served::Served;
 use n6k_fusion_provider_files::FilesDatabase;
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::SqlDatabase;
-use n6k_fusion_provider_python::{PyFunctionDatabase, scalar_to_python, scan_database};
+use n6k_fusion_provider_python::{
+    PyFunctionDatabase, PyLoaded, PyRows, PySchema, Session, scalar_to_python, scan_database,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict};
@@ -78,6 +81,9 @@ fn event_to_python<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, P
 /// What each entry is of, `(schema, name)` or `None` for all, and its `(verb, filter or None, check or None)`s.
 type Grants = Vec<(Option<(String, String)>, Vec<(String, Option<String>, Option<String>)>)>;
 
+type DescribedTable = (String, String, bool, Vec<(String, String)>);
+type DescribedRpc = (String, String, Vec<String>);
+
 #[pyclass(name = "Database", frozen)]
 struct PyDatabase {
     inner: Arc<dyn Database>,
@@ -116,6 +122,18 @@ impl PyDatabase {
         let viewed = py.detach(|| Viewed::of_those_that_fit(&self.inner, views));
         let (viewed, problems) = viewed.map_err(|e| PyValueError::new_err(e.strip_backtrace()))?;
         Ok((Self::of(viewed), problems))
+    }
+
+    /// Its tables, `(schema, name, is a view, [(column, SQL type)])`s, and its RPCs, `(schema, name, parameters)`s.
+    fn described(&self) -> (Vec<DescribedTable>, Vec<DescribedRpc>) {
+        let tables = self.inner.tables().into_iter().map(|table| {
+            let columns = table.arrow_schema.fields().iter().map(|f| (f.name().clone(), sql_type(f.data_type())));
+            let is_view = self.inner.view(&table.schema, &table.name).is_some();
+            (table.schema, table.name, is_view, columns.collect())
+        });
+        let rpcs = self.inner.rpcs().into_iter();
+        let rpcs = rpcs.map(|(schema, name, rpc)| (schema, name, rpc.params.iter().map(|p| p.name.clone()).collect()));
+        (tables.collect(), rpcs.collect())
     }
 
     /// It as `grants` show it, and what of it they do not fit: `(schema.name, why)`s.
@@ -182,12 +200,12 @@ fn open_files(py: Python<'_>, tables: Vec<(String, String, String)>) -> PyResult
     opening(py, FilesDatabase::open(tables)).map(PyDatabase::of)
 }
 
-/// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert`, `update`, `delete`
+/// A database whose tables `scan(schema, table, columns, filters)` computes; `insert`, `update`, `delete`
 /// and `merge` take committed writes, `None` for each it does not take. `tables` are `scan_database`'s.
 #[pyfunction]
 #[pyo3(signature = (tables, scan, insert, update, delete, merge))]
 fn open_scanning(
-    tables: Vec<(String, String, Vec<u8>, Vec<String>)>,
+    tables: Vec<(String, String, Py<PySchema>, Vec<String>)>,
     scan: Py<PyAny>,
     insert: Option<Py<PyAny>>,
     update: Option<Py<PyAny>>,
@@ -272,8 +290,8 @@ struct PyConnection {
 impl PyConnection {
     #[new]
     /// `context`: what the host knows of this client after its own auth. `text`: those of `mcp` and `jsonrpc` that
-    /// the host answers.
-    fn new(server: &PyServer, context: &Bound<'_, PyDict>, text: Vec<String>) -> PyResult<Self> {
+    /// the host answers. `session`: what its callbacks keep for it.
+    fn new(server: &PyServer, context: &Bound<'_, PyDict>, text: Vec<String>, session: Py<PyDict>) -> PyResult<Self> {
         let mut values = BTreeMap::new();
         for (name, value) in context.iter() {
             let name: String = name.extract()?;
@@ -283,7 +301,10 @@ impl PyConnection {
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         let connection = Connection::new(Arc::clone(&server.served), Arc::new(values), runtime, sender);
-        Ok(Self { inner: Some(connection.with_text(text)), outbound: Arc::new(Mutex::new(receiver)) })
+        Ok(Self {
+            inner: Some(connection.with_text(text).with_kept(Arc::new(Session(session)))),
+            outbound: Arc::new(Mutex::new(receiver)),
+        })
     }
 
     /// `(frames to send, close the socket after sending them)`.
@@ -345,6 +366,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatabase>()?;
     m.add_class::<PyRemote>()?;
     m.add_class::<PyFunctionDatabase>()?;
+    m.add_class::<PySchema>()?;
+    m.add_class::<PyRows>()?;
+    m.add_class::<PyLoaded>()?;
     m.add_class::<PyConnection>()?;
     m.add_function(wrap_pyfunction!(open_postgres, m)?)?;
     m.add_function(wrap_pyfunction!(open_files, m)?)?;

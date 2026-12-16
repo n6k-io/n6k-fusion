@@ -19,7 +19,7 @@ from helpers import (
     run_plan,
     run_within,
 )
-from n6k_fusion import Functions, Server
+from n6k_fusion import PythonDatabase, Server
 
 JOIN = "SELECT u.name, o.total FROM pg.public.users u JOIN pg.public.orders o ON o.user_id = u.id"
 
@@ -85,7 +85,7 @@ def test_literal_reaches_postgres_unchanged(
 def test_joined_values_reach_postgres_unchanged(
     pg_tables: None,
     server: Server,
-    database: Functions,
+    database: PythonDatabase,
     server_url: str,
     client: duckdb.DuckDBPyConnection,
     value: str,

@@ -7,7 +7,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import EVERYTHING, run_within
-from n6k_fusion import CustomProvider, Functions, Server, context
+from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
 from n6k_fusion.custom import Filter
 
 MB = 1 << 20
@@ -15,7 +15,7 @@ SCHEMA = pa.schema([("id", pa.int64()), ("name", pa.string())])
 
 
 @pytest.fixture
-def server(database: Functions) -> Server:
+def server(database: PythonDatabase) -> Server:
     server = Server(client_memory_limit=16 * MB)
     server.add("db", database, grants=EVERYTHING)
     return server
@@ -54,12 +54,12 @@ class Computed(CustomProvider):
 
 @pytest.mark.parametrize("kind", ["functions", "subclass"])
 def test_reader_is_read_only_to_the_limit(
-    server: Server, database: Functions, server_url: str, client: duckdb.DuckDBPyConnection, kind: str
+    server: Server, database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection, kind: str
 ) -> None:
     small, large = Batches(4), Batches(1000)
     if kind == "functions":
-        database.table("main.small", small.reader, arrow_schema=SCHEMA)
-        database.table("main.large", large.reader, arrow_schema=SCHEMA)
+        database.table("main.small", small.reader, returns=SCHEMA)
+        database.table("main.large", large.reader, returns=SCHEMA)
         client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
         names = "db.main.small", "db.main.large"
     else:
@@ -77,9 +77,9 @@ def test_reader_is_read_only_to_the_limit(
 
 
 def test_insert_over_the_limit_saves_nothing(
-    database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
+    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
-    saved: list[pa.Table] = []
+    saved: list[Rows] = []
     database.table("main.t", SCHEMA.empty_table, on_insert=saved.append)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     sql = "INSERT INTO db.main.t SELECT i, repeat('n', 1000) FROM range({}) t(i)"
@@ -87,7 +87,7 @@ def test_insert_over_the_limit_saves_nothing(
         run_within(client, sql.format(64_000), 60)
     assert saved == []
     assert run_within(client, sql.format(4_000), 60) == [(4_000,)]
-    assert [rows.num_rows for rows in saved] == [4_000]
+    assert [len(rows) for rows in saved] == [4_000]
 
 
 @pytest.mark.parametrize("limits", [{"memory_limit": 0}, {"client_memory_limit": -1}], ids=str)

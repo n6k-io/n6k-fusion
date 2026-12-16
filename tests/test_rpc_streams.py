@@ -14,7 +14,7 @@ import websockets
 from conftest import Web
 from helpers import client as plain_client
 from helpers import connect, hello, recv, run_within
-from n6k_fusion import ConnectN6k, Event, Functions, Server, context
+from n6k_fusion import ConnectN6k, Event, PythonDatabase, Server, context
 from n6k_protocol import pack_frame
 
 N = pa.schema([pa.field("n", pa.int64())])
@@ -109,7 +109,7 @@ class Endless:
 
 
 @pytest.fixture(params=["sync", "later"])
-def endless(request: pytest.FixtureRequest, database: Functions) -> Endless:
+def endless(request: pytest.FixtureRequest, database: PythonDatabase) -> Endless:
     made = Endless()
     database.rpc("main.f", getattr(made, request.param), returns=N)
     return made
@@ -185,7 +185,7 @@ async def several_later(n: int) -> AsyncIterator[pa.Table]:
 
 
 @pytest.fixture
-def client(database: Functions, host: str) -> duckdb.DuckDBPyConnection:
+def client(database: PythonDatabase, host: str) -> duckdb.DuckDBPyConnection:
     for fn in (one, several, several_later, fails_first, fails_midway, changes_midway, is_not_rows):
         database.rpc(f"main.{fn.__name__}", fn, returns=N)
     return attached(host, 7)
@@ -230,8 +230,8 @@ def test_each_kind(client: duckdb.DuckDBPyConnection) -> None:
     [
         ("fails_first", "RuntimeError: no luck"),
         ("fails_midway", "RuntimeError: no more luck"),
-        ("changes_midway", "main.changes_midway returned m: int64"),
-        ("is_not_rows", "returned list, not a pyarrow Table"),
+        ("changes_midway", "main.changes_midway returned m, not n"),
+        ("is_not_rows", "returned list, not a dict of columns"),
     ],
 )
 def test_failure(client: duckdb.DuckDBPyConnection, name: str, why: str) -> None:
@@ -255,7 +255,7 @@ held: contextvars.ContextVar[str] = contextvars.ContextVar("held")
 
 
 @pytest.mark.parametrize("kind", ["sync", "async"])
-async def test_contextvar_is_held_across_steps(database: Functions, host: str, kind: str) -> None:
+async def test_contextvar_is_held_across_steps(database: PythonDatabase, host: str, kind: str) -> None:
     def sync() -> Iterator[pa.Table]:
         token = held.set("mine")
         for _ in range(20):
@@ -271,7 +271,7 @@ async def test_contextvar_is_held_across_steps(database: Functions, host: str, k
     assert await asyncio.to_thread(run_within, client, "SELECT sum(n) FROM c.f()") == [(80,)]
 
 
-async def test_timeout_is_held_across_steps(database: Functions, host: str) -> None:
+async def test_timeout_is_held_across_steps(database: PythonDatabase, host: str) -> None:
     caught = asyncio.Event()
 
     async def f() -> AsyncIterator[pa.Table]:
@@ -304,7 +304,7 @@ def test_more_in_all_than_the_client_may_hold(web: Web) -> None:
         for _ in range(64):
             yield pa.table({"s": ["x" * 1024] * 1024}, schema=wide)
 
-    functions, small = Functions(), Server(client_memory_limit=8 << 20)
+    functions, small = PythonDatabase(), Server(client_memory_limit=8 << 20)
     functions.rpc("main.f", f, returns=wide)
     small.add("d", functions)
     n = next(web.numbers)
@@ -313,7 +313,7 @@ def test_more_in_all_than_the_client_may_hold(web: Web) -> None:
     assert run_within(client, "SELECT count(*) FROM d.f()", 30) == [(64 * 1024,)]
 
 
-async def test_event_at_its_end(web: Web, endless: Endless, database: Functions) -> None:
+async def test_event_at_its_end(web: Web, endless: Endless, database: PythonDatabase) -> None:
     events: list[Event] = []
     server = Server(on_event=events.append)
     server.add("db", database)
@@ -330,7 +330,7 @@ async def test_event_at_its_end(web: Web, endless: Endless, database: Functions)
     await call.ws.close()
 
 
-async def test_many_quiet_streams_hold_up_no_one(database: Functions, host: str) -> None:
+async def test_many_quiet_streams_hold_up_no_one(database: PythonDatabase, host: str) -> None:
     """More than there are threads for what blocks."""
     started = 0
 
@@ -359,7 +359,7 @@ async def test_many_quiet_streams_hold_up_no_one(database: Functions, host: str)
         ws.transport.abort()
 
 
-async def test_through_another_server(web: Web, endless: Endless, database: Functions) -> None:
+async def test_through_another_server(web: Web, endless: Endless, database: PythonDatabase) -> None:
     def context_of(number: int) -> str:
         return f"127.0.0.1:{web.port}/{number}"
 
