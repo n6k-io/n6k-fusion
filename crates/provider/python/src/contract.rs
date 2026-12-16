@@ -5,6 +5,8 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{Database, TableInfo};
+use n6k_fusion_core::held::Store;
+use n6k_fusion_core::write::Rows;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Memory, Row, SECRET, batch, row};
 
@@ -37,7 +39,7 @@ impl Provider for Functions {
     async fn make(rows: &[Row]) -> Self {
         let held = Arc::new(Memory::new(rows));
         let database = FunctionDatabase::default();
-        for TableInfo { name, arrow_schema, schema_ipc, primary_keys, .. } in held.tables() {
+        for TableInfo { name, arrow_schema, schema_ipc, primary_keys, .. } in Store::tables(&*held) {
             let function: Arc<dyn TableFunction> =
                 if name == "items" { Arc::new(Held(Arc::clone(&held))) } else { Arc::new(Hidden) };
             let table = FunctionTable {
@@ -48,6 +50,7 @@ impl Provider for Functions {
                 inserter: held.inserter("main", &name),
                 updater: held.updater("main", &name),
                 deleter: held.deleter("main", &name),
+                merger: None,
             };
             database.add_table("main", &name, table).unwrap();
         }
@@ -89,6 +92,10 @@ impl Scanner for Held {
     fn delete(&self, schema: &str, table: &str, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
         self.0.deleter(schema, table).ok_or("no such table")?.delete(keys, batches)
     }
+
+    fn merge(&self, _: &str, _: &str, _: Rows, _: Rows, _: Vec<String>, _: Rows) -> Result<(), String> {
+        unreachable!("it takes none")
+    }
 }
 
 struct Scanned(Arc<Memory>, Arc<ScanDatabase>);
@@ -96,14 +103,14 @@ struct Scanned(Arc<Memory>, Arc<ScanDatabase>);
 impl Provider for Scanned {
     async fn make(rows: &[Row]) -> Self {
         let held = Arc::new(Memory::new(rows));
-        let tables = held.tables().into_iter().map(|t| ScanTable {
+        let tables = Store::tables(&*held).into_iter().map(|t| ScanTable {
             schema: t.schema,
             name: t.name,
             arrow_schema: t.arrow_schema,
             schema_ipc: t.schema_ipc,
             primary_keys: t.primary_keys,
         });
-        let writes = Writes { insert: true, update: true, delete: true };
+        let writes = Writes { insert: true, update: true, delete: true, merge: false };
         let database = ScanDatabase::new(tables.collect(), Arc::new(Held(Arc::clone(&held))), writes);
         Self(held, Arc::new(database))
     }

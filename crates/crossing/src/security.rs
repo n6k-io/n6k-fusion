@@ -24,7 +24,7 @@ const FORBIDDEN_RELATIONS: &[&str] = &[
 const EXTENSION_RELATIONS: &[&str] = &["extensionSingle", "extensionMulti", "extensionLeaf"];
 const CROSSING_PREFIX: &str = "type.googleapis.com/crossing.";
 /// Crossing's relations n6k-fusion serves; other crossing relations are not served yet.
-const SERVED_CROSSING: &[&str] = &["Slice", "Seam", "Write"];
+const SERVED_CROSSING: &[&str] = &["Slice", "Seam", "Write", "MaterializedCte", "CteRef", "DistinctOn"];
 
 /// The `(catalog, schema, table)`s a statement may name: those of every database open on its
 /// socket. A name without a catalog means `catalog`, the statement's own.

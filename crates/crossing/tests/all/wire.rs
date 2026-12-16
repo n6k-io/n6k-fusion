@@ -4,16 +4,13 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::{Session, TableProvider};
-use datafusion::datasource::TableType;
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::Expr;
-use datafusion::physical_plan::ExecutionPlan;
 use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{Database, RpcFunction, TableInfo};
-use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::database::{RpcFunction, TableInfo};
+use n6k_fusion_core::held::Store;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::{CONTROL, Client, payload};
 use n6k_fusion_testing::memory::{Memory, info, items};
@@ -45,7 +42,7 @@ fn catalog_requests() {
         let (listed, _) = client.recv().await;
         let table = &listed.get("tables").unwrap().as_array().unwrap()[1];
         assert_eq!((table["schema"].as_str(), table["name"].as_str()), (Some("main"), Some("items")));
-        assert_eq!((&table["primary_keys"], table["row_ids"].as_bool()), (&strings(&["id"]), Some(false)));
+        assert_eq!((&table["primary_keys"], table["row_ids"].as_bool()), (&strings(&["id"]), Some(true)));
         assert_eq!(listed.get("table_functions").unwrap().as_array().unwrap().len(), 0);
         assert_ends(&mut client, 2).await;
 
@@ -196,36 +193,15 @@ fn commit_may_follow_done_at_once() {
 }
 
 /// Its table is never done being read.
-#[derive(Debug)]
 struct Endless;
 
-impl Database for Endless {
+#[async_trait]
+impl Store for Endless {
     fn tables(&self) -> Vec<TableInfo> {
         vec![info("items", &items(), &["select"])]
     }
 
-    fn table_provider(&self, _: &str, _: &str, _: Option<&Transactions>) -> Option<Arc<dyn TableProvider>> {
-        Some(Arc::new(Self))
-    }
-}
-
-#[async_trait]
-impl TableProvider for Endless {
-    fn schema(&self) -> SchemaRef {
-        items()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _: &dyn Session,
-        _: Option<&[usize]>,
-        _: &[Expr],
-        _: Option<usize>,
-    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr]) -> Result<Vec<RecordBatch>, DataFusionError> {
         std::future::pending().await
     }
 }

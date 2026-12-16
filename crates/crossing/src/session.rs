@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::catalog::{CatalogProvider, SchemaProvider};
+use datafusion::catalog::memory::{MemTable, MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::optimizer::Optimizer;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -8,13 +10,23 @@ use datafusion_federation::{FederatedQueryPlanner, FederationOptimizerRule, Fede
 
 use crate::error::LinkError;
 use crate::stream::MAX_FRAME_ROWS;
+use n6k_fusion_core::checked::Checked;
+use n6k_fusion_core::context;
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::split::{self, Part};
 use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::write::Rows;
 
-/// A DataFusion session holding `databases`, each under its name; the first is the default catalog.
+/// Where a session holds the rows a client sends for a statement: the catalog, then the schema, of tables named by
+/// their seam. `check_plan` has run before a plan names one, so a client cannot.
+pub const SEAMS: (&str, &str) = ("n6k seams", "main");
+
+/// A DataFusion session holding `databases`, each under its name, with the rows their grants let a client see; the
+/// first is the default catalog.
 pub fn session(
     databases: &[(String, Arc<dyn Database>)],
-    transactions: Option<&Transactions>,
+    transactions: Option<&Arc<Transactions>>,
+    seams: &HashMap<i64, Rows>,
 ) -> Result<SessionContext, LinkError> {
     let default = &databases[0].0;
     let config = SessionConfig::new()
@@ -22,9 +34,10 @@ pub fn session(
         .with_batch_size(MAX_FRAME_ROWS)
         .with_option_extension(FederationOptions::default());
     // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
-    // It runs last, so upstreams are given plans DataFusion has already optimised.
+    // It runs after DataFusion's own, so upstreams are given plans already optimised.
     let mut rules = Optimizer::new().rules;
     rules.push(Arc::new(FederationOptimizerRule::new()));
+    rules.push(Arc::new(Checked));
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_optimizer_rules(rules)
@@ -33,6 +46,12 @@ pub fn session(
         .build();
     let ctx = SessionContext::new_with_state(state);
     for (name, database) in databases {
+        let part = Arc::new(Part {
+            name: name.clone(),
+            database: Arc::clone(database),
+            transactions: transactions.cloned(),
+            context: context::current().unwrap_or_default(),
+        });
         let catalog = match ctx.catalog(name) {
             Some(catalog) => catalog,
             None => {
@@ -50,10 +69,20 @@ pub fn session(
                     schema
                 }
             };
-            if let Some(provider) = database.table_provider(&table.schema, &table.name, transactions) {
+            let grant = database.grant(&table.schema, &table.name, "select");
+            if grant.given() {
+                let provider = split::table(&part, table.readable(), grant.filter().cloned());
                 schema.register_table(table.name, provider)?;
             }
         }
     }
+    let schema = Arc::new(MemorySchemaProvider::new());
+    for (seam, rows) in seams {
+        let table = MemTable::try_new(Arc::clone(&rows.schema), vec![rows.batches.clone()])?;
+        schema.register_table(seam.to_string(), Arc::new(table))?;
+    }
+    let catalog = Arc::new(MemoryCatalogProvider::new());
+    catalog.register_schema(SEAMS.1, schema)?;
+    ctx.register_catalog(SEAMS.0, catalog);
     Ok(ctx)
 }

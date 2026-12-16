@@ -4,25 +4,22 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, BooleanArray};
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::TableProvider;
+use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::DFSchema;
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::Expr;
-use datafusion::physical_plan::PhysicalExpr;
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
 
 use crate::context::Context;
-use crate::database::{Database, Deleter, DirectWriter, Inserter, Rpc, TableInfo, Updater};
-use crate::transaction::Transactions;
-use crate::visible::Visible;
+use crate::database::{Commits, Database, Grant, Rpc, TableInfo};
+use crate::transaction::Transaction;
+use crate::write::{Output, Plan};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
 /// Rows a verb reaches: all of them, or those the filter keeps. A filter naming `$name` holds
-/// placeholders until bound to a connection's context; `check` is then built.
+/// placeholders until `bound` to a connection's context.
 #[derive(Clone)]
 pub enum Rows {
     All,
@@ -30,7 +27,7 @@ pub enum Rows {
         sql: String,
         expr: Expr,
         schema: Arc<DFSchema>,
-        check: Option<Arc<dyn PhysicalExpr>>,
+        bound: bool,
     },
 }
 
@@ -97,19 +94,16 @@ impl Governed {
                     let expr = ctx
                         .parse_sql_expr(&sql, &schema)
                         .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?;
-                    let check = if has_placeholders(&expr) {
-                        None
-                    } else {
-                        Some(
-                            ctx.create_physical_expr(expr.clone(), &schema)
-                                .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?,
-                        )
-                    };
+                    let bound = !has_placeholders(&expr);
+                    if bound {
+                        ctx.create_physical_expr(expr.clone(), &schema)
+                            .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?;
+                    }
                     Rows::Where {
                         sql,
                         expr,
                         schema,
-                        check,
+                        bound,
                     }
                 }
             };
@@ -142,7 +136,7 @@ impl Governed {
             .grants
             .values()
             .flat_map(HashMap::values)
-            .any(|rows| matches!(rows, Rows::Where { check: None, .. }));
+            .any(|rows| matches!(rows, Rows::Where { bound: false, .. }));
         if !unbound {
             return Ok(None);
         }
@@ -156,16 +150,16 @@ impl Governed {
                         sql,
                         expr,
                         schema: df_schema,
-                        check: None,
+                        bound: false,
                     } => {
                         let explain = |e: DataFusionError| format!("{schema}.{table}: {verb} filter {sql:?}: {e}");
                         let expr = bind(expr, context).map_err(explain)?;
-                        let check = ctx.create_physical_expr(expr.clone(), df_schema).map_err(explain)?;
+                        ctx.create_physical_expr(expr.clone(), df_schema).map_err(explain)?;
                         Rows::Where {
                             sql: sql.clone(),
                             expr,
                             schema: Arc::clone(df_schema),
-                            check: Some(check),
+                            bound: true,
                         }
                     }
                     other => other.clone(),
@@ -179,12 +173,9 @@ impl Governed {
             grants,
         }))
     }
-
-    fn rows(&self, schema: &str, table: &str, verb: &str) -> Option<&Rows> {
-        self.grants.get(&(schema.to_owned(), table.to_owned()))?.get(verb)
-    }
 }
 
+#[async_trait]
 impl Database for Governed {
     fn tables(&self) -> Vec<TableInfo> {
         self.inner
@@ -198,81 +189,32 @@ impl Database for Governed {
             .collect()
     }
 
-    fn table_provider(
-        &self,
-        schema: &str,
-        table: &str,
-        transactions: Option<&Transactions>,
-    ) -> Option<Arc<dyn TableProvider>> {
-        match self.rows(schema, table, "select")? {
-            Rows::All => self.inner.table_provider(schema, table, transactions),
-            Rows::Where { expr, .. } => {
-                if let Some(visible) = self.inner.visible_provider(schema, table, transactions, expr) {
-                    return Some(visible);
-                }
-                let inner = self.inner.table_provider(schema, table, transactions)?;
-                Some(Arc::new(Visible::new(inner, expr).ok()?))
-            }
-        }
+    fn can_run(&self, read: &LogicalPlan) -> bool {
+        self.inner.can_run(read)
     }
 
-    fn transactional(&self) -> bool {
-        self.inner.transactional()
+    fn commits(&self) -> Commits {
+        self.inner.commits()
+    }
+
+    async fn begin(&self, single_read: bool) -> Result<Arc<dyn Transaction>, DataFusionError> {
+        self.inner.begin(single_read).await
+    }
+
+    async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output, DataFusionError> {
+        self.inner.execute(transaction, plan).await
+    }
+
+    fn grant(&self, schema: &str, table: &str, verb: &str) -> Grant {
+        match self.grants.get(&(schema.to_owned(), table.to_owned())).and_then(|verbs| verbs.get(verb)) {
+            None => Grant::No,
+            Some(Rows::All) => Grant::All,
+            Some(Rows::Where { expr, .. }) => Grant::Where(expr.clone()),
+        }
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         self.inner.rpcs()
-    }
-
-    fn inserter(&self, schema: &str, table: &str) -> Option<Arc<dyn Inserter>> {
-        self.rows(schema, table, "insert")?;
-        self.inner.inserter(schema, table)
-    }
-
-    fn updater(&self, schema: &str, table: &str) -> Option<Arc<dyn Updater>> {
-        self.rows(schema, table, "update")?;
-        self.inner.updater(schema, table)
-    }
-
-    fn deleter(&self, schema: &str, table: &str) -> Option<Arc<dyn Deleter>> {
-        self.rows(schema, table, "delete")?;
-        self.inner.deleter(schema, table)
-    }
-
-    fn direct_writer(&self, schema: &str, table: &str, verb: &str) -> Option<Arc<dyn DirectWriter>> {
-        self.rows(schema, table, verb)?;
-        // An UPDATE or DELETE tells which rows its condition holds for.
-        if verb != "insert" {
-            self.rows(schema, table, "select")?;
-        }
-        self.inner.direct_writer(schema, table, verb)
-    }
-
-    fn write_filter(&self, schema: &str, table: &str, verb: &str) -> Option<Expr> {
-        match self.rows(schema, table, verb)? {
-            Rows::All => None,
-            Rows::Where { expr, .. } => Some(expr.clone()),
-        }
-    }
-
-    fn check_write(&self, schema: &str, table: &str, verb: &str, batches: &[RecordBatch]) -> Result<(), String> {
-        let Some(Rows::Where { sql, check, .. }) = self.rows(schema, table, verb) else {
-            return Ok(());
-        };
-        let check = check
-            .as_ref()
-            .ok_or_else(|| format!("the {verb} policy on {schema}.{table} needs the connection's context"))?;
-        for batch in batches {
-            let kept = check
-                .evaluate(batch)
-                .and_then(|v| v.into_array(batch.num_rows()))
-                .map_err(|e| e.to_string())?;
-            let kept = kept.as_any().downcast_ref::<BooleanArray>().ok_or("the insert policy is not a predicate")?;
-            if kept.true_count() != kept.len() {
-                return Err(format!("a row breaks the {verb} policy on {schema}.{table} ({sql})"));
-            }
-        }
-        Ok(())
     }
 
     fn has_function(&self, name: &str, args: &[String]) -> bool {

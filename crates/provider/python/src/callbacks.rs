@@ -4,7 +4,8 @@ use arrow::ffi_stream::FFI_ArrowArrayStream;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator};
-use n6k_fusion_core::database::{Deleter, Inserter, Param, Rpc, RpcFunction, Updater};
+use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, RpcFunction, Updater};
+use n6k_fusion_core::write::Rows;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyString};
@@ -89,6 +90,18 @@ impl Deleter for PyWriteFunction {
     }
 }
 
+/// `function(inserts: ArrowStream, updates: ArrowStream, columns: list[str], deletes: ArrowStream)`.
+impl Merger for PyWriteFunction {
+    fn merge(&self, inserts: Rows, updates: Rows, columns: Vec<String>, deletes: Rows) -> Result<(), String> {
+        Python::attach(|py| -> PyResult<()> {
+            let given = |rows: Rows| rows_for_python(py, rows.schema, rows.batches);
+            call(py, &self.function, (given(inserts)?, given(updates)?, columns, given(deletes)?))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
 fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyArrowStream>> {
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     Py::new(
@@ -100,12 +113,14 @@ fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>)
 }
 
 /// `scan(schema, table, columns, filters) -> pa.Table`, `insert(schema, table, rows)`,
-/// `update(schema, table, rows, columns)`, `delete(schema, table, keys)`.
+/// `update(schema, table, rows, columns)`, `delete(schema, table, keys)`,
+/// `merge(schema, table, inserts, updates, columns, deletes)`.
 struct PyScanner {
     scan: Py<PyAny>,
     insert: Option<Py<PyAny>>,
     update: Option<Py<PyAny>>,
     delete: Option<Py<PyAny>>,
+    merge: Option<Py<PyAny>>,
 }
 
 impl Scanner for PyScanner {
@@ -167,6 +182,24 @@ impl Scanner for PyScanner {
         })
         .map_err(|e| e.to_string())
     }
+
+    fn merge(
+        &self,
+        schema: &str,
+        table: &str,
+        inserts: Rows,
+        updates: Rows,
+        columns: Vec<String>,
+        deletes: Rows,
+    ) -> Result<(), String> {
+        let merge = self.merge.as_ref().ok_or("this database takes no merges")?;
+        Python::attach(|py| -> PyResult<()> {
+            let given = |rows: Rows| rows_for_python(py, rows.schema, rows.batches);
+            call(py, merge, (schema, table, given(inserts)?, given(updates)?, columns, given(deletes)?))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// `function(kwargs: dict) -> pa.Table`.
@@ -194,6 +227,7 @@ pub fn scan_database(
     insert: Option<Py<PyAny>>,
     update: Option<Py<PyAny>>,
     delete: Option<Py<PyAny>>,
+    merge: Option<Py<PyAny>>,
 ) -> PyResult<ScanDatabase> {
     let tables = tables
         .into_iter()
@@ -213,12 +247,14 @@ pub fn scan_database(
         insert: insert.is_some(),
         update: update.is_some(),
         delete: delete.is_some(),
+        merge: merge.is_some(),
     };
     let scanner = Arc::new(PyScanner {
         scan,
         insert,
         update,
         delete,
+        merge,
     });
     Ok(ScanDatabase::new(tables, scanner, writes))
 }
@@ -237,7 +273,7 @@ impl PyFunctionDatabase {
         }
     }
 
-    #[pyo3(signature = (schema, name, schema_ipc, primary_keys, function, on_insert = None, on_update = None, on_delete = None))]
+    #[pyo3(signature = (schema, name, schema_ipc, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_table(
         &self,
@@ -249,6 +285,7 @@ impl PyFunctionDatabase {
         on_insert: Option<Py<PyAny>>,
         on_update: Option<Py<PyAny>>,
         on_delete: Option<Py<PyAny>>,
+        on_merge: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         let arrow_schema = try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let table = FunctionTable {
@@ -259,6 +296,7 @@ impl PyFunctionDatabase {
             inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
             updater: on_update.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Updater>),
             deleter: on_delete.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Deleter>),
+            merger: on_merge.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Merger>),
         };
         self.inner
             .add_table(schema, name, table)

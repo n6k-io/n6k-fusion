@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::TableProvider;
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::LogicalPlan;
 pub use datafusion::logical_expr::Expr;
 
 use crate::context::Context;
-use crate::transaction::Transactions;
+use crate::transaction::Transaction;
+use crate::write::{Output, Plan, ROW_ID, Rows};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
@@ -28,7 +29,23 @@ pub struct TableInfo {
     pub arrow_schema: SchemaRef,
     pub schema_ipc: Vec<u8>,
     pub primary_keys: Vec<String>,
+    /// The columns of each unique constraint but the primary key.
+    pub unique_keys: Vec<Vec<String>>,
+    /// Whether its rows have a `ROW_ID`, which is not in `arrow_schema`.
+    pub row_ids: bool,
     pub verbs: Vec<&'static str>,
+}
+
+impl TableInfo {
+    /// Its columns, and `ROW_ID` if it has one.
+    pub fn readable(&self) -> SchemaRef {
+        if !self.row_ids {
+            return Arc::clone(&self.arrow_schema);
+        }
+        let mut fields = self.arrow_schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(ROW_ID, DataType::Int64, true)));
+        Arc::new(Schema::new(fields))
+    }
 }
 
 /// Called at COMMIT with every row a transaction inserted into the table, in the table's
@@ -48,36 +65,41 @@ pub trait Deleter: Send + Sync {
     fn delete(&self, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
 }
 
-/// Writes that run with their statement, in the client's transaction, rather than at COMMIT.
-#[async_trait]
-pub trait DirectWriter: Send + Sync {
-    /// Inserts `batches`, which hold only the columns the statement sets. The rows inserted, or `None`
-    /// if one, as stored, breaks `policy`: the transaction must then not commit.
-    async fn insert(
-        &self,
-        transactions: &Transactions,
-        batches: &[RecordBatch],
-        policy: Option<&Expr>,
-    ) -> Result<Option<usize>, DataFusionError>;
+/// Called at COMMIT with everything one statement changes: `inserts` as an `Inserter` gets them, `updates` as an
+/// `Updater`, `deletes` as a `Deleter`; any may hold no rows. Blocking. An error fails the commit, and must leave
+/// nothing changed.
+pub trait Merger: Send + Sync {
+    fn merge(&self, inserts: Rows, updates: Rows, columns: Vec<String>, deletes: Rows) -> Result<(), String>;
+}
 
-    /// Sets columns to expressions over the old row, in those of the `reachable` rows that meet the
-    /// client's `condition`. Returns as `insert` does.
-    async fn update(
-        &self,
-        transactions: &Transactions,
-        set: &[(String, Expr)],
-        condition: Option<&Expr>,
-        reachable: &[Expr],
-        policy: Option<&Expr>,
-    ) -> Result<Option<usize>, DataFusionError>;
+/// How what a database is told to write can be undone (docs/objective.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Commits {
+    /// No transactions: a write is its transaction's only one.
+    Alone,
+    Transactions,
+    TwoPhase,
+}
 
-    /// Deletes those of the `reachable` rows that meet the client's `condition`.
-    async fn delete(
-        &self,
-        transactions: &Transactions,
-        condition: Option<&Expr>,
-        reachable: &[Expr],
-    ) -> Result<usize, DataFusionError>;
+/// The rows of a table a verb reaches. Filters are over its columns, unqualified.
+#[derive(Clone, Debug)]
+pub enum Grant {
+    No,
+    All,
+    Where(Expr),
+}
+
+impl Grant {
+    pub fn filter(&self) -> Option<&Expr> {
+        match self {
+            Grant::Where(filter) => Some(filter),
+            Grant::No | Grant::All => None,
+        }
+    }
+
+    pub fn given(&self) -> bool {
+        !matches!(self, Grant::No)
+    }
 }
 
 /// Called once per request with the arguments the client passed, by parameter name; blocking.
@@ -100,67 +122,29 @@ pub struct Rpc {
     pub function: Arc<dyn RpcFunction>,
 }
 
+#[async_trait]
 pub trait Database: Send + Sync {
     fn tables(&self) -> Vec<TableInfo>;
 
-    /// For reads: what DataFusion scans. `transactions` are the client transaction's, absent for a
-    /// statement alone in its own.
-    fn table_provider(
-        &self,
-        schema: &str,
-        table: &str,
-        transactions: Option<&Transactions>,
-    ) -> Option<Arc<dyn TableProvider>>;
+    /// Whether `execute` can run `read`, whose tables are all this database's. On a no, the server asks of its
+    /// parts and does the rest itself; a scan on its own is always a yes.
+    fn can_run(&self, read: &LogicalPlan) -> bool;
 
-    /// `table_provider` with only the rows that meet `visible`, where the database itself keeps the
-    /// others from what a client's expressions can tell; `None` where it does not.
-    fn visible_provider(
-        &self,
-        _schema: &str,
-        _table: &str,
-        _transactions: Option<&Transactions>,
-        _visible: &Expr,
-    ) -> Option<Arc<dyn TableProvider>> {
-        None
-    }
+    fn commits(&self) -> Commits;
 
-    /// Whether its writes run in the client's transaction, which can undo them.
-    fn transactional(&self) -> bool {
-        false
+    /// Its part of a client transaction. `single_read`: it will run one read, and not be committed.
+    async fn begin(&self, single_read: bool) -> Result<Arc<dyn Transaction>, DataFusionError>;
+
+    /// `transaction` may have been begun by the database this one has replaced.
+    async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output, DataFusionError>;
+
+    /// What a client may do with a table.
+    fn grant(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {
+        Grant::All
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         Vec::new()
-    }
-
-    fn inserter(&self, _schema: &str, _table: &str) -> Option<Arc<dyn Inserter>> {
-        None
-    }
-
-    fn updater(&self, _schema: &str, _table: &str) -> Option<Arc<dyn Updater>> {
-        None
-    }
-
-    fn deleter(&self, _schema: &str, _table: &str) -> Option<Arc<dyn Deleter>> {
-        None
-    }
-
-    /// For a table whose writes run directly; the others' go to `inserter`, `updater` and `deleter`.
-    fn direct_writer(&self, _schema: &str, _table: &str, _verb: &str) -> Option<Arc<dyn DirectWriter>> {
-        None
-    }
-
-    /// The filter on the rows `verb` (any of the four) may read or write. `None` is no filter, not permission:
-    /// it is also the answer for a verb that is not granted.
-    fn write_filter(&self, _schema: &str, _table: &str, _verb: &str) -> Option<Expr> {
-        None
-    }
-
-    /// Whether rows an INSERT or UPDATE (`verb`) would write, whole and in the table's schema, may be
-    /// written; an error fails the statement. Not asked of a `DirectWriter`'s writes: it is given their
-    /// `write_filter` to check.
-    fn check_write(&self, _schema: &str, _table: &str, _verb: &str, _rows: &[RecordBatch]) -> Result<(), String> {
-        Ok(())
     }
 
     /// This database for one connection, given its `context`: `None` when the context changes

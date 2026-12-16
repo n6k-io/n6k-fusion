@@ -13,8 +13,7 @@ use n6k_fusion_core::transaction::Transactions;
 use crate::served::{Attached, Served};
 use crate::rpc::{Call, bind_arguments};
 use crate::error::LinkError;
-use crate::pending::{Pending, commit};
-use crate::statement::Statement;
+use crate::statement::{Statement, commit};
 use crate::stream::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, Outbound, control_error, into_far,
     link_end, parse_plan_frame, slice_stream, stream_data_frames, stream_end, stream_payload,
@@ -62,7 +61,6 @@ struct LinkState {
     phase: Phase,
     /// The running statement's near → far rows.
     incoming: Option<UnboundedSender<Incoming>>,
-    pending: Pending,
     transactions: Arc<Transactions>,
     /// A statement has run on the link.
     used: bool,
@@ -440,14 +438,13 @@ impl Connection {
         };
         if header == CROSSING_COMMIT || header == CROSSING_ROLLBACK {
             let state = self.links.get_mut(&key).expect("checked by link_frame");
-            let pending = std::mem::take(&mut *state.pending.lock().expect("pending lock poisoned"));
             let transactions = Arc::clone(&state.transactions);
             let commits = header == CROSSING_COMMIT;
             state.link_ended.store(true, Ordering::SeqCst);
             let outbound = self.outbound.clone();
             let (ns, link) = key;
             state.phase = Phase::Running(self.runtime.spawn(context::scope(Arc::clone(&self.context), async move {
-                let done = if commits { commit(pending, &transactions).await } else { Ok(()) };
+                let done = if commits { commit(&transactions).await } else { Ok(()) };
                 if !commits || done.is_err() {
                     transactions.roll_back();
                 }
@@ -505,7 +502,6 @@ impl Connection {
             frame,
             credits,
             incoming: incoming_rx,
-            pending: Arc::clone(&state.pending),
             transactions: Arc::clone(&state.transactions),
             continues: std::mem::replace(&mut state.used, true),
             wrote: AtomicBool::new(false),
@@ -695,8 +691,8 @@ impl Connection {
                             ("verbs", strings(&table.verbs)),
                             ("primary_keys", strings(&table.primary_keys)),
                             ("not_null", Value::Array(Vec::new())),
-                            ("row_ids", false.into()),
-                            ("unique_keys", Value::Array(Vec::new())),
+                            ("row_ids", table.row_ids.into()),
+                            ("unique_keys", Value::Array(table.unique_keys.iter().map(|k| strings(k)).collect())),
                             ("comment", Value::Nil),
                             ("column_comments", Value::Map(Vec::new())),
                         ])

@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::error::{DataFusionError, Result};
+use tokio::sync::OnceCell;
+
+use crate::database::{Commits, Database};
 
 /// One database's part of a client transaction. Dropped without `commit`, it rolls back.
 #[async_trait]
@@ -14,11 +17,14 @@ pub trait Transaction: Any + Send + Sync {
     async fn commit(&self) -> Result<()>;
 }
 
+/// A database's, once it has begun.
+type Part = OnceCell<Arc<dyn Transaction>>;
+
 /// The upstream transactions of one client transaction, by served database; each begins on first use.
 /// Links the client gives the same `txn` share one of these.
 #[derive(Default)]
 pub struct Transactions {
-    open: Mutex<HashMap<String, Arc<dyn Transaction>>>,
+    open: Mutex<HashMap<String, Arc<Part>>>,
     rolled_back: AtomicBool,
     written: Mutex<Option<Written>>,
 }
@@ -26,7 +32,7 @@ pub struct Transactions {
 /// The one database a transaction has written: more would need two-phase commit.
 struct Written {
     database: String,
-    transactional: bool,
+    commits: Commits,
 }
 
 /// A statement the transaction cannot take without risking what its `COMMIT` promises.
@@ -45,16 +51,15 @@ impl Transactions {
         self.open.lock().expect("transactions lock poisoned").is_empty()
     }
 
-    /// `database`'s, which `new` makes on first use. A database always asks for the same `T`.
-    pub fn of<T: Transaction>(&self, database: &str, new: impl FnOnce() -> T) -> Arc<T> {
-        let mut transactions = self.open.lock().expect("transactions lock poisoned");
-        let transaction = transactions.entry(database.to_owned()).or_insert_with(|| Arc::new(new()));
-        let transaction: Arc<dyn Any + Send + Sync> = Arc::clone(transaction) as _;
-        transaction.downcast().expect("a database's transactions are of one type")
+    /// The part of the database served as `name`.
+    pub async fn of(&self, name: &str, database: &dyn Database) -> Result<Arc<dyn Transaction>> {
+        let part = Arc::clone(self.open.lock().expect("transactions lock poisoned").entry(name.to_owned()).or_default());
+        part.get_or_try_init(|| database.begin(false)).await.cloned()
     }
 
     fn take(&self) -> Vec<Arc<dyn Transaction>> {
-        self.open.lock().expect("transactions lock poisoned").drain().map(|(_, t)| t).collect()
+        let mut open = self.open.lock().expect("transactions lock poisoned");
+        open.drain().filter_map(|(_, part)| part.get().cloned()).collect()
     }
 
     /// Each is dropped, so rolls back, once the last statement using it has gone.
@@ -74,21 +79,21 @@ impl Transactions {
     /// Before a statement reads `database`: without transactions, a read would miss what was written.
     pub fn may_read(&self, database: &str) -> Result<(), NotAllowed> {
         match &*self.written.lock().expect("written lock poisoned") {
-            Some(w) if !w.transactional && w.database == database => Err(NotAllowed::Again(database.to_owned())),
+            Some(w) if w.commits == Commits::Alone && w.database == database => Err(NotAllowed::Again(database.to_owned())),
             _ => Ok(()),
         }
     }
 
-    /// Before a write to `database`, which `transactional` says has transactions. Without, it is written
+    /// Before a write to `database`, which commits as `commits` says. Without transactions, it is written
     /// once, at COMMIT, and alone: should another write then fail, it could not be undone.
-    pub fn may_write(&self, database: &str, transactional: bool) -> Result<(), NotAllowed> {
+    pub fn may_write(&self, database: &str, commits: Commits) -> Result<(), NotAllowed> {
         let mut written = self.written.lock().expect("written lock poisoned");
         let Some(before) = &*written else {
-            *written = Some(Written { database: database.to_owned(), transactional });
+            *written = Some(Written { database: database.to_owned(), commits });
             return Ok(());
         };
         let (first, second) = (before.database.clone(), database.to_owned());
-        match (first == second, before.transactional, transactional) {
+        match (first == second, before.commits != Commits::Alone, commits != Commits::Alone) {
             (true, true, _) => Ok(()),
             (true, false, _) => Err(NotAllowed::Again(second)),
             (false, false, _) => Err(NotAllowed::Alone(first.clone(), second, first)),

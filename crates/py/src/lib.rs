@@ -65,9 +65,9 @@ impl PyServer {
     }
 
     /// A database whose tables `scan(schema, table, columns, filters) -> pa.Table` computes; `insert`,
-    /// `update` and `delete` take committed writes, `None` for each it does not take.
+    /// `update`, `delete` and `merge` take committed writes, `None` for each it does not take.
     /// `tables` are `scan_database`'s.
-    #[pyo3(signature = (name, tables, scan, insert = None, update = None, delete = None, grants = None))]
+    #[pyo3(signature = (name, tables, scan, insert = None, update = None, delete = None, merge = None, grants = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_scanning(
         &self,
@@ -77,9 +77,10 @@ impl PyServer {
         insert: Option<Py<PyAny>>,
         update: Option<Py<PyAny>>,
         delete: Option<Py<PyAny>>,
+        merge: Option<Py<PyAny>>,
         grants: Option<Vec<GrantTuple>>,
     ) -> PyResult<()> {
-        let database = scan_database(tables, scan, insert, update, delete)?;
+        let database = scan_database(tables, scan, insert, update, delete, merge)?;
         self.serve(name, Arc::new(database), grants)
     }
 

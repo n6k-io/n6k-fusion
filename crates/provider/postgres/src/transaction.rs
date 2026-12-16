@@ -17,24 +17,27 @@ use tokio_postgres::types::ToSql;
 
 use crate::connector::{Connector, postgres_error};
 use crate::types::{Tables, decode_rows};
-use n6k_fusion_core::transaction::{self, Transactions};
+use n6k_fusion_core::transaction;
 
 const BATCH_ROWS: usize = 2048;
 const CURSOR_ROWS: usize = 4 * BATCH_ROWS;
 
 pub struct Transaction {
     connector: Arc<Connector>,
-    begun: OnceCell<Begun>,
+    /// `None` for one read, which runs on a pooled connection.
+    begun: Option<OnceCell<Begun>>,
 }
 
 impl Transaction {
-    /// The part of `transactions` on the served `database`.
-    pub fn of(transactions: &Transactions, database: &str, connector: &Arc<Connector>) -> Arc<Self> {
-        transactions.of(database, || Self { connector: Arc::clone(connector), begun: OnceCell::new() })
+    pub fn new(connector: &Arc<Connector>, single_read: bool) -> Self {
+        Self { connector: Arc::clone(connector), begun: (!single_read).then(OnceCell::new) }
     }
 
     async fn begun(&self) -> Result<&Begun> {
-        self.begun.get_or_try_init(|| Begun::new(&self.connector)).await
+        let Some(begun) = &self.begun else {
+            return Err(DataFusionError::Internal("a write in a transaction begun for a read".to_owned()));
+        };
+        begun.get_or_try_init(|| Begun::new(&self.connector)).await
     }
 
     pub async fn run<T>(
@@ -48,7 +51,7 @@ impl Transaction {
 #[async_trait]
 impl transaction::Transaction for Transaction {
     async fn commit(&self) -> Result<()> {
-        match self.begun.get() {
+        match self.begun.as_ref().and_then(OnceCell::get) {
             Some(begun) => begun.commit().await,
             None => Ok(()),
         }
@@ -171,17 +174,16 @@ fn abandon(connection: &PostgresConnection) {
     let _ = connection.query_arrow("SELECT 1", &[], None).now_or_never();
 }
 
-/// The rows of `sql`, in `transaction` or on a pooled connection.
+/// The rows of `sql`.
 pub fn stream(
-    connector: &Arc<Connector>,
-    transaction: Option<&Arc<Transaction>>,
+    transaction: Arc<Transaction>,
     sql: String,
     schema: SchemaRef,
     tables: Arc<Tables>,
 ) -> BoxStream<'static, Result<RecordBatch>> {
-    match transaction {
-        Some(transaction) => stream_in(Arc::clone(transaction), sql, schema, tables).boxed(),
-        None => stream_alone(Arc::clone(connector), sql, schema, tables).boxed(),
+    match transaction.begun {
+        Some(_) => stream_in(transaction, sql, schema, tables).boxed(),
+        None => stream_alone(Arc::clone(&transaction.connector), sql, schema, tables).boxed(),
     }
 }
 

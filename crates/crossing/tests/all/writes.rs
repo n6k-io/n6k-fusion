@@ -2,12 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use datafusion::arrow::array::{Int8Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::catalog::TableProvider;
-use datafusion::catalog::memory::MemTable;
-use n6k_fusion_core::database::{Database, TableInfo, Updater};
-use n6k_fusion_core::transaction::Transactions;
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::Expr;
+use n6k_fusion_core::database::{TableInfo, Updater};
+use n6k_fusion_core::held::Store;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::info;
 use n6k_fusion_testing::plans::{captured, literal};
@@ -30,16 +31,18 @@ impl Updater for Updates {
     }
 }
 
-impl Database for Small {
+#[async_trait]
+impl Store for Small {
     fn tables(&self) -> Vec<TableInfo> {
         vec![info("items", &self.schema, &["select", "update"])]
     }
 
-    fn table_provider(&self, _: &str, _: &str, _: Option<&Transactions>) -> Option<Arc<dyn TableProvider>> {
-        let columns: Vec<Arc<dyn datafusion::arrow::array::Array>> =
+    async fn scan(&self, _: &str, _: &str, columns: &[String], _: &[Expr]) -> Result<Vec<RecordBatch>, DataFusionError> {
+        let held: Vec<Arc<dyn datafusion::arrow::array::Array>> =
             vec![Arc::new(Int64Array::from(vec![1])), Arc::new(Int8Array::from(vec![5]))];
-        let held = RecordBatch::try_new(Arc::clone(&self.schema), columns).unwrap();
-        Some(Arc::new(MemTable::try_new(Arc::clone(&self.schema), vec![vec![held]]).unwrap()))
+        let held = RecordBatch::try_new(Arc::clone(&self.schema), held).unwrap();
+        let wanted: Vec<usize> = columns.iter().map(|c| self.schema.index_of(c).unwrap()).collect();
+        Ok(vec![held.project(&wanted)?])
     }
 
     fn updater(&self, _: &str, _: &str) -> Option<Arc<dyn Updater>> {

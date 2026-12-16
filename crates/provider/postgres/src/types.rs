@@ -91,6 +91,64 @@ pub async fn columns(client: &Client, schema: &str, table: &str) -> Result<Optio
     Ok((!columns.is_empty()).then_some(columns))
 }
 
+const KEYS: &str = "
+SELECT i.indisprimary, array_agg(a.attname::text ORDER BY k.n)
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace
+CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, n)
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+WHERE s.nspname::text = $1 AND c.relname::text = $2 AND i.indisunique AND i.indisvalid AND i.indimmediate
+  AND i.indpred IS NULL AND i.indexprs IS NULL AND k.n <= i.indnkeyatts
+GROUP BY i.indexrelid, i.indisprimary
+ORDER BY i.indexrelid";
+
+/// A table's primary key, empty without one, and its other unique keys.
+pub async fn keys(client: &Client, schema: &str, table: &str) -> Result<(Vec<String>, Vec<Vec<String>>), tokio_postgres::Error> {
+    let rows = client.query(KEYS, &[&schema, &table]).await?;
+    let (primary, unique): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.get::<_, bool>(0));
+    Ok((primary.first().map(|r| r.get(1)).unwrap_or_default(), unique.iter().map(|r| r.get(1)).collect()))
+}
+
+const ROW_IDS: &str = "
+SELECT c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = c.oid)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace
+WHERE s.nspname::text = $1 AND c.relname::text = $2";
+
+/// Whether a row's `ctid` tells it from every other: not where a table has others beneath it.
+pub async fn row_ids(client: &Client, schema: &str, table: &str) -> Result<bool, tokio_postgres::Error> {
+    Ok(client.query_opt(ROW_IDS, &[&schema, &table]).await?.is_some_and(|r| r.get(0)))
+}
+
+/// What Postgres calls the type `encode` gives values of `data_type`.
+pub fn sent_as(data_type: &DataType) -> Decoded<String> {
+    if let DataType::List(item) = data_type {
+        return Ok(format!("{}[]", sent_as(item.data_type())?));
+    }
+    let array = encode(&datafusion::arrow::array::new_empty_array(data_type))?.data_type;
+    match array.kind() {
+        Kind::Array(element) => Ok(element.name().to_owned()),
+        _ => Err(format!("{array} is not an array")),
+    }
+}
+
+/// The nearest type `encode` takes.
+pub fn sendable(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Int8 | DataType::UInt8 => DataType::Int16,
+        DataType::UInt16 => DataType::Int32,
+        DataType::UInt32 => DataType::Int64,
+        DataType::Null | DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+        DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
+        DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Microsecond),
+        DataType::Timestamp(_, zone) => DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
+        DataType::List(item) => {
+            DataType::List(Arc::new(item.as_ref().clone().with_data_type(sendable(item.data_type()))))
+        }
+        other => other.clone(),
+    }
+}
+
 /// The Arrow type a Postgres type is served as, and the cast that gets it there.
 fn served(base: &str, modifier: i32) -> (DataType, Option<&'static str>) {
     let text = (DataType::Utf8, Some("text"));
@@ -163,7 +221,7 @@ impl<'a> FromSql<'a> for Raw<'a> {
     }
 }
 
-/// `rows` as `schema`, by position. A value Arrow cannot hold is an error naming its column.
+/// The first columns of `rows` as `schema`, by position. A value Arrow cannot hold is an error naming its column.
 pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<RecordBatch> {
     let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
     // Rows can have no columns: only their count matters.
@@ -172,7 +230,7 @@ pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<
         return Ok(RecordBatch::try_new_with_options(Arc::clone(schema), empty, &options)?);
     }
     let sent = rows[0].columns();
-    if sent.len() != schema.fields().len() {
+    if sent.len() < schema.fields().len() {
         return Err(DataFusionError::Execution(format!(
             "postgres sent {} columns for {}",
             sent.len(),

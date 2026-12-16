@@ -1,16 +1,25 @@
 //! The client's Substrait, as JSON: what it writes, and what DataFusion must see instead.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use base64::Engine;
 use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
-use datafusion::common::NullEquality;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, NullEquality};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, Join, JoinType, LogicalPlan};
 use datafusion::prelude::SessionContext;
-use datafusion_substrait::logical_plan::consumer::from_substrait_extended_expr;
+use datafusion_substrait::extensions::Extensions;
+use datafusion_substrait::logical_plan::consumer::{
+    DefaultSubstraitConsumer, from_substrait_extended_expr, from_substrait_named_struct,
+};
+use datafusion_substrait::substrait::proto::NamedStruct;
 use serde_json::{Value as Json, json};
 
 use crate::error::LinkError;
+use crate::session::SEAMS;
+use n6k_fusion_core::write::{Action, Matched, ROW_ID, SOURCE, TARGET, Then, When};
 
 const SLICE_TYPE: &str = "type.googleapis.com/crossing.Slice";
 
@@ -129,95 +138,459 @@ pub fn null_aware_in(plan: LogicalPlan) -> Result<LogicalPlan, DataFusionError> 
     .map(|t| t.data)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Verb {
-    Insert,
-    Update,
-    Delete,
+const WRITE_TYPE: &str = "type.googleapis.com/crossing.Write";
+const SEAM_TYPE: &str = "type.googleapis.com/crossing.Seam";
+const CTE_TYPE: &str = "type.googleapis.com/crossing.MaterializedCte";
+const CTE_REF_TYPE: &str = "type.googleapis.com/crossing.CteRef";
+const DISTINCT_ON_TYPE: &str = "type.googleapis.com/crossing.DistinctOn";
+
+/// How large a plan may become once its CTEs stand where they are read: one that reads another twice, and so on,
+/// doubles with each.
+const MOST_NODES: usize = 1_000_000;
+/// And how deep, as serde_json allows a plan's text: more could overflow the stack, which kills the process.
+const DEEPEST: usize = 128;
+
+fn invalid(message: &str) -> LinkError {
+    LinkError::invalid_input(message)
 }
 
-impl Verb {
-    pub fn name(self) -> &'static str {
-        match self {
-            Verb::Insert => "insert",
-            Verb::Update => "update",
-            Verb::Delete => "delete",
+fn extension<'a>(relation: &'a Json, kind: &str, detail_type: &str) -> Option<&'a Json> {
+    let extension = relation.get(kind)?;
+    (extension.pointer("/detail/@type")?.as_str()? == detail_type).then_some(extension)
+}
+
+/// Puts what DataFusion has a relation for in place of crossing's own: a CTE where it is read, and `DISTINCT ON` as
+/// the first row of each window.
+pub fn expanded(plan: &mut Json) -> Result<(), LinkError> {
+    let mut functions = Functions::default();
+    let mut left = MOST_NODES;
+    if let Some(relations) = plan.get_mut("relations") {
+        expand(relations, &mut Vec::new(), &mut functions, &mut left)?;
+        if depth(relations) > DEEPEST {
+            return Err(invalid("the plan is too deep"));
+        }
+    }
+    functions.declare(plan);
+    Ok(())
+}
+
+fn nodes(node: &Json) -> usize {
+    1 + match node {
+        Json::Object(map) => map.values().map(nodes).sum(),
+        Json::Array(items) => items.iter().map(nodes).sum(),
+        _ => 0,
+    }
+}
+
+fn depth(node: &Json) -> usize {
+    1 + match node {
+        Json::Object(map) => map.values().map(depth).max().unwrap_or(0),
+        Json::Array(items) => items.iter().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn expand(
+    node: &mut Json,
+    ctes: &mut Vec<(u64, Json)>,
+    functions: &mut Functions,
+    left: &mut usize,
+) -> Result<(), LinkError> {
+    if let Some(cte) = extension(node, "extensionMulti", CTE_TYPE) {
+        let number = cte["detail"]["cte"].as_u64().ok_or_else(|| invalid("a CTE has no number"))?;
+        let Some([definition, body]) = cte["inputs"].as_array().map(Vec::as_slice) else {
+            return Err(invalid("a CTE has a definition and a body"));
+        };
+        let (mut definition, mut body) = (definition.clone(), body.clone());
+        expand(&mut definition, ctes, functions, left)?;
+        ctes.push((number, definition));
+        expand(&mut body, ctes, functions, left)?;
+        ctes.pop();
+        *node = body;
+        return Ok(());
+    }
+    if let Some(reference) = extension(node, "extensionLeaf", CTE_REF_TYPE) {
+        let number = reference["detail"]["cte"].as_u64();
+        let definition = ctes.iter().rev().find(|(n, _)| Some(*n) == number);
+        let (_, definition) = definition.ok_or_else(|| invalid("a CTE is read outside its body"))?;
+        *left = left.checked_sub(nodes(definition)).ok_or_else(|| invalid("the plan is too large"))?;
+        *node = definition.clone();
+        return Ok(());
+    }
+    if extension(node, "extensionSingle", DISTINCT_ON_TYPE).is_some() {
+        let mut distinct = node["extensionSingle"].take();
+        let mut input = distinct["input"].take();
+        expand(&mut input, ctes, functions, left)?;
+        *node = first_of_each(input, &distinct["detail"], functions)?;
+        return Ok(());
+    }
+    match node {
+        Json::Object(map) => map.values_mut().try_for_each(|v| expand(v, ctes, functions, left)),
+        Json::Array(items) => items.iter_mut().try_for_each(|v| expand(v, ctes, functions, left)),
+        _ => Ok(()),
+    }
+}
+
+/// Functions a rewrite calls, declared once the plan's own anchors are known. Until then their references are
+/// negative.
+#[derive(Default)]
+struct Functions(Vec<&'static str>);
+
+impl Functions {
+    fn reference(&mut self, name: &'static str) -> i64 {
+        if !self.0.contains(&name) {
+            self.0.push(name);
+        }
+        -1 - self.0.iter().position(|n| *n == name).expect("just added") as i64
+    }
+
+    fn declare(&self, plan: &mut Json) {
+        if self.0.is_empty() {
+            return;
+        }
+        let anchors = plan["extensions"].as_array().into_iter().flatten();
+        let last = anchors.filter_map(|e| e.pointer("/extensionFunction/functionAnchor")?.as_u64()).max();
+        let first = last.unwrap_or(0) + 1;
+        fn settle(node: &mut Json, first: u64) {
+            match node {
+                Json::Object(map) => {
+                    for (key, value) in map {
+                        match value.as_i64() {
+                            Some(n) if n < 0 && key == "functionReference" => *value = (first + (-1 - n) as u64).into(),
+                            _ => settle(value, first),
+                        }
+                    }
+                }
+                Json::Array(items) => items.iter_mut().for_each(|item| settle(item, first)),
+                _ => {}
+            }
+        }
+        settle(&mut plan["relations"], first);
+        if !plan["extensions"].is_array() {
+            plan["extensions"] = json!([]);
+        }
+        let declared = plan["extensions"].as_array_mut().expect("just made one");
+        for (i, name) in self.0.iter().enumerate() {
+            declared.push(json!({ "extensionFunction": { "functionAnchor": first + i as u64, "name": name } }));
         }
     }
 }
 
+fn first_of_each(input: Json, detail: &Json, functions: &mut Functions) -> Result<Json, LinkError> {
+    let width = width(&input).ok_or_else(|| LinkError::not_implemented("n6k-fusion does not serve this DISTINCT ON yet"))?;
+    let i64_type = json!({ "i64": { "nullability": "NULLABILITY_NULLABLE" } });
+    let number = json!({ "windowFunction": {
+        "functionReference": functions.reference("row_number"),
+        "arguments": [],
+        "partitions": detail["targets"],
+        "sorts": detail.get("sorts").cloned().unwrap_or_else(|| json!([])),
+        "boundsType": "BOUNDS_TYPE_RANGE",
+        "lowerBound": { "unbounded": {} },
+        "upperBound": { "currentRow": {} },
+        "outputType": i64_type,
+        "invocation": "AGGREGATION_INVOCATION_ALL",
+    }});
+    let field = |i: usize| json!({ "selection": { "directReference": { "structField": { "field": i } }, "rootReference": {} } });
+    let first = json!({ "scalarFunction": {
+        "functionReference": functions.reference("equal"),
+        "outputType": { "bool": { "nullability": "NULLABILITY_NULLABLE" } },
+        "arguments": [{ "value": field(width) }, { "value": { "literal": { "i64": "1" } } }],
+    }});
+    let emit = |from: usize| json!({ "emit": { "outputMapping": (from..from + width).collect::<Vec<_>>() } });
+    Ok(json!({ "project": {
+        "common": emit(width + 1),
+        "input": { "filter": { "input": { "project": { "input": input, "expressions": [number] } }, "condition": first } },
+        "expressions": (0..width).map(field).collect::<Vec<_>>(),
+    }}))
+}
+
+/// How many columns a relation has; `None` for the kinds this does not know.
+fn width(relation: &Json) -> Option<usize> {
+    let (kind, body) = relation.as_object()?.iter().next()?;
+    if let Some(emitted) = body.pointer("/common/emit/outputMapping") {
+        return Some(emitted.as_array()?.len());
+    }
+    match kind.as_str() {
+        "project" => Some(width(&body["input"])? + body["expressions"].as_array()?.len()),
+        "filter" | "sort" | "fetch" => width(&body["input"]),
+        "cross" => Some(width(&body["left"])? + width(&body["right"])?),
+        "set" => width(&body["inputs"][0]),
+        "read" => match body.pointer("/projection/select/structItems") {
+            Some(items) => Some(items.as_array()?.len()),
+            None => Some(body.pointer("/baseSchema/names")?.as_array()?.len()),
+        },
+        _ => None,
+    }
+}
+
+/// A read that projects the place after its table's last column is of its `ROW_ID`, which its schema leaves out.
+pub fn named_row_ids(node: &mut Json) {
+    match node {
+        Json::Object(map) => {
+            if let Some(read) = map.get_mut("read") {
+                let columns = read.pointer("/baseSchema/names").and_then(Json::as_array).map_or(0, Vec::len);
+                let items = read.pointer("/projection/select/structItems").and_then(Json::as_array);
+                let past = |item: &Json| item["field"].as_u64() == Some(columns as u64);
+                if items.is_some_and(|items| items.iter().any(past)) {
+                    let names = read.pointer_mut("/baseSchema/names").and_then(Json::as_array_mut);
+                    names.into_iter().for_each(|names| names.push(ROW_ID.into()));
+                    let types = read.pointer_mut("/baseSchema/struct/types").and_then(Json::as_array_mut);
+                    let row_id = json!({ "i64": { "nullability": "NULLABILITY_NULLABLE" } });
+                    types.into_iter().for_each(|types| types.push(row_id.clone()));
+                }
+            }
+            map.values_mut().for_each(named_row_ids);
+        }
+        Json::Array(items) => items.iter_mut().for_each(named_row_ids),
+        _ => {}
+    }
+}
+
+/// One of a statement's slices: what runs here as a pipeline, its rows the client's.
+pub struct Slice {
+    pub id: i64,
+    /// A whole plan of one relation, with the statement's function extensions.
+    pub plan: Json,
+    /// Those whose rows the client sends, and their columns.
+    pub seams: Vec<(i64, SchemaRef)>,
+}
+
+pub fn slices(plan: &Json) -> Result<Vec<Slice>, LinkError> {
+    let relations = plan["relations"].as_array().ok_or_else(|| invalid("a plan has no relations"))?;
+    relations
+        .iter()
+        .map(|relation| {
+            let slice = extension(&relation["root"]["input"], "extensionSingle", SLICE_TYPE);
+            let slice = slice.ok_or_else(|| invalid("a plan's relation is not a Slice"))?;
+            let id = slice["detail"]["id"].as_i64().unwrap_or(0);
+            let mut own = relation.clone();
+            own["root"]["input"] = slice["input"].clone();
+            let mut seams = Vec::new();
+            read_seams(&mut own, &mut seams)?;
+            let mut plan = plan.clone();
+            plan["relations"] = json!([own]);
+            Ok(Slice { id, plan, seams })
+        })
+        .collect()
+}
+
+/// Makes each seam a read of the table its rows will be in.
+fn read_seams(node: &mut Json, seams: &mut Vec<(i64, SchemaRef)>) -> Result<(), LinkError> {
+    if let Some(seam) = extension(node, "extensionLeaf", SEAM_TYPE) {
+        let detail = &seam["detail"];
+        let id = detail["id"].as_i64().unwrap_or(0);
+        let types = detail["types"].as_array().ok_or_else(|| invalid("a Seam has no types"))?;
+        let names: Vec<String> = (0..types.len()).map(|i| format!("c{i}")).collect();
+        let schema = json!({ "names": names, "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" } });
+        let read: NamedStruct =
+            serde_json::from_value(schema.clone()).map_err(|e| LinkError::invalid_input(format!("a Seam: {e}")))?;
+        let state = SessionContext::new().state();
+        let extensions = Extensions::default();
+        let consumer = DefaultSubstraitConsumer::new(&extensions, &state);
+        let fields = from_substrait_named_struct(&consumer, &read)?;
+        seams.push((id, Arc::new(fields.as_arrow().clone())));
+        *node = json!({ "read": {
+            "baseSchema": schema,
+            "namedTable": { "names": [SEAMS.0, SEAMS.1, id.to_string()] },
+        }});
+        return Ok(());
+    }
+    match node {
+        Json::Object(map) => map.values_mut().try_for_each(|v| read_seams(v, seams)),
+        Json::Array(items) => items.iter_mut().try_for_each(|v| read_seams(v, seams)),
+        _ => Ok(()),
+    }
+}
+
+/// A write, as the client's plan says it. Its expressions are over the columns of its table, then its source's.
 pub struct WriteSpec {
-    pub verb: Verb,
     /// `None` for the link's own.
     pub catalog: Option<String>,
     pub schema: String,
     pub table: String,
     pub target_columns: Vec<String>,
-    pub set_columns: Vec<String>,
-    /// UPDATE/DELETE: which rows, over `target_columns`; absent for every row.
-    pub condition: Option<Json>,
-    /// UPDATE: the new value of each of `set_columns`, over `target_columns`.
-    pub values: Vec<Json>,
+    /// A plan of its rows: the statement's, with this for its one relation.
+    pub source: Option<Json>,
+    detail: Json,
 }
 
-const WRITE_TYPE: &str = "type.googleapis.com/crossing.Write";
-const SEAM_TYPE: &str = "type.googleapis.com/crossing.Seam";
-
-/// The `Write` a statement performs: the relation the root's `Slice` wraps. An INSERT wraps the
-/// client's rows (a `Seam`); an UPDATE or DELETE stands alone and names its rows by `condition`.
+/// The write a slice is, if it is one.
 pub fn write_of(plan: &Json) -> Result<Option<WriteSpec>, LinkError> {
-    let detail_type = |rel: &Json, kind: &str| -> Option<String> {
-        rel.get(kind)?.get("detail")?.get("@type")?.as_str().map(str::to_owned)
-    };
-    let Some(sliced) = plan.pointer("/relations/0/root/input/extensionSingle/input") else {
-        return Ok(None);
-    };
-    let (write, over_rows) = if detail_type(sliced, "extensionSingle").as_deref() == Some(WRITE_TYPE) {
-        (&sliced["extensionSingle"], true)
-    } else if detail_type(sliced, "extensionLeaf").as_deref() == Some(WRITE_TYPE) {
-        (&sliced["extensionLeaf"], false)
-    } else {
+    let root = &plan["relations"][0]["root"]["input"];
+    let write = extension(root, "extensionSingle", WRITE_TYPE).or_else(|| extension(root, "extensionLeaf", WRITE_TYPE));
+    let Some(write) = write else {
         return Ok(None);
     };
     let detail = &write["detail"];
-    let refuse = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what} yet")));
-    let verb = match detail["verb"].as_i64() {
-        Some(1) => Verb::Insert,
-        Some(2) => Verb::Update,
-        Some(3) => Verb::Delete,
-        _ => return refuse("MERGE or CREATE TABLE AS"),
-    };
-    if detail["merge"].as_bool() == Some(true) || detail["onConflict"].as_i64().unwrap_or(0) != 0 {
-        return refuse("ON CONFLICT or MERGE");
-    }
-    let nonempty = |key: &str| detail[key].as_array().is_some_and(|a| !a.is_empty());
-    if nonempty("returning") || nonempty("actions") {
-        return refuse("RETURNING");
-    }
-    match verb {
-        Verb::Insert if nonempty("values") => return refuse("DEFAULT VALUES"),
-        Verb::Insert if !over_rows || detail_type(&write["input"], "extensionLeaf").as_deref() != Some(SEAM_TYPE) => {
-            return refuse("an INSERT whose rows are not sent by the client");
-        }
-        Verb::Update | Verb::Delete if over_rows => return refuse("UPDATE … FROM or DELETE … USING"),
-        _ => {}
-    }
-    let strings = |key: &str| -> Vec<String> {
-        detail[key]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default()
-    };
+    let source = write.get("input").map(|input| {
+        let width = detail["sourceWidth"].as_u64().unwrap_or(0);
+        let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+        let mut source = plan.clone();
+        source["relations"] = json!([{ "root": { "input": input, "names": names } }]);
+        source
+    });
     Ok(Some(WriteSpec {
-        verb,
         catalog: detail["catalog"].as_str().filter(|c| !c.is_empty()).map(str::to_owned),
         schema: detail["schema"].as_str().unwrap_or("main").to_owned(),
         table: detail["table"].as_str().unwrap_or_default().to_owned(),
-        target_columns: strings("targetColumns"),
-        set_columns: strings("setColumns"),
-        condition: detail.get("condition").filter(|c| !c.is_null()).cloned(),
-        values: detail["values"].as_array().cloned().unwrap_or_default(),
+        target_columns: texts(&detail["targetColumns"]),
+        source,
+        detail: detail.clone(),
     }))
+}
+
+fn texts(node: &Json) -> Vec<String> {
+    node.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+}
+
+impl WriteSpec {
+    pub fn same_table(&self, other: &Self) -> bool {
+        (&self.catalog, &self.schema, &self.table) == (&other.catalog, &other.schema, &other.table)
+    }
+
+    pub fn returning(&self) -> bool {
+        self.detail["returning"].as_array().is_some_and(|r| !r.is_empty())
+    }
+
+    /// What it does, and to which rows. `target` and `source` are the columns its expressions name.
+    pub async fn action(
+        &self,
+        plan: &Json,
+        target: &SchemaRef,
+        source: Option<&SchemaRef>,
+    ) -> Result<(Action, Option<Expr>), LinkError> {
+        let refuse = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
+        let scope = Scope::new(plan, &self.target_columns, target, source)?;
+        let detail = &self.detail;
+        let condition = scope.maybe(detail.get("condition")).await?;
+        if detail["merge"].as_bool() == Some(true) {
+            let mut whens = Vec::new();
+            for action in detail["actions"].as_array().into_iter().flatten() {
+                let matched = match action["when"].as_str() {
+                    Some("WHEN_MATCHED") => Matched::Both,
+                    Some("WHEN_NOT_MATCHED_BY_TARGET") => Matched::SourceOnly,
+                    Some("WHEN_NOT_MATCHED_BY_SOURCE") => Matched::TargetOnly,
+                    other => return Err(invalid(&format!("a MERGE clause for {other:?}"))),
+                };
+                let then = match action["type"].as_str() {
+                    Some("MERGE_UPDATE") if matched != Matched::SourceOnly => Then::Update(scope.set(action).await?),
+                    Some("MERGE_DELETE") if matched != Matched::SourceOnly => Then::Delete,
+                    Some("MERGE_INSERT") if matched == Matched::SourceOnly => Then::Insert(scope.set(action).await?),
+                    Some("MERGE_DO_NOTHING") => Then::Nothing,
+                    other => return refuse(&format!("a MERGE clause that does {other:?}")),
+                };
+                whens.push(When { matched, condition: scope.maybe(action.get("condition")).await?, then });
+            }
+            return Ok((Action::Merge(whens), condition));
+        }
+        if detail["onConflict"].as_i64().unwrap_or(0) != 0 {
+            return refuse("this ON CONFLICT");
+        }
+        let columns = texts(&detail["setColumns"]);
+        Ok(match detail["verb"].as_i64() {
+            Some(1) => {
+                let width = source.map_or(0, |s| s.fields().len());
+                let distinct: HashSet<&String> = columns.iter().collect();
+                if distinct.len() != columns.len() || width != columns.len() {
+                    return Err(invalid("an INSERT names each column it sets once"));
+                }
+                if let Some(unknown) = columns.iter().find(|c| target.field_with_name(c).is_err()) {
+                    return Err(invalid(&format!("an INSERT sets {unknown:?}, which is not a column")));
+                }
+                (Action::Insert(columns), None)
+            }
+            Some(2) => {
+                let set = scope.assignments(columns, &detail["values"]).await?;
+                if set.is_empty() {
+                    return Err(invalid("an UPDATE sets no column"));
+                }
+                (Action::Update(set), condition)
+            }
+            Some(3) => (Action::Delete, condition),
+            _ => return refuse("CREATE TABLE AS"),
+        })
+    }
+}
+
+/// Reads a write's expressions, with the client plan's function extensions.
+struct Scope {
+    /// An extended expression, but for what it evaluates.
+    base: Json,
+    columns: Vec<Column>,
+}
+
+impl Scope {
+    fn new(
+        plan: &Json,
+        target_columns: &[String],
+        target: &SchemaRef,
+        source: Option<&SchemaRef>,
+    ) -> Result<Self, LinkError> {
+        let field = |c: &String| target.field_with_name(c).map_err(|e| LinkError::invalid_input(e.to_string()));
+        let mut types = target_columns.iter().map(|c| substrait_type(field(c)?.data_type())).collect::<Result<Vec<_>, _>>()?;
+        let mut columns: Vec<Column> = target_columns.iter().map(|c| Column::new(Some(TARGET), c)).collect();
+        for (i, field) in source.iter().flat_map(|s| s.fields()).enumerate() {
+            types.push(substrait_type(field.data_type())?);
+            columns.push(Column::new(Some(SOURCE), format!("c{i}")));
+        }
+        // By place: a column of the table's may be named as one of the source's.
+        let names: Vec<String> = (0..columns.len()).map(|i| format!("f{i}")).collect();
+        let mut base = json!({
+            "baseSchema": { "names": names, "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" } },
+        });
+        for key in ["version", "extensionUris", "extensionUrns", "extensions"] {
+            if let Some(value) = plan.get(key) {
+                base[key] = value.clone();
+            }
+        }
+        Ok(Self { base, columns })
+    }
+
+    async fn all(&self, expressions: &[Json]) -> Result<Vec<Expr>, LinkError> {
+        if expressions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut extended = self.base.clone();
+        let named = expressions.iter().enumerate();
+        extended["referredExpr"] =
+            named.map(|(i, e)| json!({ "expression": e, "outputNames": [format!("c{i}")] })).collect();
+        let extended = serde_json::from_value(extended).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
+        let read = from_substrait_extended_expr(&SessionContext::new().state(), &extended).await?;
+        read.exprs
+            .into_iter()
+            .map(|(expr, _)| {
+                let placed = expr.transform(|e| match &e {
+                    Expr::Column(c) => {
+                        let place = c.name.strip_prefix('f').and_then(|i| i.parse::<usize>().ok());
+                        let column = place.and_then(|i| self.columns.get(i));
+                        let column = column.ok_or_else(|| DataFusionError::Plan(format!("no column {c}")))?;
+                        Ok(Transformed::yes(Expr::Column(column.clone())))
+                    }
+                    _ => Ok(Transformed::no(e)),
+                });
+                Ok(placed?.data.unalias())
+            })
+            .collect()
+    }
+
+    async fn maybe(&self, expression: Option<&Json>) -> Result<Option<Expr>, LinkError> {
+        match expression.filter(|e| !e.is_null()) {
+            Some(expression) => Ok(self.all(std::slice::from_ref(expression)).await?.pop()),
+            None => Ok(None),
+        }
+    }
+
+    async fn assignments(&self, columns: Vec<String>, values: &Json) -> Result<Vec<(String, Expr)>, LinkError> {
+        let values = self.all(values.as_array().map(Vec::as_slice).unwrap_or_default()).await?;
+        if values.len() != columns.len() {
+            return Err(invalid("a write gives each column it sets one value"));
+        }
+        Ok(columns.into_iter().zip(values).collect())
+    }
+
+    async fn set(&self, action: &Json) -> Result<Vec<(String, Expr)>, LinkError> {
+        self.assignments(texts(&action["columns"]), &action["values"]).await
+    }
 }
 
 /// The catalogs of the tables a plan reads; `own` for a name without one.
@@ -235,13 +608,7 @@ pub fn catalogs_read<'a>(plan: &'a Json, own: &'a str) -> Vec<&'a str> {
     }
 }
 
-/// The types of a write's `target_columns`.
-fn types_of(write: &WriteSpec, schema: &SchemaRef) -> Result<Vec<Json>, LinkError> {
-    let field = |c: &String| schema.field_with_name(c).map_err(|e| LinkError::invalid_input(e.to_string()));
-    write.target_columns.iter().map(|c| substrait_type(field(c)?.data_type())).collect()
-}
-
-/// Substrait's spelling of an Arrow type, for the tables an UPDATE or DELETE reads.
+/// Substrait's spelling of an Arrow type, for what a write's expressions read.
 fn substrait_type(data_type: &DataType) -> Result<Json, LinkError> {
     let kind = match data_type {
         DataType::Boolean => "bool",
@@ -271,7 +638,7 @@ fn substrait_type(data_type: &DataType) -> Result<Json, LinkError> {
                 DataType::List(item) => ("list", json!({ "type": substrait_type(item.data_type())? })),
                 _ => {
                     return Err(LinkError::not_implemented(format!(
-                        "n6k-fusion does not serve UPDATE or DELETE on {other} columns yet"
+                        "n6k-fusion does not serve this write on {other} columns yet"
                     )));
                 }
             };
@@ -280,64 +647,6 @@ fn substrait_type(data_type: &DataType) -> Result<Json, LinkError> {
         }
     };
     Ok(json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } }))
-}
-
-/// `expressions` over a write's `target_columns`, read with the client plan's function extensions.
-pub async fn expressions_of_write(
-    plan: &Json,
-    write: &WriteSpec,
-    schema: &SchemaRef,
-    expressions: &[Json],
-) -> Result<Vec<Expr>, LinkError> {
-    if expressions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let types = types_of(write, schema)?;
-    let mut extended = json!({
-        "baseSchema": {
-            "names": write.target_columns,
-            "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" }
-        },
-        "referredExpr": expressions
-            .iter()
-            .enumerate()
-            .map(|(i, e)| json!({ "expression": e, "outputNames": [format!("c{i}")] }))
-            .collect::<Vec<_>>(),
-    });
-    for key in ["version", "extensionUris", "extensionUrns", "extensions"] {
-        if let Some(value) = plan.get(key) {
-            extended[key] = value.clone();
-        }
-    }
-    let extended = serde_json::from_value(extended).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-    let read = from_substrait_extended_expr(&SessionContext::new().state(), &extended).await?;
-    Ok(read.exprs.into_iter().map(|(expr, _)| expr).collect())
-}
-
-/// `SELECT target_columns..., values... FROM table WHERE condition` as a Substrait plan, keeping the
-/// client plan's function extensions so `condition` and `values` resolve.
-pub fn rows_of_write(plan: &Json, catalog: &str, write: &WriteSpec, schema: &SchemaRef) -> Result<Json, LinkError> {
-    let types = types_of(write, schema)?;
-    let mut rel = serde_json::json!({
-        "read": {
-            "baseSchema": {
-                "names": write.target_columns,
-                "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" }
-            },
-            "namedTable": { "names": [catalog, write.schema, write.table] }
-        }
-    });
-    if let Some(condition) = &write.condition {
-        rel = serde_json::json!({ "filter": { "input": rel, "condition": condition } });
-    }
-    if !write.values.is_empty() {
-        rel = serde_json::json!({ "project": { "input": rel, "expressions": write.values } });
-    }
-    let mut names: Vec<String> = write.target_columns.clone();
-    names.extend((0..write.values.len()).map(|i| format!("__n6k_value_{i}")));
-    let mut synthetic = plan.clone();
-    synthetic["relations"] = serde_json::json!([{ "root": { "input": rel, "names": names } }]);
-    Ok(synthetic)
 }
 
 #[cfg(test)]

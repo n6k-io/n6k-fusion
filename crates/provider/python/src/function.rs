@@ -6,17 +6,13 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::memory::MemTable;
-use datafusion::catalog::{Session, TableProvider};
-use datafusion::datasource::TableType;
-use datafusion::error::DataFusionError;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
-use datafusion::physical_plan::ExecutionPlan;
 
 use n6k_fusion_core::context::blocking;
-use n6k_fusion_core::database::{Database, DatabaseError, Deleter, Inserter, Rpc, TableInfo, Updater};
+use n6k_fusion_core::database::{DatabaseError, Deleter, Inserter, Merger, Rpc, TableInfo, Updater};
 use n6k_fusion_core::functions;
-use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::held::{Store, numbers_rows};
 
 /// Called for each scan of the table, so more than once by a query that joins it to itself; blocking.
 pub trait TableFunction: Send + Sync {
@@ -31,6 +27,7 @@ pub struct FunctionTable {
     pub inserter: Option<Arc<dyn Inserter>>,
     pub updater: Option<Arc<dyn Updater>>,
     pub deleter: Option<Arc<dyn Deleter>>,
+    pub merger: Option<Arc<dyn Merger>>,
 }
 
 impl FunctionTable {
@@ -92,7 +89,8 @@ fn insert_new<T>(
     Ok(())
 }
 
-impl Database for FunctionDatabase {
+#[async_trait]
+impl Store for FunctionDatabase {
     fn tables(&self) -> Vec<TableInfo> {
         self.tables
             .read()
@@ -104,17 +102,31 @@ impl Database for FunctionDatabase {
                 arrow_schema: Arc::clone(&table.schema),
                 schema_ipc: table.schema_ipc.clone(),
                 primary_keys: table.primary_keys.clone(),
+                unique_keys: Vec::new(),
+                row_ids: numbers_rows(&table.primary_keys, &table.schema),
                 verbs: table.verbs(),
             })
             .collect()
     }
 
-    fn table_provider(&self, schema: &str, table: &str, _: Option<&Transactions>) -> Option<Arc<dyn TableProvider>> {
-        let table = self.function_table(schema, table)?;
-        Some(Arc::new(FunctionTableProvider {
-            schema: Arc::clone(&table.schema),
-            function: Arc::clone(&table.function),
-        }))
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<Vec<RecordBatch>> {
+        let table = self
+            .function_table(schema, table)
+            .ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{table}")))?;
+        let function = Arc::clone(&table.function);
+        let batches = blocking(move || function.batches())
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .map_err(DataFusionError::Execution)?;
+        batches
+            .iter()
+            .map(|batch| {
+                // Checks the types a function returned against those it declared.
+                let batch = RecordBatch::try_new(Arc::clone(&table.schema), batch.columns().to_vec())?;
+                let wanted = columns.iter().map(|c| table.schema.index_of(c)).collect::<Result<Vec<_>, _>>()?;
+                Ok(batch.project(&wanted)?)
+            })
+            .collect()
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
@@ -138,46 +150,11 @@ impl Database for FunctionDatabase {
         self.function_table(schema, table)?.deleter.clone()
     }
 
+    fn merger(&self, schema: &str, table: &str) -> Option<Arc<dyn Merger>> {
+        self.function_table(schema, table)?.merger.clone()
+    }
+
     fn has_function(&self, name: &str, args: &[String]) -> bool {
         functions::has_function(name, args)
-    }
-}
-
-struct FunctionTableProvider {
-    schema: SchemaRef,
-    function: Arc<dyn TableFunction>,
-}
-
-impl std::fmt::Debug for FunctionTableProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FunctionTableProvider").field("schema", &self.schema).finish_non_exhaustive()
-    }
-}
-
-#[async_trait]
-impl TableProvider for FunctionTableProvider {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let function = Arc::clone(&self.function);
-        let batches = blocking(move || function.batches())
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .map_err(DataFusionError::Execution)?;
-        MemTable::try_new(Arc::clone(&self.schema), vec![batches])?
-            .scan(state, projection, filters, limit)
-            .await
     }
 }

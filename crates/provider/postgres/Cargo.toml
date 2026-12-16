@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 datafusion.workspace = true
-datafusion-federation.workspace = true
 datafusion-table-providers = { version = "0.16", features = ["postgres"] }
 futures.workspace = true
 n6k-fusion-core.workspace = true

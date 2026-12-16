@@ -5,6 +5,7 @@
 //! Names and argument types are DuckDB's spelling (`*`, `~~`, `count_star`; `DOUBLE`, `VARCHAR`).
 
 const FLOATS: &[&str] = &["DOUBLE", "FLOAT"];
+const INTEGERS: &[&str] = &["BIGINT", "INTEGER", "SMALLINT", "TINYINT"];
 const ORDERED: &[&str] = &["DOUBLE", "FLOAT", "BIGINT", "INTEGER", "SMALLINT", "TINYINT", "VARCHAR", "DATE"];
 
 pub fn has_function(name: &str, args: &[String]) -> bool {
@@ -12,8 +13,9 @@ pub fn has_function(name: &str, args: &[String]) -> bool {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let same_float = |a: &[&str]| matches!(a, [x, y] if x == y && FLOATS.contains(x));
     match name.as_str() {
-        // Integer arithmetic differs: DuckDB `/` is float division and overflow raises.
-        "+" | "-" | "*" | "/" => same_float(&args),
+        // Integers' `/` differs: DuckDB's is float division. The rest raise on overflow (`checked`).
+        "+" | "-" | "*" => same_float(&args) || matches!(args[..], [x, y] if x == y && INTEGERS.contains(&x)),
+        "/" => same_float(&args),
         "count_star" => args.is_empty(),
         "count" => args.len() == 1,
         // DuckDB sums integers into HUGEINT; DataFusion into BIGINT.
@@ -38,6 +40,8 @@ mod tests {
     #[test]
     fn answers() {
         assert!(has("*", &["DOUBLE", "DOUBLE"]));
+        assert!(has("+", &["BIGINT", "BIGINT"]));
+        assert!(!has("+", &["BIGINT", "INTEGER"]));
         assert!(!has("*", &["DOUBLE", "INTEGER"]));
         assert!(!has("/", &["INTEGER", "INTEGER"]));
         assert!(has("Upper", &["VARCHAR"]));

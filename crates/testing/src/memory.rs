@@ -3,14 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::catalog::TableProvider;
-use datafusion::catalog::memory::MemTable;
-use n6k_fusion_core::database::{Database, Deleter, Inserter, Rpc, RpcFunction, TableInfo, Updater};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::Expr;
+use n6k_fusion_core::database::{Deleter, Inserter, Rpc, RpcFunction, TableInfo, Updater};
 use n6k_fusion_core::functions;
-use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::held::Store;
 
 /// `(id, name, price, cat)`
 pub type Row = (i64, Option<String>, Option<f64>, Option<String>);
@@ -98,22 +99,26 @@ pub fn info(table: &str, schema: &SchemaRef, verbs: &[&'static str]) -> TableInf
         arrow_schema: Arc::clone(schema),
         schema_ipc: std::mem::take(StreamWriter::try_new(Vec::new(), schema).unwrap().get_mut()),
         primary_keys: vec!["id".to_owned()],
+        unique_keys: Vec::new(),
+        row_ids: true,
         verbs: verbs.to_vec(),
     }
 }
 
-impl Database for Memory {
+#[async_trait]
+impl Store for Memory {
     fn tables(&self) -> Vec<TableInfo> {
         ["hidden", "items"].map(|table| info(table, &items(), &["select", "insert", "update", "delete"])).to_vec()
     }
 
-    fn table_provider(&self, schema: &str, table: &str, _: Option<&Transactions>) -> Option<Arc<dyn TableProvider>> {
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<Vec<RecordBatch>> {
         let held = match (schema, table) {
             ("main", "items") => batch(&self.stored()),
             ("main", "hidden") => batch(&[row(1, SECRET, 1.0, "x")]),
-            _ => return None,
+            _ => return Err(DataFusionError::Plan(format!("no table {schema}.{table}"))),
         };
-        Some(Arc::new(MemTable::try_new(items(), vec![vec![held]]).unwrap()))
+        let wanted: Vec<usize> = columns.iter().map(|c| items().index_of(c).unwrap()).collect();
+        Ok(vec![held.project(&wanted)?])
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {

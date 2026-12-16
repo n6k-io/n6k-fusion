@@ -10,10 +10,10 @@
 //! value would run as SQL, and `'a''b'` is `a'b`. Values come from clients, so every one is rewritten
 //! before it becomes text.
 
-use std::any::Any;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
@@ -23,17 +23,23 @@ use datafusion::logical_expr::{
 };
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Ident, Value, ValueWithSpan, VisitMut, VisitorMut};
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect as ParsedAs;
+use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
-use datafusion_federation::get_table_source;
 
-use crate::plan::PostgresTable;
 use crate::types::{Column as Served, Tables, arrow_schema};
+use n6k_fusion_core::split::visible;
 use n6k_fusion_core::visible::typed;
+use n6k_fusion_core::write::{ROW_ID, SOURCE, TARGET, coerced};
 
 /// Rows come back in the plan's column order, named `c0, c1, …`.
 pub fn to_sql(plan: &LogicalPlan, tables: &Tables) -> Result<String> {
-    Ok(Writer { tables, relations: 0, fence: plan_can_fail(plan, tables)? }.relation(plan)?.sql)
+    Ok(relation(plan, tables)?.sql)
+}
+
+pub fn relation(plan: &LogicalPlan, tables: &Tables) -> Result<Relation> {
+    Writer { tables, relations: 0, fence: plan_can_fail(plan, tables)? }.relation(plan)
 }
 
 pub fn table_of<'a>(tables: &'a Tables, name: &TableReference) -> Result<&'a Vec<Served>> {
@@ -51,9 +57,9 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
 }
 
 /// A `SELECT` of `c0, c1, …`; `uuid` says which are uuids in Postgres, though the plan takes them for text.
-struct Relation {
-    sql: String,
-    uuid: Vec<bool>,
+pub struct Relation {
+    pub sql: String,
+    pub uuid: Vec<bool>,
 }
 
 /// What a column of the plan is called in the statement being written.
@@ -231,17 +237,19 @@ impl Writer<'_> {
         let mut columns = Vec::new();
         let name = self.name();
         for (i, column) in names.into_iter().enumerate() {
+            let plan = Column::new(Some(scan.table_name.clone()), column.clone());
+            let sql = Column::new(Some(name.as_str()), format!("c{i}"));
+            if column == ROW_ID && !served.iter().any(|c| c.name == ROW_ID) {
+                items.push(row_id(&table));
+                columns.push(Named { plan, sql, cast: None, uuid: false });
+                continue;
+            }
             let column_served = served
                 .iter()
                 .find(|c| c.name == column)
                 .ok_or_else(|| DataFusionError::Plan(format!("{} has no column {column}", scan.table_name)))?;
             items.push(served_column(&table, column_served));
-            columns.push(Named {
-                plan: Column::new(Some(scan.table_name.clone()), column),
-                sql: Column::new(Some(name.as_str()), format!("c{i}")),
-                cast: None,
-                uuid: column_served.uuid,
-            });
+            columns.push(Named { plan, sql, cast: None, uuid: column_served.uuid });
         }
         let mut read = format!(
             "{} FROM {}.{} AS \"{table}\"",
@@ -379,22 +387,6 @@ impl Writer<'_> {
     }
 }
 
-/// The filter on the rows of a scan's table that its grants set.
-fn visible(scan: &TableScan) -> Result<Option<Expr>> {
-    let source = get_table_source(&scan.source)?;
-    let table = source.as_ref().and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<PostgresTable>());
-    table
-        .map(|t| t.visible.clone())
-        .ok_or_else(|| DataFusionError::Plan(format!("{} is not a postgres table", scan.table_name)))
-}
-
-/// Whether `expr`, over the columns of `table`, can fail on some row.
-pub fn can_fail(expr: &Expr, table: &[Served]) -> Result<bool> {
-    let schema = DFSchema::try_from(arrow_schema(table).as_ref().clone())?;
-    let read = expr.column_refs();
-    Ok(expression_can_fail(expr, &schema) || table.iter().any(|c| narrows(c) && read.iter().any(|r| r.name == c.name)))
-}
-
 /// A numeric can be too large for the double it is served as.
 fn narrows(column: &Served) -> bool {
     column.cast.is_some() && column.data_type == DataType::Float64
@@ -498,8 +490,71 @@ pub fn row_expression(expr: &Expr, name: &str, table: &[Served]) -> Result<Strin
     render(cast_uuids(expr.clone(), &columns)?, &columns)
 }
 
+/// Stands for `row_id` until an expression has been rendered: no expression names a `ctid` otherwise, since a table
+/// cannot have a column of that name.
+const CTID: &str = "ctid";
+
+/// Where the row called `name` lies: its block, then its place there.
+fn row_id(name: &str) -> String {
+    let at = |i: usize| format!("((\"{name}\".ctid::text::point)[{i}])::bigint");
+    format!("({} * 65536 + {})", at(0), at(1))
+}
+
+/// The columns a write's expressions name: those of the table's row, and of its source's.
+pub struct Scope<'a> {
+    table: &'a [Served],
+    columns: Vec<Named>,
+    schema: Arc<DFSchema>,
+}
+
+impl<'a> Scope<'a> {
+    /// `row` and `source` are what the statement calls them.
+    pub fn new(table: &'a [Served], row: &str, source: Option<(&str, &SchemaRef, &[bool])>) -> Result<Self> {
+        let mut fields = arrow_schema(table).fields().to_vec();
+        let has_row_id = !table.iter().any(|c| c.name == ROW_ID);
+        if has_row_id {
+            fields.push(Arc::new(Field::new(ROW_ID, DataType::Int64, true)));
+        }
+        let mut schema = DFSchema::try_from_qualified_schema(TARGET, &Schema::new(fields))?;
+        let mut columns: Vec<Named> = table
+            .iter()
+            .map(|c| Named {
+                plan: Column::new(Some(TARGET), &c.name),
+                sql: Column::new(Some(row), &c.name),
+                cast: c.cast.map(|_| c.data_type.clone()),
+                uuid: c.uuid,
+            })
+            .collect();
+        if has_row_id {
+            let (plan, sql) = (Column::new(Some(TARGET), ROW_ID), Column::new(Some(row), CTID));
+            columns.push(Named { plan, sql, cast: None, uuid: false });
+        }
+        if let Some((name, fields, uuid)) = source {
+            schema = schema.join(&DFSchema::try_from_qualified_schema(SOURCE, fields)?)?;
+            columns.extend(uuid.iter().enumerate().map(|(i, uuid)| Named {
+                plan: Column::new(Some(SOURCE), format!("c{i}")),
+                sql: Column::new(Some(name), format!("c{i}")),
+                cast: None,
+                uuid: *uuid,
+            }));
+        }
+        Ok(Self { table, columns, schema: Arc::new(schema) })
+    }
+
+    pub fn expr(&self, expr: &Expr) -> Result<String> {
+        render(cast_uuids(coerced(expr.clone(), &self.schema)?, &self.columns)?, &self.columns)
+    }
+
+    pub fn can_fail(&self, expr: &Expr) -> Result<bool> {
+        let expr = coerced(expr.clone(), &self.schema)?;
+        let read = expr.column_refs();
+        let of_table = |c: &&Served| read.iter().any(|r| r.name == c.name && r.relation.as_ref().is_some_and(|r| r.table() == TARGET));
+        Ok(expression_can_fail(&expr, &self.schema) || self.table.iter().filter(of_table).any(narrows))
+    }
+}
+
 /// A column as it is served: through its cast.
-fn served_column(table: &str, column: &Served) -> String {
+pub fn served_column(table: &str, column: &Served) -> String {
     let cast = column.cast.map(|cast| format!("::{cast}")).unwrap_or_default();
     format!("\"{table}\".{}{cast}", quoted(&column.name))
 }
@@ -629,6 +684,22 @@ impl VisitorMut for Quote {
             Some(quote) => return ControlFlow::Break(format!("postgres has no {quote} identifiers")),
             None if ident.value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {}
             None => return ControlFlow::Break(format!("the name {:?} is not quoted", ident.value)),
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<String> {
+        let SqlExpr::CompoundIdentifier(name) = expr else {
+            return ControlFlow::Continue(());
+        };
+        if let [row, column] = &name[..]
+            && column.value == CTID
+        {
+            let parsed = Parser::new(&ParsedAs {}).try_with_sql(&row_id(&row.value)).and_then(|mut p| p.parse_expr());
+            match parsed {
+                Ok(parsed) => *expr = parsed,
+                Err(e) => return ControlFlow::Break(e.to_string()),
+            }
         }
         ControlFlow::Continue(())
     }

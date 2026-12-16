@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::RpcFunction;
+use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, ipc};
@@ -264,6 +265,98 @@ fn corrupt_arrow_gets_an_answer() {
             refused += usize::from(client.reply(link).await.is_err());
         }
         assert!(refused > 0);
+        still_serves(&served).await;
+    });
+}
+
+// Plans that write one table from another, and CTEs
+
+fn extension(kind: &str, name: &str, mut body: Json, detail: Json) -> Json {
+    body["detail"] = detail;
+    body["detail"]["@type"] = format!("type.googleapis.com/crossing.{name}").into();
+    json!({ kind: body })
+}
+
+fn cte_ref(cte: usize) -> Json {
+    extension("extensionLeaf", "CteRef", json!({}), json!({ "cte": cte }))
+}
+
+fn with_cte(cte: usize, definition: Json, body: Json) -> Json {
+    extension("extensionMulti", "MaterializedCte", json!({ "inputs": [definition, body] }), json!({ "cte": cte }))
+}
+
+/// `main.items` is granted, and `main.hidden` is not.
+#[test]
+fn source_of_a_write_cannot_be_an_ungranted_table() {
+    run(async {
+        let memory = Arc::new(Memory::new(&held()));
+        let grants = ["select", "insert", "update", "delete"].map(|verb| GrantSpec {
+            schema: "main".to_owned(),
+            table: "items".to_owned(),
+            verb: verb.to_owned(),
+            filter: None,
+        });
+        let governed = Governed::new(Arc::clone(&memory) as _, grants.into()).unwrap();
+        let mut client = Client::new(&serving([("db", Arc::new(governed))]), &["db"]).await;
+        for fixture in ["merge_same", "update_from_same", "delete_using_same"] {
+            let plan = plans::fixture(fixture).to_string().replace("\"more\"", "\"hidden\"");
+            let error = client.alone(1, &serde_json::from_str(&plan).unwrap()).await.unwrap_err();
+            assert!(error.contains("n6k-fusion refuses") && error.contains("hidden"), "{fixture}: {error}");
+        }
+        let hidden = with_cte(0, plans::table(&["db", "main", "hidden"]), cte_ref(0));
+        let error = client.alone(1, &plans::query(hidden, 4)).await.unwrap_err();
+        assert!(error.contains("n6k-fusion refuses"), "{error}");
+        assert_eq!(memory.stored(), held());
+    });
+}
+
+/// Each reads the one before it twice: the last stands for 2^20 reads.
+#[test]
+fn ctes_that_double_are_refused() {
+    run(async {
+        let served = served();
+        let twice = |cte| json!({ "set": { "op": "SET_OP_UNION_ALL", "inputs": [cte_ref(cte), cte_ref(cte)] } });
+        let body = (1..21).rev().fold(cte_ref(20), |body, cte| with_cte(cte, twice(cte - 1), body));
+        let plan = plans::query(with_cte(0, plans::table(ITEMS), body), 4);
+        let error = Client::new(&served, &["db"]).await.alone(1, &plan).await.unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+        still_serves(&served).await;
+    });
+}
+
+/// Each is 20 filters on the one before it: no part of the text is deep, but the last stands for 300.
+#[test]
+fn ctes_that_deepen_are_refused() {
+    run(async {
+        let served = served();
+        let filters = |cte| (0..20).fold(cte_ref(cte), |input, _| plans::filter(input, plans::literal("boolean", true)));
+        let body = (1..16).rev().fold(cte_ref(15), |body, cte| with_cte(cte, filters(cte - 1), body));
+        let plan = plans::query(with_cte(0, plans::table(ITEMS), body), 4);
+        let error = Client::new(&served, &["db"]).await.alone(1, &plan).await.unwrap_err();
+        assert!(error.contains("too deep"), "{error}");
+        still_serves(&served).await;
+    });
+}
+
+#[test]
+fn cte_read_outside_its_body_is_refused() {
+    run(async {
+        let plan = plans::query(cte_ref(0), 4);
+        let error = Client::new(&served(), &["db"]).await.alone(1, &plan).await.unwrap_err();
+        assert!(error.contains("outside its body"), "{error}");
+    });
+}
+
+/// `main.items` has four columns, and a row id after them.
+#[test]
+fn column_that_is_not_there_is_an_error() {
+    run(async {
+        let served = served();
+        for place in [5, 99] {
+            let mut read = plans::table(ITEMS);
+            read["read"]["projection"] = json!({ "select": { "structItems": [{ "field": place }] } });
+            Client::new(&served, &["db"]).await.alone(1, &plans::query(read, 1)).await.unwrap_err();
+        }
         still_serves(&served).await;
     });
 }

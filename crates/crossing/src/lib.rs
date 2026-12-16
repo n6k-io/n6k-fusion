@@ -1,7 +1,6 @@
 pub mod connection;
 mod error;
 pub mod frame;
-mod pending;
 mod plan;
 mod rpc;
 mod security;
