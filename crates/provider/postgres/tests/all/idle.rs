@@ -10,7 +10,7 @@ use n6k_fusion_testing::client::{Client, Link, ROWS, ipc, payload};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, batch, row};
 use n6k_fusion_testing::plans::{all_of, captured};
-use n6k_fusion_testing::{run, serving_until_idle};
+use n6k_fusion_testing::{given_back, run, serving_until_idle};
 
 use crate::upstream::InPostgres;
 
@@ -58,7 +58,7 @@ fn transaction_without_a_next_statement_lets_go_of_its_connection_and_locks() {
         client.still_answers().await;
         assert!(client.answered().is_none());
         assert_eq!(client.alone(1, &all_of(ITEMS)).await.unwrap()[0].num_rows(), 1);
-        assert_eq!(served.memory.used(), 0);
+        given_back(&served).await;
     });
 }
 
@@ -74,7 +74,8 @@ fn insert_whose_rows_stop_coming_is_ended() {
         client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
         client.still_answers().await;
         postgres.settles().await;
-        assert_eq!((postgres.stored().await, served.memory.used()), (vec![], 0));
+        assert_eq!(postgres.stored().await, []);
+        given_back(&served).await;
     });
 }
 

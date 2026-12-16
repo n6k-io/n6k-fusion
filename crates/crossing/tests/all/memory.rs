@@ -19,7 +19,7 @@ use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::{self, Client};
 use n6k_fusion_testing::memory::{Memory, Row, batch, info, items, row};
 use n6k_fusion_testing::plans::{self, Functions, WIDTH, a, captured, field};
-use n6k_fusion_testing::{run, serving_within};
+use n6k_fusion_testing::{given_back, run, serving_within};
 use serde_json::{Value as Json, json};
 
 const MB: usize = 1 << 20;
@@ -83,17 +83,6 @@ const ITEMS: &[&str] = &["db", "main", "items"];
 /// Each client may use 16 MB.
 fn large() -> Arc<Served> {
     serving_within(ServerMemory::new(1024 * MB, 16 * MB), [("db", Arc::new(Large) as _)])
-}
-
-/// Soon, nothing is counted any more.
-async fn given_back(served: &Served) {
-    for _ in 0..200 {
-        if served.memory.used() == 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{} bytes are still counted", served.memory.used());
 }
 
 async fn is_refused(plan: &Json) {
