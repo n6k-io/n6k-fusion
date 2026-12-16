@@ -98,13 +98,18 @@ Not a link: a plain request. The client lists RPCs from `TABLES_LIST`'s `functio
 `default` as SQL text or null). With `rpc_signatures` open, the client turns named arguments into positions,
 so `args` is positional and omitted trailing arguments take the server's defaults.
 
-Reply: `RESP_SCHEMA` (schema message), one `RESP_CHUNK {arrow: true}` or more per batch (n6k-fusion
-keeps to the row limit below), each taking one `CREDIT`, a final
+The client casts an argument to its parameter's `type` only where there is no `default`; it lists one that has a default as
+`ANY`, and sends what it is given. n6k-fusion checks each, and answers `ERR` for one of another type. Dates, times,
+UUIDs and lists come as text, as DuckDB prints them: `[a, 'b c', NULL]`, with `'` and `\` escaped by `\` within quotes.
+
+Reply: `RESP_SCHEMA` (schema message) before the function has given any rows, one `RESP_CHUNK {arrow: true}` or more per
+batch (n6k-fusion keeps to the row limit below), each taking one `CREDIT`, a final
 `RESP_CHUNK {arrow: true}` holding the end-of-stream marker (no credit), then `RESP_END {rowcount: null}`.
-`WHERE` on an RPC's result runs on the client.
+Chunks are sent as the function gives them. Without credit it is not asked for more. One that fails midway ends in `ERR`,
+after the rows it gave. `WHERE` on an RPC's result runs on the client.
 
 `CANCEL {id}` gets `RESP_END {cancelled: true}` unless the request already ended; `CANCEL {ns, id: 0}` closes the
-session without a reply.
+session without a reply. Either stops the function, as does the end of the socket.
 
 ## Hello
 

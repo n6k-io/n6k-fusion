@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import threading
 import weakref
@@ -88,6 +89,14 @@ class Provider:
         if server not in self._servers:
             self._servers.append(server)
 
+    def _loop(self) -> asyncio.AbstractEventLoop:
+        """That of a server that serves this: what is async runs there."""
+        loops = [server._loop for ref in self._servers if (server := ref()) is not None]
+        loop = next((loop for loop in loops if loop is not None and loop.is_running()), None)
+        if loop is None:
+            raise RuntimeError("what is async ran before its server served")
+        return loop
+
     def _govern(self, database: _core.Database) -> tuple[_core.Database, Problems]:
         """``database`` with the views of this, under its grants, whatever servers grant of it."""
         unfit: Problems = []
@@ -147,6 +156,8 @@ class Provider:
         """Replaces all the grants of this, those given with a table or an RPC too, from each client's next statement on.
         Attached clients are told. A table that a server's own grants then no longer fit is logged and not served there."""
         specs = specs_of(grants)
+        # What fits no longer for another reason must not keep the owner from taking a grant back.
+        named = {"*" if on is None else ".".join(on) for on, _ in specs}
         with self._lock:
             before = self._grants, self._passes
             self._grants, self._passes = specs, False
@@ -154,7 +165,8 @@ class Provider:
                 if (database := self._current()) is None:
                     return
                 for of, why in self._govern(database)[1]:
-                    raise ValueError(f"{of}: {why}")
+                    if of in named:
+                        raise ValueError(f"{of}: {why}")
                 warn(self._replace(database), [])
             except ValueError:
                 self._grants, self._passes = before

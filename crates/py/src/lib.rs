@@ -271,9 +271,9 @@ struct PyConnection {
 #[pymethods]
 impl PyConnection {
     #[new]
-    /// `context`: what the host knows of this client after its own auth. `text`: `mcp` or `jsonrpc`, if the host
-    /// answers it.
-    fn new(server: &PyServer, context: &Bound<'_, PyDict>, text: Option<&str>) -> PyResult<Self> {
+    /// `context`: what the host knows of this client after its own auth. `text`: those of `mcp` and `jsonrpc` that
+    /// the host answers.
+    fn new(server: &PyServer, context: &Bound<'_, PyDict>, text: Vec<String>) -> PyResult<Self> {
         let mut values = BTreeMap::new();
         for (name, value) in context.iter() {
             let name: String = name.extract()?;
@@ -284,10 +284,7 @@ impl PyConnection {
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         let connection = Connection::new(Arc::clone(&server.served), Arc::new(values), runtime, sender);
         Ok(Self {
-            inner: Some(match text {
-                Some(name) => connection.with_text(name),
-                None => connection,
-            }),
+            inner: Some(connection.with_text(text)),
             outbound: Arc::new(Mutex::new(receiver)),
         })
     }
@@ -302,9 +299,9 @@ impl PyConnection {
         Ok((frames.iter().map(|f| PyBytes::new(py, f)).collect(), close))
     }
 
-    /// Whether the client offered `text`, once it has said hello.
-    fn takes_text(&self) -> bool {
-        self.inner.as_ref().is_some_and(Connection::takes_text)
+    /// Those of `text` the client offered, once it has said hello.
+    fn text(&self) -> Vec<String> {
+        self.inner.as_ref().map(|connection| connection.text().to_vec()).unwrap_or_default()
     }
 
     /// Awaits the next frame to send that `receive` did not return; `None` once the connection is closed.

@@ -145,7 +145,9 @@ class Server:
         specs = specs_of(grants)
         with self._entry(name).provider._lock:
             served = self._entry(name)
-            governed = _governed(name, served.provider, served.database, specs)
+            governed, problems = served.provider._govern(served.database)[0].governed(specs)
+            for of, why in problems:
+                raise ValueError(f"{name}: {of}: {why}")
             again = served.again()
             changes = [] if again is None else list(again._changes(governed))
             self._core.replace(name, governed)
@@ -189,14 +191,17 @@ class Server:
         none). It may be async, and take its time. ``PermissionError(reason)`` refuses the client, who is told the
         reason; any other error is logged, and the client told only that there was one.
 
-        ``text`` is ``{"mcp": handler}`` or ``{"jsonrpc": handler}``, for the text frames the client sends on the same
-        socket. ``await handler(session)`` runs for a client that offers it, and is cancelled when the client leaves
-        (``TextSession``). An error in it is logged, and the client's SQL goes on."""
+        ``text`` is ``{"mcp": handler}``, ``{"jsonrpc": handler}`` or both, for the text frames the client sends on the
+        same socket. ``await handler(session)`` runs once for a client that offers either, and is cancelled when the
+        client leaves (``TextSession``). Both must be the same handler, which tells their messages apart by method: both
+        are JSON-RPC, and a frame does not say which it is. An error in it is logged, and the client's SQL goes on."""
         if context is not None and authenticate is not None:
             raise ValueError("serve takes a context or authenticate, not both")
-        if text is not None and (len(text) != 1 or not text.keys() <= {"mcp", "jsonrpc"}):
-            raise ValueError(f"text has one handler, for 'mcp' or 'jsonrpc', not {sorted(text)}")
-        capability, handler = next(iter(text.items())) if text else (None, None)
+        if text is not None and not (text and text.keys() <= {"mcp", "jsonrpc"}):
+            raise ValueError(f"text has a handler for 'mcp', 'jsonrpc' or both, not {sorted(text)}")
+        names, handlers = list(text or {}), list((text or {}).values())
+        if any(handler != handlers[0] for handler in handlers):
+            raise ValueError("text has one handler: a frame does not say whether it is for 'mcp' or 'jsonrpc'")
         self._loop = asyncio.get_running_loop()
         if self._on_event is not None and (self._telling is None or self._telling.get_loop() is not self._loop):
             self._telling = self._loop.create_task(_tell(self._core, self._on_event))
@@ -231,11 +236,11 @@ class Server:
             if authenticate is not None and (token := _core.token_of(hello)) is not None:
                 context = await _authenticated(authenticate, token, following, send)
                 try:
-                    connection = Connection(self._core, context, capability)
+                    connection = Connection(self._core, context, names)
                 except Exception as exc:
                     raise _broken(exc, token) from None
             else:
-                connection = Connection(self._core, context or {}, capability)
+                connection = Connection(self._core, context or {}, names)
             tasks.append(asyncio.create_task(forward_link_frames(connection)))
             message: bytes | str = hello
             while True:
@@ -246,9 +251,9 @@ class Server:
                     if close:
                         await websocket.close(code=1002)
                         return
-                    if session is None and handler is not None and connection.takes_text():
-                        session = TextSession(dict(context or {}), _unless_gone(send))
-                        tasks.append(asyncio.create_task(_converse(handler, session)))
+                    if session is None and (granted := connection.text()):
+                        session = TextSession(dict(context or {}), frozenset(granted), _unless_gone(send))
+                        tasks.append(asyncio.create_task(_converse(handlers[0], session)))
                 elif session is not None and not session._take(message):
                     await websocket.close(code=1008)
                     return

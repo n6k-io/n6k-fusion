@@ -8,9 +8,11 @@ license.workspace = true
 arrow = { version = "=60.2.0", default-features = false, features = ["ffi"] }
 async-trait.workspace = true
 datafusion.workspace = true
+futures.workspace = true
 n6k-fusion-core.workspace = true
 pyo3.workspace = true
 rmpv.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 n6k-fusion-testing.workspace = true

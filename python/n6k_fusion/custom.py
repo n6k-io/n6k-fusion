@@ -74,12 +74,8 @@ class CustomProvider(Provider):
         """``value``, awaited on the event loop of a server that serves if it is awaitable. Runs off that loop."""
         if not inspect.isawaitable(value):
             return value
-        loops = [server._loop for ref in self._servers if (server := ref()) is not None]
-        loop = next((loop for loop in loops if loop is not None and loop.is_running()), None)
-        if loop is None:
-            raise RuntimeError("an async method ran before its server served")
         values = _context._current.get({})
-        return asyncio.run_coroutine_threadsafe(_awaited(value, values), loop).result()
+        return asyncio.run_coroutine_threadsafe(_awaited(value, values), self._loop()).result()
 
     def _open(self) -> _core.Database:
         schemas = {split_name(table): schema for table, schema in self.tables().items()}

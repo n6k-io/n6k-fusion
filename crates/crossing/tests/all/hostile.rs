@@ -1,17 +1,17 @@
 //! SECURITY.md: frames and plans no n6k client would send.
 
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use async_trait::async_trait;
+use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::RpcFunction;
+use n6k_fusion_core::database::{Answer, RpcFunction};
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, ipc, payload};
-use n6k_fusion_testing::memory::{Memory, Row, batch, items, row};
+use n6k_fusion_testing::memory::{Memory, Row, batch, row};
 use n6k_fusion_testing::{plans, run, serving};
 use rmpv::Value;
 use serde_json::{Value as Json, json};
@@ -112,21 +112,19 @@ fn huge_credit_is_harmless() {
     });
 }
 
-/// Returns once the test drops its end.
-struct Waits(Mutex<Receiver<()>>);
+struct Waits;
 
+#[async_trait]
 impl RpcFunction for Waits {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
-        let _ = self.0.lock().unwrap().recv();
-        Ok((items(), Vec::new()))
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        std::future::pending().await
     }
 }
 
 #[test]
 fn advertised_request_limit_holds() {
     run(async {
-        let (_release, waits) = channel();
-        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits(Mutex::new(waits))));
+        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits));
         let mut client = Client::new(&serving([("db", Arc::new(database))]), &["db"]).await;
         for id in 1..=MAX_CONCURRENT_REQS + 1 {
             assert!(client.answered().is_none(), "request {} was refused", id - 1);

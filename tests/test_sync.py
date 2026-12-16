@@ -41,6 +41,15 @@ def heard(
         time.sleep(0.02)
 
 
+def lists(client: duckdb.DuckDBPyConnection, expected: list[tuple[object]]) -> None:
+    """As ``heard``, of which tables there are."""
+    tables = "SELECT table_name FROM duckdb_tables() WHERE database_name = 'pg' ORDER BY 1"
+    deadline = time.monotonic() + 5
+    while (found := run_within(client, tables)) != expected:
+        assert time.monotonic() < deadline, found
+        time.sleep(0.02)
+
+
 USER_COLUMNS: list[tuple[object, object]] = [("id", "BIGINT"), ("name", "VARCHAR"), ("tenant", "BIGINT")]
 ORDER_COLUMNS: list[tuple[object, object]] = [("oid", "BIGINT"), ("user_id", "BIGINT"), ("total", "DOUBLE")]
 
@@ -108,6 +117,7 @@ def test_filter_whose_column_is_gone(
     caplog.clear()
     upstream.sync()
     assert not caplog.records
+    lists(pg, [("orders",), ("users",)])
     assert run_within(pg, "SELECT oid FROM pg.public.orders ORDER BY oid") == [(10,), (13,)]
 
 
@@ -117,11 +127,7 @@ def test_dropped_table(
     admin.execute("DROP TABLE public.orders")
     upstream.sync()
     assert "public.orders" in caplog.text
-    tables = "SELECT table_name FROM duckdb_tables() WHERE database_name = 'pg'"
-    deadline = time.monotonic() + 5
-    while run_within(pg, tables) != [("users",)]:
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
+    lists(pg, [("users",)])
 
 
 def test_filters_on_the_context_stay_bound(

@@ -431,3 +431,20 @@ def test_of_no_table(database: Functions, server: Server, host: str) -> None:
     database.view("main.one")(lambda: "SELECT 1 AS a UNION ALL SELECT 2")
     server.add("d", database)
     assert run_within(connect(host, "ann/1"), "SELECT sum(a) FROM d.main.one") == [(3,)]
+
+
+def test_grants_can_be_taken_back_while_a_view_does_not_fit(pg_tables: None, server: Server, host: str) -> None:
+    held = InPostgres()
+    made = held.make(ROWS)
+    made.view("main.v")(lambda: "SELECT name FROM main.items")
+    server.add("d", made)
+    client = connect(host, "ann/1")
+    with held.connect() as conn:
+        conn.execute("ALTER TABLE main.items RENAME COLUMN name TO who")
+    made.sync()  # type: ignore[attr-defined]
+    server.set_grants("d", {"main.items": {"select": True}})
+    soon(lambda: tables(client), ["items"])
+    made.set_grants({"main.hidden": {"select": True}})
+    soon(lambda: tables(client), [])
+    with pytest.raises(ValueError, match="main.v"):
+        made.set_grants({"main.v": {"select": True}})

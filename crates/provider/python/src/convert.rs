@@ -82,7 +82,7 @@ pub fn scalar_to_python<'py>(py: Python<'py>, value: &ScalarValue) -> PyResult<B
 }
 
 /// Batches of anything with `__arrow_c_stream__` (a `pa.Table`, a `pa.RecordBatchReader`), as far as the client's memory goes.
-fn batches_of(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+pub fn batches_of(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     let capsule = table.call_method0("__arrow_c_stream__")?;
     let capsule = capsule.cast::<PyCapsule>()?;
     let stream = capsule.pointer_checked(Some(c"arrow_array_stream"))?.as_ptr() as *mut FFI_ArrowArrayStream;

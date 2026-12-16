@@ -5,6 +5,7 @@ mod callbacks;
 mod contract;
 mod convert;
 mod function;
+mod rpc;
 mod scan;
 
 pub use callbacks::{PyFunctionDatabase, scan_database};

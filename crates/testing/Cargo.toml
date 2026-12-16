@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 datafusion.workspace = true
+futures.workspace = true
 n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
 rmpv.workspace = true

@@ -143,8 +143,8 @@ pub struct Connection {
     runtime: Handle,
     outbound: Outbound,
     greeted: bool,
-    /// What the host answers text frames with, `mcp` or `jsonrpc`, and whether the client offered it.
-    text: Option<(String, bool)>,
+    /// What the host answers text frames as, of `mcp` and `jsonrpc`; once greeted, those the client offered.
+    text: Vec<String>,
     sessions: BTreeMap<i64, Session>,
     links: HashMap<(i64, i64), LinkState>,
     /// By the `txn` its links were opened with.
@@ -336,7 +336,7 @@ impl Connection {
             runtime,
             outbound,
             greeted: false,
-            text: None,
+            text: Vec::new(),
             sessions: BTreeMap::new(),
             links: HashMap::new(),
             transactions: HashMap::new(),
@@ -346,15 +346,15 @@ impl Connection {
         }
     }
 
-    /// Text frames are for the host to answer, as the capability `name` says.
-    pub fn with_text(mut self, name: &str) -> Self {
-        self.text = Some((name.to_owned(), false));
+    /// Text frames are for the host to answer, as the capabilities `names` say.
+    pub fn with_text(mut self, names: Vec<String>) -> Self {
+        self.text = names;
         self
     }
 
-    /// Whether the client has offered what `with_text` named.
-    pub fn takes_text(&self) -> bool {
-        self.text.as_ref().is_some_and(|(_, offered)| *offered)
+    /// Those of `with_text` that the client has been granted.
+    pub fn text(&self) -> &[String] {
+        if self.greeted { &self.text } else { &[] }
     }
 
     fn scope(&self) -> Scope {
@@ -752,12 +752,8 @@ impl Connection {
         self.greeted = true;
         let offered = header.strings("capabilities");
         let mut caps = intersect(&offered, SERVER_HELLO_CAPS);
-        if let Some((name, taken)) = &mut self.text
-            && offered.contains(name)
-        {
-            *taken = true;
-            caps.push(name.clone());
-        }
+        self.text.retain(|name| offered.contains(name));
+        caps.extend(self.text.iter().cloned());
         Ok(vec![encode(
             vec![
                 ("t", FT_HELLO_ACK.into()),

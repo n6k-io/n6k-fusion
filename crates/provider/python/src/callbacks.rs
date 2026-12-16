@@ -4,15 +4,15 @@ use arrow::ffi_stream::FFI_ArrowArrayStream;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator};
-use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, RpcFunction, Updater, schema_ipc};
+use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, Updater, schema_ipc};
 use n6k_fusion_core::write::Rows;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyCapsule, PyDict, PyString};
-use rmpv::Value;
+use pyo3::types::{PyBool, PyCapsule, PyString};
 
-use crate::convert::{call, call_for_batches, served_schema, to_python};
+use crate::convert::{call, call_for_batches, served_schema};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
+use crate::rpc::PyRpc;
 use crate::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
 
 /// The host's schema as it is served, and that encoded.
@@ -205,25 +205,6 @@ impl Scanner for PyScanner {
     }
 }
 
-/// `function(kwargs: dict) -> pa.Table`.
-struct PyRpc {
-    function: Py<PyAny>,
-    returns: SchemaRef,
-}
-
-impl RpcFunction for PyRpc {
-    fn call(&self, args: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
-        let batches = Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
-            let kwargs = PyDict::new(py);
-            for (name, value) in &args {
-                kwargs.set_item(name, to_python(py, value)?)?;
-            }
-            call_for_batches(py, &self.function, (kwargs,))
-        });
-        Ok((Arc::clone(&self.returns), batches.map_err(|e| e.to_string())?))
-    }
-}
-
 /// `tables`: `(schema, table, schema IPC, primary keys)`.
 pub fn scan_database(
     tables: Vec<(String, String, Vec<u8>, Vec<String>)>,
@@ -306,7 +287,7 @@ impl PyFunctionDatabase {
         let (returns, _) = served(&returns_ipc)?;
         let rpc = Rpc {
             params: params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect(),
-            function: Arc::new(PyRpc { function, returns }),
+            function: Arc::new(PyRpc { function: Arc::new(function), returns }),
         };
         self.inner.add_rpc(schema, name, rpc).map_err(|e| PyValueError::new_err(e.to_string()))
     }

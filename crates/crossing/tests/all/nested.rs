@@ -1,12 +1,12 @@
 //! A database under grants, served under grants again: neither may show or change what the other does not.
 
+use async_trait::async_trait;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{Database, RpcFunction};
+use n6k_fusion_core::database::{Answer, Database, RpcFunction};
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::Client;
@@ -172,9 +172,10 @@ fn filter_on_the_inner_context_alone_is_bound() {
 
 struct Answers;
 
+#[async_trait]
 impl RpcFunction for Answers {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
-        Ok((memory::items(), vec![batch(&four())]))
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        memory::answer(vec![batch(&four())])
     }
 }
 

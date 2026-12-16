@@ -129,7 +129,40 @@ async def test_too_many_messages_close_the_socket(hosting: Hosting) -> None:
         assert closed.value.rcvd is not None and closed.value.rcvd.code == 1008
 
 
-@pytest.mark.parametrize("text", [{}, {"mcp": echo, "jsonrpc": echo}, {"soap": echo}], ids=["none", "both", "unknown"])
-async def test_one_handler_for_a_known_capability(server: Server, text: dict[str, object]) -> None:
-    with pytest.raises(ValueError, match="one handler"):
+@pytest.mark.parametrize("offers", [["mcp"], ["jsonrpc"], ["jsonrpc", "mcp"]], ids="+".join)
+async def test_one_handler_for_both(hosting: Hosting, offers: list[str]) -> None:
+    class Host:
+        sessions = 0
+
+        async def handler(self, session: TextSession) -> None:
+            self.sessions += 1
+            async for message in session:
+                await session.send(f"{sorted(session.capabilities)} {message}")
+
+    host = Host()
+    async with websockets.connect(f"ws://{hosting(text={'mcp': host.handler, 'jsonrpc': host.handler})}/ws") as ws:
+        granted = await greeted(ws, *offers)
+        assert granted[0] == "crossing" and sorted(granted[1:]) == sorted(offers)
+        for message in ("a", "b"):
+            await ws.send(message)
+            assert await said(ws) == f"{sorted(offers)} {message}"
+    assert host.sessions == 1
+
+
+async def other(session: TextSession) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    "text, why",
+    [
+        ({}, "handler for"),
+        ({"soap": echo}, "soap"),
+        ({"mcp": echo, "soap": echo}, "soap"),
+        ({"mcp": echo, "jsonrpc": other}, "one handler"),
+    ],
+    ids=["none", "unknown", "one unknown", "different"],
+)
+async def test_handlers_that_are_refused(server: Server, text: dict[str, object], why: str) -> None:
+    with pytest.raises(ValueError, match=why):
         await server.serve(None, text=text)  # type: ignore[arg-type]

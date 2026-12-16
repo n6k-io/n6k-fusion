@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::ipc::writer::StreamWriter;
+use futures::StreamExt;
 use rmpv::Value;
 use tokio::sync::Semaphore;
 
@@ -8,6 +9,7 @@ use crate::event::{Entry, Outcome};
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
 use n6k_fusion_core::database::{Rpc, RpcFunction};
+use n6k_fusion_core::memory::Kept;
 
 pub struct RpcError {
     pub exception_type: &'static str,

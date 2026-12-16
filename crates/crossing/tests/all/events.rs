@@ -1,13 +1,13 @@
 //! What a host is told of what its clients do.
 
+use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::RpcFunction;
+use n6k_fusion_core::database::{Answer, RpcFunction};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::*;
@@ -29,8 +29,9 @@ fn ann() -> Context {
 
 struct Fails;
 
+#[async_trait]
 impl RpcFunction for Fails {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
         Err("no such luck".to_owned())
     }
 }

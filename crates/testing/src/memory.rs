@@ -9,7 +9,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Sche
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
-use n6k_fusion_core::database::{Deleter, Inserter, Rpc, RpcFunction, TableInfo, Updater};
+use futures::StreamExt;
+use n6k_fusion_core::database::{Answer, Deleter, Inserter, Rpc, RpcFunction, TableInfo, Updater};
 use n6k_fusion_core::functions;
 use n6k_fusion_core::held::Store;
 
@@ -61,6 +62,11 @@ pub fn rows(batches: &[RecordBatch]) -> Vec<Row> {
             })
         })
         .collect()
+}
+
+/// What an `RpcFunction` gives, all at once.
+pub fn answer(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Answer), String> {
+    Ok((items(), futures::stream::iter([Ok(batches)]).boxed()))
 }
 
 type Rows = Arc<Mutex<BTreeMap<i64, Row>>>;

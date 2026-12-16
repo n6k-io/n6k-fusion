@@ -5,11 +5,12 @@ import pyarrow as pa
 
 from n6k_fusion import _core
 from n6k_fusion._arguments import Parameters
+from n6k_fusion._rpc import AsyncSteps, Steps, is_async
 from n6k_fusion.grants import Verbs, specs_of, split_name
 from n6k_fusion.provider import Provider
 
 TableFn = Callable[[], pa.Table | pa.RecordBatchReader]
-RpcFn = Callable[..., pa.Table]
+RpcFn = Callable[..., Any]
 InsertFn = Callable[[pa.Table], object]
 UpdateFn = Callable[[pa.Table, list[str]], object]
 DeleteFn = Callable[[pa.Table], object]
@@ -159,22 +160,33 @@ class Functions(Provider):
         takes what the client sends, as it comes: dates, times, UUIDs and lists as text. A value of another type is
         refused before ``fn`` is called.
 
-        It must return a table of ``returns``. Without ``fn``, a decorator."""
+        It returns a table or a record batch of ``returns``, or yields any number of them, each sent to the client once it
+        is there. The next is asked for as the client takes what there is. A generator is closed when the client stops
+        it, or leaves. ``fn`` may be async, in either form: it then runs on the event loop of a server that serves it, in
+        one task to its end. One that is not holds a thread at each step, of 512 for all that blocks, and a step cannot
+        be interrupted: let one that waits long, or has no end, be async.
+
+        Without ``fn``, a decorator."""
         if fn is None:
             return lambda f: self.rpc(name, f, returns=returns, grants=grants)
         schema, function = split_name(name)
         params = Parameters(name, fn)
 
-        def call(sent: dict[str, object]) -> pa.Table:
-            result = fn(**params.values(sent))
-            if not isinstance(result, pa.Table):
-                raise TypeError(f"rpc {name} returned {type(result).__name__}, not a pyarrow Table")
-            if result.schema.equals(returns):
-                return result
+        def checked(rows: object) -> pa.Table:
+            if isinstance(rows, pa.RecordBatch):
+                rows = pa.Table.from_batches([rows])
+            if not isinstance(rows, pa.Table):
+                raise TypeError(f"rpc {name} returned {type(rows).__name__}, not a pyarrow Table")
+            if rows.schema.equals(returns):
+                return rows
             try:
-                return result.select(returns.names).cast(returns)
+                return rows.select(returns.names).cast(returns)
             except (KeyError, pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
-                raise ValueError(f"rpc {name} returned {result.schema}, not {returns}") from exc
+                raise ValueError(f"rpc {name} returned {rows.schema}, not {returns}") from exc
+
+        def call(sent: dict[str, object]) -> Steps | AsyncSteps:
+            values = params.values(sent)
+            return AsyncSteps(self._loop(), fn, values, checked) if is_async(fn) else Steps(fn, values, checked)
 
         with self._lock:
             self._core.add_rpc(schema, function, params.listed, returns.serialize().to_pybytes(), call)

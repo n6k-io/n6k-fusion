@@ -1,7 +1,6 @@
 //! The frames of a connection, one at a time.
 
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -10,7 +9,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::Expr;
 use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{RpcFunction, TableInfo};
+use n6k_fusion_core::database::{Answer, RpcFunction, TableInfo};
 use n6k_fusion_core::held::Store;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::{CONTROL, Client, payload};
@@ -126,20 +125,19 @@ fn has_function_answers() {
     });
 }
 
-struct Waits(Mutex<Receiver<()>>);
+struct Waits;
 
+#[async_trait]
 impl RpcFunction for Waits {
-    fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
-        let _ = self.0.lock().unwrap().recv();
-        Ok((items(), Vec::new()))
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        std::future::pending().await
     }
 }
 
 #[test]
 fn cancelled_rpc_ends_cancelled() {
     run(async {
-        let (_release, waits) = channel();
-        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits(Mutex::new(waits))));
+        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits));
         let mut client = Client::new(&serving([("db", Arc::new(database))]), &["db"]).await;
         client.send([request(5, OP_RPC_SCALAR), vec![("function", "slow".into())]].concat(), &[]);
         client.send(vec![("t", FT_CANCEL.into()), ("id", 5.into()), ("ns", 1.into())], &[]);

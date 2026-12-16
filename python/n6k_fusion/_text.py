@@ -7,9 +7,13 @@ WAITING = 256
 class TextSession:
     """The text frames of one client: ``async for`` gives each it sends, and ``send`` answers."""
 
-    def __init__(self, context: dict[str, object], send: Callable[[str], Awaitable[None]]) -> None:
+    def __init__(
+        self, context: dict[str, object], capabilities: frozenset[str], send: Callable[[str], Awaitable[None]]
+    ) -> None:
         self.context = context
         """Who the client is, as ``n6k_fusion.context()`` has it."""
+        self.capabilities = capabilities
+        """Those of ``mcp`` and ``jsonrpc`` it was granted: what it offered and ``serve`` has a handler for."""
         self._send = send
         self._messages: asyncio.Queue[str] = asyncio.Queue(WAITING)
         self._over = False
