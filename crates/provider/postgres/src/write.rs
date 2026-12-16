@@ -11,13 +11,13 @@ use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use tokio_postgres::types::{ToSql, Type};
 
+use crate::sql::{Scope, quoted, relation, row_expression, served_column};
+use crate::transaction::{Transaction, collected};
+use crate::types::{Column as Served, Encoded, Tables, arrow_schema, decode_rows, encode, sendable, sent_as};
 use n6k_fusion_core::error::ProviderError;
 use n6k_fusion_core::memory::{self, Kept};
 use n6k_fusion_core::visible::typed;
 use n6k_fusion_core::write::{Action, MERGE_ACTION, Matched, Output, Source, Then, When, Write, fitted};
-use crate::sql::{Scope, quoted, relation, row_expression, served_column};
-use crate::transaction::{Transaction, collected};
-use crate::types::{Column as Served, Encoded, Tables, arrow_schema, decode_rows, encode, sendable, sent_as};
 
 /// What a statement calls the row it writes, and that of its source.
 const ROW: &str = "n6k_row";
@@ -158,7 +158,9 @@ impl<'a> Writer<'a> {
 
     fn assignments(&self, scope: &Scope<'_>, set: &[(String, Expr)]) -> Result<Vec<(String, String)>> {
         set.iter()
-            .map(|(name, value)| Ok((quoted(name), format!("{}::{}", scope.expr(value)?, self.column(name)?.assigned_as()))))
+            .map(|(name, value)| {
+                Ok((quoted(name), format!("{}::{}", scope.expr(value)?, self.column(name)?.assigned_as())))
+            })
             .collect()
     }
 
@@ -182,7 +184,9 @@ impl<'a> Writer<'a> {
                         }
                         let names: Vec<String> = columns.iter().map(|c| quoted(c)).collect();
                         let (names, items) = (names.join(", "), items.join(", "));
-                        format!("INSERT INTO {target} AS {ROW} ({names}) SELECT {items} FROM {from} RETURNING {returning}")
+                        format!(
+                            "INSERT INTO {target} AS {ROW} ({names}) SELECT {items} FROM {from} RETURNING {returning}"
+                        )
                     }
                 };
                 ("insert", None, sql)
@@ -322,7 +326,9 @@ impl<'a> Writer<'a> {
         let row = format!("{ROW}.tableoid, {ROW}.ctid");
         let mut pairs = Vec::new();
         if let Some(taken) = taken(Matched::Both)? {
-            pairs.push(format!("SELECT {row}, {FROM}.n, {taken} FROM {target} AS {ROW} JOIN n6k_source AS {FROM} ON {on}"));
+            pairs.push(format!(
+                "SELECT {row}, {FROM}.n, {taken} FROM {target} AS {ROW} JOIN n6k_source AS {FROM} ON {on}"
+            ));
         }
         if let Some(taken) = taken(Matched::SourceOnly)? {
             pairs.push(format!(
@@ -352,18 +358,31 @@ impl<'a> Writer<'a> {
                         return Err(DataFusionError::NotImplemented("a MERGE that inserts only defaults".to_owned()));
                     }
                     let into = format!("({}) SELECT {}", names.join(", "), values.join(", "));
-                    (format!("INSERT INTO {target} AS {ROW} {into} FROM {with_source} WHERE {met} RETURNING {returning}"), "insert")
+                    (
+                        format!(
+                            "INSERT INTO {target} AS {ROW} {into} FROM {with_source} WHERE {met} RETURNING {returning}"
+                        ),
+                        "insert",
+                    )
                 }
                 Then::Update(set) => {
                     let set = self.assignments(scope, set)?;
                     let set: Vec<String> = set.into_iter().map(|(name, value)| format!("{name} = {value}")).collect();
                     let returning = self.returning(write.update_check.filter(), true)?;
                     let set = set.join(", ");
-                    (format!("UPDATE {target} AS {ROW} SET {set} FROM {with_source} WHERE {this} RETURNING {returning}"), "update")
+                    (
+                        format!(
+                            "UPDATE {target} AS {ROW} SET {set} FROM {with_source} WHERE {this} RETURNING {returning}"
+                        ),
+                        "update",
+                    )
                 }
                 Then::Delete => {
                     let returning = self.returning(None, false)?;
-                    (format!("DELETE FROM {target} AS {ROW} USING {with_source} WHERE {this} RETURNING {returning}"), "delete")
+                    (
+                        format!("DELETE FROM {target} AS {ROW} USING {with_source} WHERE {this} RETURNING {returning}"),
+                        "delete",
+                    )
                 }
             };
             let width = if write.returning { self.columns.len() } else { 0 };

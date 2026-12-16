@@ -39,7 +39,8 @@ impl Temporary {
         let n = STARTED.fetch_add(1, Ordering::Relaxed);
         let data = std::env::temp_dir().join(format!("n6k_fusion_{}_{n}", std::process::id()));
         let user = std::env::var("USER").unwrap();
-        let made = program("initdb").arg("-D").arg(&data).args(["-A", "trust", "--no-sync", "-U", &user]).output().unwrap();
+        let made =
+            program("initdb").arg("-D").arg(&data).args(["-A", "trust", "--no-sync", "-U", &user]).output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let port = std::net::TcpListener::bind("localhost:0").unwrap().local_addr().unwrap().port();
         let server = program("postgres")

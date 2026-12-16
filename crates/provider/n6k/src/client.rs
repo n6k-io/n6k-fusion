@@ -184,7 +184,8 @@ impl Socket {
         ];
         let _ = send.send(encode(hello, &[]));
         loop {
-            let raw = timeout(STALL, receive.recv()).await.map_err(|_| RemoteError::Lost("it does not greet".into()))?;
+            let raw =
+                timeout(STALL, receive.recv()).await.map_err(|_| RemoteError::Lost("it does not greet".into()))?;
             let raw = raw.ok_or_else(|| RemoteError::Lost("it closed the connection".into()))?;
             let header = Frame::read(&raw)?.header;
             match header.frame_type() {

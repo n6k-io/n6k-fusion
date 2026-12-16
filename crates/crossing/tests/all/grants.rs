@@ -79,11 +79,8 @@ fn grants_that_do_not_fit_are_refused() {
 
 #[test]
 fn those_that_do_not_fit_are_left_out() {
-    let grants = vec![
-        all("select", None),
-        GrantSpec::new("main", "hidden", "select", Some("gone = 1")),
-        of("nope", "select"),
-    ];
+    let grants =
+        vec![all("select", None), GrantSpec::new("main", "hidden", "select", Some("gone = 1")), of("nope", "select")];
     let (governed, problems) = Governed::of_those_that_fit(&database(), grants);
     assert_eq!(governed.tables().into_iter().map(|t| t.name).collect::<Vec<_>>(), ["items"]);
     let of: Vec<&str> = problems.iter().map(|(name, _)| name.as_str()).collect();

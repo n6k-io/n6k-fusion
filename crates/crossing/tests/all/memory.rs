@@ -78,8 +78,6 @@ impl Database for Large {
     }
 }
 
-
-
 const ITEMS: &[&str] = &["db", "main", "items"];
 
 /// Each client may use 16 MB.
@@ -122,7 +120,9 @@ fn read_larger_than_the_limit_is_served() {
 #[test]
 fn sort_over_the_limit_is_refused() {
     let sorts = json!([{ "expr": field(1), "direction": "SORT_DIRECTION_DESC_NULLS_LAST" }]);
-    run(async move { is_refused(&plans::query(json!({ "sort": { "input": plans::table(ITEMS), "sorts": sorts } }), WIDTH)).await });
+    run(async move {
+        is_refused(&plans::query(json!({ "sort": { "input": plans::table(ITEMS), "sorts": sorts } }), WIDTH)).await
+    });
 }
 
 #[test]

@@ -14,7 +14,7 @@ class TextSession:
         self._messages: asyncio.Queue[str] = asyncio.Queue(WAITING)
         self._over = False
 
-    def __aiter__(self) -> "TextSession":
+    def __aiter__(self) -> TextSession:
         return self
 
     async def __anext__(self) -> str:

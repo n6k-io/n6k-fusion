@@ -13,6 +13,7 @@ from helpers import (
     PG_DATABASE,
     SCAN,
     PgAttach,
+    Verbs,
     add_postgres,
     read_rel,
     run_plan,
@@ -23,7 +24,7 @@ from n6k_fusion import Functions, Server
 JOIN = "SELECT u.name, o.total FROM pg.public.users u JOIN pg.public.orders o ON o.user_id = u.id"
 
 
-def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: dict[str, object]) -> None:
+def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: Verbs) -> None:
     add_postgres(server, "pg", **grants)
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
 

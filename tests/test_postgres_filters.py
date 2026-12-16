@@ -71,12 +71,20 @@ def test_join(
     assert [s for s in statements() if "JOIN" in s], statements()
 
 
-def test_bytes_and_infinity(tasks: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_bytes_and_infinity(
+    tasks: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
     tasks.execute("DROP TABLE IF EXISTS public.raw; CREATE TABLE public.raw (n integer, b bytea, f float8, r real)")
     tasks.execute(r"INSERT INTO public.raw VALUES (1, '\x00ff5c27', 'Infinity', '-Infinity'), (2, 'plain', 1, 1)")
     add_postgres(server, "raw", public__raw={"select": True})
     client.execute(f"ATTACH 'n6k://{server_url}' AS raw (TYPE n6k)")
-    for where in [r"b = '\x00\xFF\x5C\x27'::BLOB", "f = 'inf'::DOUBLE", "r = '-inf'::FLOAT", "f > 5", "b <> 'plain'::BLOB"]:
+    for where in [
+        r"b = '\x00\xFF\x5C\x27'::BLOB",
+        "f = 'inf'::DOUBLE",
+        "r = '-inf'::FLOAT",
+        "f > 5",
+        "b <> 'plain'::BLOB",
+    ]:
         assert run_within(client, f"SELECT n FROM raw.public.raw WHERE {where}") == [(1,)], where
 
 

@@ -1,6 +1,7 @@
 """What a client can make the server hold. Where rows are counted is tested in Rust."""
 
 from collections.abc import Iterator
+from typing import Any
 
 import duckdb
 import pyarrow as pa
@@ -90,6 +91,6 @@ def test_insert_over_the_limit_saves_nothing(
 
 
 @pytest.mark.parametrize("limits", [{"memory_limit": 0}, {"client_memory_limit": -1}], ids=str)
-def test_limit_that_is_not_positive_is_refused(limits: dict[str, int]) -> None:
+def test_limit_that_is_not_positive_is_refused(limits: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="positive"):
         Server(**limits)

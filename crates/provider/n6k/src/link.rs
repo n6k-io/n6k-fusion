@@ -73,7 +73,8 @@ impl Link {
     }
 
     fn tell(&self, frame_type: i64) -> Result<(), RemoteError> {
-        let header: Vec<(&str, Value)> = vec![("t", frame_type.into()), ("ns", self.ns.into()), ("link", self.id.into())];
+        let header: Vec<(&str, Value)> =
+            vec![("t", frame_type.into()), ("ns", self.ns.into()), ("link", self.id.into())];
         self.lent.send(encode(header, &[]))
     }
 
@@ -240,9 +241,10 @@ impl Link {
         self.finish().await.map_err(|error| match self.lent.is_lost() {
             true => DataFusionError::from(RemoteError::Said {
                 kind: "Transaction".to_owned(),
-                message: "the connection to the remote n6k server was lost during COMMIT: what was written there may or \
+                message:
+                    "the connection to the remote n6k server was lost during COMMIT: what was written there may or \
                           may not be saved"
-                    .to_owned(),
+                        .to_owned(),
             }),
             false => error,
         })

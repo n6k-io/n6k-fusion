@@ -1,10 +1,9 @@
 """Every Postgres column type is served, and reads as Postgres has it."""
 
-
 import duckdb
 import psycopg
 import pytest
-from helpers import TYPES, PgAttach, add_postgres, quoted, rows, run_within
+from helpers import TYPES, PgAttach, Verbs, add_postgres, quoted, rows, run_within
 from n6k_fusion import Server
 
 
@@ -21,7 +20,7 @@ def in_duckdb(name: str) -> str:
     return f"{quoted(name)} AT TIME ZONE 'UTC'" if TYPES[name][0] == "timestamptz" else quoted(name)
 
 
-def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: dict[str, object]) -> None:
+def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: Verbs) -> None:
     add_postgres(server, "pg", **grants)
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
 
@@ -40,7 +39,9 @@ def test_values_equal_what_postgres_has(
     attach(server, server_url, client, public__types={"select": True})
     served = ", ".join(in_postgres(name) for name in TYPES)
     expected = typed.execute(f"SELECT {served} FROM public.types ORDER BY n".encode()).fetchall()
-    rows = run_within(client, f"SELECT n, {', '.join(in_duckdb(name) for name in TYPES)} FROM pg.public.types ORDER BY n")
+    rows = run_within(
+        client, f"SELECT n, {', '.join(in_duckdb(name) for name in TYPES)} FROM pg.public.types ORDER BY n"
+    )
     assert [row[0] for row in rows] == [1, 2]
     for i, name in enumerate(TYPES):
         assert [row[i + 1] for row in rows] == [row[i] for row in expected], name
@@ -110,7 +111,9 @@ NUMERICS = ["numeric", "numeric(50,2)"]
 @pytest.fixture(params=NUMERICS)
 def amounts(request: pytest.FixtureRequest, admin: psycopg.Connection) -> psycopg.Connection:
     admin.execute("SET client_min_messages = warning")
-    admin.execute(f"DROP TABLE IF EXISTS public.amounts; CREATE TABLE public.amounts (n integer, amount {request.param})")
+    admin.execute(
+        f"DROP TABLE IF EXISTS public.amounts; CREATE TABLE public.amounts (n integer, amount {request.param})"
+    )
     return admin
 
 
@@ -132,7 +135,9 @@ def test_numeric_that_does_not_fit_is_an_error(amounts: psycopg.Connection, pg_a
 
 
 def test_numerics_that_fit_are_served(amounts: psycopg.Connection, pg_attach: PgAttach) -> None:
-    amounts.execute("INSERT INTO public.amounts VALUES (1, 0.1), (2, NULL), (3, 'NaN'), (4, 123456789012.34), (5, -0.25)")
+    amounts.execute(
+        "INSERT INTO public.amounts VALUES (1, 0.1), (2, NULL), (3, 'NaN'), (4, 123456789012.34), (5, -0.25)"
+    )
     stored = amounts.execute("SELECT n, amount::float8 FROM public.amounts ORDER BY n").fetchall()
     client = pg_attach(public__amounts={"select": True})
     assert str(run_within(client, "SELECT * FROM pg.public.amounts ORDER BY n")) == str(stored)
@@ -153,7 +158,9 @@ def test_hidden_numeric_that_does_not_fit_is_not_told_of(amounts: psycopg.Connec
     ],
     ids=["update", "assign", "delete"],
 )
-def test_change_that_reads_a_numeric_that_does_not_fit(amounts: psycopg.Connection, pg_attach: PgAttach, sql: str) -> None:
+def test_change_that_reads_a_numeric_that_does_not_fit(
+    amounts: psycopg.Connection, pg_attach: PgAttach, sql: str
+) -> None:
     amounts.execute(f"INSERT INTO public.amounts VALUES (1, 1.25), (2, {TOO_LONG})")
     stored = rows(amounts, "SELECT * FROM public.amounts ORDER BY n")
     client = pg_attach(public__amounts={"select": True, "update": True, "delete": True})

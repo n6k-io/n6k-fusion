@@ -225,7 +225,9 @@ impl N6kDatabase {
                 if relation.width == given.len() {
                     let json = over(detail, Some((relation.json, relation.width)));
                     let plan = writer.statement(vec![(0, json, width)])?;
-                    return self.run(transaction, target, Ready { plan, rows: vec![None] }, write.returning.then_some(false)).await;
+                    return self
+                        .run(transaction, target, Ready { plan, rows: vec![None] }, write.returning.then_some(false))
+                        .await;
                 }
                 Some(Source::Plan(plan))
             }
@@ -236,12 +238,21 @@ impl N6kDatabase {
                 return refuse("a row of defaults in a statement of several writes".to_owned());
             }
             let plan = Writer::new(&self.columns, &self.calls).statement(vec![(0, over(detail, None), width)])?;
-            return self.run(transaction, target, Ready { plan, rows: vec![None] }, write.returning.then_some(false)).await;
+            return self
+                .run(transaction, target, Ready { plan, rows: vec![None] }, write.returning.then_some(false))
+                .await;
         };
-        let fields = given.iter().map(|c| table.arrow_schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>()?;
+        let fields =
+            given.iter().map(|c| table.arrow_schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>()?;
         let rows = as_fields(&self.rows(transaction, source).await?, fields)?;
         let new = Changes { inserts: rows.batches.clone(), ..Changes::default() };
-        new.check(&Policies { schema: &write.schema, table: &write.table, insert: write.insert_check.filter(), update: None, shown })?;
+        new.check(&Policies {
+            schema: &write.schema,
+            table: &write.table,
+            insert: write.insert_check.filter(),
+            update: None,
+            shown,
+        })?;
         let sent = rows.clone();
         if part {
             let count = rows.count();
@@ -278,7 +289,9 @@ impl N6kDatabase {
                 }
                 (Some((relation.json, relation.width)), Some(Arc::new(fields)), None)
             }
-            Some(Source::Rows(rows)) => (Some(seam(0, &rows.schema)?), Some(Arc::clone(&rows.schema)), Some(rows.clone())),
+            Some(Source::Rows(rows)) => {
+                (Some(seam(0, &rows.schema)?), Some(Arc::clone(&rows.schema)), Some(rows.clone()))
+            }
         };
         let mut scope = Expressions::new(target, fields.as_ref())?;
         let mut detail = target.detail(match write.action {
@@ -300,7 +313,8 @@ impl N6kDatabase {
                 if write.condition.is_none() {
                     detail["condition"] = json!({ "literal": { "boolean": true } });
                 }
-                detail["actions"] = whens.iter().map(|when| scope.when(&mut writer, when)).collect::<Result<Vec<_>>>()?.into();
+                detail["actions"] =
+                    whens.iter().map(|when| scope.when(&mut writer, when)).collect::<Result<Vec<_>>>()?.into();
             }
         }
         if scope.row_ids {
@@ -331,7 +345,9 @@ impl N6kDatabase {
                     knows(table, write.insert_check.filter(), &given)?;
                     knows(table, shown, &given)?;
                     if write.returning && given.len() < target.columns.len() {
-                        return refuse(format!("RETURNING from {name} needs an INSERT that gives every column a value"));
+                        return refuse(format!(
+                            "RETURNING from {name} needs an INSERT that gives every column a value"
+                        ));
                     }
                 }
                 Then::Delete | Then::Nothing => {}
@@ -351,8 +367,11 @@ impl N6kDatabase {
         };
         let readable = table.readable();
         let names: Vec<String> = readable.fields().iter().map(|f| f.name().clone()).collect();
-        let (written, schema, here) =
-            self.rows_of(&TableReference::partial(write.schema.as_str(), write.table.as_str()), names, write.select.filter())?;
+        let (written, schema, here) = self.rows_of(
+            &TableReference::partial(write.schema.as_str(), write.table.as_str()),
+            names,
+            write.select.filter(),
+        )?;
         let rows = crate::answer(Arc::clone(transaction).read(written).await?, Arc::clone(&schema));
         let check = here.map(|v| condition(&v, &schema)).transpose()?;
         let mut kept = Kept::default();
@@ -431,7 +450,8 @@ impl N6kDatabase {
         for (id, slice) in all.iter().enumerate() {
             roots.push((id as i64, slice.written(target, &mut writer, id)?, 1));
         }
-        let ready = Ready { plan: writer.statement(roots)?, rows: all.into_iter().map(|slice| Some(slice.rows)).collect() };
+        let ready =
+            Ready { plan: writer.statement(roots)?, rows: all.into_iter().map(|slice| Some(slice.rows)).collect() };
         match self.run(transaction, target, ready, None).await? {
             Output::Count(written) if written == before + count => Ok(count),
             // What was said of those before cannot be taken back.
@@ -511,7 +531,11 @@ impl Slice {
             let readable = target.table.readable();
             let pairs = self.keys.iter().enumerate().map(|(i, key)| {
                 let place = readable.index_of(key)?;
-                writer.call("equal", &DataType::Boolean, vec![field_as(place, target.columns.get(place))?, field(source + i)])
+                writer.call(
+                    "equal",
+                    &DataType::Boolean,
+                    vec![field_as(place, target.columns.get(place))?, field(source + i)],
+                )
             });
             let pairs = pairs.collect::<Result<Vec<_>>>()?;
             detail["condition"] = writer.all_of(pairs)?;
@@ -533,7 +557,8 @@ fn slices(
     let readable = target.table.readable();
     let slice = |verb: u8, batches: &[RecordBatch], keys: &[String], set: Vec<String>| -> Result<Option<Slice>> {
         let places = keys.iter().chain(&set).map(|c| readable.index_of(c)).collect::<Result<Vec<_>, _>>()?;
-        let batches = batches.iter().filter(|b| b.num_rows() > 0).map(|b| b.project(&places)).collect::<Result<Vec<_>, _>>()?;
+        let batches =
+            batches.iter().filter(|b| b.num_rows() > 0).map(|b| b.project(&places)).collect::<Result<Vec<_>, _>>()?;
         let rows = Rows { schema: Arc::new(readable.project(&places)?), batches, kept: vec![Arc::clone(kept)] };
         Ok((rows.count() > 0).then(|| Slice { verb, rows, keys: keys.to_vec(), set }))
     };

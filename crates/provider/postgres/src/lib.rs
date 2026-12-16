@@ -16,14 +16,14 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
-use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
-use n6k_fusion_core::transaction::Transaction as Part;
-use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
 use crate::transaction::{Transaction, stream};
 use crate::types::{Described, Tables, arrow_schema, describe};
 use crate::write::Writer;
+use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
+use n6k_fusion_core::transaction::Transaction as Part;
+use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
@@ -37,7 +37,10 @@ pub struct SqlDatabase {
 
 impl SqlDatabase {
     /// Connects, and opens `tables` (`(schema, table)`) or all the user may read; `params` are `Connector`'s.
-    pub async fn postgres(params: HashMap<String, String>, tables: Option<Vec<(String, String)>>) -> Result<Self, String> {
+    pub async fn postgres(
+        params: HashMap<String, String>,
+        tables: Option<Vec<(String, String)>>,
+    ) -> Result<Self, String> {
         let connector = Arc::new(Connector::new(params).await.map_err(|e| e.to_string())?);
         let (opened, missing) = Self::open(connector, tables).await?;
         missing.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))

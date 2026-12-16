@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::catalog::memory::{MemTable, MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::optimizer::Optimizer;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -12,8 +12,8 @@ use crate::error::LinkError;
 use crate::stream::MAX_FRAME_ROWS;
 use n6k_fusion_core::checked::Checked;
 use n6k_fusion_core::context;
-use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::split::{self, Part};
 use n6k_fusion_core::transaction::Transactions;
 use n6k_fusion_core::write::Rows;

@@ -32,10 +32,7 @@ pub fn serving<const N: usize>(databases: [(&str, Arc<dyn Database>); N]) -> Arc
     serving_within(ServerMemory::default(), databases)
 }
 
-pub fn serving_within<const N: usize>(
-    memory: ServerMemory,
-    databases: [(&str, Arc<dyn Database>); N],
-) -> Arc<Served> {
+pub fn serving_within<const N: usize>(memory: ServerMemory, databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
     serving_until_idle(memory, None, databases)
 }
 

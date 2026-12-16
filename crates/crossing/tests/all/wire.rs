@@ -115,7 +115,10 @@ fn has_function_answers() {
     run(async {
         let mut client = client().await;
         for (name, args, exists) in cases {
-            client.send([request(1, OP_HAS_FUNCTION), vec![("name", name.into()), ("args", strings(args))]].concat(), &[]);
+            client.send(
+                [request(1, OP_HAS_FUNCTION), vec![("name", name.into()), ("args", strings(args))]].concat(),
+                &[],
+            );
             assert_eq!(client.recv().await.0.bool("exists"), Some(exists), "{name}");
         }
         client.send([request(1, OP_HAS_FUNCTION), vec![("name", "".into())]].concat(), &[]);

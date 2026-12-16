@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
@@ -27,12 +27,7 @@ const CALL: &str = "call";
 #[derive(Clone)]
 enum Rows {
     All,
-    Where {
-        sql: String,
-        expr: Expr,
-        schema: Arc<DFSchema>,
-        bound: bool,
-    },
+    Where { sql: String, expr: Expr, schema: Arc<DFSchema>, bound: bool },
 }
 
 impl Rows {
@@ -237,7 +232,8 @@ impl Governed {
             problems.push(("*".to_owned(), why));
             all.clear();
         }
-        let tables: BTreeMap<_, _> = inner.tables().into_iter().map(|t| ((t.schema.clone(), t.name.clone()), t)).collect();
+        let tables: BTreeMap<_, _> =
+            inner.tables().into_iter().map(|t| ((t.schema.clone(), t.name.clone()), t)).collect();
         let rpcs: BTreeSet<_> = inner.rpcs().into_iter().map(|(schema, name, _)| (schema, name)).collect();
         let there = tables.keys().chain(&rpcs).cloned();
         let names: BTreeSet<(String, String)> = own.keys().cloned().chain(there).collect();
@@ -282,19 +278,14 @@ impl Governed {
         for ((schema, table), verbs) in &self.grants {
             let mut bound_verbs = HashMap::new();
             for (verb, granted) in verbs {
-                let bound = |rows: &Rows| {
-                    rows.bound(&ctx, context).map_err(|e| format!("{schema}.{table}: {verb} {e}"))
-                };
+                let bound =
+                    |rows: &Rows| rows.bound(&ctx, context).map_err(|e| format!("{schema}.{table}: {verb} {e}"));
                 let granted = Granted { filter: bound(&granted.filter)?, check: bound(&granted.check)? };
                 bound_verbs.insert(*verb, granted);
             }
             grants.insert((schema.clone(), table.clone()), bound_verbs);
         }
-        Ok(Some(Self {
-            inner: inner.unwrap_or_else(|| Arc::clone(&self.inner)),
-            grants,
-            calls: self.calls.clone(),
-        }))
+        Ok(Some(Self { inner: inner.unwrap_or_else(|| Arc::clone(&self.inner)), grants, calls: self.calls.clone() }))
     }
 }
 

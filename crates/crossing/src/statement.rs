@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use datafusion::arrow::array::Int64Array;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::buffer::Buffer;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamDecoder;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -15,8 +15,8 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::substrait::proto;
-use futures::{FutureExt, StreamExt};
 use futures::future::{try_join, try_join_all};
+use futures::{FutureExt, StreamExt};
 use serde_json::Value as Json;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -25,7 +25,10 @@ use tokio::sync::oneshot;
 use crate::error::LinkError;
 use crate::event::{Ending, Entry, Facts, Outcome};
 use crate::idle::{Busy, ClientTransaction};
-use crate::plan::{Slice, WriteSpec, camel_cased, catalogs_read, expanded, named_row_ids, null_aware_in, readable, slices, tables_read, unwrap_slices, write_of, writes};
+use crate::plan::{
+    Slice, WriteSpec, camel_cased, catalogs_read, expanded, named_row_ids, null_aware_in, readable, slices,
+    tables_read, unwrap_slices, write_of, writes,
+};
 use crate::security::{Reachable, check_functions, check_logical, check_plan};
 use crate::session::{SEAMS, session};
 use crate::stream::{
@@ -95,9 +98,14 @@ const PLAN_BYTES: usize = 32;
 /// The write is of what its grants allow; which rows is for the database to apply.
 fn granted(write: &Write) -> Result<(), LinkError> {
     let refuse = |what: &str| Err(LinkError::permission(format!("{} does not take {what}", write.name())));
-    let does = |test: fn(&Then) -> bool| matches!(&write.action, Action::Merge(whens) if whens.iter().any(|w| test(&w.then)));
+    let does =
+        |test: fn(&Then) -> bool| matches!(&write.action, Action::Merge(whens) if whens.iter().any(|w| test(&w.then)));
     for (asks, grant, what) in [
-        (matches!(write.action, Action::Insert(_)) || does(|t| matches!(t, Then::Insert(_))), &write.insert_check, "inserts"),
+        (
+            matches!(write.action, Action::Insert(_)) || does(|t| matches!(t, Then::Insert(_))),
+            &write.insert_check,
+            "inserts",
+        ),
         (matches!(write.action, Action::Update(_)) || does(|t| matches!(t, Then::Update(_))), &write.update, "updates"),
         (matches!(write.action, Action::Delete) || does(|t| matches!(t, Then::Delete)), &write.delete, "deletes"),
     ] {
@@ -258,7 +266,8 @@ impl Statement {
         self.transactions.check()?;
         let read_plan = memory::reservation("plan");
         read_plan.try_grow(self.frame.plan.len().saturating_mul(PLAN_BYTES))?;
-        let json = serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
+        let json =
+            serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
         let mut json = camel_cased(json)?;
         readable(&mut json)?;
         check_plan(&json, &self.reachable())?;
@@ -303,7 +312,8 @@ impl Statement {
             let mut read = Some(read);
             let mut written: Option<WriteSpec> = None;
             let slices: Vec<Slice> = fed.into_iter().chain(last).collect();
-            let mut writes = slices.iter().map(|s| write_of(&s.plan).map(|w| usize::from(w.is_some()))).sum::<Result<usize, _>>()?;
+            let mut writes =
+                slices.iter().map(|s| write_of(&s.plan).map(|w| usize::from(w.is_some()))).sum::<Result<usize, _>>()?;
             for slice in slices {
                 // The client may send a slice's rows only once the one before has been answered.
                 let rows = self.receive(&mut feed, &slice).await?;
@@ -314,7 +324,9 @@ impl Statement {
                 match write_of(&slice.plan)? {
                     Some(write) => {
                         if written.as_ref().is_some_and(|w| !w.same_table(&write)) {
-                            return Err(LinkError::not_implemented("n6k-fusion serves writes of one table per statement"));
+                            return Err(LinkError::not_implemented(
+                                "n6k-fusion serves writes of one table per statement",
+                            ));
                         }
                         writes -= 1;
                         self.write(&slice, &write, (written.is_some(), writes > 0), rows).await?;
@@ -551,7 +563,12 @@ impl<'a> RowSender<'a> {
         for offset in (0..batch.num_rows()).step_by(most) {
             let credits = statement.credits.get(self.place);
             let credits = credits.ok_or_else(|| LinkError::invalid_input("a plan has no stream for its rows"))?;
-            statement.transaction.waiting(credits.acquire()).await.map_err(|_| LinkError::invalid_input("link ended"))?.forget();
+            statement
+                .transaction
+                .waiting(credits.acquire())
+                .await
+                .map_err(|_| LinkError::invalid_input("link ended"))?
+                .forget();
             let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
             let writer = match self.writer.as_mut() {
                 Some(writer) => writer,

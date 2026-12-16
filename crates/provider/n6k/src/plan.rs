@@ -191,11 +191,13 @@ impl<'a> Writer<'a> {
             LogicalPlan::Sort(sort) => {
                 let input = self.relation(&sort.input)?;
                 let sorts = self.sorts(&sort.expr, &scope_of(&sort.input))?;
-                let sorted = Relation { json: json!({ "sort": { "input": input.json, "sorts": sorts } }), width: input.width };
+                let sorted =
+                    Relation { json: json!({ "sort": { "input": input.json, "sorts": sorts } }), width: input.width };
                 Ok(if sort.fetch.is_some() { limit(sorted, 0, sort.fetch) } else { sorted })
             }
             LogicalPlan::Limit(l) => {
-                let (FetchType::Literal(fetch), SkipType::Literal(skip)) = (l.get_fetch_type()?, l.get_skip_type()?) else {
+                let (FetchType::Literal(fetch), SkipType::Literal(skip)) = (l.get_fetch_type()?, l.get_skip_type()?)
+                else {
                     return unsupported("a computed LIMIT");
                 };
                 Ok(limit(self.relation(&l.input)?, skip, fetch))
@@ -290,7 +292,11 @@ impl<'a> Writer<'a> {
                 Some(place) => {
                     places.push(json!({ "field": place }));
                     casts |= table[place].cast;
-                    items.push(if table[place].cast { cast(field(i), &type_of(&table[place].data_type)?) } else { field(i) });
+                    items.push(if table[place].cast {
+                        cast(field(i), &type_of(&table[place].data_type)?)
+                    } else {
+                        field(i)
+                    });
                 }
                 None if column == ROW_ID => {
                     places.push(json!({ "field": table.len() }));
@@ -340,7 +346,8 @@ impl<'a> Writer<'a> {
         let mark = matches!(join.join_type, JoinType::LeftMark | JoinType::RightMark);
         // A remote marks a row as `IN` does, null where it cannot tell, if it compares by `=`.
         let marks_as_in = join.null_equality == NullEquality::NullEqualsNothing;
-        if join.null_aware != (mark && marks_as_in) || join.null_aware && (join.on.len() != 1 || join.filter.is_some()) {
+        if join.null_aware != (mark && marks_as_in) || join.null_aware && (join.on.len() != 1 || join.filter.is_some())
+        {
             return unsupported("this comparison with nulls");
         }
         if mark && !join.null_aware && join.filter.is_some() {
@@ -355,7 +362,8 @@ impl<'a> Writer<'a> {
             return unsupported("a join of no columns");
         }
         let offset = first.width;
-        let place = |c: &Column| match (kept.schema().maybe_index_of_column(c), other.schema().maybe_index_of_column(c)) {
+        let place = |c: &Column| match (kept.schema().maybe_index_of_column(c), other.schema().maybe_index_of_column(c))
+        {
             (Some(_), Some(_)) => unsupported("a column both sides of a join have"),
             (Some(i), None) => Ok(field(i)),
             (None, Some(i)) => Ok(field(offset + i)),
@@ -456,13 +464,17 @@ impl<'a> Writer<'a> {
             other => return unsupported(format!("the window {other}")),
         };
         let params = &call.params;
-        if params.filter.is_some() || params.distinct || params.null_treatment.is_some_and(|n| n != NullTreatment::RespectNulls) {
+        if params.filter.is_some()
+            || params.distinct
+            || params.null_treatment.is_some_and(|n| n != NullTreatment::RespectNulls)
+        {
             return unsupported("this window");
         }
         let mut window = match &call.fun {
-            WindowFunctionDefinition::AggregateUDF(function) => {
-                self.aggregated(&AggregateFunction::new_udf(Arc::clone(function), params.args.clone(), false, None, vec![], None), scope)?
-            }
+            WindowFunctionDefinition::AggregateUDF(function) => self.aggregated(
+                &AggregateFunction::new_udf(Arc::clone(function), params.args.clone(), false, None, vec![], None),
+                scope,
+            )?,
             WindowFunctionDefinition::WindowUDF(function)
                 if ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist"].contains(&function.name()) =>
             {
@@ -479,7 +491,9 @@ impl<'a> Writer<'a> {
         };
         let bound = |bound: &WindowFrameBound| match bound {
             WindowFrameBound::CurrentRow => Ok(json!({ "currentRow": {} })),
-            WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) if v.is_null() => Ok(json!({ "unbounded": {} })),
+            WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) if v.is_null() => {
+                Ok(json!({ "unbounded": {} }))
+            }
             _ => unsupported("a window of so many rows"),
         };
         let frame = &params.window_frame;

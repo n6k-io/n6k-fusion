@@ -52,7 +52,8 @@ class Provider:
         raise NotImplementedError
 
     def _reopen(self, database: _core.Database) -> tuple[_core.Database, Problems]:
-        return database.reopened()
+        reopened: tuple[_core.Database, Problems] = database.reopened()
+        return reopened
 
     def _served(self) -> list[tuple[Server, str]]:
         return [(server, name) for ref, name in self._serving if (server := ref()) is not None]

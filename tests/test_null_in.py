@@ -24,7 +24,9 @@ QUERIES = {
 @pytest.mark.parametrize("query", QUERIES)
 def test_in_subquery(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection, query: str) -> None:
     ints = pa.int64()
-    database.table("main.a", lambda: pa.table({"x": pa.array([1, 2, None, 2], ints), "g": pa.array([1, 1, 2, 3], ints)}))
+    database.table(
+        "main.a", lambda: pa.table({"x": pa.array([1, 2, None, 2], ints), "g": pa.array([1, 1, 2, 3], ints)})
+    )
     database.table("main.b", lambda: pa.table({"y": pa.array([1, None, 5], ints), "g": pa.array([1, 1, 2], ints)}))
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("CREATE TABLE memory.a AS FROM db.main.a; CREATE TABLE memory.b AS FROM db.main.b")

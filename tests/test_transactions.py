@@ -38,7 +38,15 @@ def test_commit_hands_over_the_write(client: duckdb.DuckDBPyConnection, tables: 
     assert [[r["name"] for r in call] for call in a.calls] == [["first", "second"]] and b.calls == []
 
 
-@pytest.mark.parametrize("then", ["INSERT INTO db.main.a VALUES (2, 'y', 1.0, 'c')", "INSERT INTO db.main.b VALUES (2, 'y', 1.0, 'c')", "SELECT * FROM db.main.a", "SELECT * FROM db.main.b"])
+@pytest.mark.parametrize(
+    "then",
+    [
+        "INSERT INTO db.main.a VALUES (2, 'y', 1.0, 'c')",
+        "INSERT INTO db.main.b VALUES (2, 'y', 1.0, 'c')",
+        "SELECT * FROM db.main.a",
+        "SELECT * FROM db.main.b",
+    ],
+)
 def test_nothing_after_a_write(client: duckdb.DuckDBPyConnection, tables: tuple[Recorder, Recorder], then: str) -> None:
     """A second write could fail once the first is done; a read would not see the first."""
     a, b = tables

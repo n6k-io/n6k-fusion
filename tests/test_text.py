@@ -40,7 +40,8 @@ async def test_text_and_sql_at_once(hosting: Hosting, database: Functions) -> No
         await ws.send(pack_frame({"t": 24, "ns": 1, "link": 1, "stream": 0, "fin": True}, plan))
         for n in range(20):
             await ws.send(f"message {n}")
-        texts, ended = [], False
+        texts: list[str] = []
+        ended = False
         while not (ended and len(texts) == 20):
             message = await said(ws)
             if isinstance(message, str):

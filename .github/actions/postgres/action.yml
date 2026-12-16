@@ -1,0 +1,15 @@
+name: Postgres
+description: A trusting Postgres on localhost:5432 whose log the tests can read
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        bin=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "USER=$(id -un)" >> "$GITHUB_ENV"
+        echo "N6K_FUSION_PG_LOG=$RUNNER_TEMP/postgres.log" >> "$GITHUB_ENV"
+        "$bin/initdb" -D "$RUNNER_TEMP/pgdata" -A trust -U "$(id -un)" --no-locale -E UTF8
+        "$bin/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l "$RUNNER_TEMP/postgres.log" -w \
+          -o "-c listen_addresses=localhost -c unix_socket_directories=$RUNNER_TEMP -c fsync=off" start

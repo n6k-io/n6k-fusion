@@ -71,11 +71,7 @@ impl FunctionDatabase {
     }
 
     fn function_table(&self, schema: &str, name: &str) -> Option<Arc<FunctionTable>> {
-        self.tables
-            .read()
-            .expect("tables lock poisoned")
-            .get(&(schema.to_owned(), name.to_owned()))
-            .cloned()
+        self.tables.read().expect("tables lock poisoned").get(&(schema.to_owned(), name.to_owned())).cloned()
     }
 }
 
@@ -88,10 +84,7 @@ fn insert_new<T>(
     let mut map = map.write().expect("lock poisoned");
     let key = (schema.to_owned(), name.to_owned());
     if map.contains_key(&key) {
-        return Err(DatabaseError::Duplicate {
-            schema: schema.to_owned(),
-            name: name.to_owned(),
-        });
+        return Err(DatabaseError::Duplicate { schema: schema.to_owned(), name: name.to_owned() });
     }
     map.insert(key, value);
     Ok(())

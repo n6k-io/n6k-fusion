@@ -283,7 +283,8 @@ async def _receive(websocket: WebSocket) -> bytes | str:
     message = await websocket.receive()
     if message["type"] == "websocket.disconnect":
         raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
-    return message["bytes"] if message.get("bytes") is not None else message["text"]
+    received: bytes | str = message["bytes"] if message.get("bytes") is not None else message["text"]
+    return received
 
 
 def _without(token: str, text: str) -> str:

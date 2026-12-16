@@ -16,6 +16,7 @@ from helpers import (
     TASKS,
     TYPES,
     PgAttach,
+    Verbs,
     add_postgres,
     quoted,
 )
@@ -69,8 +70,8 @@ class Hosted:
         self.server = server
         self.options = options
 
-    async def serve(self, websocket: WebSocket) -> None:
-        await self.server.serve(websocket, **self.options)
+    async def serve(self, websocket: WebSocket, **given: Any) -> None:
+        await self.server.serve(websocket, **self.options, **given)
 
 
 @pytest.fixture
@@ -164,10 +165,10 @@ def postgres_log() -> Callable[[], list[str]]:
     return read
 
 
-
-
 @pytest.fixture
-def pg_attach(admin: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Iterator[PgAttach]:
+def pg_attach(
+    admin: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> Iterator[PgAttach]:
     """Serves the tables granted as ``pg``; ``public.log`` has defaults and a trigger."""
     admin.execute("SET client_min_messages = warning")
     admin.execute("""
@@ -181,7 +182,7 @@ def pg_attach(admin: psycopg.Connection, server: Server, server_url: str, client
         CREATE TRIGGER n6k_upper BEFORE INSERT OR UPDATE ON public.log FOR EACH ROW EXECUTE FUNCTION public.n6k_upper();
     """)
 
-    def attach(**grants: dict[str, object]) -> duckdb.DuckDBPyConnection:
+    def attach(**grants: Verbs) -> duckdb.DuckDBPyConnection:
         add_postgres(server, "pg", **grants)
         client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
         return client
@@ -190,7 +191,9 @@ def pg_attach(admin: psycopg.Connection, server: Server, server_url: str, client
 
 
 @pytest.fixture
-def typed(pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Iterator[psycopg.Connection]:
+def typed(
+    pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> Iterator[psycopg.Connection]:
     """``public.types``: a row of values, then a row of nulls."""
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
         conn.execute("SET client_min_messages = warning")
@@ -207,9 +210,11 @@ def typed(pg_tables: None, server: Server, server_url: str, client: duckdb.DuckD
 
 
 @pytest.fixture
-def tasks(pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Iterator[psycopg.Connection]:
+def tasks(
+    pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> Iterator[psycopg.Connection]:
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
-        conn.execute(TASKS)  # type: ignore[arg-type]
+        conn.execute(TASKS)
         add_postgres(server, "pg", public__tasks={"select": True}, public__notes={"select": True})
         client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
         client.execute("SET TimeZone = 'UTC'")

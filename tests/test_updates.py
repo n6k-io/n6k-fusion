@@ -22,8 +22,8 @@ ROWS = pa.table(
 
 class Hooks:
     def __init__(self) -> None:
-        self.updates: list[tuple[list[str], list[dict[str, object]]]] = []
-        self.deletes: list[list[dict[str, object]]] = []
+        self.updates: list[tuple[list[str], list[dict[str, Any]]]] = []
+        self.deletes: list[list[dict[str, Any]]] = []
 
     def update(self, rows: pa.Table, columns: list[str]) -> None:
         self.updates.append((columns, sorted(rows.to_pylist(), key=lambda r: r["id"])))

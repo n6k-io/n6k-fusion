@@ -8,7 +8,7 @@ from n6k_fusion import _core
 from n6k_fusion.grants import split_name
 from n6k_fusion.provider import Provider
 
-_SQL_TYPES: dict[object, str] = {bool: "BOOLEAN", int: "BIGINT", float: "DOUBLE", str: "VARCHAR"}
+_SQL_TYPES: dict[type, str] = {bool: "BOOLEAN", int: "BIGINT", float: "DOUBLE", str: "VARCHAR"}
 
 TableFn = Callable[[], pa.Table | pa.RecordBatchReader]
 RpcFn = Callable[..., pa.Table]

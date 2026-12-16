@@ -10,8 +10,8 @@ import pytest
 from helpers import (
     PG,
     PG_DATABASE,
-    in_transaction,
     add_postgres,
+    in_transaction,
     run_within,
     settles,
 )
@@ -22,7 +22,9 @@ COUNT = "SELECT count(*) FROM pg.public.users"
 
 
 @pytest.fixture
-def pg(admin: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+def pg(
+    admin: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> duckdb.DuckDBPyConnection:
     add_postgres(server, "pg", **GRANTS)
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
     return client
@@ -73,7 +75,9 @@ def test_large_read_in_a_transaction(pg: duckdb.DuckDBPyConnection, admin: psyco
     admin.execute("TRUNCATE public.users")
     admin.execute("INSERT INTO public.users SELECT g, 'user ' || g, g % 7 FROM generate_series(1, 1000000) g")
     pg.execute("BEGIN")
-    got = run_within(pg, "SELECT count(*), sum(id)::BIGINT, count(DISTINCT name) FROM (FROM pg.public.users OFFSET 0)", 120)
+    got = run_within(
+        pg, "SELECT count(*), sum(id)::BIGINT, count(DISTINCT name) FROM (FROM pg.public.users OFFSET 0)", 120
+    )
     assert got == [(1000000, 500000500000, 1000000)]
     run_within(pg, "COMMIT")
 

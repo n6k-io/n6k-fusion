@@ -17,11 +17,11 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{
     BinaryExpr, Cast, Distinct, Expr, FetchType, Join, JoinType, LogicalPlan, Operator, SkipType, TableScan,
 };
-use datafusion::logical_expr::ExprSchemable;
 use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, Ident, Value, ValueWithSpan, VisitMut, VisitorMut};
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect as ParsedAs;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -119,7 +119,13 @@ impl Writer<'_> {
             .into_iter()
             .zip(relation.uuid)
             .enumerate()
-            .map(|(i, (plan, uuid))| Named { plan, sql: Column::new(Some(name.as_str()), format!("c{i}")), cast: None, narrows: false, uuid })
+            .map(|(i, (plan, uuid))| Named {
+                plan,
+                sql: Column::new(Some(name.as_str()), format!("c{i}")),
+                cast: None,
+                narrows: false,
+                uuid,
+            })
             .collect();
         Ok(From { sql: format!("({}) AS \"{name}\"", relation.sql), columns })
     }
@@ -150,8 +156,7 @@ impl Writer<'_> {
                     let nulls = if key.nulls_first { "FIRST" } else { "LAST" };
                     keys.push(format!("{expr} {direction} NULLS {nulls}"));
                 }
-                let mut sql =
-                    format!("{} FROM {} ORDER BY {}", select(&from.all()), from.sql, keys.join(", "));
+                let mut sql = format!("{} FROM {} ORDER BY {}", select(&from.all()), from.sql, keys.join(", "));
                 if let Some(fetch) = sort.fetch {
                     sql += &format!(" LIMIT {fetch}");
                 }
@@ -269,8 +274,7 @@ impl Writer<'_> {
             return Ok(Relation { sql: read, uuid });
         }
         let mut from = From { sql: format!("({read}) AS \"{name}\""), columns };
-        let filters =
-            scan.filters.iter().map(|f| self.expr(f, &mut from)).collect::<Result<Vec<_>>>()?.join(" AND ");
+        let filters = scan.filters.iter().map(|f| self.expr(f, &mut from)).collect::<Result<Vec<_>>>()?.join(" AND ");
         let mut sql = format!("{} FROM {}", select(&from.all()[..projected]), from.sql);
         if !filters.is_empty() {
             sql += &format!(" WHERE {filters}");
@@ -382,7 +386,13 @@ impl Writer<'_> {
             let one = format!("(SELECT ({}){cast} AS \"c0\") AS \"{name}\"", relation.sql);
             from.sql = if from.sql.is_empty() { one } else { format!("{} CROSS JOIN {one}", from.sql) };
             let column = Column::new(Some(name), "c0");
-            from.columns.push(Named { plan: column.clone(), sql: column.clone(), cast: None, narrows: false, uuid: false });
+            from.columns.push(Named {
+                plan: column.clone(),
+                sql: column.clone(),
+                cast: None,
+                narrows: false,
+                uuid: false,
+            });
             Ok(Transformed::new(Expr::Column(column), true, TreeNodeRecursion::Jump))
         });
         render(cast_uuids(expr?.data, &from.columns)?, &from.columns)
@@ -549,7 +559,9 @@ impl<'a> Scope<'a> {
     pub fn can_fail(&self, expr: &Expr) -> Result<bool> {
         let expr = coerced(expr.clone(), &self.schema)?;
         let read = expr.column_refs();
-        let of_table = |c: &&Served| read.iter().any(|r| r.name == c.name && r.relation.as_ref().is_some_and(|r| r.table() == TARGET));
+        let of_table = |c: &&Served| {
+            read.iter().any(|r| r.name == c.name && r.relation.as_ref().is_some_and(|r| r.table() == TARGET))
+        };
         Ok(expression_can_fail(&expr, &self.schema) || self.table.iter().filter(of_table).any(|c| c.narrows))
     }
 }
@@ -690,7 +702,9 @@ impl VisitorMut for Quote<'_> {
                 }
                 ControlFlow::Continue(())
             }
-            Value::EscapedStringLiteral(_) | Value::Number(..) | Value::Boolean(_) | Value::Null => ControlFlow::Continue(()),
+            Value::EscapedStringLiteral(_) | Value::Number(..) | Value::Boolean(_) | Value::Null => {
+                ControlFlow::Continue(())
+            }
             other => ControlFlow::Break(format!("n6k-fusion does not send the literal {other:?} to postgres")),
         }
     }

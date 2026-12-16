@@ -1,3 +1,5 @@
+from typing import Any
+
 import duckdb
 import pyarrow as pa
 import pytest
@@ -7,7 +9,7 @@ from n6k_fusion import Functions
 
 class Recorder:
     def __init__(self) -> None:
-        self.calls: list[list[dict[str, object]]] = []
+        self.calls: list[list[dict[str, Any]]] = []
 
     def __call__(self, rows: pa.Table) -> None:
         assert rows.schema.equals(ITEMS), rows.schema
@@ -58,7 +60,9 @@ def test_insert_listed_as_verb(client: duckdb.DuckDBPyConnection, inserted: Reco
     assert verbs == [(["select", "insert"],)]
 
 
-def test_insert_without_hook_is_refused(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_insert_without_hook_is_refused(
+    database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
     database.table("main.items", lambda: ITEMS.empty_table())
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     with pytest.raises(duckdb.Error):

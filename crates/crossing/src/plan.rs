@@ -32,9 +32,7 @@ pub fn unwrap_slices(node: Json) -> Result<Json, LinkError> {
             if let Some(Json::Object(single)) = map.get("extensionSingle") {
                 let kind = single.get("detail").and_then(|d| d.get("@type")).and_then(Json::as_str);
                 if kind == Some(SLICE_TYPE) {
-                    let Some(Json::Object(mut single)) = map.remove("extensionSingle") else {
-                        unreachable!()
-                    };
+                    let Some(Json::Object(mut single)) = map.remove("extensionSingle") else { unreachable!() };
                     let input = single.remove("input").ok_or_else(|| LinkError::invalid_input("Slice has no input"))?;
                     return unwrap_slices(input);
                 }
@@ -44,10 +42,7 @@ pub fn unwrap_slices(node: Json) -> Result<Json, LinkError> {
             {
                 return Err(LinkError::not_implemented(format!("n6k-fusion does not serve {kind} yet")));
             }
-            map.into_iter()
-                .map(|(k, v)| unwrap_slices(v).map(|v| (k, v)))
-                .collect::<Result<_, _>>()
-                .map(Json::Object)
+            map.into_iter().map(|(k, v)| unwrap_slices(v).map(|v| (k, v))).collect::<Result<_, _>>().map(Json::Object)
         }
         Json::Array(items) => items.into_iter().map(unwrap_slices).collect::<Result<_, _>>().map(Json::Array),
         other => Ok(other),
@@ -101,7 +96,9 @@ pub fn readable(node: &mut Json) -> Result<(), LinkError> {
                 body["typeVariationReference"] = variation.into();
                 map.insert(new.to_owned(), body);
             }
-            if map.get("null").and_then(|t| t.pointer("/userDefined/typeParameters/0/string")) == Some(&json!("\"NULL\"")) {
+            if map.get("null").and_then(|t| t.pointer("/userDefined/typeParameters/0/string"))
+                == Some(&json!("\"NULL\""))
+            {
                 map.insert("null".to_owned(), json!({ "string": { "nullability": "NULLABILITY_NULLABLE" } }));
             }
             if let Some(cast) = map.get("cast")
@@ -304,7 +301,8 @@ impl Functions {
 }
 
 fn first_of_each(input: Json, detail: &Json, functions: &mut Functions) -> Result<Json, LinkError> {
-    let width = width(&input).ok_or_else(|| LinkError::not_implemented("n6k-fusion does not serve this DISTINCT ON yet"))?;
+    let width =
+        width(&input).ok_or_else(|| LinkError::not_implemented("n6k-fusion does not serve this DISTINCT ON yet"))?;
     let i64_type = json!({ "i64": { "nullability": "NULLABILITY_NULLABLE" } });
     let number = json!({ "windowFunction": {
         "functionReference": functions.reference("row_number"),
@@ -558,7 +556,8 @@ impl<'a> Scope<'a> {
         database: &'a dyn Database,
     ) -> Result<Self, LinkError> {
         let field = |c: &String| target.field_with_name(c).map_err(|e| LinkError::invalid_input(e.to_string()));
-        let mut types = target_columns.iter().map(|c| substrait_type(field(c)?.data_type())).collect::<Result<Vec<_>, _>>()?;
+        let mut types =
+            target_columns.iter().map(|c| substrait_type(field(c)?.data_type())).collect::<Result<Vec<_>, _>>()?;
         let mut columns: Vec<Column> = target_columns.iter().map(|c| Column::new(Some(TARGET), c)).collect();
         for (i, field) in source.iter().flat_map(|s| s.fields()).enumerate() {
             types.push(substrait_type(field.data_type())?);
@@ -640,7 +639,8 @@ pub fn writes(plan: &Json) -> Vec<Written<'_>> {
     relations
         .filter_map(|relation| {
             let write = &relation["root"]["input"]["extensionSingle"]["input"];
-            let write = extension(write, "extensionSingle", WRITE_TYPE).or_else(|| extension(write, "extensionLeaf", WRITE_TYPE))?;
+            let write = extension(write, "extensionSingle", WRITE_TYPE)
+                .or_else(|| extension(write, "extensionLeaf", WRITE_TYPE))?;
             let detail = &write["detail"];
             let verb = match (detail["merge"].as_bool(), detail["verb"].as_i64()) {
                 (Some(true), _) => "merge",
@@ -715,7 +715,9 @@ fn substrait_type(data_type: &DataType) -> Result<Json, LinkError> {
                 TimeUnit::Nanosecond => 9,
             };
             let (kind, mut body) = match other {
-                DataType::Decimal128(precision, scale) => ("decimal", json!({ "precision": precision, "scale": scale })),
+                DataType::Decimal128(precision, scale) => {
+                    ("decimal", json!({ "precision": precision, "scale": scale }))
+                }
                 DataType::Time64(unit) => {
                     ("precisionTime", json!({ "precision": digits(unit), "typeVariationReference": 1 }))
                 }
@@ -760,7 +762,9 @@ mod tests {
 
     #[test]
     fn unwraps_every_captured_read_plan() {
-        for name in ["scan", "project_filter", "limit_sort", "agg", "join", "in_like_case", "window", "union", "near_join"] {
+        for name in
+            ["scan", "project_filter", "limit_sort", "agg", "join", "in_like_case", "window", "union", "near_join"]
+        {
             let path = format!("{}/../../tests/fixtures/plans/{name}.json", env!("CARGO_MANIFEST_DIR"));
             let json: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let unwrapped = unwrap_slices(json).unwrap();

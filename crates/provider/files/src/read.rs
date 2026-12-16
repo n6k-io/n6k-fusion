@@ -29,7 +29,8 @@ pub async fn read(
     let all = &table.info.arrow_schema;
     let visible = visible(scan)?.map(|v| typed(&v, all)).transpose()?;
     let asked: Vec<&Expr> = predicate.into_iter().chain(&scan.filters).flat_map(split_conjunction).collect();
-    let wanted = scan.projected_schema.fields().iter().map(|f| all.index_of(f.name())).collect::<Result<Vec<_>, _>>()?;
+    let wanted =
+        scan.projected_schema.fields().iter().map(|f| all.index_of(f.name())).collect::<Result<Vec<_>, _>>()?;
 
     let mut columns: BTreeSet<usize> = wanted.iter().copied().collect();
     for column in visible.iter().flat_map(Expr::column_refs) {
@@ -69,13 +70,13 @@ fn harmless(asked: &Expr, schema: &DFSchema) -> Option<Expr> {
         return None;
     };
     let (column, value) = match (left.as_ref(), right.as_ref()) {
-        (Expr::Column(column), Expr::Literal(value, _)) | (Expr::Literal(value, _), Expr::Column(column)) => (column, value),
+        (Expr::Column(column), Expr::Literal(value, _)) | (Expr::Literal(value, _), Expr::Column(column)) => {
+            (column, value)
+        }
         _ => return None,
     };
-    let compares = matches!(
-        op,
-        Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-    );
+    let compares =
+        matches!(op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq);
     let same = schema.field_from_column(column).is_ok_and(|f| *f.data_type() == value.data_type());
     let bare = |e: &Expr| match e {
         Expr::Column(c) => Box::new(Expr::Column(Column::from_name(&c.name))),

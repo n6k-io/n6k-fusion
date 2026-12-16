@@ -68,7 +68,13 @@ OPEN: list[Row] = [(1, "a", 5.0, "open"), (2, "b", 6.0, "closed")]
     ids=["both", "using", "check", "string"],
 )
 def test_update_grant_in_parts(
-    provider: Provider, server: Server, host: str, update: object, closes: bool, reopens: bool, frees: bool
+    provider: Provider,
+    server: Server,
+    host: str,
+    update: bool | str | dict[str, bool | str],
+    closes: bool,
+    reopens: bool,
+    frees: bool,
 ) -> None:
     def allowed(sql: str) -> bool:
         server_name = f"d{next(names)}"

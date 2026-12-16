@@ -54,7 +54,9 @@ def test_new_values_from_old(pg_attach: PgAttach, admin: psycopg.Connection) -> 
 
 
 def test_without_a_primary_key(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
-    admin.execute("CREATE TABLE public.twin (a integer, b text); INSERT INTO public.twin VALUES (1, 'x'), (1, 'x'), (2, NULL)")
+    admin.execute(
+        "CREATE TABLE public.twin (a integer, b text); INSERT INTO public.twin VALUES (1, 'x'), (1, 'x'), (2, NULL)"
+    )
     client = pg_attach(public__twin=ALL)
     assert run_within(client, "UPDATE pg.public.twin SET b = 'y' WHERE a = 1") == [(2,)]
     assert run_within(client, "DELETE FROM pg.public.twin WHERE b IS NULL") == [(1,)]
@@ -161,7 +163,9 @@ def test_index_is_used_beside_a_grant_filter(
     client.execute(f"ATTACH 'n6k://{server_url}' AS \"all\" (TYPE n6k)")
     assert run_within(client, f"SELECT n FROM \"all\".public.tasks WHERE id = '{A}'") == [(1,)]
     assert run_within(client, f"UPDATE \"all\".public.tasks SET day = NULL WHERE id = '{A}'") == [(1,)]
-    sent = [s.split(": ", 2)[2].removeprefix("DECLARE n6k_0 NO SCROLL CURSOR FOR ") for s in statements() if '"tasks"' in s]
+    sent = [
+        s.split(": ", 2)[2].removeprefix("DECLARE n6k_0 NO SCROLL CURSOR FOR ") for s in statements() if '"tasks"' in s
+    ]
     assert len(sent) == 2, sent
     for query in sent:
         plan = "\n".join(row[0] for row in tasks.execute(f"EXPLAIN {query}".encode()).fetchall())

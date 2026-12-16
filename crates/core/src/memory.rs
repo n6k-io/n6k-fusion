@@ -197,7 +197,9 @@ impl PhysicalOptimizerRule for CountWindows {
                 return Ok(Transformed::no(node));
             }
             let inputs = node.children().into_iter().map(|input| Arc::new(Counted(Arc::clone(input))) as _).collect();
-            Ok(Transformed::yes(node.replace_children(inputs, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?))
+            Ok(Transformed::yes(
+                node.replace_children(inputs, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?,
+            ))
         })
         .map(|plan| plan.data)
     }

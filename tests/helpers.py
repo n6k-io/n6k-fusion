@@ -3,13 +3,14 @@
 import asyncio
 import getpass
 import json
+import os
 import socket
 import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import quote
 
 import duckdb
@@ -27,6 +28,8 @@ from starlette.routing import WebSocketRoute
 
 EVERYTHING = {"*": dict.fromkeys(["select", "insert", "update", "delete", "call"], True)}
 
+Verbs = Mapping[str, bool | str | Mapping[str, bool | str]]
+
 PgAttach = Callable[..., duckdb.DuckDBPyConnection]
 
 ITEMS = pa.schema(
@@ -39,7 +42,7 @@ ITEMS = pa.schema(
 )
 
 
-def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10) -> list[tuple[object, ...]]:
+def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10) -> list[tuple[Any, ...]]:
     """The query's rows; a hang fails the test instead of the run."""
     outcome: list[object] = []
 
@@ -90,10 +93,11 @@ SCAN = json.loads((Path(__file__).parent / "fixtures" / "plans" / "scan.json").r
 
 
 def read_rel(plan: dict[str, Any]) -> dict[str, Any]:
-    node = plan["relations"][0]["root"]["input"]["extensionSingle"]["input"]
+    node: dict[str, Any] = plan["relations"][0]["root"]["input"]["extensionSingle"]["input"]
     while "read" not in node:
         node = node["project"]["input"]
-    return node["read"]
+    read: dict[str, Any] = node["read"]
+    return read
 
 
 async def run_plan(server_url: str, plan: dict[str, Any] | str, catalog: str = "db") -> tuple[dict[str, Any], bytes]:
@@ -153,7 +157,7 @@ def connect(host: str, path: str, alias: str = "d") -> duckdb.DuckDBPyConnection
     return con
 
 
-PG_LOG = Path("/opt/homebrew/var/log/postgresql@14.log")
+PG_LOG = Path(os.environ.get("N6K_FUSION_PG_LOG", "/opt/homebrew/var/log/postgresql@14.log"))
 
 
 AWKWARD = [
@@ -177,7 +181,15 @@ AWKWARD = [
 PG_DATABASE = "n6k_fusion_test"
 
 
-PG = {"host": "localhost", "port": 5432, "user": getpass.getuser(), "password": "", "database": PG_DATABASE}
+class PgParams(TypedDict):
+    host: str
+    port: int
+    user: str
+    password: str
+    database: str
+
+
+PG: PgParams = {"host": "localhost", "port": 5432, "user": getpass.getuser(), "password": "", "database": PG_DATABASE}
 
 
 TABLES = """
@@ -191,7 +203,7 @@ INSERT INTO public.secret VALUES (1, 'TOPSECRET-7f3a', 1.0, 'x');
 """
 
 
-def add_postgres(server: Server, name: str, **grants: dict[str, object]) -> Postgres:
+def add_postgres(server: Server, name: str, **grants: Verbs) -> Postgres:
     """Serves the tables granted, and no other."""
     of = {table.replace("__", "."): verbs for table, verbs in grants.items()}
     provider = Postgres(**PG, sslmode="disable", tables=list(of))

@@ -5,10 +5,10 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rmpv::Value;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::arrow::array::Array;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -182,12 +182,8 @@ pub fn parse_plan_frame(header: &str) -> Result<Option<PlanFrame>, LinkError> {
     let bad = || LinkError::invalid_input("malformed PLAN frame");
     let ends_transaction = parts.next().ok_or_else(bad)? == "1";
     let streams = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
-    let slices: Vec<i64> = parts
-        .next()
-        .ok_or_else(bad)?
-        .split(',')
-        .map(|s| s.parse().map_err(|_| bad()))
-        .collect::<Result<_, _>>()?;
+    let slices: Vec<i64> =
+        parts.next().ok_or_else(bad)?.split(',').map(|s| s.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
     if !(1..=MAX_STREAMS as i64).contains(&streams) {
         return Err(LinkError::invalid_input(format!("a plan has 1 to {MAX_STREAMS} streams, not {streams}")));
     }
@@ -195,12 +191,7 @@ pub fn parse_plan_frame(header: &str) -> Result<Option<PlanFrame>, LinkError> {
         return Err(LinkError::invalid_input(format!("a plan has at most {MAX_STREAMS} slices")));
     }
     let plan = parts.next().ok_or_else(bad)?.to_owned();
-    Ok(Some(PlanFrame {
-        ends_transaction,
-        streams,
-        slices,
-        plan,
-    }))
+    Ok(Some(PlanFrame { ends_transaction, streams, slices, plan }))
 }
 
 /// Crossing's stream numbering: slice, direction, then the slice's own stream.
@@ -209,11 +200,8 @@ pub fn slice_stream(slice: i64, into_far: bool, stream: i64) -> i64 {
 }
 
 pub fn stream_data_frames(ns: i64, link: i64, stream: i64, payload: &[u8]) -> Vec<Vec<u8>> {
-    let chunks: Vec<&[u8]> = if payload.is_empty() {
-        vec![payload]
-    } else {
-        payload.chunks(STREAM_DATA_MAX_BODY).collect()
-    };
+    let chunks: Vec<&[u8]> =
+        if payload.is_empty() { vec![payload] } else { payload.chunks(STREAM_DATA_MAX_BODY).collect() };
     let last = chunks.len() - 1;
     chunks
         .into_iter()
@@ -242,15 +230,7 @@ pub fn stream_payload(header: &str, arrow: &[u8]) -> Vec<u8> {
 }
 
 pub fn stream_end(ns: i64, link: i64, stream: i64) -> Vec<u8> {
-    encode(
-        vec![
-            ("t", FT_STREAM_END.into()),
-            ("ns", ns.into()),
-            ("link", link.into()),
-            ("stream", stream.into()),
-        ],
-        &[],
-    )
+    encode(vec![("t", FT_STREAM_END.into()), ("ns", ns.into()), ("link", link.into()), ("stream", stream.into())], &[])
 }
 
 pub fn link_end(ns: i64, link: i64, error: Option<&LinkError>) -> Vec<u8> {

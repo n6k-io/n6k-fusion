@@ -11,6 +11,7 @@ import pyarrow.compute as pc
 import pytest
 from helpers import EVERYTHING, PG, PG_DATABASE, add_postgres, connect, run_within
 from n6k_fusion import CustomProvider, Functions, Server
+from n6k_fusion.grants import Grants
 
 DOCS = pa.table(
     {
@@ -22,8 +23,8 @@ DOCS = pa.table(
 
 
 @pytest.fixture
-def owned(server: Server) -> Callable[[dict[str, dict[str, object]]], None]:
-    def add(grants: dict[str, dict[str, object]]) -> None:
+def owned(server: Server) -> Callable[[Grants], None]:
+    def add(grants: Grants) -> None:
         database = Functions()
         database.table("main.docs", lambda: DOCS)
         server.add("d", database, grants=grants)

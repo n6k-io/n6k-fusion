@@ -1,6 +1,5 @@
 """One server, several named databases: each ATTACH reaches only the one it names."""
 
-
 import asyncio
 
 import duckdb
@@ -66,7 +65,7 @@ async def test_catalog_list(two: Server, server_url: str) -> None:
 
 
 def ids(con: duckdb.DuckDBPyConnection) -> list[int]:
-    return [row[0] for row in run_within(con, "SELECT id FROM d.main.items ORDER BY id")]  # type: ignore[misc]
+    return [row[0] for row in run_within(con, "SELECT id FROM d.main.items ORDER BY id")]
 
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y")]
@@ -114,7 +113,7 @@ async def test_included_client_is_told(provider: Provider, server: Server, host:
 async def told(ws: websockets.ClientConnection) -> list[str] | None:
     """The list of databases the client is sent, if it is sent one."""
     try:
-        header, _ = unpack_frame(await asyncio.wait_for(ws.recv(), 0.5))
+        header, _ = unpack_frame(await asyncio.wait_for(ws.recv(decode=False), 0.5))
     except TimeoutError:
         return None
     assert (header["t"], header["op"]) == (8, 20)
@@ -135,9 +134,7 @@ async def test_clients_a_database_is_for_are_told_of_it(server: Server, host: st
         assert (await told(hr), await told(ann)) == (["db"], ["db"])
 
 
-def test_removed_database_refuses_the_next_statement(
-    provider: Provider, server: Server, host: str
-) -> None:
+def test_removed_database_refuses_the_next_statement(provider: Provider, server: Server, host: str) -> None:
     server.add("d", provider.make(ROWS), grants={"main.items": {"select": True, "insert": True}})
     client = connect(host, "ann/1")
     client.execute("BEGIN")
@@ -189,7 +186,13 @@ def test_bad_include_fails_at_add(server: Server, include: str) -> None:
 
 @pytest.mark.parametrize(
     "include, there",
-    [("$tenant > 3", True), ("$tenant = 1 OR $sub LIKE 'a%'", True), ("$sub", False), ("$sub = NULL", False), ("$tenant / 0 = 1", False)],
+    [
+        ("$tenant > 3", True),
+        ("$tenant = 1 OR $sub LIKE 'a%'", True),
+        ("$sub", False),
+        ("$sub = NULL", False),
+        ("$tenant / 0 = 1", False),
+    ],
 )
 async def test_include_conditions(server: Server, host: str, include: str, there: bool) -> None:
     server.add("d", Functions(), grants={}, include=include)

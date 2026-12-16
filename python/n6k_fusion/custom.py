@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+from collections.abc import Awaitable
 from typing import Any
 
 import pyarrow as pa
@@ -32,23 +33,23 @@ class CustomProvider(Provider):
         """``{"schema.table": [column, ...]}``; UPDATE and DELETE address rows by them."""
         return {}
 
-    def insert(self, table: str, rows: pa.Table) -> None:
+    def insert(self, table: str, rows: pa.Table) -> Awaitable[None] | None:
         """Rows a transaction inserted, at COMMIT; raising fails the commit. May be async.
         Called for an INSERT of no rows too; ``update`` and ``delete`` are not called for none.
         Not overridden: the database takes no inserts. Likewise ``update`` and ``delete``."""
         raise NotImplementedError
 
-    def update(self, table: str, rows: pa.Table, columns: list[str]) -> None:
+    def update(self, table: str, rows: pa.Table, columns: list[str]) -> Awaitable[None] | None:
         """An UPDATE, at COMMIT: ``rows`` holds the primary key, then the ``columns`` it set, new values."""
         raise NotImplementedError
 
-    def delete(self, table: str, keys: pa.Table) -> None:
+    def delete(self, table: str, keys: pa.Table) -> Awaitable[None] | None:
         """A DELETE, at COMMIT: the primary keys of the rows it deleted."""
         raise NotImplementedError
 
     def merge(
         self, table: str, inserts: pa.Table, updates: pa.Table, columns: list[str], deletes: pa.Table
-    ) -> None:
+    ) -> Awaitable[None] | None:
         """One statement that changes rows in more than one way (``MERGE``, ``ON CONFLICT DO UPDATE``), at COMMIT:
         ``inserts`` is what ``insert`` is given, ``updates`` and ``columns`` what ``update`` is, and ``deletes`` what
         ``delete`` is. Any may hold no rows. Raising fails the commit, and must leave nothing changed."""
@@ -82,9 +83,7 @@ class CustomProvider(Provider):
         keys = {split_name(table): list(columns) for table, columns in self.primary_keys().items()}
         if unknown := sorted(f"{s}.{t}" for s, t in keys.keys() - schemas.keys()):
             raise ValueError(f"primary_keys names tables that tables() does not: {unknown}")
-        tables = [
-            (s, t, schema.serialize().to_pybytes(), keys.get((s, t), [])) for (s, t), schema in schemas.items()
-        ]
+        tables = [(s, t, schema.serialize().to_pybytes(), keys.get((s, t), [])) for (s, t), schema in schemas.items()]
 
         def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> pa.Table | pa.RecordBatchReader:
             result = self._resolve(self.scan(f"{schema}.{table}", columns, filters))

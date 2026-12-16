@@ -42,7 +42,9 @@ pub enum NotAllowed {
     Again(String),
     #[error("cannot write to {0:?} and {1:?} in one transaction: {2:?} does not support transactions")]
     Alone(String, String, String),
-    #[error("cannot write to {0:?} and {1:?} in one transaction: that needs two-phase commit, which n6k-fusion does not do yet")]
+    #[error(
+        "cannot write to {0:?} and {1:?} in one transaction: that needs two-phase commit, which n6k-fusion does not do yet"
+    )]
     TwoPhase(String, String),
 }
 
@@ -53,7 +55,8 @@ impl Transactions {
 
     /// The part of the database served as `name`.
     pub async fn of(&self, name: &str, database: &dyn Database) -> Result<Arc<dyn Transaction>> {
-        let part = Arc::clone(self.open.lock().expect("transactions lock poisoned").entry(name.to_owned()).or_default());
+        let part =
+            Arc::clone(self.open.lock().expect("transactions lock poisoned").entry(name.to_owned()).or_default());
         part.get_or_try_init(|| database.begin(false)).await.cloned()
     }
 
@@ -79,7 +82,9 @@ impl Transactions {
     /// Before a statement reads `database`: without transactions, a read would miss what was written.
     pub fn may_read(&self, database: &str) -> Result<(), NotAllowed> {
         match &*self.written.lock().expect("written lock poisoned") {
-            Some(w) if w.commits == Commits::Alone && w.database == database => Err(NotAllowed::Again(database.to_owned())),
+            Some(w) if w.commits == Commits::Alone && w.database == database => {
+                Err(NotAllowed::Again(database.to_owned()))
+            }
             _ => Ok(()),
         }
     }

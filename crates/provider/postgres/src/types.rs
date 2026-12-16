@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray, Time64MicrosecondArray,
-    TimestampMicrosecondArray,
+    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray,
+    Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
@@ -535,9 +535,7 @@ pub fn encode(values: &dyn Array) -> Decoded<Encoded> {
             Type::DATE,
             each(values.as_primitive::<Date32Type>().iter(), |v| Ok(postgres_date(v)?.to_be_bytes().to_vec())),
         ),
-        DataType::Time64(TimeUnit::Microsecond) => {
-            (Type::TIME_ARRAY, Type::TIME, big_endian!(Time64MicrosecondType))
-        }
+        DataType::Time64(TimeUnit::Microsecond) => (Type::TIME_ARRAY, Type::TIME, big_endian!(Time64MicrosecondType)),
         DataType::Timestamp(TimeUnit::Microsecond, zone) => {
             let moments = values.as_primitive::<TimestampMicrosecondType>().iter();
             let items = each(moments, |v| Ok(postgres_timestamp(v)?.to_be_bytes().to_vec()));

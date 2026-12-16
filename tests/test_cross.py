@@ -1,6 +1,5 @@
 """One query across databases open on the same socket (`catalog_plans`)."""
 
-
 import duckdb
 import pyarrow as pa
 import pytest
@@ -9,13 +8,13 @@ from n6k_fusion import Functions, Server
 from test_pushdown import explain
 
 TENANTS = pa.table({"id": pa.array([1, 2], pa.int64()), "label": ["acme", "globex"]})
-JOIN = (
-    "SELECT u.name, t.label FROM pg.public.users u JOIN db.main.tenants t ON t.id = u.tenant"
-)
+JOIN = "SELECT u.name, t.label FROM pg.public.users u JOIN db.main.tenants t ON t.id = u.tenant"
 
 
 @pytest.fixture
-def both(pg_tables: None, server: Server, database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+def both(
+    pg_tables: None, server: Server, database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
+) -> duckdb.DuckDBPyConnection:
     database.table("main.tenants", lambda: TENANTS)
     add_postgres(server, "pg", public__users={"select": "tenant <> 2"})
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")

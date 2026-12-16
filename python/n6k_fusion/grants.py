@@ -33,7 +33,9 @@ def specs_of(grants: Grants) -> Specs:
     specs: Specs = []
     for name, verbs in grants.items():
         if not isinstance(verbs, Mapping):
-            raise ValueError(f"grants are {{'schema.name' or '*': {{verb: ...}}}}, not {{{name!r}: {verbs!r}}}")
+            raise ValueError(  # noqa: TRY004
+                f"grants are {{'schema.name' or '*': {{verb: ...}}}}, not {{{name!r}: {verbs!r}}}"
+            )
         granted = [_verb(name, verb, rows) for verb, rows in verbs.items() if rows is not False]
         specs.append((None if name == "*" else split_name(name), granted))
     return specs

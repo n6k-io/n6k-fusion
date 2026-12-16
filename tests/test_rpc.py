@@ -62,7 +62,9 @@ def test_python_error_reaches_client(database: Functions, server_url: str, clien
         run_within(client, "SELECT * FROM db.broken(7)")
 
 
-def test_wrong_result_schema_is_an_error(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_wrong_result_schema_is_an_error(
+    database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
     def liar(n: int) -> pa.Table:
         return hello("x")
 

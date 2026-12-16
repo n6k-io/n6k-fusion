@@ -17,6 +17,7 @@ import pytest
 from conftest import Hosted, Web
 from helpers import EVERYTHING, ITEMS, add_postgres, connect, run_within
 from n6k_fusion import ConnectN6k, Event, Functions, Server
+from n6k_fusion.grants import Grants
 from n6k_fusion.n6k import _listen
 from n6k_server.extension import load_n6k_server
 
@@ -28,12 +29,13 @@ DATA = {
             {"id": 2, "name": "bob", "price": math.inf, "cat": "y"},
             {"id": 3, "name": None, "price": math.nan, "cat": "x"},
             {"id": 4, "name": "dee", "price": None, "cat": None},
-            {"id": 5, "name": "Eve's \\ \"x\"", "price": -math.inf, "cat": "y"},
+            {"id": 5, "name": 'Eve\'s \\ "x"', "price": -math.inf, "cat": "y"},
         ],
         schema=ITEMS,
     ),
     "orders": pa.Table.from_pylist(
-        [{"oid": n, "item": item, "qty": n * 2} for n, item in enumerate([1, 1, 2, 5, None, 9], start=10)], schema=ORDERS
+        [{"oid": n, "item": item, "qty": n * 2} for n, item in enumerate([1, 1, 2, 5, None, 9], start=10)],
+        schema=ORDERS,
     ),
 }
 
@@ -153,7 +155,11 @@ def functions() -> Functions:
     functions = Functions()
     for name, rows in DATA.items():
         key = rows.column_names[0]
-        functions.table(f"main.{name}", lambda rows=rows: rows, primary_keys=[key])
+
+        def held(rows: pa.Table = rows) -> pa.Table:
+            return rows
+
+        functions.table(f"main.{name}", held, primary_keys=[key])
     return functions
 
 
@@ -235,7 +241,15 @@ def test_same_answers(remote: duckdb.DuckDBPyConnection, local: duckdb.DuckDBPyC
 
 @pytest.mark.parametrize(
     "select",
-    ["true", "id > 1", "cat = 'x' OR cat IS NULL", "id / 2 = 1", "upper(name) <> 'BOB'", "substr(name, 1, 1) = 'b'", "price < 2"],
+    [
+        "true",
+        "id > 1",
+        "cat = 'x' OR cat IS NULL",
+        "id / 2 = 1",
+        "upper(name) <> 'BOB'",
+        "substr(name, 1, 1) = 'b'",
+        "price < 2",
+    ],
 )
 def test_rows_a_grant_hides(url: str, server: Server, host: str, hosts: Callable[[Server], str], select: str) -> None:
     """Whatever of it the remote can run, and though some means another thing there."""
@@ -325,7 +339,9 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
         assert run_within(client, sql) == [(1,)], column
 
 
-def test_table_of_a_type_not_served(of_duckdb: OfDuckDB, server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
+def test_table_of_a_type_not_served(
+    of_duckdb: OfDuckDB, server: Server, host: str, caplog: pytest.LogCaptureFixture
+) -> None:
     of_duckdb.con.execute("CREATE TABLE src.odd (a BIGINT, b BIT)")
     server.add("d", ConnectN6k(of_duckdb.serve()).provider("src"), grants=EVERYTHING)
     assert "main.odd" in caplog.text
@@ -340,13 +356,17 @@ def test_large_read(url: str, server: Server, host: str, of_duckdb: OfDuckDB) ->
     of_duckdb.con.execute(f"CREATE TABLE src.many AS SELECT i AS id, repeat('x', 50) AS name FROM range({n}) t(i)")
     server.add("d", ConnectN6k(of_duckdb.serve()).provider("src"), grants=EVERYTHING)
     client = connect(host, "ann/1")
-    assert run_within(client, "SELECT count(*), sum(id), max(length(name)) FROM d.many", 60) == [(n, n * (n - 1) // 2, 50)]
+    assert run_within(client, "SELECT count(*), sum(id), max(length(name)) FROM d.many", 60) == [
+        (n, n * (n - 1) // 2, 50)
+    ]
 
 
 def test_reads_side_by_side_in_a_transaction(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     """One link runs one statement at a time, and a join here takes from both."""
     of_duckdb.con.execute("CREATE TABLE src.many AS SELECT i AS id FROM range(100000) t(i)")
-    server.add("d", ConnectN6k(of_duckdb.serve()).provider("src"), grants={"*": {"select": "id / 1 >= 0"}, "main.orders": {}})
+    server.add(
+        "d", ConnectN6k(of_duckdb.serve()).provider("src"), grants={"*": {"select": "id / 1 >= 0"}, "main.orders": {}}
+    )
     client = connect(host, "ann/1")
     client.execute("BEGIN")
     joined = "SELECT count(*) FROM d.many a JOIN d.many b USING (id) JOIN d.many c USING (id)"
@@ -355,8 +375,6 @@ def test_reads_side_by_side_in_a_transaction(of_duckdb: OfDuckDB, server: Server
         assert run_within(client, sql, 60) == [(count,)]
     assert len(run_within(client, "SELECT id FROM d.many LIMIT 3")) == 3
     client.execute("COMMIT")
-
-
 
 
 # Writes
@@ -399,7 +417,9 @@ GRANTED: dict[str, dict[str, Any]] = {
 def test_writes_do_what_they_do_here(
     url: str, server: Server, host: str, local: duckdb.DuckDBPyConnection, sql: str, granted: str
 ) -> None:
-    server.add("d", ConnectN6k(url).provider("src"), grants={"main.items": GRANTED[granted], "main.orders": {"select": True}})
+    server.add(
+        "d", ConnectN6k(url).provider("src"), grants={"main.items": GRANTED[granted], "main.orders": {"select": True}}
+    )
     client = connect(host, "ann/1")
     counted = [run_within(client, sql), local.execute(sql).fetchall()]
     assert counted[0] == counted[1]
@@ -436,7 +456,7 @@ def test_writes_in_a_transaction(of_duckdb: OfDuckDB, server: Server, host: str)
 
 def test_table_without_a_key(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     of_duckdb.con.execute("CREATE TABLE src.loose AS SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) t(n, s)")
-    grants = {"main.loose": {**ALL_ROWS, "select": "n / 1 > 0"}}
+    grants: Grants = {"main.loose": {**ALL_ROWS, "select": "n / 1 > 0"}}
     server.add("d", ConnectN6k(of_duckdb.serve()).provider("src"), grants=grants)
     client = connect(host, "ann/1")
     assert run_within(client, "UPDATE d.loose SET s = 'c' WHERE n = 1") == [(2,)]
@@ -454,14 +474,18 @@ def test_table_without_a_key(of_duckdb: OfDuckDB, server: Server, host: str) -> 
         ("MERGE INTO d.items t USING d.large l ON l.k = t.id AND l.v * 10 > 0 WHEN MATCHED THEN DELETE", 1),
     ],
 )
-def test_error_of_a_write_does_not_tell_of_a_hidden_row(of_duckdb: OfDuckDB, server: Server, host: str, sql: str, count: int) -> None:
+def test_error_of_a_write_does_not_tell_of_a_hidden_row(
+    of_duckdb: OfDuckDB, server: Server, host: str, sql: str, count: int
+) -> None:
     of_duckdb.con.execute("CREATE TABLE src.large AS SELECT * FROM (VALUES (1, 1), (2, 9000000000000000000)) t(k, v)")
     grants: dict[str, dict[str, Any]] = {"main.items": ALL_ROWS, "main.large": {"select": "k = 1"}}
     server.add("d", ConnectN6k(of_duckdb.serve()).provider("src"), grants=grants)
     assert run_within(connect(host, "ann/1"), sql) == [(count,)]
 
 
-@pytest.mark.parametrize("condition, sent", [("o.oid > 0", True), ("o.oid * 10 > 0", False)], ids=["cannot fail", "can fail"])
+@pytest.mark.parametrize(
+    "condition, sent", [("o.oid > 0", True), ("o.oid * 10 > 0", False)], ids=["cannot fail", "can fail"]
+)
 def test_what_may_fail_is_not_sent_beside_hidden_rows(
     server: Server, host: str, hosts: Callable[[Server], str], condition: str, sent: bool
 ) -> None:
@@ -480,7 +504,7 @@ def test_writes_of_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None
     con = of_duckdb.con
     con.execute("CREATE TYPE src.mood AS ENUM ('sad', 'it''s')")
     con.execute(f"CREATE TABLE src.types (n INTEGER, {', '.join(f'{c} {t}' for c, (t, _) in TYPES.items())})")
-    grants = {"main.types": {**ALL_ROWS, "update": "n / 1 > 0"}}
+    grants: Grants = {"main.types": {**ALL_ROWS, "update": "n / 1 > 0"}}
     server.add("d", ConnectN6k(of_duckdb.serve()).provider("src"), grants=grants)
     client = connect(host, "ann/1")
     for n, column in enumerate(TYPES, start=1):
@@ -499,7 +523,8 @@ def watched(hosts: Callable[[Server], str], server: Server) -> Callable[..., tup
     """A remote of Python tables, under grants of its own, served as `d` under others."""
 
     def watched(theirs: dict[str, Any], ours: dict[str, Any]) -> tuple[Kept, list[Event]]:
-        kept, events = Kept(), []
+        kept = Kept()
+        events: list[Event] = []
         remote = Server(on_event=events.append)
         remote.add("src", kept.functions, grants={"main.items": theirs})
         server.add("d", ConnectN6k(hosts(remote)).provider("src"), grants={"main.items": ours})
@@ -517,7 +542,9 @@ def watched(hosts: Callable[[Server], str], server: Server) -> Callable[..., tup
         ("INSERT INTO d.items VALUES (6, 'no', -1, 'x') RETURNING id", "RETURNING"),
     ],
 )
-def test_refused_rows_are_never_sent(watched: Callable[..., tuple[Kept, list[Event]]], host: str, sql: str, policy: str) -> None:
+def test_refused_rows_are_never_sent(
+    watched: Callable[..., tuple[Kept, list[Event]]], host: str, sql: str, policy: str
+) -> None:
     """A remote may give them to its host before COMMIT."""
     ours = {"select": "price > 0 OR price IS NULL", "insert": "cat = 'x'", "update": {"check": "cat = 'x'"}}
     kept, events = watched(ALL_ROWS, ours)
@@ -550,10 +577,14 @@ def test_merge_is_one_for_a_remote_python_table(watched: Callable[..., tuple[Kep
     sql = WRITES[-2]
     assert run_within(connect(host, "ann/1"), sql) == [(3,)]
     assert kept.calls == ["merge"]
-    assert kept.rows["items"][1]["name"] == "new" and 2 not in kept.rows["items"] and kept.rows["items"][8]["cat"] == "y"
+    assert (
+        kept.rows["items"][1]["name"] == "new" and 2 not in kept.rows["items"] and kept.rows["items"][8]["cat"] == "y"
+    )
 
 
-def test_second_write_to_a_remote_without_transactions(watched: Callable[..., tuple[Kept, list[Event]]], host: str) -> None:
+def test_second_write_to_a_remote_without_transactions(
+    watched: Callable[..., tuple[Kept, list[Event]]], host: str
+) -> None:
     kept, _ = watched(ALL_ROWS, ALL_ROWS)
     client = connect(host, "ann/1")
     client.execute("BEGIN")
@@ -735,7 +766,9 @@ def test_commit_elsewhere_when_a_remote_it_read_is_lost(
     assert admin.execute("SELECT count(*) FROM public.users").fetchone() == (4,)
 
 
-def test_remote_changes_are_heard(server: Server, host: str, hosts: Callable[[Server], str], caplog: pytest.LogCaptureFixture) -> None:
+def test_remote_changes_are_heard(
+    server: Server, host: str, hosts: Callable[[Server], str], caplog: pytest.LogCaptureFixture
+) -> None:
     functions, remote = Kept().functions, Server()
     remote.add("src", functions, grants=EVERYTHING)
     server.add("d", ConnectN6k(hosts(remote)).provider("src"), grants=EVERYTHING)

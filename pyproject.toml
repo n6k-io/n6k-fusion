@@ -15,8 +15,10 @@ dev = [
     "pytest-asyncio>=1.4",
     "uvicorn[standard]>=0.54",
     "duckdb==2.0.0",
-    "n6k-duckdb>=0.13.5",
+    "n6k-duckdb>=0.14.7",
     "psycopg[binary]>=3.2",
+    "ruff>=0.17.7",
+    "mypy>=2.5",
 ]
 
 [build-system]
@@ -35,6 +37,21 @@ profile = "dev"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+ignore = ["BLE001"]
+
+[tool.mypy]
+strict = true
+files = ["python", "tests"]
+mypy_path = "python"
+
+[[tool.mypy.overrides]]
+module = ["n6k_fusion._core", "n6k_protocol.*", "n6k_server.*", "pyarrow.*"]
+ignore_missing_imports = true
 
 [tool.uv]
 cache-keys = [

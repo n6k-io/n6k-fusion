@@ -15,9 +15,9 @@ import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-
 from helpers import PG, PG_DATABASE, run_within
 from n6k_fusion import Functions, Postgres, Server
+from n6k_fusion.grants import Grants
 
 Row = tuple[int, str | None, int | None, float | None]
 STOCK: list[Row] = [(1, "ann", 5, 1.0), (2, "bob", 8, 2.0), (3, "cy", 2, 3.0)]
@@ -36,7 +36,7 @@ class Python:
     def __init__(self, grants: dict[str, bool | str], merges: bool = True) -> None:
         self.rows = {row[0]: row for row in STOCK}
         self.calls: list[str] = []
-        self.grants = {"main.stock": grants, "main.deliveries": {"select": True}}
+        self.grants: Grants = {"main.stock": grants, "main.deliveries": {"select": True}}
         self.database = Functions()
         hooks: dict[str, Any] = {"on_merge": self.merge} if merges else {}
         self.database.table(
@@ -54,7 +54,7 @@ class Python:
     def _insert(self, rows: pa.Table) -> None:
         for row in rows.to_pylist():
             assert row["id"] not in self.rows, "inserted twice"
-            self.rows[row["id"]] = tuple(row.values())  # type: ignore[assignment]
+            self.rows[row["id"]] = tuple(row.values())
 
     def _update(self, rows: pa.Table, columns: list[str]) -> None:
         for row in rows.to_pylist():
@@ -102,7 +102,7 @@ class InPostgres:
             with conn.cursor() as cursor:
                 cursor.executemany("INSERT INTO public.stock VALUES (%s, %s, %s, %s)", STOCK)
                 cursor.executemany("INSERT INTO public.deliveries VALUES (%s, %s, %s, %s)", DELIVERIES)
-        self.grants = {"public.stock": grants, "public.deliveries": {"select": True}}
+        self.grants: Grants = {"public.stock": grants, "public.deliveries": {"select": True}}
         self.database = Postgres(**PG, sslmode="disable", tables=list(self.grants))
 
     def connect(self) -> psycopg.Connection:
@@ -110,16 +110,18 @@ class InPostgres:
 
     def stored(self) -> list[Row]:
         with self.connect() as conn:
-            return conn.execute("SELECT * FROM public.stock ORDER BY id").fetchall()  # type: ignore[return-value]
+            return conn.execute("SELECT * FROM public.stock ORDER BY id").fetchall()
 
 
 class Served:
     """`stock` in one kind of database, `deliveries` in another or the same."""
 
-    def __init__(self, server: Server, client: duckdb.DuckDBPyConnection, url: str, stock: str, deliveries: str) -> None:
+    def __init__(
+        self, server: Server, client: duckdb.DuckDBPyConnection, url: str, stock: str, deliveries: str
+    ) -> None:
         self.server, self.client, self.url, self.kinds = server, client, url, (stock, deliveries)
 
-    def start(self, **grants: bool | str) -> "Served":
+    def start(self, **grants: bool | str) -> Served:
         made = {kind: {"PY": Python, "PG": InPostgres}[kind](grants or ALL) for kind in sorted(set(self.kinds))}
         for kind, held in made.items():
             self.server.add(kind, held.database, grants=held.grants)
@@ -136,10 +138,13 @@ class Served:
         return run_within(self.client, sql.format(**self.names))
 
     def stored(self) -> list[Row]:
-        return self.held.stored()
+        stored: list[Row] = self.held.stored()
+        return stored
 
 
-@pytest.fixture(params=["PY PY", "PG PG", "PY PG", "PG PY"], ids=lambda p: "stock in {}, deliveries in {}".format(*p.split()))
+@pytest.fixture(
+    params=["PY PY", "PG PG", "PY PG", "PG PY"], ids=lambda p: "stock in {}, deliveries in {}".format(*p.split())
+)
 def served(
     request: pytest.FixtureRequest, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> Iterator[Served]:
@@ -330,7 +335,10 @@ def test_one_database_is_given_the_whole_statement(served: Served, statements: C
         ("INSERT INTO {stock} VALUES (9, 'new', 1, 0.5) RETURNING *", [(9, "new", 1, 0.5)]),
         ("UPDATE {stock} SET price = price + 1 WHERE id < 3 RETURNING id, price", [(1, 2.0), (2, 3.0)]),
         ("DELETE FROM {stock} WHERE id = 3 RETURNING name, price", [("cy", 3.0)]),
-        (MERGE + " RETURNING merge_action, t.id, t.price", [("DELETE", 2, 2.0), ("INSERT", 4, 4.0), ("UPDATE", 1, 10.0)]),
+        (
+            MERGE + " RETURNING merge_action, t.id, t.price",
+            [("DELETE", 2, 2.0), ("INSERT", 4, 4.0), ("UPDATE", 1, 10.0)],
+        ),
         (
             "UPDATE {stock} t SET price = s.price FROM {deliveries} s WHERE t.id = s.id RETURNING t.id, t.price",
             [(1, 9.0), (2, 0.0)],
@@ -416,12 +424,16 @@ def test_mixed_merge_needs_the_merge_hook(python: Callable[..., Python], client:
     with pytest.raises(duckdb.Error, match="merge hook"):
         run_within(client, MERGE.format(**names))
     assert held.stored() == STOCK
-    only_updates = "MERGE INTO PY.main.stock t USING PY.main.deliveries s ON t.id = s.id WHEN MATCHED THEN UPDATE SET price = 0"
+    only_updates = (
+        "MERGE INTO PY.main.stock t USING PY.main.deliveries s ON t.id = s.id WHEN MATCHED THEN UPDATE SET price = 0"
+    )
     run_within(client, only_updates)
     assert held.calls == ["update"]
 
 
-def test_returning_a_column_left_out_is_refused(python: Callable[..., Python], client: duckdb.DuckDBPyConnection) -> None:
+def test_returning_a_column_left_out_is_refused(
+    python: Callable[..., Python], client: duckdb.DuckDBPyConnection
+) -> None:
     held = python(merges=True)
     with pytest.raises(duckdb.Error, match="every column a value"):
         run_within(client, "INSERT INTO PY.main.stock (id, name) VALUES (9, 'new') RETURNING id, qty")

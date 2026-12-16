@@ -138,12 +138,13 @@ impl Transaction {
             }
         });
         self.reads.lock().expect("reads lock poisoned").push(pump.abort_handle());
-        let rows = futures::stream::try_unfold((receiver, held, self), |(mut receiver, held, transaction)| async move {
-            let Some(batch) = receiver.recv().await else { return Ok(None) };
-            let batch: RecordBatch = batch?;
-            held.try_resize(batch.get_array_memory_size())?;
-            Ok(Some((batch, (receiver, held, transaction))))
-        });
+        let rows =
+            futures::stream::try_unfold((receiver, held, self), |(mut receiver, held, transaction)| async move {
+                let Some(batch) = receiver.recv().await else { return Ok(None) };
+                let batch: RecordBatch = batch?;
+                held.try_resize(batch.get_array_memory_size())?;
+                Ok(Some((batch, (receiver, held, transaction))))
+            });
         Ok(rows.boxed())
     }
 }
@@ -162,7 +163,12 @@ fn alone(link: Link, held: MemoryReservation) -> impl Stream<Item = Result<Recor
 
 /// Hands a read's rows on as they are taken. Once another statement waits for the link, the rest are taken in at once,
 /// and counted: it could be what takes these that waits.
-async fn pumped(mut link: Held, queue: Arc<Queue>, sender: mpsc::Sender<Result<RecordBatch>>, mut kept: Kept) -> Result<()> {
+async fn pumped(
+    mut link: Held,
+    queue: Arc<Queue>,
+    sender: mpsc::Sender<Result<RecordBatch>>,
+    mut kept: Kept,
+) -> Result<()> {
     let mut left = Vec::new();
     while let Some(batches) = link.next(0).await? {
         for batch in batches {

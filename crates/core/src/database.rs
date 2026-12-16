@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::LogicalPlan;
 pub use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::LogicalPlan;
 
 use crate::context::Context;
 use crate::transaction::Transaction;
@@ -185,12 +185,8 @@ pub trait Database: Any + Send + Sync {
     }
 
     fn schemas(&self) -> Vec<String> {
-        let mut schemas: Vec<String> = self
-            .tables()
-            .into_iter()
-            .map(|t| t.schema)
-            .chain(self.rpcs().into_iter().map(|(s, _, _)| s))
-            .collect();
+        let mut schemas: Vec<String> =
+            self.tables().into_iter().map(|t| t.schema).chain(self.rpcs().into_iter().map(|(s, _, _)| s)).collect();
         schemas.sort_unstable();
         schemas.dedup();
         if schemas.is_empty() {

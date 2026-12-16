@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use n6k_fusion_core::database::{Database, DatabaseError};
-use n6k_fusion_core::memory::ServerMemory;
 use crate::event::Events;
 use crate::frame::{FT_PUSH, OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED, encode, strings};
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::grants::Include;
 use crate::stream::Outbound;
+use n6k_fusion_core::context::Context;
+use n6k_fusion_core::database::{Database, DatabaseError};
+use n6k_fusion_core::grants::Include;
+use n6k_fusion_core::memory::ServerMemory;
 
 /// The names of the databases a connection has open, by `ns`.
 pub type Attached = Arc<Mutex<BTreeMap<i64, String>>>;
@@ -65,12 +65,7 @@ impl Served {
         self.databases.read().expect("databases lock poisoned").get(name).cloned()
     }
 
-    pub fn add(
-        &self,
-        name: &str,
-        database: Arc<dyn Database>,
-        include: Vec<Include>,
-    ) -> Result<(), DatabaseError> {
+    pub fn add(&self, name: &str, database: Arc<dyn Database>, include: Vec<Include>) -> Result<(), DatabaseError> {
         let entry = Arc::new(Entry { database, include: include.into() });
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
@@ -96,11 +91,8 @@ impl Served {
         self.each_client(|client, _| {
             if entry.is_for(&client.context) {
                 let names = self.names(&client.context);
-                let push = vec![
-                    ("t", FT_PUSH.into()),
-                    ("op", OP_CATALOGS_CHANGED.into()),
-                    ("catalogs", strings(&names)),
-                ];
+                let push =
+                    vec![("t", FT_PUSH.into()), ("op", OP_CATALOGS_CHANGED.into()), ("catalogs", strings(&names))];
                 let _ = client.outbound.send(encode(push, &[]));
             }
         });

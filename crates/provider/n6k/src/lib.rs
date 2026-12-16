@@ -41,8 +41,8 @@ use n6k_fusion_crossing::frame::*;
 use serde_json::Value as Json;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
-pub use crate::listen::Listener;
 use crate::client::{Opened, Socket};
+pub use crate::listen::Listener;
 use crate::plan::{Calls, Tables, Writer};
 use crate::transaction::Transaction;
 use crate::types::Column;
@@ -123,12 +123,17 @@ impl N6kDatabase {
 
     /// A scan some part of which is not for the remote: what that is of runs here. Its grant's filter comes first, so that
     /// nothing of the client's meets a hidden row.
-    async fn scan(&self, transaction: Arc<Transaction>, scan: &TableScan) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    async fn scan(
+        &self,
+        transaction: Arc<Transaction>,
+        scan: &TableScan,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let wanted: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
         let mut names = wanted.clone();
         add_columns(&mut names, &scan.filters);
         let (written, schema, here) = self.rows_of(&scan.table_name, names, visible(scan)?.as_ref())?;
-        let checks = here.iter().map(|v| condition(v, &schema)).chain(scan.filters.iter().map(|f| condition(f, &schema)));
+        let checks =
+            here.iter().map(|v| condition(v, &schema)).chain(scan.filters.iter().map(|f| condition(f, &schema)));
         let checks = checks.collect::<Result<Vec<_>>>()?;
         let rows = answer(transaction.read(written).await?, schema);
         let places: Vec<usize> = (0..wanted.len()).collect();
@@ -216,7 +221,8 @@ async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
             match Column::of(field) {
                 Some(column) => served.push(column),
                 None => {
-                    let why = format!("the type of its column {:?}, {}, is not served", field.name(), field.data_type());
+                    let why =
+                        format!("the type of its column {:?}, {}, is not served", field.name(), field.data_type());
                     problems.push((format!("{schema}.{name}"), why));
                     break;
                 }
@@ -225,10 +231,12 @@ async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
         if served.len() < remote.fields().len() {
             continue;
         }
-        let arrow_schema: SchemaRef =
-            Arc::new(Schema::new(served.iter().map(|c| Field::new(&c.name, c.data_type.clone(), true)).collect::<Vec<_>>()));
+        let arrow_schema: SchemaRef = Arc::new(Schema::new(
+            served.iter().map(|c| Field::new(&c.name, c.data_type.clone(), true)).collect::<Vec<_>>(),
+        ));
         let verbs = row.strings("verbs");
-        let unique = row.get("unique_keys").and_then(|k| k.as_array()).into_iter().flatten().filter_map(|k| k.as_array());
+        let unique =
+            row.get("unique_keys").and_then(|k| k.as_array()).into_iter().flatten().filter_map(|k| k.as_array());
         let unique = unique.map(|key| key.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect());
         tables.push(TableInfo {
             schema: schema.clone(),
@@ -237,7 +245,8 @@ async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
             arrow_schema,
             primary_keys: row.strings("primary_keys"),
             unique_keys: unique.collect(),
-            row_ids: row.bool("row_ids").unwrap_or(true) && !served.iter().any(|c| c.name.eq_ignore_ascii_case("rowid")),
+            row_ids: row.bool("row_ids").unwrap_or(true)
+                && !served.iter().any(|c| c.name.eq_ignore_ascii_case("rowid")),
             verbs: VERBS.into_iter().filter(|verb| verbs.iter().any(|v| v == verb)).collect(),
         });
         columns.insert((schema, name), served);
@@ -288,7 +297,8 @@ impl Database for N6kDatabase {
     async fn execute(&self, transaction: Arc<dyn Part>, plan: Plan) -> Result<Output> {
         let transaction: Arc<dyn Any + Send + Sync> = transaction;
         let transaction = transaction.downcast::<Transaction>();
-        let transaction = transaction.map_err(|_| DataFusionError::Internal("another database's transaction".to_owned()))?;
+        let transaction =
+            transaction.map_err(|_| DataFusionError::Internal("another database's transaction".to_owned()))?;
         match plan {
             Plan::Read(plan) => Ok(Output::Rows(self.read(transaction, plan).await?)),
             Plan::Write(write) => self.write(transaction, *write).await,

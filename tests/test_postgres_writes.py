@@ -58,14 +58,19 @@ def test_every_type_of_list(pg_attach: PgAttach, admin: psycopg.Connection) -> N
     admin.execute("CREATE TABLE public.twin (n integer, i integer[], t text[], d numeric(6,2)[], z timestamptz[])")
     client = pg_attach(public__twin=USERS)
     client.execute("SET TimeZone = 'UTC'")
-    run_within(client, """
+    run_within(
+        client,
+        """
         INSERT INTO pg.public.twin VALUES
             (1, [3, NULL, 1], ['a,b', '"q"', '', NULL, 'NULL'], [1.25, -0.5], [TIMESTAMPTZ '2024-01-01 00:00+00']),
             (2, [], [], [], []),
             (3, NULL, NULL, NULL, NULL),
             (4, [7], ['\\'], [0], NULL)
-    """)
-    got = rows(admin, "SELECT n, i, t, d::text, z = ARRAY['2024-01-01 00:00+00'::timestamptz] FROM public.twin ORDER BY n")
+    """,
+    )
+    got = rows(
+        admin, "SELECT n, i, t, d::text, z = ARRAY['2024-01-01 00:00+00'::timestamptz] FROM public.twin ORDER BY n"
+    )
     assert got == [
         (1, [3, None, 1], ["a,b", '"q"', "", None, "NULL"], "{1.25,-0.50}", True),
         (2, [], [], "{}", False),
@@ -136,7 +141,9 @@ def test_one_statement_for_its_constraints(pg_attach: PgAttach, admin: psycopg.C
     """A row may refer to one later in the same INSERT."""
     admin.execute("CREATE TABLE public.child (id bigint PRIMARY KEY, parent bigint REFERENCES public.child)")
     client = pg_attach(public__child=USERS)
-    run_within(client, "INSERT INTO pg.public.child SELECT i, CASE WHEN i < 29999 THEN i + 1 END FROM range(30000) t(i)", 60)
+    run_within(
+        client, "INSERT INTO pg.public.child SELECT i, CASE WHEN i < 29999 THEN i + 1 END FROM range(30000) t(i)", 60
+    )
     assert rows(admin, "SELECT count(*) FROM public.child") == [(30000,)]
 
 
@@ -174,8 +181,16 @@ def test_policy_sees_defaults(pg_attach: PgAttach, admin: psycopg.Connection) ->
     [
         ("citext_ = 'Ann'", "citext_) VALUES ('Ann')", "citext_) VALUES ('ann')"),
         ("enum_ > 'low'", "enum_) VALUES ('medium')", "enum_) VALUES ('high')"),
-        ("uuid_ = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "uuid_) VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')", "uuid_) VALUES (NULL)"),
-        ("uuid_ LIKE 'a0%'", "uuid_) VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')", "uuid_) VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')"),
+        (
+            "uuid_ = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+            "uuid_) VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+            "uuid_) VALUES (NULL)",
+        ),
+        (
+            "uuid_ LIKE 'a0%'",
+            "uuid_) VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+            "uuid_) VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        ),
         ("numeric_bare < 1.5", "numeric_bare) VALUES (1.25)", "numeric_bare) VALUES (1.75)"),
     ],
 )

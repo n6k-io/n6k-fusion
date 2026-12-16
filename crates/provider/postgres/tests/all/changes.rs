@@ -51,7 +51,8 @@ fn condition_cannot_read_a_table() {
         let mut client = Client::new(&serving([("pg", postgres.database())]), &["pg"]).await;
         for table in ["hidden", "items"] {
             let tuples = plans::table(&["pg", "main", table]);
-            let exists = json!({ "subquery": { "setPredicate": { "predicateOp": "PREDICATE_OP_EXISTS", "tuples": tuples } } });
+            let exists =
+                json!({ "subquery": { "setPredicate": { "predicateOp": "PREDICATE_OP_EXISTS", "tuples": tuples } } });
             client.alone(1, &captured("delete", &[("condition", exists)])).await.unwrap_err();
         }
         assert_eq!(postgres.stored().await, held());

@@ -159,7 +159,8 @@ impl Updater for Writer {
             for (i, id) in ids.values().iter().enumerate() {
                 let row = held.get_mut(id).ok_or("no such row")?;
                 for column in &columns {
-                    let value = datafusion::arrow::compute::cast(batch.column_by_name(column).unwrap(), &DataType::Utf8);
+                    let value =
+                        datafusion::arrow::compute::cast(batch.column_by_name(column).unwrap(), &DataType::Utf8);
                     let value = value.map_err(|e| e.to_string())?;
                     let text = value.is_valid(i).then(|| value.as_string::<i32>().value(i).to_owned());
                     match column.as_str() {

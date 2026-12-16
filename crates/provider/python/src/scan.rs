@@ -31,8 +31,13 @@ pub enum HintValue {
 /// Blocking; `scan` is called for each scan of a table, so more than once by a query that joins it to
 /// itself, with the columns that scan needs.
 pub trait Scanner: Send + Sync {
-    fn scan(&self, schema: &str, table: &str, columns: Vec<String>, filters: Vec<FilterHint>)
-    -> Result<Vec<RecordBatch>, String>;
+    fn scan(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: Vec<String>,
+        filters: Vec<FilterHint>,
+    ) -> Result<Vec<RecordBatch>, String>;
 
     /// Writes, called at COMMIT; each is called only if `Writes` says the scanner takes it.
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
@@ -84,11 +89,7 @@ pub struct ScanDatabase {
 
 impl ScanDatabase {
     pub fn new(tables: Vec<ScanTable>, scanner: Arc<dyn Scanner>, writes: Writes) -> Self {
-        Self {
-            tables,
-            scanner,
-            writes,
-        }
+        Self { tables, scanner, writes }
     }
 
     fn writer(&self, schema: &str, table: &str, takes: bool) -> Option<Arc<ScanWriter>> {
@@ -224,9 +225,5 @@ fn hint(filter: &Expr) -> Option<FilterHint> {
         ScalarValue::Boolean(Some(v)) => HintValue::Bool(*v),
         _ => return None,
     };
-    Some(FilterHint {
-        column: column.name.clone(),
-        op,
-        value,
-    })
+    Some(FilterHint { column: column.name.clone(), op, value })
 }

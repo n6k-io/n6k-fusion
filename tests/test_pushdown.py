@@ -47,8 +47,10 @@ QUERIES = {
         [("a", 2), ("c", 1), ("c", 5)],
     ),
     "in_like_case": (
-        "SELECT CASE WHEN price > 3 THEN 'hi' ELSE 'lo' END, upper(name) FROM db.main.items "
-        "WHERE id IN (1,2) OR name LIKE 'c%'",
+        (
+            "SELECT CASE WHEN price > 3 THEN 'hi' ELSE 'lo' END, upper(name) FROM db.main.items "
+            "WHERE id IN (1,2) OR name LIKE 'c%'"
+        ),
         [("hi", "C"), ("lo", "A"), ("lo", "B")],
     ),
     "window": (

@@ -38,7 +38,8 @@ async fn still_serves(served: &Arc<Served>) {
 fn snake_case_table_is_checked() {
     run(async {
         let mut client = Client::new(&served(), &["db"]).await;
-        let named = |table: &str| plans::query(plans::read(json!({ "named_table": { "names": ["db", "main", table] } })), 4);
+        let named =
+            |table: &str| plans::query(plans::read(json!({ "named_table": { "names": ["db", "main", table] } })), 4);
         client.alone(1, &named("items")).await.unwrap();
         let error = client.alone(1, &named("nope")).await.unwrap_err();
         assert!(error.contains("n6k-fusion refuses"), "{error}");
@@ -390,7 +391,8 @@ fn ctes_that_double_are_refused() {
 fn ctes_that_deepen_are_refused() {
     run(async {
         let served = served();
-        let filters = |cte| (0..20).fold(cte_ref(cte), |input, _| plans::filter(input, plans::literal("boolean", true)));
+        let filters =
+            |cte| (0..20).fold(cte_ref(cte), |input, _| plans::filter(input, plans::literal("boolean", true)));
         let body = (1..16).rev().fold(cte_ref(15), |body, cte| with_cte(cte, filters(cte - 1), body));
         let plan = plans::query(with_cte(0, plans::table(ITEMS), body), 4);
         let error = Client::new(&served, &["db"]).await.alone(1, &plan).await.unwrap_err();

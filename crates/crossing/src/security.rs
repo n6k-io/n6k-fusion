@@ -14,16 +14,8 @@ use n6k_fusion_core::functions::undeclared;
 
 /// Substrait relation kinds refused outright: those that read outside the registered tables or change
 /// state, and others n6k-fusion does not serve.
-const FORBIDDEN_RELATIONS: &[&str] = &[
-    "localFiles",
-    "extensionTable",
-    "write",
-    "ddl",
-    "update",
-    "exchange",
-    "expand",
-    "reference",
-];
+const FORBIDDEN_RELATIONS: &[&str] =
+    &["localFiles", "extensionTable", "write", "ddl", "update", "exchange", "expand", "reference"];
 const EXTENSION_RELATIONS: &[&str] = &["extensionSingle", "extensionMulti", "extensionLeaf"];
 const CROSSING_PREFIX: &str = "type.googleapis.com/crossing.";
 /// Crossing's relations n6k-fusion serves; other crossing relations are not served yet.

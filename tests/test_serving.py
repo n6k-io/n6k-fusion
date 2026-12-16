@@ -100,7 +100,7 @@ def test_set_grants(provider: Provider, server: Server, host: str) -> None:
     assert ids(client) == [1]
     for bad in ({"main.items": {"select": "nope = 1"}}, {"main.nope": {"select": True}}, {"*": {"drop": True}}):
         with pytest.raises(ValueError, match="nope|drop"):
-            server.set_grants("d", bad)  # type: ignore[arg-type]
+            server.set_grants("d", bad)
         assert ids(client) == [1]
     server.set_grants("d", {})
     soon(lambda: tables(client), [])
@@ -230,7 +230,7 @@ def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture
         def tables(self) -> dict[str, pa.Schema]:
             return dict.fromkeys(self.names, IDS)
 
-        async def scan(self, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:  # type: ignore[override]
+        async def scan(self, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:
             return pa.table({"id": [len(table)]}, schema=IDS).select(columns)
 
     changing = Changing()

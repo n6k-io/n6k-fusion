@@ -162,7 +162,8 @@ fn both_read_the_context() {
 fn filter_on_the_inner_context_alone_is_bound() {
     run(async {
         let memory = Arc::new(Memory::new(&four()));
-        let served = serving([("d", nested(&memory, items(&[("select", Some("name = $sub"))]), items(&[("select", None)])))]);
+        let served =
+            serving([("d", nested(&memory, items(&[("select", Some("name = $sub"))]), items(&[("select", None)])))]);
         let context: Context = Arc::new([("sub".to_owned(), ScalarValue::from("bob"))].into());
         let mut client = Client::with_context(&served, context, &["d"]).await;
         assert_eq!(ids(&mut client).await, [2]);
@@ -182,6 +183,10 @@ fn rpc_both_grant_is_there() {
     let memory = Memory::new(&[]).with_rpc("one", Arc::new(Answers)).with_rpc("two", Arc::new(Answers));
     let memory = Arc::new(memory.with_rpc("three", Arc::new(Answers)));
     let calls = |names: &[&str]| names.iter().map(|n| GrantSpec::new("main", n, "call", None)).collect();
-    let database = nested(&memory, calls(&["one", "two"]), vec![GrantSpec::everything("call", None), GrantSpec::nothing("main", "two")]);
+    let database = nested(
+        &memory,
+        calls(&["one", "two"]),
+        vec![GrantSpec::everything("call", None), GrantSpec::nothing("main", "two")],
+    );
     assert_eq!(database.rpcs().into_iter().map(|(_, name, _)| name).collect::<Vec<_>>(), ["one"]);
 }

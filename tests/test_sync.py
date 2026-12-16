@@ -31,7 +31,9 @@ def columns(client: duckdb.DuckDBPyConnection, table: str = "pg.public.users") -
     return [(c[0], c[1]) for c in run_within(client, f"DESCRIBE {table}")]
 
 
-def heard(client: duckdb.DuckDBPyConnection, expected: list[tuple[object, object]], table: str = "pg.public.users") -> None:
+def heard(
+    client: duckdb.DuckDBPyConnection, expected: list[tuple[object, object]], table: str = "pg.public.users"
+) -> None:
     """The client drops what it knew when the server's notice reaches it, just after `sync` returns."""
     deadline = time.monotonic() + 5
     while columns(client, table) != expected:
@@ -56,7 +58,9 @@ def test_added_column(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, 
     assert admin.execute("SELECT age FROM public.users ORDER BY id").fetchall() == [(31,), (30,), (30,), (41,)]
 
 
-def test_dropped_renamed_and_retyped_columns(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, upstream: Postgres) -> None:
+def test_dropped_renamed_and_retyped_columns(
+    pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, upstream: Postgres
+) -> None:
     admin.execute("ALTER TABLE public.users DROP COLUMN name")
     admin.execute("ALTER TABLE public.users RENAME COLUMN tenant TO owner")
     admin.execute("ALTER TABLE public.users ALTER COLUMN owner TYPE text")
@@ -120,7 +124,9 @@ def test_dropped_table(
         time.sleep(0.02)
 
 
-def test_filters_on_the_context_stay_bound(pg_tables: None, admin: psycopg.Connection, server: Server, host: str) -> None:
+def test_filters_on_the_context_stay_bound(
+    pg_tables: None, admin: psycopg.Connection, server: Server, host: str
+) -> None:
     upstream = add_postgres(server, "d", public__users={"select": "tenant = $tenant", "insert": "tenant = $tenant"})
     ann, bob = connect(host, "ann/1"), connect(host, "bob/2")
     sql = "SELECT name FROM d.public.users ORDER BY id"

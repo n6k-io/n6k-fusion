@@ -171,11 +171,7 @@ impl<'n, F: Fn(&str, &[String]) -> bool> TreeNodeVisitor<'n> for Undeclared<'_, 
 
 /// The innermost call in `expr`, over `schema`, that is neither one the client sends without asking nor one `has`
 /// says yes to.
-pub fn undeclared(
-    expr: &Expr,
-    schema: &DFSchema,
-    has: impl Fn(&str, &[String]) -> bool,
-) -> Result<Option<String>> {
+pub fn undeclared(expr: &Expr, schema: &DFSchema, has: impl Fn(&str, &[String]) -> bool) -> Result<Option<String>> {
     let mut visitor = Undeclared { schema, has, found: None };
     expr.visit(&mut visitor)?;
     Ok(visitor.found)

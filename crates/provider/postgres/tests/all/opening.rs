@@ -38,7 +38,11 @@ fn all_of_them_are_opened_where_none_are_named() {
         assert_eq!((items.primary_keys, items.row_ids), (vec!["id".to_owned()], true));
         assert!(!reader.table("side", "parted").unwrap().row_ids);
 
-        postgres.admin.batch_execute(&format!("GRANT SELECT ON side.refused TO {user}; DROP VIEW side.seen")).await.unwrap();
+        postgres
+            .admin
+            .batch_execute(&format!("GRANT SELECT ON side.refused TO {user}; DROP VIEW side.seen"))
+            .await
+            .unwrap();
         let (again, problems) = reader.reopened().await.unwrap().unwrap();
         assert_eq!(names(&*again), ["main.items", "side.parted", "side.refused"]);
         assert_eq!(problems, []);
@@ -51,7 +55,11 @@ fn all_of_them_are_opened_where_none_are_named() {
 fn named_table_that_is_gone_is_a_problem() {
     run(async {
         let postgres = InPostgres::make(&[]).await;
-        postgres.admin.batch_execute("DROP TABLE main.hidden; ALTER TABLE main.items ADD COLUMN more int").await.unwrap();
+        postgres
+            .admin
+            .batch_execute("DROP TABLE main.hidden; ALTER TABLE main.items ADD COLUMN more int")
+            .await
+            .unwrap();
         let (again, problems) = postgres.database().reopened().await.unwrap().unwrap();
         assert_eq!(names(&*again), ["main.items"]);
         assert_eq!(again.table("main", "items").unwrap().arrow_schema.fields().len(), 5);

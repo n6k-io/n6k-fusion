@@ -44,14 +44,8 @@ pub async fn open_all(user: &str) -> Arc<SqlDatabase> {
 
 async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<SqlDatabase> {
     let params = HashMap::from(
-        [
-            ("host", "localhost"),
-            ("port", &port.to_string()),
-            ("user", user),
-            ("db", database),
-            ("sslmode", "disable"),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned())),
+        [("host", "localhost"), ("port", &port.to_string()), ("user", user), ("db", database), ("sslmode", "disable")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
     );
     Arc::new(SqlDatabase::postgres(params, tables).await.unwrap())
 }

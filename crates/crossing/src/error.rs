@@ -12,24 +12,15 @@ pub struct LinkError {
 
 impl LinkError {
     pub fn not_implemented(message: impl Into<String>) -> Self {
-        Self {
-            exception_type: "Not implemented",
-            message: message.into(),
-        }
+        Self { exception_type: "Not implemented", message: message.into() }
     }
 
     pub fn permission(message: impl Into<String>) -> Self {
-        Self {
-            exception_type: "Permission",
-            message: message.into(),
-        }
+        Self { exception_type: "Permission", message: message.into() }
     }
 
     pub fn interrupted(message: impl Into<String>) -> Self {
-        Self {
-            exception_type: "INTERRUPT",
-            message: message.into(),
-        }
+        Self { exception_type: "INTERRUPT", message: message.into() }
     }
 
     pub fn idle(timeout: std::time::Duration) -> Self {
@@ -40,10 +31,7 @@ impl LinkError {
     }
 
     pub fn invalid_input(message: impl Into<String>) -> Self {
-        Self {
-            exception_type: "Invalid Input",
-            message: message.into(),
-        }
+        Self { exception_type: "Invalid Input", message: message.into() }
     }
 }
 
@@ -52,7 +40,10 @@ impl From<DataFusionError> for LinkError {
         let source = match e.find_root() {
             DataFusionError::External(source) => source,
             DataFusionError::ResourcesExhausted(said) => {
-                return Self { exception_type: "Out of Memory", message: format!("n6k-fusion is out of memory: {said}") };
+                return Self {
+                    exception_type: "Out of Memory",
+                    message: format!("n6k-fusion is out of memory: {said}"),
+                };
             }
             _ => return Self::invalid_input(e.to_string()),
         };

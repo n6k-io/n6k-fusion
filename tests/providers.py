@@ -1,5 +1,6 @@
 """Each kind of provider, holding `main.items`, and what it holds afterwards."""
 
+from collections.abc import Callable
 from functools import cache
 from typing import Any, ClassVar, Protocol
 
@@ -138,7 +139,7 @@ class InPostgres:
 
     def stored(self) -> list[Row]:
         with self.connect() as conn:
-            return conn.execute("SELECT * FROM main.items ORDER BY id").fetchall()  # type: ignore[return-value]
+            return conn.execute("SELECT * FROM main.items ORDER BY id").fetchall()
 
 
 class OfServer:
@@ -186,7 +187,7 @@ class OfN6k:
         return self.held.stored()
 
 
-PROVIDERS = {
+PROVIDERS: dict[str, Callable[[], Provider]] = {
     "functions": FunctionTables,
     "subclass": Subclass,
     "postgres": InPostgres,

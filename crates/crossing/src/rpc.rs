@@ -4,10 +4,10 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use rmpv::Value;
 use tokio::sync::Semaphore;
 
-use n6k_fusion_core::database::{Rpc, RpcFunction};
-use crate::frame::*;
 use crate::event::{Entry, Outcome};
+use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
+use n6k_fusion_core::database::{Rpc, RpcFunction};
 
 pub struct RpcError {
     pub exception_type: &'static str,
@@ -16,10 +16,7 @@ pub struct RpcError {
 
 impl RpcError {
     fn invalid_input(message: impl Into<String>) -> Self {
-        Self {
-            exception_type: "InvalidInputException",
-            message: message.into(),
-        }
+        Self { exception_type: "InvalidInputException", message: message.into() }
     }
 }
 
@@ -51,10 +48,8 @@ pub fn bind_arguments(
         }
         bound.push((key.to_owned(), value.clone()));
     }
-    if let Some(missing) = rpc
-        .params
-        .iter()
-        .find(|p| p.default.is_none() && !bound.iter().any(|(name, _)| *name == p.name))
+    if let Some(missing) =
+        rpc.params.iter().find(|p| p.default.is_none() && !bound.iter().any(|(name, _)| *name == p.name))
     {
         return Err(RpcError::invalid_input(format!("{function} needs {}", missing.name)));
     }

@@ -6,25 +6,24 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use n6k_fusion_core::context::{self, Context};
-use n6k_fusion_core::database::{Database, Rpc};
-use crate::frame::*;
-use crate::idle::{ClientTransaction, OpenLink, Partial, Watched};
-use crate::served::{Attached, Entry, Served};
-use crate::rpc::{Call, bind_arguments};
 use crate::error::LinkError;
 use crate::event::{self, Ending, Facts, Kind, Outcome};
+use crate::frame::*;
+use crate::idle::{ClientTransaction, OpenLink, Partial, Watched};
+use crate::rpc::{Call, bind_arguments};
+use crate::served::{Attached, Entry, Served};
 use crate::statement::{Logged, Statement, commit};
 use crate::stream::{
-    Sent,
-    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, Uncredited, control_error, into_far,
-    link_end, parse_plan_frame, slice_stream, stream_data_frames, stream_end, stream_payload,
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, Sent, Uncredited,
+    control_error, into_far, link_end, parse_plan_frame, slice_stream, stream_data_frames, stream_end, stream_payload,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use n6k_fusion_core::context::Scope;
+use n6k_fusion_core::context::{self, Context};
+use n6k_fusion_core::database::{Database, Rpc};
 use n6k_fusion_core::memory::ClientMemory;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// The most one frame of a plan may hold, however many pieces it comes in. One of rows may hold half of what its
 /// client may use.
@@ -128,11 +127,7 @@ impl LinkState {
             && (task.is_finished() || self.done.load(Ordering::SeqCst))
         {
             self.incoming = None;
-            self.phase = if self.link_ended.load(Ordering::SeqCst) {
-                Phase::Ended
-            } else {
-                Phase::Open
-            };
+            self.phase = if self.link_ended.load(Ordering::SeqCst) { Phase::Ended } else { Phase::Open };
         }
     }
 }
@@ -261,10 +256,7 @@ fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
         ("description", Value::Nil),
         ("comment", Value::Nil),
         ("parameters", strings(&rpc.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())),
-        (
-            "parameter_types",
-            strings(&rpc.params.iter().map(|p| p.type_name.as_str()).collect::<Vec<_>>()),
-        ),
+        ("parameter_types", strings(&rpc.params.iter().map(|p| p.type_name.as_str()).collect::<Vec<_>>())),
         ("return_type", Value::Nil),
         ("examples", Value::Array(Vec::new())),
     ])
@@ -293,10 +285,7 @@ fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
         ("examples", Value::Array(Vec::new())),
         (
             "overloads",
-            Value::Array(vec![map(vec![
-                ("params", Value::Array(params)),
-                ("options", Value::Array(Vec::new())),
-            ])]),
+            Value::Array(vec![map(vec![("params", Value::Array(params)), ("options", Value::Array(Vec::new()))])]),
         ),
     ])
 }
@@ -382,12 +371,7 @@ impl Connection {
         request.task.abort();
         let (ns, id) = key;
         let _ = self.outbound.send(encode(
-            vec![
-                ("t", FT_RESP_END.into()),
-                ("id", id.into()),
-                ("ns", ns.into()),
-                ("cancelled", true.into()),
-            ],
+            vec![("t", FT_RESP_END.into()), ("id", id.into()), ("ns", ns.into()), ("cancelled", true.into())],
             &[],
         ));
     }
@@ -496,11 +480,8 @@ impl Connection {
                 None => self.new_transaction(),
             };
             let state = LinkState::new(&self.outbound, transaction);
-            let open = OpenLink {
-                outbound: state.outbound.clone(),
-                partial: Arc::clone(&state.partial),
-                running: None,
-            };
+            let open =
+                OpenLink { outbound: state.outbound.clone(), partial: Arc::clone(&state.partial), running: None };
             state.transaction.links().insert(key, open);
             self.links.insert(key, state);
             return Ok(());
@@ -672,7 +653,9 @@ impl Connection {
                 transaction.log.end(match &done {
                     Ok(()) if commits => Ending::committed(),
                     Ok(()) => Ending::rolled_back(Outcome::Ok, None),
-                    Err(error) => Ending { verb: "commit", outcome: Outcome::Error, error: Some(error.message.clone()) },
+                    Err(error) => {
+                        Ending { verb: "commit", outcome: Outcome::Error, error: Some(error.message.clone()) }
+                    }
                 });
                 let reply = match done {
                     Ok(()) => CROSSING_DONE.to_owned(),
@@ -690,7 +673,8 @@ impl Connection {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 let first = header.lines().next().unwrap_or_default();
-                return self.end_link(key, LinkError::not_implemented(format!("n6k-fusion does not serve {first} yet")));
+                return self
+                    .end_link(key, LinkError::not_implemented(format!("n6k-fusion does not serve {first} yet")));
             }
             Err(error) => return self.end_link(key, error),
         };
@@ -940,10 +924,7 @@ impl Connection {
         if header.int("op") == Some(OP_CATALOG_LIST) {
             let names: Vec<String> = self.served.names(&self.context);
             return vec![
-                encode(
-                    vec![("t", FT_RESP_CHUNK.into()), ("id", id.into()), ("catalogs", strings(&names))],
-                    &[],
-                ),
+                encode(vec![("t", FT_RESP_CHUNK.into()), ("id", id.into()), ("catalogs", strings(&names))], &[]),
                 encode(vec![("t", FT_RESP_END.into()), ("id", id.into())], &[]),
             ];
         }
@@ -999,18 +980,11 @@ impl Connection {
                     .into_iter()
                     .filter(|schema| only.is_none_or(|o| o == schema))
                     .map(|schema| {
-                        map(vec![
-                            ("name", schema.into()),
-                            ("verbs", Value::Array(Vec::new())),
-                            ("comment", Value::Nil),
-                        ])
+                        map(vec![("name", schema.into()), ("verbs", Value::Array(Vec::new())), ("comment", Value::Nil)])
                     })
                     .collect();
-                let rpcs: Vec<(String, String, Arc<Rpc>)> = catalog
-                    .rpcs()
-                    .into_iter()
-                    .filter(|(schema, _, _)| only.is_none_or(|o| o == schema))
-                    .collect();
+                let rpcs: Vec<(String, String, Arc<Rpc>)> =
+                    catalog.rpcs().into_iter().filter(|(schema, _, _)| only.is_none_or(|o| o == schema)).collect();
                 let mut chunk = vec![
                     ("t", FT_RESP_CHUNK.into()),
                     ("id", id.into()),

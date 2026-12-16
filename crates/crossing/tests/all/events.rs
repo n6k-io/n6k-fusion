@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use datafusion::common::ScalarValue;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::RpcFunction;
 use n6k_fusion_core::memory::ServerMemory;

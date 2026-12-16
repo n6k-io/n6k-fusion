@@ -1,6 +1,5 @@
 """A Postgres database served through n6k-fusion: only granted tables, verbs and rows."""
 
-
 import duckdb
 import pytest
 from helpers import PG, add_postgres, run_within
@@ -8,7 +7,9 @@ from n6k_fusion import Postgres, Server
 
 
 @pytest.fixture
-def pg(pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+def pg(
+    pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> duckdb.DuckDBPyConnection:
     add_postgres(server, "pg", public__users={"select": True}, public__orders={"select": True})
     client.execute(f"ATTACH 'n6k://{server_url}' AS pg (TYPE n6k)")
     return client
@@ -28,6 +29,6 @@ def test_grant_for_missing_table_fails_at_add(pg_tables: None, server: Server) -
 
 
 def test_unreachable_server_fails_at_add(server: Server) -> None:
-    bad = Postgres(**{**PG, "port": 1}, sslmode="disable")
+    bad = Postgres(host=PG["host"], port=1, user=PG["user"], database=PG["database"], sslmode="disable")
     with pytest.raises(ValueError, match="pg"):
         server.add("pg", bad, grants={})

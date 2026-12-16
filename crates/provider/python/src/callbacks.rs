@@ -104,12 +104,7 @@ impl Merger for PyWriteFunction {
 
 fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyArrowStream>> {
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    Py::new(
-        py,
-        PyArrowStream {
-            stream: Mutex::new(Some(FFI_ArrowArrayStream::new(Box::new(reader)))),
-        },
-    )
+    Py::new(py, PyArrowStream { stream: Mutex::new(Some(FFI_ArrowArrayStream::new(Box::new(reader)))) })
 }
 
 /// `scan(schema, table, columns, filters) -> pa.Table`, `insert(schema, table, rows)`,
@@ -235,28 +230,12 @@ pub fn scan_database(
         .map(|(schema, name, schema_ipc, primary_keys)| {
             let arrow_schema =
                 try_schema_from_ipc_buffer(&schema_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
-            Ok(ScanTable {
-                schema,
-                name,
-                arrow_schema: Arc::new(arrow_schema),
-                schema_ipc,
-                primary_keys,
-            })
+            Ok(ScanTable { schema, name, arrow_schema: Arc::new(arrow_schema), schema_ipc, primary_keys })
         })
         .collect::<PyResult<Vec<_>>>()?;
-    let writes = Writes {
-        insert: insert.is_some(),
-        update: update.is_some(),
-        delete: delete.is_some(),
-        merge: merge.is_some(),
-    };
-    let scanner = Arc::new(PyScanner {
-        scan,
-        insert,
-        update,
-        delete,
-        merge,
-    });
+    let writes =
+        Writes { insert: insert.is_some(), update: update.is_some(), delete: delete.is_some(), merge: merge.is_some() };
+    let scanner = Arc::new(PyScanner { scan, insert, update, delete, merge });
     Ok(ScanDatabase::new(tables, scanner, writes))
 }
 
@@ -269,9 +248,7 @@ pub struct PyFunctionDatabase {
 impl PyFunctionDatabase {
     #[new]
     fn new() -> Self {
-        Self {
-            inner: Arc::default(),
-        }
+        Self { inner: Arc::default() }
     }
 
     #[pyo3(signature = (schema, name, schema_ipc, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None))]
@@ -299,9 +276,7 @@ impl PyFunctionDatabase {
             deleter: on_delete.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Deleter>),
             merger: on_merge.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Merger>),
         };
-        self.inner
-            .add_table(schema, name, table)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+        self.inner.add_table(schema, name, table).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn remove_table(&self, schema: &str, name: &str) {
@@ -323,18 +298,9 @@ impl PyFunctionDatabase {
     ) -> PyResult<()> {
         let returns = try_schema_from_ipc_buffer(&returns_ipc).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let rpc = Rpc {
-            params: params
-                .into_iter()
-                .map(|(name, type_name, default)| Param {
-                    name,
-                    type_name,
-                    default,
-                })
-                .collect(),
+            params: params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect(),
             function: Arc::new(PyRpc { function, returns: Arc::new(returns) }),
         };
-        self.inner
-            .add_rpc(schema, name, rpc)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+        self.inner.add_rpc(schema, name, rpc).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }

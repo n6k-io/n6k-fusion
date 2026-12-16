@@ -9,10 +9,10 @@ use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::context::Context;
+use n6k_fusion_crossing::Sent;
 use n6k_fusion_crossing::connection::{Connection, ProtocolError};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
-use n6k_fusion_crossing::Sent;
 use rmpv::Value;
 use serde_json::Value as Json;
 use tokio::runtime::Handle;
@@ -104,7 +104,8 @@ impl Client {
 
     pub async fn open(&mut self, ns: i64, catalog: &str) -> Header {
         let capabilities = strings(&["catalog_plans"]);
-        let open = vec![("t", FT_OPEN.into()), ("ns", ns.into()), ("catalog", catalog.into()), ("capabilities", capabilities)];
+        let open =
+            vec![("t", FT_OPEN.into()), ("ns", ns.into()), ("catalog", catalog.into()), ("capabilities", capabilities)];
         self.send(open, &[]);
         self.recv().await.0
     }
@@ -156,7 +157,13 @@ impl Client {
         loop {
             let (header, mut body) = self.recv().await;
             let (ns, on) = (header.int("ns"), header.int("link"));
-            assert_eq!((ns, on), (Some(link.0), Some(link.1)), "{}, {:?}", header.frame_type(), header.str("exception_message"));
+            assert_eq!(
+                (ns, on),
+                (Some(link.0), Some(link.1)),
+                "{}, {:?}",
+                header.frame_type(),
+                header.str("exception_message")
+            );
             if header.frame_type() == FT_STREAM_DATA {
                 let whole = pieces.entry(header.int("stream")).or_default();
                 whole.append(&mut body);

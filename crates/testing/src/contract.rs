@@ -59,9 +59,8 @@ fn four() -> Vec<Row> {
 
 /// Serves `main.items` as `d`, under grants given as `(verb, filter)`; `""` is no filter.
 fn granting(provider: &impl Provider, grants: &[(&str, &str)]) -> Arc<Served> {
-    let spec = |(verb, filter): &(&str, &str)| {
-        GrantSpec::new("main", "items", verb, (!filter.is_empty()).then_some(*filter))
-    };
+    let spec =
+        |(verb, filter): &(&str, &str)| GrantSpec::new("main", "items", verb, (!filter.is_empty()).then_some(*filter));
     governing(provider, grants.iter().map(spec).collect())
 }
 
@@ -302,7 +301,7 @@ pub async fn insert_policy<P: Provider>() {
         assert!(error.contains("insert policy"), "{error}");
         assert_eq!(provider.stored().await, four());
     }
-    insert(&mut client, &[good.clone()]).await.unwrap();
+    insert(&mut client, std::slice::from_ref(&good)).await.unwrap();
     assert_eq!(provider.stored().await[4], good);
 }
 

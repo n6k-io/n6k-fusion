@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StringArray, UInt32Array, new_null_array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StringArray, UInt32Array, new_null_array,
+};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 use datafusion::arrow::record_batch::RecordBatchOptions;
@@ -31,7 +33,9 @@ use crate::memory::{self, Kept};
 use crate::split::visible;
 use crate::transaction::Transaction;
 use crate::visible::typed;
-use crate::write::{Action, MERGE_ACTION, Matched, Output, Plan, ROW_ID, Rows, SOURCE, Source, TARGET, Then, When, Write, fitted};
+use crate::write::{
+    Action, MERGE_ACTION, Matched, Output, Plan, ROW_ID, Rows, SOURCE, Source, TARGET, Then, When, Write, fitted,
+};
 
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
@@ -107,15 +111,24 @@ impl Statement {
             Ok(Rows { schema: Arc::new(schema.project(&at)?), batches, kept: kept.clone() })
         };
         let set: Vec<String> = keys.iter().chain(&columns).cloned().collect();
-        let parts = || Ok((part(&changes.inserts, &all)?, part(&changes.updates, &set)?, part(&changes.deletes, keys)?));
+        let parts =
+            || Ok((part(&changes.inserts, &all)?, part(&changes.updates, &set)?, part(&changes.deletes, keys)?));
         let (new, set, gone) = parts().map_err(|e: DataFusionError| e.to_string())?;
         let (what, done) = match hooks {
-            Hooks { merger: Some(hook), .. } if mixes && count > 0 => ("merge into", hook.merge(new, set, columns, gone)),
+            Hooks { merger: Some(hook), .. } if mixes && count > 0 => {
+                ("merge into", hook.merge(new, set, columns, gone))
+            }
             // Called for no rows too.
-            Hooks { inserter: Some(hook), .. } if inserts && !mixes => ("insert into", hook.insert(new.schema, new.batches)),
+            Hooks { inserter: Some(hook), .. } if inserts && !mixes => {
+                ("insert into", hook.insert(new.schema, new.batches))
+            }
             _ if count == 0 => return Ok(()),
-            Hooks { updater: Some(hook), .. } if updates && !mixes => ("update of", hook.update(set.schema, set.batches, columns)),
-            Hooks { deleter: Some(hook), .. } if deletes && !mixes => ("delete from", hook.delete(gone.schema, gone.batches)),
+            Hooks { updater: Some(hook), .. } if updates && !mixes => {
+                ("update of", hook.update(set.schema, set.batches, columns))
+            }
+            Hooks { deleter: Some(hook), .. } if deletes && !mixes => {
+                ("delete from", hook.delete(gone.schema, gone.batches))
+            }
             _ => ("write to", Err("it has no hook for this".to_owned())),
         };
         done.map_err(|e| format!("{what} {}.{}: {e}", table.schema, table.name))
@@ -254,7 +267,8 @@ async fn read<S: Store>(store: &S, held: &Held, plan: &LogicalPlan) -> Result<(V
     let context = SessionContext::new();
     let checks = predicate.into_iter().chain(&scan.filters).cloned();
     let checks = checks.map(|e| checked(e, &scan.projected_schema).map(|e| e.data));
-    let checks = checks.map(|e| context.create_physical_expr(e?, &scan.projected_schema)).collect::<Result<Vec<_>>>()?;
+    let checks =
+        checks.map(|e| context.create_physical_expr(e?, &scan.projected_schema)).collect::<Result<Vec<_>>>()?;
     let mut left = scan.fetch.unwrap_or(usize::MAX);
     let mut skip = scan.skip.unwrap_or(0);
     let mut kept = Vec::new();
@@ -423,7 +437,9 @@ impl Changes {
 
     /// An error, if a new row is not what its grants say it must be, or is one its client asks back and may not see.
     pub fn check(&self, write: &Policies) -> Result<()> {
-        for (batches, verb, policy) in [(&self.inserts, "insert", write.insert), (&self.updates, "update", write.update)] {
+        for (batches, verb, policy) in
+            [(&self.inserts, "insert", write.insert), (&self.updates, "update", write.update)]
+        {
             for batch in batches {
                 if !all_meet(batch, policy)? {
                     return Err(ProviderError::broken_policy(verb, write.schema, write.table));
@@ -529,7 +545,8 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         Some(columns) => Changes { inserts: whole(&table, &columns, source)?, ..Changes::default() },
         None => {
             let wanted: Vec<String> = table.readable().fields().iter().map(|f| f.name().clone()).collect();
-            let (rows, mut kept) = visible_rows(store, held, &table, &wanted, write.select.filter(), Vec::new()).await?;
+            let (rows, mut kept) =
+                visible_rows(store, held, &table, &wanted, write.select.filter(), Vec::new()).await?;
             let readable = concat_batches(&table.readable(), &rows)?;
             kept.add(&readable)?;
             drop(rows);
@@ -550,8 +567,11 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         update: write.update_check.filter(),
         shown: if write.returning { write.select.filter() } else { None },
     })?;
-    let answer =
-        if write.returning { output(own.returned(&table.arrow_schema, merges, &statement.kept)?) } else { Output::Count(own.count()) };
+    let answer = if write.returning {
+        output(own.returned(&table.arrow_schema, merges, &statement.kept)?)
+    } else {
+        Output::Count(own.count())
+    };
     statement.changes.inserts.extend(own.inserts);
     statement.changes.updates.extend(own.updates);
     statement.changes.deletes.extend(own.deletes);
@@ -690,7 +710,13 @@ impl Pairs {
 
     /// What the first clause that fits does to each pair. A clause's grant is of the rows it may reach: one it may
     /// not is left as it is.
-    fn changes(&self, old: &RecordBatch, whens: &[When], merges: bool, grants: (Option<&Expr>, Option<&Expr>)) -> Result<Changes> {
+    fn changes(
+        &self,
+        old: &RecordBatch,
+        whens: &[When],
+        merges: bool,
+        grants: (Option<&Expr>, Option<&Expr>),
+    ) -> Result<Changes> {
         let targets = self.rows(TARGET_ROW).expect("numbered by `find`");
         let sources = self.rows(SOURCE_ROW);
         let mut left: Vec<u32> = (0..self.batch.num_rows() as u32).collect();
@@ -754,10 +780,11 @@ impl Pairs {
             let schema = old.schema();
             let with = |set: &[(String, Expr)], otherwise: &dyn Fn(usize) -> ArrayRef| -> Result<RecordBatch> {
                 let values: BTreeMap<&str, &Expr> = set.iter().map(|(c, e)| (c.as_str(), e)).collect();
-                let columns = schema.fields().iter().enumerate().map(|(i, field)| match values.get(field.name().as_str()) {
-                    Some(value) => fitted(&self.evaluate(value, &pairs)?, field),
-                    None => Ok(otherwise(i)),
-                });
+                let columns =
+                    schema.fields().iter().enumerate().map(|(i, field)| match values.get(field.name().as_str()) {
+                        Some(value) => fitted(&self.evaluate(value, &pairs)?, field),
+                        None => Ok(otherwise(i)),
+                    });
                 Ok(RecordBatch::try_new(Arc::clone(&schema), columns.collect::<Result<Vec<_>>>()?)?)
             };
             match &when.then {
