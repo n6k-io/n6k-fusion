@@ -6,12 +6,13 @@ use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::optimizer::Optimizer;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_federation::{FederatedQueryPlanner, FederationOptimizerRule, FederationOptions};
+use datafusion_federation::{FederationOptimizerRule, FederationOptions};
 
 use crate::error::LinkError;
 use crate::stream::MAX_FRAME_ROWS;
 use n6k_fusion_core::checked::Checked;
 use n6k_fusion_core::context;
+use n6k_fusion_core::fence;
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::split::{self, Part};
@@ -43,7 +44,7 @@ pub fn session(
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_optimizer_rules(rules)
-        .with_query_planner(Arc::new(FederatedQueryPlanner::new()))
+        .with_query_planner(Arc::new(fence::Planner))
         .with_default_features()
         .with_runtime_env(memory::runtime()?)
         .with_physical_optimizer_rule(Arc::new(CountWindows))

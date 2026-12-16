@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -15,13 +15,14 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::expr::{AggregateFunctionParams, WindowFunctionDefinition, WindowFunctionParams};
 use datafusion::logical_expr::{
-    Aggregate, Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, TableScan, TableType, Window,
+    Aggregate, Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, Sort, TableScan, TableType, Window,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
 use crate::context::Context;
 use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, schema_ipc};
+use crate::fence::{Fence, plan_can_fail};
 use crate::split::{self, Part};
 use crate::transaction::Transaction;
 use crate::write::{Output, Plan};
@@ -41,7 +42,13 @@ struct Named {
 #[derive(Debug)]
 enum StandsFor {
     Table { visible: Option<Expr> },
-    View(LogicalPlan),
+    View {
+        plan: LogicalPlan,
+        /// Whether it leaves out rows of what it reads.
+        hides: bool,
+        /// Whether its own expressions can fail: a filter pushed into it would choose the rows they run on.
+        fails: bool,
+    },
 }
 
 #[async_trait]
@@ -120,13 +127,40 @@ pub fn table(part: &Arc<Part>, table: &TableInfo, plan: LogicalPlan, visible: Op
         LogicalPlanBuilder::scan(name, provider_as_source(provider), None)?.build()
     })?;
     let name = (table.schema.clone(), table.name.clone());
-    Ok(scan(&name, &table.arrow_schema, StandsFor::View(shown(plan, visible)?)))
+    let fails = |scan: &TableScan| {
+        let schema = scan.table_name.schema().unwrap_or_default();
+        Ok(part.database.reading_can_fail(schema, scan.table_name.table()))
+    };
+    let plan = shown(plan, visible)?;
+    let stands_for = StandsFor::View { hides: hides(&plan)?, fails: plan_can_fail(&plan, &fails)?, plan };
+    Ok(scan(&name, &table.arrow_schema, stands_for))
+}
+
+/// Whether `plan` leaves out rows of what it reads. What the scans leave out is not read.
+fn hides(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        found |= !matches!(
+            node,
+            LogicalPlan::TableScan(_)
+                | LogicalPlan::Projection(_)
+                | LogicalPlan::SubqueryAlias(_)
+                | LogicalPlan::Aggregate(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::Sort(Sort { fetch: None, .. })
+                | LogicalPlan::Union(_)
+        );
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(found)
 }
 
 /// `plan` with each view's own plan in its place.
 pub fn expanded(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let client_fails = plan_can_fail(&plan, &|_| Ok(false))?;
     replaced(plan, &|view| match &view.stands_for {
-        StandsFor::View(plan) => Ok(plan.clone()),
+        StandsFor::View { plan, hides, fails } if *hides && (*fails || client_fails) => Ok(Fence::over(plan.clone())),
+        StandsFor::View { plan, .. } => Ok(plan.clone()),
         StandsFor::Table { .. } => Err(DataFusionError::Internal(format!("{:?} is not a view", view.name))),
     })
 }
@@ -209,6 +243,10 @@ impl Database for Viewed {
             Some(view) => Some(self.plan(view)),
             None => self.inner.view(schema, name),
         }
+    }
+
+    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
+        self.inner.reading_can_fail(schema, table)
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
@@ -346,14 +384,25 @@ fn served(plan: LogicalPlan) -> Result<LogicalPlan> {
             return Err(DataFusionError::Plan(format!("two of its columns are named {:?}", field.name())));
         }
         let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        let column = match field.data_type() {
-            DataType::Utf8View | DataType::LargeUtf8 => cast(column, DataType::Utf8),
-            _ => column,
-        };
+        let served = served_type(field.data_type());
+        let column = if served == *field.data_type() { column } else { cast(column, served) };
         Ok(column.alias(field.name()))
     });
     let columns = columns.collect::<Result<Vec<_>>>()?;
     Projection::try_new(columns, Arc::new(plan)).map(LogicalPlan::Projection)
+}
+
+/// A client's plan has no name for the types DataFusion's own functions give: `row_number` is unsigned, `date_trunc` in
+/// nanoseconds.
+fn served_type(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+        DataType::UInt8 => DataType::Int16,
+        DataType::UInt16 | DataType::Null => DataType::Int32,
+        DataType::UInt32 | DataType::UInt64 => DataType::Int64,
+        DataType::Timestamp(_, zone) => DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
+        other => other.clone(),
+    }
 }
 
 fn cast(expr: Expr, to: DataType) -> Expr {

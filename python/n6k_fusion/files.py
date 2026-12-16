@@ -36,7 +36,7 @@ class Files(Provider):
         own = [] if grants is None else specs_of({name: grants})
         with self._lock:
             of, path = self._new(name), os.fspath(path)
-            before, self._grants = self._grants, [*(self._grants or []), *own]
+            before, self._grants = self._grants, [*self._grants, *own]
             try:
                 if (database := self._current()) is not None:
                     self._replace(database.with_file((*of, path)), added=".".join(of))

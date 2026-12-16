@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -279,6 +279,12 @@ async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
 impl Database for N6kDatabase {
     fn tables(&self) -> Vec<TableInfo> {
         self.tables.clone()
+    }
+
+    /// A numeric of Postgres's is read as a double, or fails. The remote does not say which those are.
+    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
+        let table = self.table(schema, table);
+        table.is_some_and(|t| t.arrow_schema.fields().iter().any(|f| *f.data_type() == DataType::Float64))
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {

@@ -55,7 +55,7 @@ class Functions(Provider):
     def _added(self, schema: str, name: str, verbs: Verbs, remove: Callable[[str, str], None]) -> None:
         before = self._grants
         try:
-            self._grants = [*(before or []), *specs_of({f"{schema}.{name}": verbs})]
+            self._grants = [*before, *specs_of({f"{schema}.{name}": verbs})]
             self._replace(self._open(), added=f"{schema}.{name}")
         except ValueError:
             self._grants = before

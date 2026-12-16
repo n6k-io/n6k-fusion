@@ -308,6 +308,10 @@ impl Database for Governed {
         self.inner.view(schema, name)
     }
 
+    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
+        self.inner.reading_can_fail(schema, table)
+    }
+
     fn can_run(&self, read: &LogicalPlan) -> bool {
         self.inner.can_run(read)
     }

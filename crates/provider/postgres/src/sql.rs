@@ -17,7 +17,6 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{
     BinaryExpr, Cast, Distinct, Expr, FetchType, Join, JoinType, LogicalPlan, Operator, SkipType, TableScan,
@@ -29,6 +28,7 @@ use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 
 use crate::types::{Column as Served, Tables, arrow_schema};
+use n6k_fusion_core::fence::{Fence, expression_can_fail, plan_can_fail};
 use n6k_fusion_core::split::visible;
 use n6k_fusion_core::visible::typed;
 use n6k_fusion_core::write::{ROW_ID, SOURCE, TARGET, coerced};
@@ -39,13 +39,17 @@ pub fn to_sql(plan: &LogicalPlan, tables: &Tables) -> Result<String> {
 }
 
 pub fn relation(plan: &LogicalPlan, tables: &Tables) -> Result<Relation> {
-    Writer { tables, relations: 0, fence: plan_can_fail(plan, tables)? }.relation(plan)
+    Writer { tables, relations: 0, fence: plan_can_fail(plan, &|scan| reading_can_fail(tables, scan))? }.relation(plan)
 }
 
 pub fn table_of<'a>(tables: &'a Tables, name: &TableReference) -> Result<&'a Vec<Served>> {
     tables
         .get(&(name.schema().unwrap_or_default().to_owned(), name.table().to_owned()))
         .ok_or_else(|| DataFusionError::Plan(format!("{name} is not served")))
+}
+
+fn reading_can_fail(tables: &Tables, scan: &TableScan) -> Result<bool> {
+    Ok(table_of(tables, &scan.table_name)?.iter().any(|c| c.narrows))
 }
 
 pub fn quoted(name: &str) -> String {
@@ -225,6 +229,10 @@ impl Writer<'_> {
                 Ok(Relation { sql: branches.join(" UNION ALL "), uuid: vec![false; plan.schema().fields().len()] })
             }
             LogicalPlan::Join(join) => self.join(join),
+            LogicalPlan::Extension(node) if let Some(fence) = Fence::of(node) => {
+                let from = self.from(&fence.input)?;
+                Ok(Relation { sql: format!("{} FROM {} OFFSET 0", select(&from.all()), from.sql), uuid: from.uuid() })
+            }
             other => unsupported(format!("a {} node", other.display())),
         }
     }
@@ -397,90 +405,6 @@ impl Writer<'_> {
         });
         render(cast_uuids(expr?.data, &from.columns)?, &from.columns)
     }
-}
-
-fn plan_can_fail(plan: &LogicalPlan, tables: &Tables) -> Result<bool> {
-    let mut found = false;
-    plan.apply_with_subqueries(|node| {
-        let schema = match node {
-            LogicalPlan::TableScan(scan) => {
-                found |= table_of(tables, &scan.table_name)?.iter().any(|c| c.narrows);
-                DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?
-            }
-            // Without a schema every cast counts as one that can fail.
-            _ => node
-                .inputs()
-                .iter()
-                .try_fold(DFSchema::empty(), |all, input| all.join(input.schema()))
-                .unwrap_or_else(|_| DFSchema::empty()),
-        };
-        node.apply_expressions(|e| {
-            found |= expression_can_fail(e, &schema);
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-    })?;
-    Ok(found)
-}
-
-/// Unless everything in `expr` is known not to fail on any row.
-fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
-    let is_text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
-    let safe = |e: &Expr| match e {
-        Expr::Column(_)
-        | Expr::Literal(..)
-        | Expr::Alias(_)
-        | Expr::Not(_)
-        | Expr::IsNull(_)
-        | Expr::IsNotNull(_)
-        | Expr::IsTrue(_)
-        | Expr::IsNotTrue(_)
-        | Expr::IsFalse(_)
-        | Expr::IsNotFalse(_)
-        | Expr::IsUnknown(_)
-        | Expr::IsNotUnknown(_)
-        | Expr::Between(_)
-        | Expr::InList(_)
-        | Expr::Case(_)
-        | Expr::ScalarSubquery(_)
-        // These run on the rows a `WHERE` has kept.
-        | Expr::AggregateFunction(_)
-        | Expr::WindowFunction(_) => true,
-        Expr::BinaryExpr(BinaryExpr { op, .. }) => matches!(
-            op,
-            Operator::Eq
-                | Operator::NotEq
-                | Operator::Lt
-                | Operator::LtEq
-                | Operator::Gt
-                | Operator::GtEq
-                | Operator::And
-                | Operator::Or
-                | Operator::IsDistinctFrom
-                | Operator::IsNotDistinctFrom
-        ),
-        // A pattern ending in an escape fails on the rows that match up to it.
-        Expr::Like(like) => {
-            like.escape_char.is_none()
-                && matches!(&*like.pattern, Expr::Literal(ScalarValue::Utf8(Some(p)), _) if !p.contains('\\'))
-        }
-        Expr::ScalarFunction(call) => ["upper", "lower"].contains(&call.name()),
-        Expr::Cast(cast) => match cast.expr.get_type(schema) {
-            Ok(from) => {
-                let to = cast.field.data_type();
-                let widens = match (&from, to) {
-                    (from, DataType::Float64) => from.is_integer() || *from == DataType::Float32,
-                    (DataType::Int16, DataType::Int32) => true,
-                    (from, DataType::Int64) => matches!(from, DataType::Int16 | DataType::Int32),
-                    _ => false,
-                };
-                from == *to || is_text(to) || widens
-            }
-            Err(_) => false,
-        },
-        _ => false,
-    };
-    expr.exists(|e| Ok(!safe(e))).unwrap_or(true)
 }
 
 /// `expr`, a grant's, over the columns of `table`, on its row called `name`: columns are read as they are served, but

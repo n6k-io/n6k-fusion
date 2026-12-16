@@ -83,6 +83,11 @@ impl Database for SqlDatabase {
         self.tables.clone()
     }
 
+    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
+        let columns = self.described.get(&(schema.to_owned(), table.to_owned()));
+        columns.is_some_and(|columns| columns.iter().any(|c| c.narrows))
+    }
+
     fn can_run(&self, read: &LogicalPlan) -> bool {
         // Why a scan cannot be written is for `execute` to say.
         matches!(read, LogicalPlan::TableScan(_)) || to_sql(read, &self.described).is_ok()

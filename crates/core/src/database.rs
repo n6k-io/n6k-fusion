@@ -152,6 +152,11 @@ pub trait Database: Any + Send + Sync {
         None
     }
 
+    /// Whether a row of a table can fail to be read, for what it holds.
+    fn reading_can_fail(&self, _schema: &str, _table: &str) -> bool {
+        false
+    }
+
     /// Whether `execute` can run `read`, whose tables are all this database's. On a no, the server asks of its
     /// parts and does the rest itself; a scan on its own is always a yes.
     fn can_run(&self, read: &LogicalPlan) -> bool;

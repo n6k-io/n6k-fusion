@@ -57,8 +57,9 @@ class Provider:
     keeps as well. What they name must exist when it is added to a server, and their filters fit it."""
 
     def __init__(self, grants: Grants | None) -> None:
-        # `None` is for one that has none of its own, not for one that grants nothing.
-        self._grants: Specs | None = None if grants is None else specs_of(grants)
+        self._grants: Specs = specs_of(grants or {})
+        # All it has is granted, but for what `_grants` names: those of another server hold already.
+        self._passes = grants is None
         self._views: list[tuple[str, str, str]] = []
         # Held while what is served of it changes, on any server.
         self._lock = threading.RLock()
@@ -92,9 +93,9 @@ class Provider:
         unfit: Problems = []
         if self._views:
             database, unfit = database.viewed(self._views)
-        if self._grants is None:
+        if self._passes and not self._grants:
             return database, unfit
-        governed, problems = database.governed(self._grants)
+        governed, problems = database.governed([*(_ALL if self._passes else []), *self._grants])
         # That there is no such table to grant says less than why the view is not there.
         return governed, list({**dict(problems), **dict(unfit)}.items())
 
@@ -121,8 +122,7 @@ class Provider:
     def add_view(self, name: str, sql: str, *, grants: Verbs | None = None) -> None:
         """As ``view``, but without ``grants`` a grant of ``"*"`` is for it, or it is not served until ``set_grants`` names
         it."""
-        # One without grants of its own shows all there is, which is not for a view to be part of unasked.
-        self._add_view(name, sql, {} if grants is None and self._grants is None else grants)
+        self._add_view(name, sql, {} if grants is None and self._passes else grants)
 
     def _add_view(self, name: str, sql: str, verbs: Verbs | None) -> None:
         of = split_name(name)
@@ -133,8 +133,7 @@ class Provider:
         with self._lock:
             before = self._views, self._grants
             self._views = [*self._views, (*of, sql)]
-            if own:
-                self._grants = [*(_ALL if self._grants is None else self._grants), *own]
+            self._grants = [*self._grants, *own]
             try:
                 if any(view[:2] == of for view in before[0]):
                     raise ValueError(f"{added} is already a view")
@@ -149,7 +148,8 @@ class Provider:
         Attached clients are told. A table that a server's own grants then no longer fit is logged and not served there."""
         specs = specs_of(grants)
         with self._lock:
-            before, self._grants = self._grants, specs
+            before = self._grants, self._passes
+            self._grants, self._passes = specs, False
             try:
                 if (database := self._current()) is None:
                     return
@@ -157,7 +157,7 @@ class Provider:
                     raise ValueError(f"{of}: {why}")
                 warn(self._replace(database), [])
             except ValueError:
-                self._grants = before
+                self._grants, self._passes = before
                 raise
 
     def _changes(self, database: _core.Database, added: str | None = None) -> Iterator[Change]:
