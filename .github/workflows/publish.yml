@@ -52,7 +52,11 @@ jobs:
         if: runner.os != 'Linux'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-${{ matrix.protoc }}.zip"
-          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x "$RUNNER_TEMP/protoc.zip" -o"$RUNNER_TEMP/protoc"
+          else
+            unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          fi
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
       - uses: PyO3/maturin-action@v1

@@ -51,3 +51,14 @@ pub fn serving_by<const N: usize>(served: Served, databases: [(&str, Arc<dyn Dat
     }
     Arc::new(served)
 }
+
+/// Soon, nothing is counted any more.
+pub async fn given_back(served: &Served) {
+    for _ in 0..200 {
+        if served.memory.used() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} bytes are still counted", served.memory.used());
+}

@@ -1,6 +1,5 @@
 """SQL views: what they show, and to whom."""
 
-import time
 from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal
@@ -8,7 +7,7 @@ from decimal import Decimal
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import connect, run_within
+from helpers import connect, run_within, soon
 from n6k_fusion import Functions, Server
 from providers import SECRET, InPostgres, Provider, Row, table_of
 
@@ -24,13 +23,6 @@ def ids(client: duckdb.DuckDBPyConnection, table: str) -> list[object]:
 def tables(client: duckdb.DuckDBPyConnection) -> list[object]:
     sql = "SELECT table_name FROM duckdb_tables() WHERE database_name = 'd' ORDER BY 1"
     return [row[0] for row in run_within(client, sql)]
-
-
-def soon(what: Callable[[], object], expected: object) -> None:
-    deadline = time.monotonic() + 5
-    while (found := what()) != expected:
-        assert time.monotonic() < deadline, found
-        time.sleep(0.02)
 
 
 def test_reads(provider: Provider, server: Server, host: str) -> None:
