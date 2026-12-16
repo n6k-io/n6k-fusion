@@ -112,6 +112,7 @@ async def test_token_is_never_told(web: Web, caplog: pytest.LogCaptureFixture) -
     assert SECRET not in caplog.text
 
 
+@pytest.mark.integration
 def test_slow_answer_does_not_time_a_client_out(hosting: Hosting) -> None:
     """Longer than a client waits without being told to go on."""
 

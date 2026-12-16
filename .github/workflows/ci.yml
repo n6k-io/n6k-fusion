@@ -64,4 +64,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: ./.github/actions/postgres
       - run: uv sync --locked
-      - run: uv run --no-sync pytest
+      - run: uv run --no-sync pytest -m ""

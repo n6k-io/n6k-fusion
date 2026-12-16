@@ -181,7 +181,7 @@ def functions() -> Functions:
     return functions
 
 
-@pytest.fixture(params=["fusion", "duckdb"])
+@pytest.fixture(params=["fusion", pytest.param("duckdb", marks=pytest.mark.integration)])
 def url(request: pytest.FixtureRequest, hosts: Callable[[Server], str]) -> str:
     if request.param == "duckdb":
         remote: OfDuckDB = request.getfixturevalue("of_duckdb")

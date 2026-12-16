@@ -71,6 +71,7 @@ def test_two_scans_in_one_statement_agree(
     assert settles(admin)
 
 
+@pytest.mark.integration
 def test_large_read_in_a_transaction(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
     admin.execute("TRUNCATE public.users")
     admin.execute("INSERT INTO public.users SELECT g, 'user ' || g, g % 7 FROM generate_series(1, 1000000) g")
