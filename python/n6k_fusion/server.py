@@ -15,10 +15,28 @@ _log = logging.getLogger(__name__)
 
 
 class Server:
-    """Serves databases over the n6k protocol, each under the name a client attaches."""
+    """Serves databases over the n6k protocol, each under the name a client attaches.
 
-    def __init__(self) -> None:
-        self._core = _core.Server()
+    ``memory_limit`` is what the server may hold for all its clients, in bytes, and ``client_memory_limit`` for each
+    connection: a statement that needs more fails, and its transaction rolls back. An INSERT into Postgres holds its
+    rows about three times over while it is sent. The host limits how many connections a client opens.
+
+    ``idle_timeout`` is how many seconds a transaction may wait for its client: for the next statement, for rows, or
+    for it to take those it is sent. Then it is rolled back, and the client told; its connection goes on. Without one,
+    an idle client keeps what it holds: memory, and in Postgres a connection and its locks."""
+
+    def __init__(
+        self,
+        *,
+        memory_limit: int = 1 << 30,
+        client_memory_limit: int = 256 << 20,
+        idle_timeout: float | None = None,
+    ) -> None:
+        if memory_limit <= 0 or client_memory_limit <= 0:
+            raise ValueError("a memory limit is a positive number of bytes")
+        if idle_timeout is not None and not 0 < idle_timeout < float("inf"):
+            raise ValueError("idle_timeout is a positive number of seconds, or None")
+        self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout)
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def add(self, name: str, database: Database) -> None:
@@ -39,14 +57,17 @@ class Server:
             (s, t, schema.serialize().to_pybytes(), keys.get((s, t), [])) for (s, t), schema in schemas.items()
         ]
 
-        def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:
+        def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> pa.Table | pa.RecordBatchReader:
             result = self._resolve(database.scan(f"{schema}.{table}", columns, filters))
             wanted = pa.schema([schemas[(schema, table)].field(c) for c in columns])
-            if not isinstance(result, pa.Table):
+            if not isinstance(result, (pa.Table, pa.RecordBatchReader)):
                 raise TypeError(f"{schema}.{table}: scan returned {type(result).__name__}, not a pyarrow Table")
             if result.schema.equals(wanted):
                 return result
             try:
+                if isinstance(result, pa.RecordBatchReader):
+                    result.schema.empty_table().select(columns).cast(wanted)
+                    return pa.RecordBatchReader.from_batches(wanted, (b.select(columns).cast(wanted) for b in result))
                 return result.select(columns).cast(wanted)
             except (KeyError, pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
                 raise ValueError(f"{schema}.{table}: scan returned {result.schema}, not {wanted}") from exc

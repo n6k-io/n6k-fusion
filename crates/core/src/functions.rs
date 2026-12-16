@@ -4,6 +4,13 @@
 //!
 //! Names and argument types are DuckDB's spelling (`*`, `~~`, `count_star`; `DOUBLE`, `VARCHAR`).
 
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::WindowFunctionDefinition;
+use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator};
+
 const FLOATS: &[&str] = &["DOUBLE", "FLOAT"];
 const INTEGERS: &[&str] = &["BIGINT", "INTEGER", "SMALLINT", "TINYINT"];
 const ORDERED: &[&str] = &["DOUBLE", "FLOAT", "BIGINT", "INTEGER", "SMALLINT", "TINYINT", "VARCHAR", "DATE"];
@@ -27,6 +34,132 @@ pub fn has_function(name: &str, args: &[String]) -> bool {
         // `!~~` (NOT LIKE): DataFusion's Substrait consumer has no `not_like`.
         _ => false,
     }
+}
+
+/// The client sends these without asking.
+const WINDOWS: &[&str] = &[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "ntile",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "lead",
+    "lag",
+];
+
+/// DuckDB's name for what a type is served as.
+fn type_name(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Boolean => "BOOLEAN",
+        DataType::Int8 => "TINYINT",
+        DataType::Int16 => "SMALLINT",
+        DataType::Int32 => "INTEGER",
+        DataType::Int64 => "BIGINT",
+        DataType::Float32 => "FLOAT",
+        DataType::Float64 => "DOUBLE",
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
+        DataType::Date32 => "DATE",
+        other => return other.to_string(),
+    }
+    .to_owned()
+}
+
+struct Undeclared<'a, F> {
+    schema: &'a DFSchema,
+    has: F,
+    found: Option<String>,
+}
+
+impl<F: Fn(&str, &[String]) -> bool> Undeclared<'_, F> {
+    /// The call `expr` is, if `has` does not know it.
+    fn call(&self, expr: &Expr) -> Option<String> {
+        let (name, args): (&str, Vec<&Expr>) = match expr {
+            Expr::Alias(_)
+            | Expr::Column(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::Literal(..)
+            | Expr::Not(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::Case(_)
+            | Expr::Cast(_)
+            | Expr::TryCast(_)
+            | Expr::InList(_)
+            | Expr::InSubquery(_)
+            | Expr::Exists(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::SetComparison(_)
+            | Expr::GroupingSet(_) => return None,
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                let name = match op {
+                    Operator::And
+                    | Operator::Or
+                    | Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom => return None,
+                    Operator::Plus => "+",
+                    Operator::Minus => "-",
+                    Operator::Multiply => "*",
+                    Operator::Divide => "/",
+                    other => return Some(other.to_string()),
+                };
+                (name, vec![left, right])
+            }
+            Expr::Like(like) if like.escape_char.is_none() => {
+                let name = match (like.negated, like.case_insensitive) {
+                    (false, false) => "~~",
+                    (true, false) => "!~~",
+                    (false, true) => "~~*",
+                    (true, true) => "!~~*",
+                };
+                (name, vec![&like.expr, &like.pattern])
+            }
+            Expr::ScalarFunction(call) if call.name() == "coalesce" => return None,
+            Expr::ScalarFunction(call) => (call.name(), call.args.iter().collect()),
+            Expr::AggregateFunction(call) => (call.func.name(), call.params.args.iter().collect()),
+            Expr::WindowFunction(call) => match &call.fun {
+                WindowFunctionDefinition::WindowUDF(function) if WINDOWS.contains(&function.name()) => return None,
+                function => (function.name(), call.params.args.iter().collect()),
+            },
+            other => return Some(other.variant_name().to_owned()),
+        };
+        let types: Result<Vec<String>> = args.iter().map(|a| Ok(type_name(&a.get_type(self.schema)?))).collect();
+        match types {
+            Ok(types) if (self.has)(name, &types) => None,
+            Ok(types) => Some(format!("{name}({})", types.join(", "))),
+            Err(_) => Some(name.to_owned()),
+        }
+    }
+}
+
+impl<'n, F: Fn(&str, &[String]) -> bool> TreeNodeVisitor<'n> for Undeclared<'_, F> {
+    type Node = Expr;
+
+    fn f_up(&mut self, expr: &'n Expr) -> Result<TreeNodeRecursion, DataFusionError> {
+        self.found = self.call(expr);
+        Ok(if self.found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    }
+}
+
+/// The innermost call in `expr`, over `schema`, that is neither one the client sends without asking nor one `has`
+/// says yes to.
+pub fn undeclared(
+    expr: &Expr,
+    schema: &DFSchema,
+    has: impl Fn(&str, &[String]) -> bool,
+) -> Result<Option<String>> {
+    let mut visitor = Undeclared { schema, has, found: None };
+    expr.visit(&mut visitor)?;
+    Ok(visitor.found)
 }
 
 #[cfg(test)]

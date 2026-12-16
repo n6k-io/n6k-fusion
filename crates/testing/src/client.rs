@@ -1,6 +1,6 @@
 //! Speaks to a `Connection` frame by frame, so that a real client's own rules do not stand in for the server's.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use n6k_fusion_core::context::Context;
 use n6k_fusion_crossing::connection::{Connection, ProtocolError};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_crossing::Sent;
 use rmpv::Value;
 use serde_json::Value as Json;
 use tokio::runtime::Handle;
@@ -31,7 +32,7 @@ pub type Link = (i64, i64);
 pub struct Client {
     connection: Connection,
     replies: VecDeque<Vec<u8>>,
-    outbound: UnboundedReceiver<Vec<u8>>,
+    outbound: UnboundedReceiver<Sent>,
     links: i64,
     patience: Duration,
 }
@@ -81,7 +82,7 @@ impl Client {
 
     /// What the server has already answered, if anything.
     pub fn answered(&mut self) -> Option<(Header, Vec<u8>)> {
-        let frame = self.replies.pop_front().or_else(|| self.outbound.try_recv().ok())?;
+        let frame = self.replies.pop_front().or_else(|| self.outbound.try_recv().ok().map(|sent| sent.bytes))?;
         let (header, body) = decode(&frame).unwrap();
         Some((header, body.to_vec()))
     }
@@ -91,7 +92,7 @@ impl Client {
             return answered;
         }
         let frame = timeout(self.patience, self.outbound.recv()).await.expect("the server does not answer");
-        let frame = frame.expect("the connection is gone");
+        let frame = frame.expect("the connection is gone").bytes;
         let (header, body) = decode(&frame).unwrap();
         (header, body.to_vec())
     }
@@ -148,20 +149,22 @@ impl Client {
         self.data(link, CONTROL, true, &payload(text, &[]));
     }
 
-    /// As `answer`, then waits for the server to see that its statement is over: it says `DONE` just before, and
-    /// refuses what comes between (`wire::commit_may_follow_done_at_once`).
-    pub async fn reply(&mut self, link: Link) -> Result<Vec<RecordBatch>, String> {
-        let answer = self.answer(link).await;
-        tokio::time::sleep(Duration::from_millis(2)).await;
-        answer
-    }
-
     /// The rows `link` sends until its statement or transaction is over, or its error.
-    pub async fn answer(&mut self, link: Link) -> Result<Vec<RecordBatch>, String> {
+    pub async fn reply(&mut self, link: Link) -> Result<Vec<RecordBatch>, String> {
         let mut arrow = Vec::new();
+        let mut pieces: HashMap<Option<i64>, Vec<u8>> = HashMap::new();
         loop {
-            let (header, body) = self.recv().await;
-            assert_eq!((header.int("ns"), header.int("link")), (Some(link.0), Some(link.1)));
+            let (header, mut body) = self.recv().await;
+            let (ns, on) = (header.int("ns"), header.int("link"));
+            assert_eq!((ns, on), (Some(link.0), Some(link.1)), "{}, {:?}", header.frame_type(), header.str("exception_message"));
+            if header.frame_type() == FT_STREAM_DATA {
+                let whole = pieces.entry(header.int("stream")).or_default();
+                whole.append(&mut body);
+                if header.bool("fin") != Some(true) {
+                    continue;
+                }
+                body = std::mem::take(whole);
+            }
             match (header.frame_type(), header.int("stream")) {
                 (FT_LINK_END, _) => match header.str("exception_message") {
                     Some(error) => return Err(error.to_owned()),

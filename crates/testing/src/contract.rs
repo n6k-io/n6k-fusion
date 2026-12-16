@@ -31,6 +31,7 @@ macro_rules! provider_contract {
             committed_insert_is_saved, committed_update_is_saved, committed_delete_is_saved,
             rolled_back_writes_are_not_saved, writes_of_a_lost_client_are_not_saved,
             select_filter_hides_rows, changes_reach_only_granted_rows, insert_policy, update_policy,
+            update_reaches_by_one_filter_and_checks_by_another, update_filter_and_check_read_the_context,
             ungranted_verbs_are_refused, ungranted_table_is_unreachable,
             each_client_reaches_its_own_rows, missing_context_refuses_the_open, clients_at_the_same_time_stay_apart,
             errors_of_a_read_do_not_tell_of_hidden_rows, errors_of_an_update_do_not_tell_of_hidden_rows,
@@ -54,14 +55,39 @@ fn four() -> Vec<Row> {
 
 /// Serves `main.items` as `d`, under grants given as `(verb, filter)`; `""` is no filter.
 fn granting(provider: &impl Provider, grants: &[(&str, &str)]) -> Arc<Served> {
-    let spec = |(verb, filter): &(&str, &str)| GrantSpec {
-        schema: "main".to_owned(),
-        table: "items".to_owned(),
-        verb: (*verb).to_owned(),
-        filter: (!filter.is_empty()).then(|| (*filter).to_owned()),
+    let spec = |(verb, filter): &(&str, &str)| {
+        GrantSpec::new("main", "items", verb, (!filter.is_empty()).then_some(*filter))
     };
-    let governed = Governed::new(provider.database(), grants.iter().map(spec).collect()).unwrap();
+    governing(provider, grants.iter().map(spec).collect())
+}
+
+fn governing(provider: &impl Provider, grants: Vec<GrantSpec>) -> Arc<Served> {
+    let governed = Governed::new(provider.database(), grants).unwrap();
     serving([("d", Arc::new(governed))])
+}
+
+/// `select` of every row, and `update` of those that meet `using`, to what meets `check`.
+fn updating(provider: &impl Provider, using: &str, check: &str) -> Arc<Served> {
+    let update = GrantSpec { check: Some(check.to_owned()), ..GrantSpec::new("main", "items", "update", Some(using)) };
+    governing(provider, vec![GrantSpec::new("main", "items", "select", None), update])
+}
+
+/// `column` of every row set to `value`: by an UPDATE, by one from the same table, and by a MERGE.
+fn set_everywhere(column: &str, value: &Json) -> [(&'static str, Json); 3] {
+    let set = [("setColumns", json!([column])), ("values", json!([value]))];
+    let merge = json!([{ "when": "WHEN_MATCHED", "type": "MERGE_UPDATE", "columns": [column], "values": [value] }]);
+    let of_itself = |name: &str, detail: &[(&str, Json)]| {
+        let plan = plans::fixture(name).to_string().replace("[\"db\",\"main\",\"more\"]", "[\"d\",\"main\",\"items\"]");
+        let mut plan: Json = serde_json::from_str(&plan).unwrap();
+        let write = plan.pointer_mut("/relations/0/root/input/extensionSingle/input/extensionSingle/detail").unwrap();
+        detail.iter().for_each(|(key, value)| write[*key] = value.clone());
+        plan
+    };
+    [
+        ("update", captured("update", &[&set[..], &[("condition", Json::Null)]].concat())),
+        ("update from", of_itself("update_from_same", &set)),
+        ("merge", of_itself("merge_same", &[("actions", merge)])),
+    ]
 }
 
 async fn made<P: Provider>(held: &[Row], grants: &[(&str, &str)]) -> (P, Client) {
@@ -283,6 +309,39 @@ pub async fn update_policy<P: Provider>() {
         let error = committed(&mut client, &plan).await.unwrap_err();
         assert!(error.contains("update policy"), "{error}");
         assert_eq!(provider.stored().await, four());
+    }
+}
+
+/// Rows of `x` are open: they may be closed, and then no longer changed.
+pub async fn update_reaches_by_one_filter_and_checks_by_another<P: Provider>() {
+    for (how, plan) in set_everywhere("cat", &literal("string", "closed")) {
+        let provider = P::make(&four()).await;
+        let mut client = Client::new(&updating(&provider, "cat = 'x'", "price > 0"), &["d"]).await;
+        assert_eq!(committed(&mut client, &plan).await, Ok(2), "{how}");
+        let closed = [row(1, "ann", 1.0, "closed"), four()[1].clone(), row(3, "cy", 3.0, "closed"), four()[3].clone()];
+        assert_eq!(provider.stored().await, closed, "{how}");
+        assert_eq!(committed(&mut client, &plan).await, Ok(0), "{how}, again");
+        assert_eq!(provider.stored().await, closed, "{how}, again");
+    }
+    for (how, plan) in set_everywhere("price", &literal("fp64", -1.0)) {
+        let provider = P::make(&four()).await;
+        let mut client = Client::new(&updating(&provider, "cat = 'x'", "price > 0"), &["d"]).await;
+        let error = committed(&mut client, &plan).await.unwrap_err();
+        assert!(error.contains("update policy"), "{how}: {error}");
+        assert_eq!(provider.stored().await, four(), "{how}");
+    }
+}
+
+pub async fn update_filter_and_check_read_the_context<P: Provider>() {
+    for (how, plan) in set_everywhere("cat", &literal("string", "ann")) {
+        let provider = P::make(&four()).await;
+        let served = updating(&provider, "name = $sub", "cat = $sub");
+        let mut ann = Client::with_context(&served, being("ann"), &["d"]).await;
+        assert_eq!(committed(&mut ann, &plan).await, Ok(1), "{how}");
+        let mut bob = Client::with_context(&served, being("bob"), &["d"]).await;
+        let error = committed(&mut bob, &plan).await.unwrap_err();
+        assert!(error.contains("update policy"), "{how}: {error}");
+        assert_eq!(provider.stored().await, [&[row(1, "ann", 1.0, "ann")], &four()[1..]].concat(), "{how}");
     }
 }
 

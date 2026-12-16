@@ -24,7 +24,7 @@ use datafusion_federation::{
 };
 use futures::TryStreamExt;
 
-use crate::context::{self, Context};
+use crate::context::{self, Scope};
 use crate::database::Database;
 use crate::transaction::Transactions;
 use crate::write::{Output, Plan};
@@ -37,7 +37,7 @@ pub struct Part {
     /// The client transaction's; absent for a statement alone in its own.
     pub transactions: Option<Arc<Transactions>>,
     /// The client's. DataFusion may run a piece on a task of its own, where none is current.
-    pub context: Context,
+    pub scope: Scope,
 }
 
 impl fmt::Debug for Part {
@@ -222,8 +222,8 @@ impl ExecutionPlan for Piece {
 
     fn execute(&self, _partition: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let (part, plan) = (Arc::clone(&self.part), self.plan.clone());
-        let context = Arc::clone(&part.context);
-        let rows = futures::stream::once(context::scope(context, async move { part.read(plan).await })).try_flatten();
+        let scope = part.scope.clone();
+        let rows = futures::stream::once(context::scope(scope, async move { part.read(plan).await })).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), rows)))
     }
 

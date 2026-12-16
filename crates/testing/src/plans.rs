@@ -23,6 +23,13 @@ pub fn captured(verb: &str, detail: &[(&str, Json)]) -> Json {
     plan
 }
 
+/// The captured `insert`, of what `source` reads.
+pub fn inserting(source: Json) -> Json {
+    let mut plan = captured("insert", &[]);
+    *plan.pointer_mut("/relations/0/root/input/extensionSingle/input/extensionSingle/input").unwrap() = source;
+    plan
+}
+
 pub fn a(kind: &str) -> Json {
     json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } })
 }

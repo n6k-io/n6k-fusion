@@ -124,7 +124,10 @@ impl Database for SqlDatabase {
                 let rows = stream(transaction, sql, Arc::clone(&schema), Arc::clone(&self.described));
                 Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, rows))))
             }
-            Plan::Write(write) => Writer::new(&self.described, &write)?.run(&transaction).await,
+            Plan::Write(mut write) => {
+                let source = write.source.take();
+                Writer::new(&self.described, &write, source)?.run(&transaction).await
+            }
         }
     }
 

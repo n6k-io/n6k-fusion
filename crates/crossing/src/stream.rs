@@ -1,6 +1,15 @@
 //! A link's streams: their numbering, and the frames that carry them.
 
+use std::collections::HashMap;
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use rmpv::Value;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::arrow::array::Array;
+use datafusion::arrow::record_batch::RecordBatch;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::error::LinkError;
@@ -11,12 +20,151 @@ const STREAM_DATA_MAX_BODY: usize = 512 * 1024;
 /// DuckDB's STANDARD_VECTOR_SIZE: the client refuses a row frame larger than this
 /// (`n6k_link.cpp`, "rows in one frame"). Not in the protocol doc.
 pub const MAX_FRAME_ROWS: usize = 2048;
+const ROWS_FRAME_BYTES: usize = 1 << 20;
+/// Of one direction of a slice, and the slices of a plan.
+const MAX_STREAMS: usize = 1024;
 const PLAN_PREFIX: &str = "PLAN\n";
 pub const CROSSING_COMMIT: &str = "COMMIT";
 pub const CROSSING_ROLLBACK: &str = "ROLLBACK";
 pub const CROSSING_DONE: &str = "DONE";
 
-pub type Outbound = UnboundedSender<Vec<u8>>;
+/// What waits to be sent to the client.
+#[derive(Default)]
+struct Queue {
+    bytes: AtomicUsize,
+    sent: Notify,
+}
+
+/// A frame on its way to the client, counted in its memory until it is sent.
+pub struct Sent {
+    pub bytes: Vec<u8>,
+    _held: MemoryReservation,
+    _queued: Queued,
+}
+
+struct Queued {
+    queue: Arc<Queue>,
+    bytes: usize,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.queue.bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.queue.sent.notify_waiters();
+    }
+}
+
+#[derive(Debug)]
+pub struct Closed;
+
+#[derive(Clone)]
+pub struct Outbound {
+    sender: UnboundedSender<Sent>,
+    memory: Arc<dyn MemoryPool>,
+    queue: Arc<Queue>,
+}
+
+impl Outbound {
+    pub fn new(sender: UnboundedSender<Sent>, memory: Arc<dyn MemoryPool>) -> Self {
+        Self { sender, memory, queue: Arc::default() }
+    }
+
+    fn reservation(&self) -> MemoryReservation {
+        MemoryConsumer::new("frames").register(&self.memory)
+    }
+
+    fn queue(&self, bytes: Vec<u8>, held: MemoryReservation) -> Result<(), Closed> {
+        self.queue.bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+        let queued = Queued { queue: Arc::clone(&self.queue), bytes: bytes.len() };
+        self.sender.send(Sent { bytes, _held: held, _queued: queued }).map_err(|_| Closed)
+    }
+
+    /// For frames without rows, which may go past the limit: an error must reach the client.
+    pub fn send(&self, bytes: Vec<u8>) -> Result<(), Closed> {
+        let held = self.reservation();
+        held.grow(bytes.len());
+        self.queue(bytes, held)
+    }
+
+    /// Waits while there is no memory for `frames` and the client has others to take.
+    pub async fn send_rows(&self, frames: Vec<Vec<u8>>) -> Result<(), LinkError> {
+        let held = self.room(&frames).await?;
+        self.send_held(frames, &held)
+    }
+
+    fn send_held(&self, frames: Vec<Vec<u8>>, held: &MemoryReservation) -> Result<(), LinkError> {
+        for frame in frames {
+            let held = held.split(frame.len());
+            self.queue(frame, held).map_err(|_| LinkError::invalid_input("socket closed"))?;
+        }
+        Ok(())
+    }
+
+    async fn room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
+        let held = self.reservation();
+        let bytes = frames.iter().map(Vec::len).sum();
+        loop {
+            let mut sent = pin!(self.queue.sent.notified());
+            sent.as_mut().enable();
+            let waiting = self.queue.bytes.load(Ordering::SeqCst) > 0;
+            match held.try_grow(bytes) {
+                Ok(()) => return Ok(held),
+                Err(_) if waiting => sent.await,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+/// A link's frames. Nothing follows its `LINK_END`, though what it ran may take a moment to stop.
+#[derive(Clone)]
+pub struct LinkOut {
+    outbound: Outbound,
+    ended: Arc<Mutex<bool>>,
+}
+
+impl LinkOut {
+    pub fn new(outbound: Outbound) -> Self {
+        Self { outbound, ended: Arc::default() }
+    }
+
+    fn unless_ended(&self, send: impl FnOnce(&Outbound) -> Result<(), LinkError>) -> Result<(), LinkError> {
+        let ended = self.ended.lock().expect("ended lock poisoned");
+        if *ended {
+            return Err(LinkError::invalid_input("link ended"));
+        }
+        send(&self.outbound)
+    }
+
+    pub fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {
+        self.unless_ended(|out| out.send(frame).map_err(|_| LinkError::invalid_input("socket closed")))
+    }
+
+    /// Waits while there is no memory for `frames` and the client has others to take.
+    pub async fn room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
+        self.outbound.room(frames).await
+    }
+
+    /// `held` is their `room`.
+    pub fn send_rows(&self, frames: Vec<Vec<u8>>, held: &MemoryReservation) -> Result<(), LinkError> {
+        self.unless_ended(|out| out.send_held(frames, held))
+    }
+
+    /// `LINK_END`, unless it has been sent.
+    pub fn end(&self, frame: Vec<u8>) {
+        let mut ended = self.ended.lock().expect("ended lock poisoned");
+        if !std::mem::replace(&mut *ended, true) {
+            let _ = self.outbound.send(frame);
+        }
+    }
+}
+
+/// How many of a batch's rows go in a frame: of wide ones, about 1 MB.
+pub fn frame_rows(batch: &RecordBatch) -> usize {
+    let sizes = batch.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(0));
+    let row = sizes.sum::<usize>() / batch.num_rows().max(1);
+    (ROWS_FRAME_BYTES / row.max(1)).clamp(1, MAX_FRAME_ROWS)
+}
 
 pub struct PlanFrame {
     pub ends_transaction: bool,
@@ -34,12 +182,18 @@ pub fn parse_plan_frame(header: &str) -> Result<Option<PlanFrame>, LinkError> {
     let bad = || LinkError::invalid_input("malformed PLAN frame");
     let ends_transaction = parts.next().ok_or_else(bad)? == "1";
     let streams = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
-    let slices = parts
+    let slices: Vec<i64> = parts
         .next()
         .ok_or_else(bad)?
         .split(',')
         .map(|s| s.parse().map_err(|_| bad()))
         .collect::<Result<_, _>>()?;
+    if !(1..=MAX_STREAMS as i64).contains(&streams) {
+        return Err(LinkError::invalid_input(format!("a plan has 1 to {MAX_STREAMS} streams, not {streams}")));
+    }
+    if slices.len() > MAX_STREAMS {
+        return Err(LinkError::invalid_input(format!("a plan has at most {MAX_STREAMS} slices")));
+    }
     let plan = parts.next().ok_or_else(bad)?.to_owned();
     Ok(Some(PlanFrame {
         ends_transaction,
@@ -108,9 +262,12 @@ pub fn link_end(ns: i64, link: i64, error: Option<&LinkError>) -> Vec<u8> {
     encode(header, &[])
 }
 
+/// How many frames the client has sent on each stream that it has not been given credit for again.
+pub type Uncredited = Arc<Mutex<HashMap<i64, i64>>>;
+
 /// What the client sends on a statement's near → far streams.
 pub enum Incoming {
-    Data { stream: i64, payload: Vec<u8> },
+    Data { stream: i64, payload: Vec<u8>, held: MemoryReservation },
     End { stream: i64 },
 }
 

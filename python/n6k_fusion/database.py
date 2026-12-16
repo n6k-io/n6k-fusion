@@ -1,5 +1,5 @@
 import inspect
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, overload
 
 import pyarrow as pa
@@ -8,7 +8,7 @@ from n6k_fusion._core import FunctionDatabase
 
 _SQL_TYPES: dict[object, str] = {bool: "BOOLEAN", int: "BIGINT", float: "DOUBLE", str: "VARCHAR"}
 
-TableFn = Callable[[], pa.Table]
+TableFn = Callable[[], pa.Table | pa.RecordBatchReader]
 RpcFn = Callable[..., pa.Table]
 
 
@@ -35,21 +35,42 @@ def _split(name: str) -> tuple[str, str]:
     raise ValueError(f"{name!r} is not 'name' or 'schema.name'")
 
 
-Grants = dict[str, dict[str, bool | str]]
+Grants = Mapping[str, Mapping[str, bool | str | Mapping[str, bool | str]]]
+
+# What a verb's grant may be given apart: the rows it reaches (`using`), and what those it writes must be (`check`).
+_PARTS = {"update": ("using", "check"), "insert": ("check",)}
 
 
-def _grant_specs(grants: Grants) -> list[tuple[str, str, str, str | None]]:
-    """``{"schema.table": {verb: True | "filter"}}`` as ``(schema, table, verb, filter or None)``."""
+def _filter(name: str, rows: object) -> str | None:
+    """``None`` for every row."""
+    if rows is True:
+        return None
+    if isinstance(rows, str):
+        return rows
+    raise ValueError(f"{name} must be True or a filter string, not {rows!r}")
+
+
+def _grant_specs(grants: Grants) -> list[tuple[str, str, str, str | None, str | None]]:
+    """Each grant as ``(schema, table, verb, filter or None, check or None)``."""
     specs = []
     for name, verbs in grants.items():
         schema, table = _split(name)
         for verb, rows in verbs.items():
-            if rows is True:
-                specs.append((schema, table, verb, None))
-            elif isinstance(rows, str):
-                specs.append((schema, table, verb, rows))
-            elif rows is not False:
-                raise ValueError(f"{name}: {verb} must be True, False or a filter string, not {rows!r}")
+            if rows is False:
+                continue
+            if not isinstance(rows, Mapping):
+                if rows is not True and not isinstance(rows, str):
+                    raise ValueError(f"{name}: {verb} must be True, False or a filter string, not {rows!r}")
+                both = _filter(f"{name}: {verb}", rows)
+                specs.append((schema, table, verb, both, both))
+                continue
+            parts = _PARTS.get(verb, ())
+            if not rows or not set(rows) <= set(parts):
+                allowed = " and ".join(map(repr, parts)) or "no parts: it is True, False or a filter string"
+                raise ValueError(f"{name}: {verb} takes {allowed}, not {dict(rows)!r}")
+            using = _filter(f"{name}: {verb} using", rows.get("using", True))
+            check = _filter(f"{name}: {verb} check", rows["check"]) if "check" in rows else using
+            specs.append((schema, table, verb, using, check))
     return specs
 
 
@@ -70,7 +91,9 @@ class Database:
     ``grants`` (``{"schema.table": {verb: True | False | "filter"}}``) limits a client to the
     listed tables and verbs; a filter is a SQL expression over the table's columns. ``select``,
     ``update`` and ``delete`` reach only the rows it keeps; ``insert`` and ``update`` refuse new
-    rows it does not keep. ``update`` and ``delete`` need ``select`` granted too, and reach only
+    rows it does not keep. An ``update`` may have one for each, ``{"using": "filter", "check": "filter"}``:
+    the rows it reaches, and what they must be afterwards. Without ``check``, ``using`` is for both; without
+    ``using``, it reaches every row. An ``insert`` may be ``{"check": "filter"}``. ``update`` and ``delete`` need ``select`` granted too, and reach only
     the rows its filter keeps as well. Without ``grants``, every table and verb is reachable.
     ``grants`` do not limit RPCs: any client can call them all."""
 
@@ -82,9 +105,10 @@ class Database:
         """``{"schema.table": schema}``; read once, when the database is added to a server."""
         raise NotImplementedError
 
-    def scan(self, table: str, columns: list[str], filters: list[Filter]) -> pa.Table:
+    def scan(self, table: str, columns: list[str], filters: list[Filter]) -> pa.Table | pa.RecordBatchReader:
         """``table``'s rows, ``columns`` only. ``filters`` (``(column, op, value)``) may be used to
-        read less; every row returned is filtered again, so ignoring them is correct. May be async."""
+        read less; every row returned is filtered again, so ignoring them is correct. May be async.
+        A reader is read only as far as the client's memory goes (``Server(client_memory_limit=...)``)."""
         raise NotImplementedError
 
     def primary_keys(self) -> dict[str, list[str]]:
@@ -163,7 +187,8 @@ class Database:
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
     ) -> Any:
-        """``fn`` is called for each scan of the table, so twice by a query that joins it to itself.
+        """``fn`` is called for each scan of the table, so twice by a query that joins it to itself. It returns a
+        table, or a reader, which is read only as far as the client's memory goes.
         Without ``arrow_schema``, it is also called once here to learn the schema. Without ``fn``, a decorator.
 
         A transaction writes once to a database of Python tables. The write hook is called at

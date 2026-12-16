@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::datafusion_common::ScalarValue;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
+use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::connection::Connection;
 use n6k_fusion_crossing::frame::{FRAME_TYPES, OPS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_crossing::Sent;
 use n6k_fusion_provider_postgres::SqlDatabase;
 use n6k_fusion_provider_python::{PyFunctionDatabase, scan_database};
 use pyo3::exceptions::PyValueError;
@@ -35,8 +38,8 @@ fn scalar_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ScalarVa
     }
 }
 
-/// `(schema, table, verb, filter or None)`.
-type GrantTuple = (String, String, String, Option<String>);
+/// `(schema, table, verb, filter or None, check or None)`.
+type GrantTuple = (String, String, String, Option<String>, Option<String>);
 
 /// A Postgres database and the grants it is served under.
 type Refreshable = (Arc<SqlDatabase>, Vec<GrantTuple>);
@@ -50,15 +53,17 @@ struct PyServer {
 
 #[pymethods]
 impl PyServer {
+    /// The limits are in bytes: for all clients together, and for each. `idle_timeout` is in seconds.
     #[new]
-    fn new() -> Self {
+    fn new(memory_limit: usize, client_memory_limit: usize, idle_timeout: Option<f64>) -> Self {
+        let memory = ServerMemory::new(memory_limit, client_memory_limit);
         Self {
-            served: Arc::default(),
+            served: Arc::new(Served::within(memory, idle_timeout.map(Duration::from_secs_f64))),
             postgres: StdMutex::default(),
         }
     }
 
-    /// `grants`: `(schema, table, verb, filter or None)`; `None` for no grants, so everything is reachable.
+    /// `grants`: `GrantTuple`s; `None` for no grants, so everything is reachable.
     #[pyo3(signature = (name, database, grants = None))]
     fn add(&self, name: &str, database: &PyFunctionDatabase, grants: Option<Vec<GrantTuple>>) -> PyResult<()> {
         self.serve(name, Arc::clone(&database.inner) as Arc<dyn Database>, grants)
@@ -123,7 +128,7 @@ impl PyServer {
 }
 
 fn granted(grants: &[GrantTuple]) -> Vec<(String, String)> {
-    let mut tables: Vec<(String, String)> = grants.iter().map(|(s, t, _, _)| (s.clone(), t.clone())).collect();
+    let mut tables: Vec<(String, String)> = grants.iter().map(|(s, t, ..)| (s.clone(), t.clone())).collect();
     tables.sort_unstable();
     tables.dedup();
     tables
@@ -132,7 +137,7 @@ fn granted(grants: &[GrantTuple]) -> Vec<(String, String)> {
 fn specs(grants: Vec<GrantTuple>) -> Vec<GrantSpec> {
     grants
         .into_iter()
-        .map(|(schema, table, verb, filter)| GrantSpec { schema, table, verb, filter })
+        .map(|(schema, table, verb, filter, check)| GrantSpec { schema, table, verb, filter, check })
         .collect()
 }
 
@@ -149,7 +154,7 @@ impl PyServer {
 #[pyclass(name = "Connection")]
 struct PyConnection {
     inner: Option<Connection>,
-    outbound: Arc<Mutex<UnboundedReceiver<Vec<u8>>>>,
+    outbound: Arc<Mutex<UnboundedReceiver<Sent>>>,
 }
 
 #[pymethods]
@@ -186,7 +191,7 @@ impl PyConnection {
         let outbound = Arc::clone(&self.outbound);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let frame = outbound.lock().await.recv().await;
-            Ok(frame.map(|f| Python::attach(|py| PyBytes::new(py, &f).unbind())))
+            Ok(frame.map(|f| Python::attach(|py| PyBytes::new(py, &f.bytes).unbind())))
         })
     }
 

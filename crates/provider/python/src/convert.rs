@@ -2,27 +2,46 @@ use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use n6k_fusion_core::context;
+use n6k_fusion_core::memory::Kept;
 use pyo3::BoundObject;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use rmpv::Value;
 
-/// `function(*args)` with the running statement's connection context current, for
-/// `n6k_fusion.context()`.
+/// `work` with the running statement's connection context current, for `n6k_fusion.context()`.
+fn in_context<T>(py: Python<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    let values = PyDict::new(py);
+    if let Some(scope) = context::current() {
+        for (name, value) in scope.context.iter() {
+            values.set_item(name, scalar_to_python(py, value)?)?;
+        }
+    }
+    let current = py.import("n6k_fusion._context")?.getattr("_current")?;
+    let token = current.call_method1("set", (values,))?;
+    let done = work();
+    current.call_method1("reset", (token,))?;
+    done
+}
+
+/// `function(*args)`
 pub fn call<'py, A: IntoPyObject<'py, Target = PyTuple>>(
     py: Python<'py>,
     function: &Py<PyAny>,
     args: A,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let values = PyDict::new(py);
-    if let Some(context) = context::current() {
-        for (name, value) in context.iter() {
-            values.set_item(name, scalar_to_python(py, value)?)?;
-        }
-    }
     let args: Bound<'py, PyTuple> = args.into_pyobject(py).map_err(Into::into)?.into_bound();
-    py.import("n6k_fusion._context")?.getattr("_call")?.call1((values, function.bind(py), args))
+    in_context(py, || function.bind(py).call1(args))
+}
+
+/// The batches `function(*args)` returns. A reader's are made as they are read, by the host's code.
+pub fn call_for_batches<'py, A: IntoPyObject<'py, Target = PyTuple>>(
+    py: Python<'py>,
+    function: &Py<PyAny>,
+    args: A,
+) -> PyResult<Vec<RecordBatch>> {
+    let args: Bound<'py, PyTuple> = args.into_pyobject(py).map_err(Into::into)?.into_bound();
+    in_context(py, || batches_of(&function.bind(py).call1(args)?))
 }
 
 fn scalar_to_python<'py>(py: Python<'py>, value: &ScalarValue) -> PyResult<Bound<'py, PyAny>> {
@@ -36,17 +55,22 @@ fn scalar_to_python<'py>(py: Python<'py>, value: &ScalarValue) -> PyResult<Bound
     })
 }
 
-/// Batches of anything with `__arrow_c_stream__` (a `pa.Table`).
-pub fn batches_of(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+/// Batches of anything with `__arrow_c_stream__` (a `pa.Table`, a `pa.RecordBatchReader`), as far as the client's memory goes.
+fn batches_of(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     let capsule = table.call_method0("__arrow_c_stream__")?;
     let capsule = capsule.cast::<PyCapsule>()?;
     let stream = capsule.pointer_checked(Some(c"arrow_array_stream"))?.as_ptr() as *mut FFI_ArrowArrayStream;
     // SAFETY: the capsule holds a live ArrowArrayStream; from_raw moves it out and leaves a released one behind.
     let reader =
         unsafe { RecordBatchStreamReader::from_raw(stream) }.map_err(|e| PyValueError::new_err(e.to_string()))?;
-    reader
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+    let mut kept = Kept::default();
+    let mut batches = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(|e| PyValueError::new_err(e.to_string()))?;
+        kept.add(&batch).map_err(|e| PyMemoryError::new_err(e.to_string()))?;
+        batches.push(batch);
+    }
+    Ok(batches)
 }
 
 pub fn to_python<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {

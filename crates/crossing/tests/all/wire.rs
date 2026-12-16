@@ -244,3 +244,22 @@ fn frames_out_of_place_close_the_socket() {
         }
     });
 }
+
+/// The statement is sending its rows, or about to say `DONE`, when its link is cancelled.
+#[test]
+fn nothing_follows_the_end_of_a_link() {
+    run(async {
+        let mut client = client().await;
+        for i in 0..300 {
+            let link = client.link(1, None);
+            client.control(link, &format!("PLAN\n0\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
+            for _ in 0..i * 20 {
+                std::hint::spin_loop();
+            }
+            client.on(FT_LINK_CANCEL, link, Vec::new());
+            while client.recv().await.0.frame_type() != FT_LINK_END {}
+            client.still_answers().await;
+            assert!(client.answered().is_none(), "link {i}");
+        }
+    });
+}

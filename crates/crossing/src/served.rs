@@ -2,8 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
 
 use n6k_fusion_core::database::{Database, DatabaseError};
+use n6k_fusion_core::memory::ServerMemory;
+use crate::event::Events;
 use crate::frame::{FT_PUSH, OP_CATALOG_INVALIDATED, encode, strings};
 use crate::stream::Outbound;
 
@@ -18,11 +21,19 @@ struct Client {
 /// The server's databases by the name a client's `OPEN` names, and its connections.
 #[derive(Default)]
 pub struct Served {
+    pub memory: Arc<ServerMemory>,
+    /// How long a transaction may wait for its client.
+    pub idle_timeout: Option<Duration>,
+    pub events: Events,
     databases: RwLock<BTreeMap<String, Arc<dyn Database>>>,
     clients: Mutex<Vec<Client>>,
 }
 
 impl Served {
+    pub fn within(memory: ServerMemory, idle_timeout: Option<Duration>, events: Events) -> Self {
+        Self { memory: Arc::new(memory), idle_timeout, events, ..Self::default() }
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.databases.read().expect("databases lock poisoned").keys().cloned().collect()
     }

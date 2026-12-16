@@ -9,17 +9,29 @@ use tokio::task::JoinHandle;
 use n6k_fusion_core::context::{self, Context};
 use n6k_fusion_core::database::{Database, Rpc};
 use crate::frame::*;
-use n6k_fusion_core::transaction::Transactions;
+use crate::idle::{ClientTransaction, OpenLink, Partial, Watched};
 use crate::served::{Attached, Served};
 use crate::rpc::{Call, bind_arguments};
 use crate::error::LinkError;
 use crate::statement::{Statement, commit};
 use crate::stream::{
-    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, Outbound, control_error, into_far,
+    Sent,
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, Uncredited, control_error, into_far,
     link_end, parse_plan_frame, slice_stream, stream_data_frames, stream_end, stream_payload,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+use n6k_fusion_core::context::Scope;
+use n6k_fusion_core::memory::ClientMemory;
+
+/// The most one frame of a plan may hold, however many pieces it comes in. One of rows may hold half of what its
+/// client may use.
+const MAX_CONTROL_BYTES: usize = 16 << 20;
+/// What a frame in pieces takes besides them.
+const PARTIAL_BYTES: usize = 256;
+/// Links a socket may have and not close, those that have ended or were refused included.
+const MAX_KNOWN_LINKS: usize = 4096;
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
 const SERVER_OPEN_CAPS: &[&str] = &["catalog_plans", "has_function", "rpc_signatures"];
@@ -36,6 +48,12 @@ pub enum ProtocolError {
     UnknownLink { ns: i64, link: i64 },
     #[error("link {link} on ns {ns} is already open")]
     DuplicateLink { ns: i64, link: i64 },
+    #[error("more than {DEFAULT_BATCH_CREDITS} frames without credit on stream {stream} of link {link}")]
+    NoCredit { link: i64, stream: i64 },
+    #[error("more than {MAX_KNOWN_LINKS} links that were not closed")]
+    TooManyLinks,
+    #[error("the client does not read what it is sent")]
+    NotReading,
     #[error("link frame on ns {0}, which is not open")]
     UnknownSession(i64),
 }
@@ -54,34 +72,58 @@ enum Phase {
     Ended,
 }
 
-#[derive(Default)]
 struct LinkState {
-    partial: HashMap<i64, Vec<u8>>,
+    outbound: LinkOut,
+    partial: Partial,
     credits: HashMap<i64, Arc<Semaphore>>,
     phase: Phase,
     /// The running statement's near → far rows.
     incoming: Option<UnboundedSender<Incoming>>,
-    transactions: Arc<Transactions>,
+    uncredited: Uncredited,
+    transaction: Arc<ClientTransaction>,
     /// A statement has run on the link.
     used: bool,
     link_ended: Arc<AtomicBool>,
+    /// The running statement has said `DONE`.
+    done: Arc<AtomicBool>,
 }
 
 impl LinkState {
+    fn new(outbound: &Outbound, transaction: Arc<ClientTransaction>) -> Self {
+        Self {
+            outbound: LinkOut::new(outbound.clone()),
+            partial: Arc::default(),
+            credits: HashMap::new(),
+            phase: Phase::Open,
+            incoming: None,
+            uncredited: Arc::default(),
+            transaction,
+            used: false,
+            link_ended: Arc::default(),
+            done: Arc::default(),
+        }
+    }
+
     /// The client is done with the link: if its transaction was not, that rolls back.
     fn close(&self) {
         if let Phase::Running(task) = &self.phase {
             task.abort();
         }
         if !matches!(self.phase, Phase::Ended) && !self.link_ended.load(Ordering::SeqCst) {
-            self.transactions.roll_back();
+            self.transaction.transactions.roll_back();
         }
     }
 
-    /// A finished task leaves the link open for its next statement, unless it ended the link.
+    /// A finished task leaves the link open for its next statement, unless it ended the link. One that has said
+    /// `DONE` may not have finished yet.
     fn settle(&mut self) {
+        if self.transaction.is_over() {
+            self.incoming = None;
+            self.phase = Phase::Ended;
+            return;
+        }
         if let Phase::Running(task) = &self.phase
-            && task.is_finished()
+            && (task.is_finished() || self.done.load(Ordering::SeqCst))
         {
             self.incoming = None;
             self.phase = if self.link_ended.load(Ordering::SeqCst) {
@@ -100,13 +142,15 @@ pub struct Connection {
     attached: Attached,
     /// From the host that accepted the socket: who the client is.
     context: Context,
+    memory: Arc<ClientMemory>,
     runtime: Handle,
     outbound: Outbound,
     greeted: bool,
     sessions: BTreeMap<i64, Session>,
     links: HashMap<(i64, i64), LinkState>,
     /// By the `txn` its links were opened with.
-    transactions: HashMap<String, Weak<Transactions>>,
+    transactions: HashMap<String, Weak<ClientTransaction>>,
+    watched: Watched,
     requests: HashMap<(i64, i64), InFlight>,
 }
 
@@ -135,6 +179,12 @@ impl Drop for Connection {
             request.task.abort();
         }
     }
+}
+
+/// Never past what a stream starts with, whatever the client says it took.
+fn top_up(credits: &Semaphore, n: i64) {
+    let room = (DEFAULT_BATCH_CREDITS as usize).saturating_sub(credits.available_permits());
+    credits.add_permits(room.min(n.max(0) as usize));
 }
 
 fn intersect(offered: &[String], ours: &[&str]) -> Vec<String> {
@@ -226,21 +276,30 @@ fn resp_end(id: i64, ns: i64) -> Vec<u8> {
 }
 
 impl Connection {
-    pub fn new(served: Arc<Served>, context: Context, runtime: Handle, outbound: Outbound) -> Self {
+    pub fn new(served: Arc<Served>, context: Context, runtime: Handle, outbound: UnboundedSender<Sent>) -> Self {
         let attached = Attached::default();
+        let memory = Arc::new(ClientMemory::new(Arc::clone(&served.memory)));
+        let outbound = Outbound::new(outbound, Arc::clone(&memory) as _);
+        let watched = Watched::new(served.idle_timeout, &runtime);
         served.connected(&attached, outbound.clone());
         Self {
             served,
             attached,
             context,
+            memory,
             runtime,
             outbound,
             greeted: false,
             sessions: BTreeMap::new(),
             links: HashMap::new(),
             transactions: HashMap::new(),
+            watched,
             requests: HashMap::new(),
         }
+    }
+
+    fn scope(&self) -> Scope {
+        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory) as _ }
     }
 
     fn cancel_request(&mut self, key: (i64, i64)) {
@@ -273,9 +332,10 @@ impl Connection {
             }
             request_ns != ns
         });
-        self.links.retain(|&(link_ns, _), state| {
+        self.links.retain(|&(link_ns, link), state| {
             if link_ns == ns {
                 state.close();
+                state.transaction.links().remove(&(link_ns, link));
             }
             link_ns != ns
         });
@@ -289,6 +349,10 @@ impl Connection {
         };
         if !self.greeted {
             return self.hello(&header);
+        }
+        // Rows keep to the limit: only frames without any, which the client has left unread, go this far past it.
+        if self.memory.reserved() / 2 > self.memory.client_limit() {
+            return Err((Vec::new(), ProtocolError::NotReading));
         }
         Ok(match header.frame_type() {
             FT_HELLO => vec![hello_err("second FT_HELLO on this connection")],
@@ -304,7 +368,7 @@ impl Connection {
             FT_CREDIT => {
                 let key = (header.int("ns").unwrap_or(0), header.int("id").unwrap_or(0));
                 if let Some(request) = self.requests.get(&key) {
-                    request.credits.add_permits(header.int("n").unwrap_or(0).max(0) as usize);
+                    top_up(&request.credits, header.int("n").unwrap_or(0));
                 }
                 Vec::new()
             }
@@ -336,11 +400,31 @@ impl Connection {
             if self.links.contains_key(&key) {
                 return Err(ProtocolError::DuplicateLink { ns, link });
             }
-            let transactions = match header.str("txn") {
-                Some(txn) => self.transactions_of(txn),
-                None => Arc::default(),
+            if self.links.len() >= MAX_KNOWN_LINKS {
+                return Err(ProtocolError::TooManyLinks);
+            }
+            let open = self.links.values_mut().filter_map(|state| {
+                state.settle();
+                (!matches!(state.phase, Phase::Ended)).then_some(())
+            });
+            if open.count() >= MAX_LINKS {
+                self.links.insert(key, LinkState::new(&self.outbound, Arc::default()));
+                let refusal = format!("too many links open on this connection (limit {MAX_LINKS})");
+                self.end_link(key, LinkError::invalid_input(refusal));
+                return Ok(());
+            }
+            let transaction = match header.str("txn") {
+                Some(txn) => self.transaction_of(txn),
+                None => self.new_transaction(),
             };
-            self.links.insert(key, LinkState { transactions, ..LinkState::default() });
+            let state = LinkState::new(&self.outbound, transaction);
+            let open = OpenLink {
+                outbound: state.outbound.clone(),
+                partial: Arc::clone(&state.partial),
+                running: None,
+            };
+            state.transaction.links().insert(key, open);
+            self.links.insert(key, state);
             return Ok(());
         }
         let Some(state) = self.links.get_mut(&key) else {
@@ -351,6 +435,7 @@ impl Connection {
             FT_LINK_CLOSE => {
                 if let Some(state) = self.links.remove(&key) {
                     state.close();
+                    state.transaction.links().remove(&key);
                 }
             }
             FT_LINK_CANCEL => match std::mem::take(&mut state.phase) {
@@ -364,9 +449,8 @@ impl Connection {
             },
             FT_STREAM_CREDIT => {
                 let stream = header.int("stream").unwrap_or(0);
-                let n = header.int("n").unwrap_or(0).max(0) as usize;
                 if let Some(credits) = state.credits.get(&stream) {
-                    credits.add_permits(n);
+                    top_up(credits, header.int("n").unwrap_or(0));
                 }
             }
             FT_STREAM_END => {
@@ -379,15 +463,45 @@ impl Connection {
             }
             FT_STREAM_DATA => {
                 let stream = header.int("stream").unwrap_or(0);
-                let partial = state.partial.entry(stream).or_default();
+                if matches!(state.phase, Phase::Ended) {
+                    return Ok(());
+                }
+                let most = if into_far(stream) { self.memory.client_limit() / 2 } else { MAX_CONTROL_BYTES };
+                let mut more = body.len();
+                let partials = Arc::clone(&state.partial);
+                let mut partials = partials.lock().expect("partial lock poisoned");
+                let (partial, held) = partials.entry(stream).or_insert_with(|| {
+                    more += PARTIAL_BYTES;
+                    let memory = Arc::clone(&self.memory) as Arc<dyn MemoryPool>;
+                    (Vec::new(), MemoryConsumer::new("frame").register(&memory))
+                });
+                if partial.len() + body.len() > most {
+                    let refusal = format!("a frame is larger than {} MB: send fewer rows at a time", most >> 20);
+                    drop(partials);
+                    self.fail_link(key, LinkError::invalid_input(refusal));
+                    return Ok(());
+                }
+                if let Err(error) = held.try_grow(more) {
+                    drop(partials);
+                    self.fail_link(key, error.into());
+                    return Ok(());
+                }
                 partial.extend_from_slice(body);
                 if header.bool("fin") != Some(true) {
                     return Ok(());
                 }
-                let payload = state.partial.remove(&stream).unwrap_or_default();
+                let (payload, held) = partials.remove(&stream).expect("just added to");
+                drop(partials);
                 if into_far(stream) {
+                    let mut uncredited = state.uncredited.lock().expect("uncredited lock poisoned");
+                    let frames = uncredited.entry(stream).or_default();
+                    *frames += 1;
+                    if *frames > DEFAULT_BATCH_CREDITS {
+                        return Err(ProtocolError::NoCredit { link, stream });
+                    }
+                    drop(uncredited);
                     if let Some(incoming) = &state.incoming {
-                        let _ = incoming.send(Incoming::Data { stream, payload });
+                        let _ = incoming.send(Incoming::Data { stream, payload, held });
                     }
                     return Ok(());
                 }
@@ -398,10 +512,7 @@ impl Connection {
                 match state.phase {
                     Phase::Open => self.control(key, &payload),
                     Phase::Running(_) => {
-                        if let Phase::Running(task) = std::mem::take(&mut state.phase) {
-                            task.abort();
-                        }
-                        self.end_link(key, LinkError::invalid_input("control frame while a statement runs"));
+                        self.fail_link(key, LinkError::invalid_input("control frame while a statement runs"));
                     }
                     Phase::Ended => {}
                 }
@@ -411,14 +522,20 @@ impl Connection {
         Ok(())
     }
 
-    fn transactions_of(&mut self, txn: &str) -> Arc<Transactions> {
-        self.transactions.retain(|_, transactions| transactions.strong_count() > 0);
-        if let Some(transactions) = self.transactions.get(txn).and_then(Weak::upgrade) {
-            return transactions;
+    fn new_transaction(&self) -> Arc<ClientTransaction> {
+        let transaction = Arc::default();
+        self.watched.add(&transaction);
+        transaction
+    }
+
+    fn transaction_of(&mut self, txn: &str) -> Arc<ClientTransaction> {
+        self.transactions.retain(|_, transaction| transaction.strong_count() > 0);
+        if let Some(transaction) = self.transactions.get(txn).and_then(Weak::upgrade) {
+            return transaction;
         }
-        let transactions = Arc::default();
-        self.transactions.insert(txn.to_owned(), Arc::downgrade(&transactions));
-        transactions
+        let transaction = self.new_transaction();
+        self.transactions.insert(txn.to_owned(), Arc::downgrade(&transaction));
+        transaction
     }
 
     fn end_link(&mut self, key: (i64, i64), error: LinkError) {
@@ -426,9 +543,22 @@ impl Connection {
             && matches!(state.phase, Phase::Open)
         {
             state.phase = Phase::Ended;
-            state.transactions.roll_back();
-            let _ = self.outbound.send(link_end(key.0, key.1, Some(&error)));
+            state.partial.lock().expect("partial lock poisoned").clear();
+            state.transaction.transactions.roll_back();
+            state.incoming = None;
+            state.outbound.end(link_end(key.0, key.1, Some(&error)));
         }
+    }
+
+    /// `end_link`, whatever the link is running.
+    fn fail_link(&mut self, key: (i64, i64), error: LinkError) {
+        if let Some(state) = self.links.get_mut(&key)
+            && let Phase::Running(task) = &state.phase
+        {
+            task.abort();
+            state.phase = Phase::Open;
+        }
+        self.end_link(key, error);
     }
 
     fn control(&mut self, key: (i64, i64), payload: &[u8]) {
@@ -436,14 +566,20 @@ impl Connection {
             Ok(header) => header,
             Err(error) => return self.end_link(key, error),
         };
+        let scope = self.scope();
         if header == CROSSING_COMMIT || header == CROSSING_ROLLBACK {
             let state = self.links.get_mut(&key).expect("checked by link_frame");
-            let transactions = Arc::clone(&state.transactions);
+            let Ok(busy) = state.transaction.work() else {
+                return;
+            };
+            let transactions = Arc::clone(&state.transaction.transactions);
             let commits = header == CROSSING_COMMIT;
+            state.done = Arc::default();
             state.link_ended.store(true, Ordering::SeqCst);
-            let outbound = self.outbound.clone();
+            let outbound = state.outbound.clone();
             let (ns, link) = key;
-            state.phase = Phase::Running(self.runtime.spawn(context::scope(Arc::clone(&self.context), async move {
+            state.phase = Phase::Running(self.runtime.spawn(context::scope(scope, async move {
+                let _busy = busy;
                 let done = if commits { commit(&transactions).await } else { Ok(()) };
                 if !commits || done.is_err() {
                     transactions.roll_back();
@@ -456,7 +592,7 @@ impl Connection {
                     let _ = outbound.send(frame);
                 }
                 let _ = outbound.send(stream_end(ns, link, CONTROL_STREAM));
-                let _ = outbound.send(link_end(ns, link, None));
+                outbound.end(link_end(ns, link, None));
             })));
             return;
         }
@@ -492,7 +628,12 @@ impl Connection {
             }
         }
         let (incoming, incoming_rx) = unbounded_channel();
+        let Ok(busy) = state.transaction.work() else {
+            return;
+        };
         state.incoming = Some(incoming);
+        state.done = Arc::default();
+        state.uncredited = Arc::default();
         let statement = Statement {
             ns,
             link,
@@ -502,13 +643,21 @@ impl Connection {
             frame,
             credits,
             incoming: incoming_rx,
-            transactions: Arc::clone(&state.transactions),
+            uncredited: Arc::clone(&state.uncredited),
+            transactions: Arc::clone(&state.transaction.transactions),
+            transaction: Arc::clone(&state.transaction),
+            _busy: busy,
             continues: std::mem::replace(&mut state.used, true),
             wrote: AtomicBool::new(false),
             link_ended: Arc::clone(&state.link_ended),
-            outbound: self.outbound.clone(),
+            done: Arc::clone(&state.done),
+            outbound: state.outbound.clone(),
         };
-        state.phase = Phase::Running(self.runtime.spawn(context::scope(Arc::clone(&self.context), statement.run())));
+        let task = self.runtime.spawn(context::scope(scope, statement.run()));
+        if let Some(open) = state.transaction.links().get_mut(&key) {
+            open.running = Some(task.abort_handle());
+        }
+        state.phase = Phase::Running(task);
     }
 
     fn hello(&mut self, header: &Header) -> Reply {
@@ -601,6 +750,10 @@ impl Connection {
         if self.requests.contains_key(&(ns, id)) {
             return vec![err(id, ns, "InvalidInputException", &format!("request {id} is still running"))];
         }
+        if self.requests.len() >= MAX_CONCURRENT_REQS as usize {
+            let refusal = format!("too many concurrent requests on this connection (limit {MAX_CONCURRENT_REQS})");
+            return vec![err(id, ns, "IOException", &refusal)];
+        }
         let Some(function_name) = header.str("function") else {
             return vec![err(id, ns, "InvalidInputException", "RPC_SCALAR needs a function")];
         };
@@ -637,7 +790,7 @@ impl Connection {
             }
         };
         let credits = Arc::clone(&call.credits);
-        let task = self.runtime.spawn(context::scope(Arc::clone(&self.context), call.run()));
+        let task = self.runtime.spawn(context::scope(self.scope(), call.run()));
         self.requests.insert((ns, id), InFlight { credits, task });
         Vec::new()
     }

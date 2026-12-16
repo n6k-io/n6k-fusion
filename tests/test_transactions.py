@@ -1,6 +1,9 @@
+import time
+
 import duckdb
 import pyarrow as pa
 import pytest
+from conftest import Web
 from helpers import ITEMS, run_within
 from n6k_fusion import Database, Server
 from test_writes import Recorder
@@ -111,3 +114,29 @@ def test_disconnect_mid_transaction_applies_nothing(
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
     client.close()
     assert a.calls == []
+
+
+def test_idle_transaction_is_rolled_back_and_the_client_goes_on(
+    database: Database, client: duckdb.DuckDBPyConnection, web: Web
+) -> None:
+    saved: list[pa.Table] = []
+    schema = pa.schema([("id", pa.int64())])
+    database.table("main.t", schema.empty_table, on_insert=saved.append)
+    server = Server(idle_timeout=0.2)
+    server.add("db", database)
+    web.servers[0] = server
+    client.execute(f"ATTACH 'n6k://127.0.0.1:{web.port}/0' AS db (TYPE n6k)")
+    client.execute("BEGIN")
+    run_within(client, "INSERT INTO db.main.t VALUES (1)")
+    time.sleep(0.6)
+    with pytest.raises(duckdb.Error, match="rolled back"):
+        client.execute("COMMIT")
+    assert saved == []
+    run_within(client, "INSERT INTO db.main.t VALUES (2)")
+    assert [rows.to_pylist() for rows in saved] == [[{"id": 2}]]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_idle_timeout_is_positive(timeout: float) -> None:
+    with pytest.raises(ValueError, match="idle_timeout"):
+        Server(idle_timeout=timeout)

@@ -14,6 +14,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 
 use crate::database::Grant;
+use crate::memory::Kept;
 
 pub enum Plan {
     Read(LogicalPlan),
@@ -31,9 +32,15 @@ pub enum Output {
 pub struct Rows {
     pub schema: SchemaRef,
     pub batches: Vec<RecordBatch>,
+    /// What counts them in the client's memory.
+    pub kept: Vec<Arc<Kept>>,
 }
 
 impl Rows {
+    pub fn new(schema: SchemaRef, batches: Vec<RecordBatch>, kept: Kept) -> Self {
+        Self { schema, batches, kept: vec![Arc::new(kept)] }
+    }
+
     pub fn count(&self) -> usize {
         self.batches.iter().map(RecordBatch::num_rows).sum()
     }
@@ -62,11 +69,14 @@ pub struct Write {
     /// Answer with each row written, whole, in the table's schema, and for a MERGE `MERGE_ACTION`. A DELETE's are
     /// as they were.
     pub returning: bool,
-    /// `select`: the rows the client may know of, and so reach. A new row is checked against its own verb's.
+    /// The rows the client may know of, and so reach.
     pub select: Grant,
-    pub insert: Grant,
+    /// Those of them it may change.
     pub update: Grant,
     pub delete: Grant,
+    /// What a new row must be, and a changed one.
+    pub insert_check: Grant,
+    pub update_check: Grant,
 }
 
 impl Write {

@@ -3,6 +3,8 @@ use rmpv::Value;
 pub const PROTOCOL_VERSION: i64 = 13;
 pub const MAX_CONCURRENT_REQS: i64 = 64;
 pub const DEFAULT_BATCH_CREDITS: i64 = 8;
+/// Open at once on a socket, as n6k's own server has it.
+pub const MAX_LINKS: usize = 64;
 
 pub const FT_REQ: i64 = 1;
 pub const FT_RESP_SCHEMA: i64 = 2;

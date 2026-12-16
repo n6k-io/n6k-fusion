@@ -2,19 +2,21 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
-use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_empty_array};
+use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use tokio_postgres::types::{ToSql, Type};
 
 use n6k_fusion_core::error::ProviderError;
+use n6k_fusion_core::memory::{self, Kept};
 use n6k_fusion_core::visible::typed;
 use n6k_fusion_core::write::{Action, MERGE_ACTION, Matched, Output, Source, Then, When, Write, fitted};
 use crate::sql::{Scope, quoted, relation, row_expression, served_column};
-use crate::transaction::Transaction;
+use crate::transaction::{Transaction, collected};
 use crate::types::{Column as Served, Encoded, Tables, arrow_schema, decode_rows, encode, sendable, sent_as};
 
 /// What a statement calls the row it writes, and that of its source.
@@ -37,15 +39,17 @@ struct Given {
 pub struct Writer<'a> {
     tables: &'a Tables,
     write: &'a Write,
+    source: Option<Source>,
     columns: &'a Vec<Served>,
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(tables: &'a Tables, write: &'a Write) -> Result<Self> {
+    /// `source` is the write's: it is let go once its rows are ready to be sent.
+    pub fn new(tables: &'a Tables, write: &'a Write, source: Option<Source>) -> Result<Self> {
         let columns = tables
             .get(&(write.schema.clone(), write.table.clone()))
             .ok_or_else(|| DataFusionError::Plan(format!("{} is not served", write.name())))?;
-        Ok(Self { tables, write, columns })
+        Ok(Self { tables, write, source, columns })
     }
 
     fn column(&self, name: &str) -> Result<&Served> {
@@ -64,23 +68,36 @@ impl<'a> Writer<'a> {
         filter.map(|f| row_expression(&typed(f, &arrow_schema(self.columns))?, ROW, self.columns)).transpose()
     }
 
-    fn given(&self) -> Result<Option<Given>> {
+    /// `held` is to count what will be sent, twice: it is copied to be.
+    fn given(&mut self, held: &MemoryReservation) -> Result<Option<Given>> {
         let of_insert = match &self.write.action {
             Action::Insert(columns) => Some(columns),
             _ => None,
         };
-        Ok(match &self.write.source {
+        Ok(match self.source.take() {
             None => None,
             Some(Source::Plan(plan)) => {
-                let relation = relation(plan, self.tables)?;
+                let relation = relation(&plan, self.tables)?;
                 let schema = numbered(plan.schema().as_arrow().fields().iter().map(|f| f.data_type().clone()));
                 Some(Given { sql: relation.sql, schema, uuid: relation.uuid, params: Vec::new() })
             }
             Some(Source::Rows(rows)) => {
-                let all = concat_batches(&rows.schema, &rows.batches)?;
-                let mut arrays = Arrays::new(all.num_rows())?;
+                let mut arrays = Arrays::new(rows.count(), held)?;
                 let mut types = Vec::new();
-                for (i, values) in all.columns().iter().enumerate() {
+                let whole = memory::reservation("a column");
+                for i in 0..rows.schema.fields().len() {
+                    whole.free();
+                    let parts: Vec<&dyn Array> = rows.batches.iter().map(|b| b.column(i).as_ref()).collect();
+                    let values = match parts[..] {
+                        [] => new_empty_array(rows.schema.field(i).data_type()),
+                        [_] => Arc::clone(rows.batches[0].column(i)),
+                        _ => {
+                            let sizes = parts.iter().map(|p| p.to_data().get_slice_memory_size());
+                            whole.try_grow(sizes.sum::<Result<usize, _>>()?)?;
+                            concat(&parts)?
+                        }
+                    };
+                    let values = &values;
                     let (name, pg_type, values): (String, String, ArrayRef) = match of_insert {
                         Some(columns) => {
                             let column = self.column(&columns[i])?;
@@ -94,7 +111,7 @@ impl<'a> Writer<'a> {
                         }
                     };
                     types.push(values.data_type().clone());
-                    arrays.column(&pg_type, values.as_ref()).map_err(|e| refused(format!("column {name:?}: {e}")))?;
+                    arrays.column(&pg_type, values.as_ref()).map_err(|e| e.of_column(&name))?;
                 }
                 let uuid = vec![false; types.len()];
                 Some(Given { sql: arrays.select(), schema: numbered(types.into_iter()), uuid, params: arrays.params })
@@ -145,15 +162,16 @@ impl<'a> Writer<'a> {
             .collect()
     }
 
-    pub async fn run(&self, transaction: &Transaction) -> Result<Output> {
-        let given = self.given()?;
+    pub async fn run(mut self, transaction: &Transaction) -> Result<Output> {
+        let held = memory::reservation("a write to postgres");
+        let given = self.given(&held)?;
         let scope = self.scope(given.as_ref())?;
         let target = self.target();
         let from = given.as_ref().map(|g| format!("({}) AS {FROM}", g.sql));
         let write = self.write;
-        let (verb, sql) = match &write.action {
+        let (verb, with, sql) = match &write.action {
             Action::Insert(columns) => {
-                let policy = write.insert.filter();
+                let policy = write.insert_check.filter();
                 let returning = self.returning(policy, true)?;
                 let sql = match &from {
                     None => format!("INSERT INTO {target} AS {ROW} DEFAULT VALUES RETURNING {returning}"),
@@ -167,20 +185,19 @@ impl<'a> Writer<'a> {
                         format!("INSERT INTO {target} AS {ROW} ({names}) SELECT {items} FROM {from} RETURNING {returning}")
                     }
                 };
-                ("insert", sql)
+                ("insert", None, sql)
             }
             Action::Update(set) => {
-                let policy = write.update.filter();
                 let set = self.assignments(&scope, set)?;
                 let set: Vec<String> = set.into_iter().map(|(name, value)| format!("{name} = {value}")).collect();
                 let sql = format!(
                     "UPDATE {target} AS {ROW} SET {}{} WHERE {} RETURNING {}",
                     set.join(", "),
                     from.map(|f| format!(" FROM {f}")).unwrap_or_default(),
-                    self.reached(&scope, write.condition.as_ref(), &[write.select.filter(), policy])?,
-                    self.returning(policy, true)?,
+                    self.reached(&scope, write.condition.as_ref(), &[write.select.filter(), write.update.filter()])?,
+                    self.returning(write.update_check.filter(), true)?,
                 );
-                ("update", sql)
+                ("update", None, sql)
             }
             Action::Delete => {
                 let sql = format!(
@@ -189,14 +206,14 @@ impl<'a> Writer<'a> {
                     self.reached(&scope, write.condition.as_ref(), &[write.select.filter(), write.delete.filter()])?,
                     self.returning(None, false)?,
                 );
-                ("delete", sql)
+                ("delete", None, sql)
             }
             Action::Merge(whens) => {
                 let Some(given) = &given else {
                     return Err(DataFusionError::Plan("a MERGE has no source".to_owned()));
                 };
                 match self.merge(&scope, &given.sql, whens)? {
-                    Some(sql) => ("merge", sql),
+                    Some((with, sql)) => ("merge", Some(with), sql),
                     None if write.returning => return Ok(self.rows(Vec::new())),
                     None => return Ok(Output::Count(0)),
                 }
@@ -205,32 +222,57 @@ impl<'a> Writer<'a> {
         let params = given.map(|g| g.params).unwrap_or_default();
         let types: Vec<Type> = params.iter().map(|p| p.data_type.clone()).collect();
         let values: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as _).collect();
+        let sql = match (&with, write.returning) {
+            (Some(with), true) => format!("{with} {sql}"),
+            (None, true) => sql,
+            (Some(with), false) => format!("{with} {}", tallied(&format!("({sql})"))),
+            (None, false) => {
+                format!("WITH n6k_0 AS ({sql}) {}", tallied(&format!("(SELECT *, '{verb}' FROM n6k_0)")))
+            }
+        };
+        let answered = memory::reservation("rows written");
         let rows = transaction
             .run(async |client| {
                 let statement = client.prepare_typed(&sql, &types).await?;
-                client.query(&statement, &values).await
+                collected(client.query_raw(&statement, values).await?, &answered).await
             })
             .await?;
+        drop(held);
+        let twice = || refused("MERGE would change a row twice: several rows of its source meet it".to_owned());
+        let broken = |verb: &str| ProviderError::broken_policy(verb, &write.schema, &write.table);
+        let hidden = || ProviderError::hidden_returned(&write.schema, &write.table);
+        if !write.returning {
+            let row = rows.first().ok_or_else(|| DataFusionError::Internal("a tally without a row".to_owned()))?;
+            if row.get("twice") {
+                return Err(twice());
+            }
+            if let Some(verb) = row.get::<_, Option<&str>>("broken") {
+                return Err(broken(verb));
+            }
+            return Ok(Output::Count(row.get::<_, i64>("written") as usize));
+        }
         let answer = self.answered();
-        let width = if write.returning { answer.fields().len() } else { 0 };
+        let width = answer.fields().len();
         // After them, for a MERGE: what was done, and whether any row was met twice.
         let holds = |row: &tokio_postgres::Row, i: usize| row.get::<_, bool>(width + i);
         for row in &rows {
             let verb = if verb == "merge" { row.get::<_, &str>(width + 2) } else { verb };
             if verb == "twice" {
-                return Err(refused("MERGE would change a row twice: several rows of its source meet it".to_owned()));
+                return Err(twice());
             }
             if !holds(row, 0) {
-                return Err(ProviderError::broken_policy(verb, &write.schema, &write.table));
+                return Err(broken(verb));
             }
             if !holds(row, 1) {
-                return Err(ProviderError::hidden_returned(&write.schema, &write.table));
+                return Err(hidden());
             }
         }
-        if !write.returning {
-            return Ok(Output::Count(rows.len()));
-        }
-        Ok(self.rows(vec![decode_rows(&rows, &answer, self.tables)?]))
+        let batch = decode_rows(&rows, &answer, self.tables)?;
+        drop(rows);
+        answered.free();
+        let mut kept = Kept::default();
+        kept.add(&batch)?;
+        Ok(self.rows(vec![(batch, kept)]))
     }
 
     /// The columns of what RETURNING answers.
@@ -242,14 +284,15 @@ impl<'a> Writer<'a> {
         Arc::new(Schema::new(fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect::<Vec<_>>()))
     }
 
-    fn rows(&self, batches: Vec<RecordBatch>) -> Output {
-        let batches = futures::stream::iter(batches.into_iter().map(Ok));
+    fn rows(&self, batches: Vec<(RecordBatch, Kept)>) -> Output {
+        let batches = futures::stream::iter(batches.into_iter().map(|(batch, _)| Ok(batch)));
         Output::Rows(Box::pin(RecordBatchStreamAdapter::new(self.answered(), batches)))
     }
 
     /// Which clause takes each pair, then a statement for each clause: they see the table as it was, so none sees
-    /// what another did. Postgres's own MERGE needs version 15, and for its RETURNING 17. `None` if it does nothing.
-    fn merge(&self, scope: &Scope<'_>, source: &str, whens: &[When]) -> Result<Option<String>> {
+    /// what another did. Postgres's own MERGE needs version 15, and for its RETURNING 17. Its `WITH`, and what selects from
+    /// that; `None` if it does nothing.
+    fn merge(&self, scope: &Scope<'_>, source: &str, whens: &[When]) -> Result<Option<(String, String)>> {
         let (target, write) = (self.target(), self.write);
         let visible = write.select.filter();
         let on = self.reached(scope, write.condition.as_ref(), &[visible])?;
@@ -304,7 +347,7 @@ impl<'a> Writer<'a> {
                 Then::Insert(set) => {
                     let set = self.assignments(scope, set)?;
                     let (names, values): (Vec<_>, Vec<_>) = set.into_iter().unzip();
-                    let returning = self.returning(write.insert.filter(), true)?;
+                    let returning = self.returning(write.insert_check.filter(), true)?;
                     if names.is_empty() {
                         return Err(DataFusionError::NotImplemented("a MERGE that inserts only defaults".to_owned()));
                     }
@@ -314,7 +357,7 @@ impl<'a> Writer<'a> {
                 Then::Update(set) => {
                     let set = self.assignments(scope, set)?;
                     let set: Vec<String> = set.into_iter().map(|(name, value)| format!("{name} = {value}")).collect();
-                    let returning = self.returning(write.update.filter(), true)?;
+                    let returning = self.returning(write.update_check.filter(), true)?;
                     let set = set.join(", ");
                     (format!("UPDATE {target} AS {ROW} SET {set} FROM {with_source} WHERE {this} RETURNING {returning}"), "update")
                 }
@@ -337,13 +380,43 @@ impl<'a> Writer<'a> {
         if answers.is_empty() {
             return Ok(None);
         }
-        Ok(Some(format!(
+        let with = format!(
             "WITH n6k_source AS MATERIALIZED (SELECT row_number() OVER () AS n, q.* FROM ({source}) AS q), \
-             n6k_pair(o, c, n, taken) AS MATERIALIZED ({}), {} {}",
+             n6k_pair(o, c, n, taken) AS MATERIALIZED ({}), {}",
             pairs.join(" UNION ALL "),
             done.join(", "),
-            answers.join(" UNION ALL "),
-        )))
+        );
+        Ok(Some((with, answers.join(" UNION ALL "))))
+    }
+}
+
+/// Of `answers`, a relation of what `Writer::returning` answers and the verb: how many rows were written, the verb
+/// of one that breaks its policy, and whether a MERGE met a row twice.
+fn tallied(answers: &str) -> String {
+    format!(
+        "SELECT count(*) AS written, min(verb) FILTER (WHERE NOT keeps) AS broken, \
+         coalesce(bool_or(verb = 'twice'), FALSE) AS twice FROM {answers} AS n6k_answer(keeps, shown, verb)"
+    )
+}
+
+/// Why a column cannot be sent.
+enum Unsent {
+    Value(String),
+    Memory(DataFusionError),
+}
+
+impl From<String> for Unsent {
+    fn from(said: String) -> Self {
+        Self::Value(said)
+    }
+}
+
+impl Unsent {
+    fn of_column(self, name: &str) -> DataFusionError {
+        match self {
+            Self::Value(said) => refused(format!("column {name:?}: {said}")),
+            Self::Memory(error) => error,
+        }
     }
 }
 
@@ -353,7 +426,8 @@ fn numbered(types: impl Iterator<Item = DataType>) -> SchemaRef {
 
 /// Rows as a `SELECT` of `c0, c1, …` over arrays, one a column: a statement's size does not grow with its rows, so
 /// its constraints see them all at once.
-struct Arrays {
+struct Arrays<'a> {
+    held: &'a MemoryReservation,
     params: Vec<Encoded>,
     /// Columns of `v`, the rows: `r` numbers them.
     names: Vec<String>,
@@ -362,10 +436,11 @@ struct Arrays {
     joins: String,
 }
 
-impl Arrays {
-    fn new(rows: usize) -> Result<Self> {
+impl<'a> Arrays<'a> {
+    fn new(rows: usize, held: &'a MemoryReservation) -> Result<Self> {
         let numbers = i32::try_from(rows).map_err(|_| DataFusionError::Execution("too many rows".to_owned()))?;
         let mut arrays = Self {
+            held,
             params: Vec::new(),
             names: vec!["r".to_owned()],
             arrays: Vec::new(),
@@ -373,17 +448,19 @@ impl Arrays {
             joins: String::new(),
         };
         let numbers = datafusion::arrow::array::PrimitiveArray::<Int32Type>::from_iter_values(0..numbers);
-        let numbers = arrays.param(&numbers).map_err(DataFusionError::Execution)?;
+        let numbers = arrays.param(&numbers).map_err(|e| e.of_column("r"))?;
         arrays.arrays.push(numbers);
         Ok(arrays)
     }
 
-    fn param(&mut self, values: &dyn Array) -> Result<String, String> {
-        self.params.push(encode(values)?);
+    fn param(&mut self, values: &dyn Array) -> Result<String, Unsent> {
+        let encoded = encode(values)?;
+        self.held.try_grow(2 * encoded.size()).map_err(Unsent::Memory)?;
+        self.params.push(encoded);
         Ok(format!("${}", self.params.len()))
     }
 
-    fn column(&mut self, pg_type: &str, values: &dyn Array) -> Result<(), String> {
+    fn column(&mut self, pg_type: &str, values: &dyn Array) -> Result<(), Unsent> {
         let n = self.names.len();
         self.names.push(format!("c{n}"));
         if !matches!(values.data_type(), DataType::List(_)) {
@@ -410,7 +487,7 @@ impl Arrays {
         let elements = if elements.is_empty() {
             lists.values().slice(0, 0)
         } else {
-            datafusion::arrow::compute::concat(&elements).map_err(|e| e.to_string())?
+            concat(&elements).map_err(|e| e.to_string())?
         };
         let rows = self.param(&datafusion::arrow::array::Int32Array::from(rows))?;
         let elements = self.param(elements.as_ref())?;

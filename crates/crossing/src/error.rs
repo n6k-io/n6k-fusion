@@ -32,6 +32,13 @@ impl LinkError {
         }
     }
 
+    pub fn idle(timeout: std::time::Duration) -> Self {
+        Self {
+            exception_type: "TransactionContext",
+            message: format!("the transaction waited {timeout:?} for its client, so it was rolled back"),
+        }
+    }
+
     pub fn invalid_input(message: impl Into<String>) -> Self {
         Self {
             exception_type: "Invalid Input",
@@ -42,8 +49,12 @@ impl LinkError {
 
 impl From<DataFusionError> for LinkError {
     fn from(e: DataFusionError) -> Self {
-        let DataFusionError::External(source) = e.find_root() else {
-            return Self::invalid_input(e.to_string());
+        let source = match e.find_root() {
+            DataFusionError::External(source) => source,
+            DataFusionError::ResourcesExhausted(said) => {
+                return Self { exception_type: "Out of Memory", message: format!("n6k-fusion is out of memory: {said}") };
+            }
+            _ => return Self::invalid_input(e.to_string()),
         };
         let exception_type = match source.downcast_ref::<ProviderError>().map(|e| e.kind) {
             Some(ErrorKind::Constraint) => "Constraint",

@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyString};
 use rmpv::Value;
 
-use crate::convert::{batches_of, call, to_python};
+use crate::convert::{call, call_for_batches, to_python};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
 use crate::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
 
@@ -21,7 +21,7 @@ struct PyTableFunction {
 
 impl TableFunction for PyTableFunction {
     fn batches(&self) -> Result<Vec<RecordBatch>, String> {
-        Python::attach(|py| batches_of(call(py, &self.function, ())?.as_ref())).map_err(|e| e.to_string())
+        Python::attach(|py| call_for_batches(py, &self.function, ())).map_err(|e| e.to_string())
     }
 }
 
@@ -144,7 +144,7 @@ impl Scanner for PyScanner {
                     Ok((f.column, f.op, value))
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            batches_of(call(py, &self.scan, (schema, table, columns, hints))?.as_ref())
+            call_for_batches(py, &self.scan, (schema, table, columns, hints))
         })
         .map_err(|e| e.to_string())
     }
@@ -214,7 +214,7 @@ impl RpcFunction for PyRpc {
             for (name, value) in &args {
                 kwargs.set_item(name, to_python(py, value)?)?;
             }
-            batches_of(call(py, &self.function, (kwargs,))?.as_ref())
+            call_for_batches(py, &self.function, (kwargs,))
         })
         .map_err(|e| e.to_string())
     }

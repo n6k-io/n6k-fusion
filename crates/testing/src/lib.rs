@@ -6,8 +6,11 @@ pub mod memory;
 pub mod plans;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_crossing::event::Events;
 use n6k_fusion_crossing::served::Served;
 
 /// `crates/py` gives its workers as much.
@@ -26,7 +29,22 @@ pub fn run<T: Send>(test: impl Future<Output = T> + Send) -> T {
 }
 
 pub fn serving<const N: usize>(databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
-    let served = Served::default();
+    serving_within(ServerMemory::default(), databases)
+}
+
+pub fn serving_within<const N: usize>(
+    memory: ServerMemory,
+    databases: [(&str, Arc<dyn Database>); N],
+) -> Arc<Served> {
+    serving_until_idle(memory, None, databases)
+}
+
+pub fn serving_until_idle<const N: usize>(
+    memory: ServerMemory,
+    idle_timeout: Option<Duration>,
+    databases: [(&str, Arc<dyn Database>); N],
+) -> Arc<Served> {
+    let served = Served::within(memory, idle_timeout, Events::default());
     for (name, database) in databases {
         served.add(name, database).unwrap();
     }

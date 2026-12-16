@@ -9,7 +9,7 @@ use n6k_fusion_core::database::RpcFunction;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
-use n6k_fusion_testing::client::{CONTROL, Client, ROWS, ipc};
+use n6k_fusion_testing::client::{CONTROL, Client, ROWS, ipc, payload};
 use n6k_fusion_testing::memory::{Memory, Row, batch, row};
 use n6k_fusion_testing::{plans, run, serving};
 use rmpv::Value;
@@ -133,6 +133,71 @@ fn advertised_request_limit_holds() {
         }
         let (header, _) = client.answered().expect("one request too many was taken");
         assert_eq!((header.frame_type(), header.int("id")), (FT_ERR, Some(MAX_CONCURRENT_REQS + 1)));
+    });
+}
+
+#[test]
+fn rows_past_credit_close_the_socket() {
+    run(async {
+        let served = served();
+        let mut client = Client::new(&served, &["db"]).await;
+        let link = client.link(1, None);
+        let frame = encode(
+            vec![
+                ("t", FT_STREAM_DATA.into()),
+                ("ns", 1.into()),
+                ("link", link.1.into()),
+                ("stream", ROWS.into()),
+                ("fin", true.into()),
+            ],
+            &payload("0 0 0 0", &[]),
+        );
+        for _ in 0..DEFAULT_BATCH_CREDITS {
+            client.raw(&frame).unwrap();
+        }
+        assert!(client.raw(&frame).is_err());
+        still_serves(&served).await;
+    });
+}
+
+#[test]
+fn one_link_too_many_is_refused() {
+    run(async {
+        let mut client = Client::new(&served(), &["db"]).await;
+        let links: Vec<_> = (0..MAX_LINKS).map(|_| client.link(1, None)).collect();
+        assert!(client.answered().is_none());
+        let refused = client.link(1, None);
+        let error = client.run(refused, &plans::all_of(ITEMS)).await.unwrap_err();
+        assert!(error.contains("64"), "{error}");
+        for link in &links {
+            client.run(*link, &plans::all_of(ITEMS)).await.unwrap();
+        }
+        client.end(links[0], "COMMIT").await.unwrap();
+        client.on(FT_LINK_CLOSE, links[0], Vec::new());
+        let next = client.link(1, None);
+        client.run(next, &plans::all_of(ITEMS)).await.unwrap();
+    });
+}
+
+/// 80 MB, in pieces as a client sends it.
+#[test]
+fn frame_of_wide_rows_is_taken() {
+    run(async {
+        let memory = Arc::new(Memory::new(&[]));
+        let mut client = Client::new(&serving([("db", Arc::clone(&memory) as _)]), &["db"]).await;
+        let wide = "w".repeat(40_000);
+        let rows: Vec<Row> = (0..2048).map(|id| row(id, &wide, 1.0, "x")).collect();
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n0\n1\n0\n{}", plans::captured("insert", &[])));
+        let body = payload("0 0 0 0", &ipc(&batch(&rows)));
+        let pieces: Vec<&[u8]> = body.chunks(MB / 2).collect();
+        for (i, piece) in pieces.iter().enumerate() {
+            client.data(link, ROWS, i + 1 == pieces.len(), piece);
+        }
+        client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
+        client.with_patience(60).reply(link).await.unwrap();
+        client.end(link, "COMMIT").await.unwrap();
+        assert_eq!(memory.stored().len(), 2048);
     });
 }
 
@@ -290,12 +355,7 @@ fn with_cte(cte: usize, definition: Json, body: Json) -> Json {
 fn source_of_a_write_cannot_be_an_ungranted_table() {
     run(async {
         let memory = Arc::new(Memory::new(&held()));
-        let grants = ["select", "insert", "update", "delete"].map(|verb| GrantSpec {
-            schema: "main".to_owned(),
-            table: "items".to_owned(),
-            verb: verb.to_owned(),
-            filter: None,
-        });
+        let grants = ["select", "insert", "update", "delete"].map(|verb| GrantSpec::new("main", "items", verb, None));
         let governed = Governed::new(Arc::clone(&memory) as _, grants.into()).unwrap();
         let mut client = Client::new(&serving([("db", Arc::new(governed))]), &["db"]).await;
         for fixture in ["merge_same", "update_from_same", "delete_using_same"] {

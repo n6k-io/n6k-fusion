@@ -15,12 +15,7 @@ fn held() -> Vec<Row> {
 /// `db` and `other` are open, `read_only` is served, and `nope` is not there.
 async fn client() -> (Client, Arc<Memory>, Arc<Memory>) {
     let [own, other, inner] = [(); 3].map(|()| Arc::new(Memory::new(&held())));
-    let select = |table: &str| GrantSpec {
-        schema: "main".to_owned(),
-        table: table.to_owned(),
-        verb: "select".to_owned(),
-        filter: None,
-    };
+    let select = |table: &str| GrantSpec::new("main", table, "select", None);
     let read_only = Governed::new(inner, vec![select("items")]).unwrap();
     let served = serving([("db", own.clone()), ("other", other.clone()), ("read_only", Arc::new(read_only))]);
     (Client::new(&served, &["db", "other"]).await, own, other)

@@ -138,8 +138,13 @@ pub trait Database: Send + Sync {
     /// `transaction` may have been begun by the database this one has replaced.
     async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output, DataFusionError>;
 
-    /// What a client may do with a table.
+    /// What a client may do with a table: the rows `verb` reaches.
     fn grant(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {
+        Grant::All
+    }
+
+    /// And what the rows `verb` writes must be.
+    fn check(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {
         Grant::All
     }
 

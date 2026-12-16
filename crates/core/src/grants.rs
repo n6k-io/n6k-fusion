@@ -21,7 +21,7 @@ const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 /// Rows a verb reaches: all of them, or those the filter keeps. A filter naming `$name` holds
 /// placeholders until `bound` to a connection's context.
 #[derive(Clone)]
-pub enum Rows {
+enum Rows {
     All,
     Where {
         sql: String,
@@ -29,6 +29,44 @@ pub enum Rows {
         schema: Arc<DFSchema>,
         bound: bool,
     },
+}
+
+impl Rows {
+    fn new(ctx: &SessionContext, table: &TableInfo, sql: Option<String>) -> Result<Self, String> {
+        let Some(sql) = sql else {
+            return Ok(Self::All);
+        };
+        let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
+        let schema = Arc::new(DFSchema::try_from(table.arrow_schema.as_ref().clone()).map_err(explain)?);
+        let expr = ctx.parse_sql_expr(&sql, &schema).map_err(explain)?;
+        let bound = !has_placeholders(&expr);
+        if bound {
+            ctx.create_physical_expr(expr.clone(), &schema).map_err(explain)?;
+        }
+        Ok(Self::Where { sql, expr, schema, bound })
+    }
+
+    fn is_bound(&self) -> bool {
+        !matches!(self, Self::Where { bound: false, .. })
+    }
+
+    /// With each `$name` bound to `context`.
+    fn bound(&self, ctx: &SessionContext, context: &Context) -> Result<Self, String> {
+        let Self::Where { sql, expr, schema, bound: false } = self else {
+            return Ok(self.clone());
+        };
+        let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
+        let expr = bind(expr, context).map_err(explain)?;
+        ctx.create_physical_expr(expr.clone(), schema).map_err(explain)?;
+        Ok(Self::Where { sql: sql.clone(), expr, schema: Arc::clone(schema), bound: true })
+    }
+
+    fn grant(&self) -> Grant {
+        match self {
+            Self::All => Grant::All,
+            Self::Where { expr, .. } => Grant::Where(expr.clone()),
+        }
+    }
 }
 
 fn has_placeholders(expr: &Expr) -> bool {
@@ -56,25 +94,45 @@ fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
         .map(|t| t.data)
 }
 
-/// One grant as configured: `filter` is `None` for every row.
+/// One grant as configured: `filter` is of the rows the verb reaches, and `check` of what those it writes must be;
+/// `None` for every row. An `insert` has only a check, and `select` and `delete` only a filter: theirs are the same.
 pub struct GrantSpec {
     pub schema: String,
     pub table: String,
     pub verb: String,
     pub filter: Option<String>,
+    pub check: Option<String>,
+}
+
+impl GrantSpec {
+    /// Of which `filter` is the check too.
+    pub fn new(schema: &str, table: &str, verb: &str, filter: Option<&str>) -> Self {
+        let filter = filter.map(str::to_owned);
+        Self { schema: schema.to_owned(), table: table.to_owned(), verb: verb.to_owned(), check: filter.clone(), filter }
+    }
+}
+
+#[derive(Clone)]
+struct Granted {
+    filter: Rows,
+    check: Rows,
 }
 
 /// A database seen through grants: only granted tables, only granted verbs, only reachable rows. RPCs are
 /// not governed: every client can call them all.
 pub struct Governed {
     inner: Arc<dyn Database>,
-    grants: HashMap<(String, String), HashMap<&'static str, Rows>>,
+    grants: HashMap<(String, String), HashMap<&'static str, Granted>>,
 }
 
 impl Governed {
+    fn granted(&self, schema: &str, table: &str, verb: &str) -> Option<&Granted> {
+        self.grants.get(&(schema.to_owned(), table.to_owned()))?.get(verb)
+    }
+
     pub fn new(inner: Arc<dyn Database>, specs: Vec<GrantSpec>) -> Result<Self, String> {
         let ctx = SessionContext::new();
-        let mut grants: HashMap<(String, String), HashMap<&'static str, Rows>> = HashMap::new();
+        let mut grants: HashMap<(String, String), HashMap<&'static str, Granted>> = HashMap::new();
         for spec in specs {
             let name = format!("{}.{}", spec.schema, spec.table);
             let verb = *VERBS
@@ -84,30 +142,9 @@ impl Governed {
             let table = inner
                 .table(&spec.schema, &spec.table)
                 .ok_or_else(|| format!("{name}: no such table to grant"))?;
-            let rows = match spec.filter {
-                None => Rows::All,
-                Some(sql) => {
-                    let schema = Arc::new(
-                        DFSchema::try_from(table.arrow_schema.as_ref().clone())
-                            .map_err(|e| format!("{name}: {e}"))?,
-                    );
-                    let expr = ctx
-                        .parse_sql_expr(&sql, &schema)
-                        .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?;
-                    let bound = !has_placeholders(&expr);
-                    if bound {
-                        ctx.create_physical_expr(expr.clone(), &schema)
-                            .map_err(|e| format!("{name}: {verb} filter {sql:?}: {e}"))?;
-                    }
-                    Rows::Where {
-                        sql,
-                        expr,
-                        schema,
-                        bound,
-                    }
-                }
-            };
-            grants.entry((spec.schema, spec.table)).or_default().insert(verb, rows);
+            let reads = |sql: Option<String>| Rows::new(&ctx, &table, sql).map_err(|e| format!("{name}: {verb} {e}"));
+            let granted = Granted { filter: reads(spec.filter)?, check: reads(spec.check)? };
+            grants.entry((spec.schema, spec.table)).or_default().insert(verb, granted);
         }
         Ok(Self { inner, grants })
     }
@@ -132,39 +169,20 @@ impl Governed {
 
     /// These grants with every `$name` bound to `context`; `None` when no filter names one.
     fn bound(&self, context: &Context) -> Result<Option<Self>, String> {
-        let unbound = self
-            .grants
-            .values()
-            .flat_map(HashMap::values)
-            .any(|rows| matches!(rows, Rows::Where { bound: false, .. }));
-        if !unbound {
+        let mut all = self.grants.values().flat_map(HashMap::values);
+        if all.all(|granted| granted.filter.is_bound() && granted.check.is_bound()) {
             return Ok(None);
         }
         let ctx = SessionContext::new();
         let mut grants = HashMap::new();
         for ((schema, table), verbs) in &self.grants {
             let mut bound_verbs = HashMap::new();
-            for (verb, rows) in verbs {
-                let rows = match rows {
-                    Rows::Where {
-                        sql,
-                        expr,
-                        schema: df_schema,
-                        bound: false,
-                    } => {
-                        let explain = |e: DataFusionError| format!("{schema}.{table}: {verb} filter {sql:?}: {e}");
-                        let expr = bind(expr, context).map_err(explain)?;
-                        ctx.create_physical_expr(expr.clone(), df_schema).map_err(explain)?;
-                        Rows::Where {
-                            sql: sql.clone(),
-                            expr,
-                            schema: Arc::clone(df_schema),
-                            bound: true,
-                        }
-                    }
-                    other => other.clone(),
+            for (verb, granted) in verbs {
+                let bound = |rows: &Rows| {
+                    rows.bound(&ctx, context).map_err(|e| format!("{schema}.{table}: {verb} {e}"))
                 };
-                bound_verbs.insert(*verb, rows);
+                let granted = Granted { filter: bound(&granted.filter)?, check: bound(&granted.check)? };
+                bound_verbs.insert(*verb, granted);
             }
             grants.insert((schema.clone(), table.clone()), bound_verbs);
         }
@@ -206,11 +224,11 @@ impl Database for Governed {
     }
 
     fn grant(&self, schema: &str, table: &str, verb: &str) -> Grant {
-        match self.grants.get(&(schema.to_owned(), table.to_owned())).and_then(|verbs| verbs.get(verb)) {
-            None => Grant::No,
-            Some(Rows::All) => Grant::All,
-            Some(Rows::Where { expr, .. }) => Grant::Where(expr.clone()),
-        }
+        self.granted(schema, table, verb).map_or(Grant::No, |granted| granted.filter.grant())
+    }
+
+    fn check(&self, schema: &str, table: &str, verb: &str) -> Grant {
+        self.granted(schema, table, verb).map_or(Grant::No, |granted| granted.check.grant())
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {

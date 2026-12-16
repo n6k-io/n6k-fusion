@@ -9,7 +9,7 @@ from helpers import ITEMS, PG, PG_DATABASE
 from n6k_fusion import Database, Postgres
 
 Row = tuple[int, str | None, float | None, str | None]
-Grants = dict[str, dict[str, bool | str]]
+Grants = dict[str, dict[str, Any]]
 SECRET = "TOPSECRET-7f3a"
 
 

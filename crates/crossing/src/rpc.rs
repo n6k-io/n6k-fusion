@@ -6,7 +6,7 @@ use tokio::sync::Semaphore;
 
 use n6k_fusion_core::database::{Rpc, RpcFunction};
 use crate::frame::*;
-use crate::stream::{MAX_FRAME_ROWS, Outbound};
+use crate::stream::{Outbound, frame_rows};
 
 pub struct RpcError {
     pub exception_type: &'static str,
@@ -73,6 +73,10 @@ pub fn err_frame(id: i64, ns: i64, exception_type: &str, message: &str) -> Vec<u
     )
 }
 
+fn out_of_memory(e: datafusion::error::DataFusionError) -> RpcError {
+    RpcError::invalid_input(crate::error::LinkError::from(e).message)
+}
+
 pub struct Call {
     pub ns: i64,
     pub id: i64,
@@ -99,6 +103,7 @@ impl Call {
             .await
             .map_err(|e| RpcError::invalid_input(e.to_string()))?
             .map_err(|e| RpcError::invalid_input(format!("{}: {e}", self.function_name)))?;
+        let _kept = n6k_fusion_core::memory::Kept::of(&batches).map_err(out_of_memory)?;
         let encode_error = |e: datafusion::arrow::error::ArrowError| RpcError::invalid_input(e.to_string());
         let mut writer = StreamWriter::try_new(Vec::new(), &self.returns).map_err(encode_error)?;
         let header = |extra: Vec<(&'static str, Value)>| {
@@ -116,15 +121,13 @@ impl Call {
             encode(fields, body)
         };
         for batch in batches {
-            for offset in (0..batch.num_rows()).step_by(MAX_FRAME_ROWS) {
-                let rows = batch.slice(offset, MAX_FRAME_ROWS.min(batch.num_rows() - offset));
+            let most = frame_rows(&batch);
+            for offset in (0..batch.num_rows()).step_by(most) {
+                self.credits.acquire().await.map_err(|_| RpcError::invalid_input("request ended"))?.forget();
+                let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
                 writer.write(&rows).map_err(encode_error)?;
-                self.credits
-                    .acquire()
-                    .await
-                    .map_err(|_| RpcError::invalid_input("request ended"))?
-                    .forget();
-                send(chunk(&std::mem::take(writer.get_mut())))?;
+                let frame = chunk(&std::mem::take(writer.get_mut()));
+                self.outbound.send_rows(vec![frame]).await.map_err(|e| RpcError::invalid_input(e.message))?;
             }
         }
         writer.finish().map_err(encode_error)?;

@@ -11,16 +11,48 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::AsyncDbConnection;
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection;
 use futures::stream::BoxStream;
+use datafusion::execution::memory_pool::MemoryReservation;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio_postgres::types::ToSql;
+use tokio_postgres::{Row, RowStream};
 
 use crate::connector::{Connector, postgres_error};
 use crate::types::{Tables, decode_rows};
-use n6k_fusion_core::transaction;
+use n6k_fusion_core::{memory, transaction};
 
 const BATCH_ROWS: usize = 2048;
 const CURSOR_ROWS: usize = 4 * BATCH_ROWS;
+/// Before it is known how wide the rows are.
+const FIRST_ROWS: usize = 512;
+/// What is read at once, unless one row is larger.
+const READ_BYTES: usize = 8 << 20;
+/// What a row takes besides its bytes.
+const ROW_BYTES: usize = 64;
+
+/// Why a statement failed.
+pub enum Failure {
+    Postgres(tokio_postgres::Error),
+    /// Here, so it may still run there.
+    Here(DataFusionError),
+}
+
+impl From<tokio_postgres::Error> for Failure {
+    fn from(e: tokio_postgres::Error) -> Self {
+        Self::Postgres(e)
+    }
+}
+
+/// What a query answers, counted in `held` as it arrives.
+pub async fn collected(rows: RowStream, held: &MemoryReservation) -> Result<Vec<Row>, Failure> {
+    let mut rows = pin!(rows);
+    let mut all = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        held.try_grow(row.raw_size_bytes() + ROW_BYTES).map_err(Failure::Here)?;
+        all.push(row);
+    }
+    Ok(all)
+}
 
 pub struct Transaction {
     connector: Arc<Connector>,
@@ -40,9 +72,9 @@ impl Transaction {
         begun.get_or_try_init(|| Begun::new(&self.connector)).await
     }
 
-    pub async fn run<T>(
+    pub async fn run<T, E: Into<Failure>>(
         &self,
-        statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, tokio_postgres::Error>,
+        statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, E>,
     ) -> Result<T> {
         self.begun().await?.run(statement).await
     }
@@ -81,15 +113,22 @@ impl Begun {
         Ok(begun)
     }
 
-    async fn run<T>(
+    async fn run<T, E: Into<Failure>>(
         &self,
-        statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, tokio_postgres::Error>,
+        statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, E>,
     ) -> Result<T> {
         let _alone = self.statement.lock().await;
         self.running.store(true, Ordering::SeqCst);
-        let done = statement(&self.connection.conn).await;
-        self.running.store(false, Ordering::SeqCst);
-        done.map_err(postgres_error)
+        match statement(&self.connection.conn).await.map_err(Into::into) {
+            Err(Failure::Here(error)) => Err(error),
+            done => {
+                self.running.store(false, Ordering::SeqCst);
+                done.map_err(|failure| match failure {
+                    Failure::Postgres(error) => postgres_error(error),
+                    Failure::Here(error) => error,
+                })
+            }
+        }
     }
 
     async fn commit(&self) -> Result<()> {
@@ -112,38 +151,47 @@ fn stream_in(
     sql: String,
     schema: SchemaRef,
     tables: Arc<Tables>,
+    held: MemoryReservation,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send {
     futures::stream::once(async move {
         let begun = transaction.begun().await?;
         let cursor = format!("n6k_{}", begun.cursors.fetch_add(1, Ordering::SeqCst));
         let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR {sql}");
-        let fetch = format!("FETCH {CURSOR_ROWS} FROM {cursor}");
-        let fetch = begun
-            .run(async |client| {
-                client.batch_execute(&declare).await?;
-                client.prepare(&fetch).await
-            })
-            .await?;
-        Ok::<_, DataFusionError>(futures::stream::try_unfold(Some((transaction, fetch)), move |state| {
-            let (schema, tables, cursor) = (Arc::clone(&schema), Arc::clone(&tables), cursor.clone());
-            async move {
-                let Some((transaction, fetch)) = state else {
-                    return Ok(None);
-                };
-                let begun = transaction.begun().await?;
-                let rows = begun
-                    .run(async |client| {
-                        let rows = client.query(&fetch, &[]).await?;
-                        if rows.len() < CURSOR_ROWS {
-                            client.batch_execute(&format!("CLOSE {cursor}")).await?;
-                        }
-                        Ok(rows)
-                    })
-                    .await?;
-                let more = rows.len() == CURSOR_ROWS;
-                Ok(Some((decode_rows(&rows, &schema, &tables)?, more.then_some((transaction, fetch)))))
-            }
-        }))
+        begun.run(async |client| client.batch_execute(&declare).await).await?;
+        Ok::<_, DataFusionError>(futures::stream::try_unfold(
+            Some((transaction, held, FIRST_ROWS, None)),
+            move |state| {
+                let (schema, tables, cursor) = (Arc::clone(&schema), Arc::clone(&tables), cursor.clone());
+                async move {
+                    let Some((transaction, held, count, fetch)) = state else {
+                        return Ok(None);
+                    };
+                    held.free();
+                    let begun = transaction.begun().await?;
+                    let (rows, fetch) = begun
+                        .run(async |client| {
+                            let fetch = match fetch {
+                                Some(fetch) => fetch,
+                                None => client.prepare(&format!("FETCH {count} FROM {cursor}")).await?,
+                            };
+                            let rows = client.query_raw(&fetch, std::iter::empty::<&(dyn ToSql + Sync)>()).await?;
+                            let rows = collected(rows, &held).await?;
+                            if rows.len() < count {
+                                client.batch_execute(&format!("CLOSE {cursor}")).await?;
+                            }
+                            Ok::<_, Failure>((rows, fetch))
+                        })
+                        .await?;
+                    let batch = decode_rows(&rows, &schema, &tables)?;
+                    if rows.len() < count {
+                        return Ok(Some((batch, None)));
+                    }
+                    let next = (READ_BYTES / (held.size() / count).max(1)).clamp(1, CURSOR_ROWS);
+                    let fetch = (next == count).then_some(fetch);
+                    Ok(Some((batch, Some((transaction, held, next, fetch)))))
+                }
+            },
+        ))
     })
     .try_flatten()
 }
@@ -174,16 +222,17 @@ fn abandon(connection: &PostgresConnection) {
     let _ = connection.query_arrow("SELECT 1", &[], None).now_or_never();
 }
 
-/// The rows of `sql`.
+/// The rows of `sql`. Those last read are counted in the memory of the client this is called for.
 pub fn stream(
     transaction: Arc<Transaction>,
     sql: String,
     schema: SchemaRef,
     tables: Arc<Tables>,
 ) -> BoxStream<'static, Result<RecordBatch>> {
+    let held = memory::reservation("rows from postgres");
     match transaction.begun {
-        Some(_) => stream_in(transaction, sql, schema, tables).boxed(),
-        None => stream_alone(Arc::clone(&transaction.connector), sql, schema, tables).boxed(),
+        Some(_) => stream_in(transaction, sql, schema, tables, held).boxed(),
+        None => stream_alone(Arc::clone(&transaction.connector), sql, schema, tables, held).boxed(),
     }
 }
 
@@ -192,6 +241,7 @@ fn stream_alone(
     sql: String,
     schema: SchemaRef,
     tables: Arc<Tables>,
+    held: MemoryReservation,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send {
     futures::stream::once(async move {
         let running = Running { connection: connector.pooled().await?, finished: false };
@@ -201,16 +251,27 @@ fn stream_alone(
             .query_raw(&sql, std::iter::empty::<&(dyn ToSql + Sync)>())
             .await
             .map_err(postgres_error)?;
-        let chunks = Box::pin(rows.chunks(BATCH_ROWS));
-        Ok::<_, DataFusionError>(futures::stream::try_unfold((running, chunks), move |(mut running, mut chunks)| {
+        let state = (running, Box::pin(rows), held);
+        Ok::<_, DataFusionError>(futures::stream::try_unfold(state, move |(mut running, mut rows, held)| {
             let (schema, tables) = (Arc::clone(&schema), Arc::clone(&tables));
             async move {
-                let Some(rows) = pin!(chunks.next()).await else {
-                    running.finish();
+                if running.finished {
                     return Ok(None);
-                };
-                let rows = rows.into_iter().collect::<Result<Vec<_>, _>>().map_err(postgres_error)?;
-                Ok(Some((decode_rows(&rows, &schema, &tables)?, (running, chunks))))
+                }
+                held.free();
+                let mut batch = Vec::new();
+                while batch.len() < BATCH_ROWS && held.size() < READ_BYTES {
+                    let Some(row) = rows.try_next().await.map_err(postgres_error)? else {
+                        running.finish();
+                        break;
+                    };
+                    held.try_grow(row.raw_size_bytes() + ROW_BYTES)?;
+                    batch.push(row);
+                }
+                if batch.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some((decode_rows(&batch, &schema, &tables)?, (running, rows, held))))
             }
         }))
     })

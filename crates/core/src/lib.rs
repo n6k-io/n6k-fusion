@@ -5,6 +5,7 @@ pub mod error;
 pub mod functions;
 pub mod grants;
 pub mod held;
+pub mod memory;
 pub mod split;
 pub mod transaction;
 pub mod visible;

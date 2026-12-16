@@ -3,11 +3,14 @@
 
 use std::collections::HashSet;
 
+use datafusion::common::DFSchema;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use serde_json::Value as Json;
 
 use crate::error::LinkError;
+use n6k_fusion_core::database::Database;
+use n6k_fusion_core::functions::undeclared;
 
 /// Substrait relation kinds refused outright: those that read outside the registered tables or change
 /// state, and others n6k-fusion does not serve.
@@ -126,6 +129,30 @@ pub fn check_logical(plan: &LogicalPlan, reachable: &Reachable<'_>) -> Result<()
         }
     })?;
     refusal.map_or(Ok(()), Err)
+}
+
+/// Every call in `expr` is one `database`, whose link the plan came on, says it has.
+pub fn check_calls(expr: &Expr, schema: &DFSchema, database: &dyn Database) -> Result<(), LinkError> {
+    match undeclared(expr, schema, |name, args| database.has_function(name, args))? {
+        Some(call) => Err(refuse(format!("the function {call}"))),
+        None => Ok(()),
+    }
+}
+
+/// `check_calls` of every expression in the plan.
+pub fn check_functions(plan: &LogicalPlan, database: &dyn Database) -> Result<(), LinkError> {
+    let mut refusal = Ok(());
+    plan.apply_with_subqueries(|node| {
+        let mut schema = DFSchema::empty();
+        for input in node.inputs() {
+            schema.merge(input.schema());
+        }
+        node.apply_expressions(|expr| {
+            refusal = check_calls(expr, &schema, database);
+            Ok(if refusal.is_err() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    })?;
+    refusal
 }
 
 #[cfg(test)]

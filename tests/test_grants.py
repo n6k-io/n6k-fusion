@@ -54,6 +54,13 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
         ({"main.missing": {"select": True}}, "main.missing"),
         ({"main.items": {"drop": True}}, "drop"),
         ({"main.items": {"select": 3}}, "select"),
+        ({"main.items": {"update": {"using": "nope = 1"}}}, "nope"),
+        ({"main.items": {"update": {"check": "nope = 1"}}}, "nope"),
+        ({"main.items": {"update": {"where": "id = 1"}}}, "'using' and 'check'"),
+        ({"main.items": {"update": {"using": False}}}, "update using"),
+        ({"main.items": {"update": {}}}, "update"),
+        ({"main.items": {"insert": {"using": "id = 1"}}}, "'check'"),
+        ({"main.items": {"select": {"using": "id = 1"}}}, "select"),
     ],
 )
 def test_bad_grants_fail_at_add(server: Server, grants: dict[str, dict[str, Any]], message: str) -> None:

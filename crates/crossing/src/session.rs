@@ -12,6 +12,7 @@ use crate::error::LinkError;
 use crate::stream::MAX_FRAME_ROWS;
 use n6k_fusion_core::checked::Checked;
 use n6k_fusion_core::context;
+use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::split::{self, Part};
 use n6k_fusion_core::transaction::Transactions;
@@ -43,6 +44,8 @@ pub fn session(
         .with_optimizer_rules(rules)
         .with_query_planner(Arc::new(FederatedQueryPlanner::new()))
         .with_default_features()
+        .with_runtime_env(memory::runtime()?)
+        .with_physical_optimizer_rule(Arc::new(CountWindows))
         .build();
     let ctx = SessionContext::new_with_state(state);
     for (name, database) in databases {
@@ -50,7 +53,7 @@ pub fn session(
             name: name.clone(),
             database: Arc::clone(database),
             transactions: transactions.cloned(),
-            context: context::current().unwrap_or_default(),
+            scope: context::current().unwrap_or_default(),
         });
         let catalog = match ctx.catalog(name) {
             Some(catalog) => catalog,

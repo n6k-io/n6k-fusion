@@ -33,12 +33,7 @@ fn change_that_ends_its_transaction_commits() {
 fn change_without_select_is_refused() {
     run(async {
         let postgres = InPostgres::make(&held()).await;
-        let grants = ["update", "delete"].map(|verb| GrantSpec {
-            schema: "main".to_owned(),
-            table: "items".to_owned(),
-            verb: verb.to_owned(),
-            filter: None,
-        });
+        let grants = ["update", "delete"].map(|verb| GrantSpec::new("main", "items", verb, None));
         let governed = Governed::new(postgres.database(), grants.into()).unwrap();
         let mut client = Client::new(&serving([("pg", Arc::new(governed))]), &["pg"]).await;
         for verb in ["update", "delete"] {

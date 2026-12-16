@@ -151,3 +151,35 @@ def explain(db: duckdb.DuckDBPyConnection, sql: str) -> str:
 def test_runs_entirely_on_server(db: duckdb.DuckDBPyConnection, name: str) -> None:
     plan = explain(db, QUERIES[name][0])
     assert plan.startswith("╭─ Crossing Remote"), plan
+
+
+# What the client sends without asking whether the server has it
+UNASKED = [
+    "SELECT id FROM {t} WHERE price = 2 OR price <> 2 AND price < 3 OR price <= 3 AND price > 1 OR price >= 1",
+    "SELECT id FROM {t} WHERE price IS DISTINCT FROM 2 AND name IS NOT DISTINCT FROM 'a'",
+    "SELECT id FROM {t} WHERE NOT (name IS NULL) AND cat IS NOT NULL",
+    "SELECT id FROM {t} WHERE id IN (1, 3) OR id NOT IN (1, 2, 3)",
+    "SELECT id FROM {t} WHERE price BETWEEN 2 AND 4",
+    "SELECT id FROM {t} WHERE price NOT BETWEEN 2 AND 4",
+    "SELECT CASE WHEN id = 1 THEN 'one' WHEN id = 2 THEN 'two' ELSE name END FROM {t}",
+    "SELECT coalesce(nullif(name, 'a'), cat) FROM {t}",
+    "SELECT id::VARCHAR, id::INTEGER, TRY_CAST(name AS INTEGER) FROM {t}",
+    "SELECT id, rank() OVER w, dense_rank() OVER w, percent_rank() OVER w, cume_dist() OVER w FROM {t} WINDOW w AS (PARTITION BY cat ORDER BY price)",
+    "SELECT id, ntile(2) OVER w, lead(name) OVER w, lag(name) OVER w FROM {t} WINDOW w AS (ORDER BY id)",
+    "SELECT id, first_value(name) OVER w, last_value(name) OVER w, nth_value(name, 2) OVER w FROM {t} WINDOW w AS (ORDER BY id)",
+    "SELECT id, sum(price) OVER w, count(*) OVER w, min(name) OVER w FROM {t} WINDOW w AS (PARTITION BY cat ORDER BY id)",
+    "SELECT DISTINCT ON (cat) cat, id FROM {t} ORDER BY cat, id",
+    "SELECT id FROM {t} a WHERE EXISTS (SELECT 1 FROM {t} b WHERE b.id = a.id + 1)",
+    "SELECT id FROM {t} WHERE price > (SELECT avg(price) FROM {t})",
+    "SELECT count(DISTINCT cat), sum(price) FILTER (WHERE id > 1) FROM {t}",
+    "SELECT cat, name, count(*) FROM {t} GROUP BY ROLLUP (cat, name)",
+    "SELECT sqrt(price), repeat(name, 3), sum(id) OVER (), -id, id % 2, name || cat FROM {t}",
+]
+
+
+@pytest.mark.parametrize("sql", UNASKED)
+def test_no_query_of_a_real_client_is_refused(db: duckdb.DuckDBPyConnection, sql: str) -> None:
+    local = duckdb.connect()
+    local.register("items", ITEMS)
+    expected = sorted(local.execute(sql.format(t="items")).fetchall(), key=repr)
+    assert sorted(run_within(db, sql.format(t="db.main.items")), key=repr) == expected

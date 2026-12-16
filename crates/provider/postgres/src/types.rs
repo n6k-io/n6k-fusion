@@ -447,6 +447,12 @@ pub struct Encoded {
     bytes: Vec<u8>,
 }
 
+impl Encoded {
+    pub fn size(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 impl ToSql for Encoded {
     fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
         out.extend_from_slice(&self.bytes);

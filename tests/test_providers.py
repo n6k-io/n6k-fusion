@@ -1,11 +1,13 @@
 """Each kind of provider, from DuckDB to its rows and back. What they must do alike is tested in Rust:
 `crates/testing/src/contract.rs`."""
 
+import itertools
 from collections.abc import Callable
 
 import duckdb
+import helpers
 import pytest
-from helpers import run_within
+from helpers import connect, run_within
 from n6k_fusion import Server
 from providers import Provider, Row
 
@@ -50,3 +52,47 @@ def test_function_only_the_client_has_sees_no_hidden_row(attach: Attach) -> None
     assert run_within(client, "SELECT reverse(name) FROM d.main.items") == [("4202",)]
     # strptime fails on HIDDEN.
     assert run_within(client, "SELECT id FROM d.main.items WHERE year(strptime(name, '%Y')) = 2024") == [(2,)]
+
+
+OPEN: list[Row] = [(1, "a", 5.0, "open"), (2, "b", 6.0, "closed")]
+
+
+@pytest.mark.parametrize(
+    "update, closes, reopens, frees",
+    [
+        ({"using": "cat = 'open'", "check": "price > 0"}, True, False, False),
+        ({"using": "cat = 'open'"}, False, False, True),
+        ({"check": "price > 0"}, True, True, False),
+        ("cat = 'open'", False, False, True),
+    ],
+    ids=["both", "using", "check", "string"],
+)
+def test_update_grant_in_parts(
+    provider: Provider, server: Server, host: str, update: object, closes: bool, reopens: bool, frees: bool
+) -> None:
+    def allowed(sql: str) -> bool:
+        server_name = f"d{next(names)}"
+        server.add(server_name, provider.make(OPEN, {"main.items": {"select": True, "update": update}}))
+        client = helpers.client()
+        client.execute(f"ATTACH 'n6k://{host}' AS d (TYPE n6k, catalog '{server_name}')")
+        try:
+            return run_within(client, sql) == [(1,)]
+        except duckdb.Error as error:
+            assert "update policy" in str(error)
+            return False
+        finally:
+            client.close()
+
+    names = itertools.count()
+    assert allowed("UPDATE d.main.items SET cat = 'closed' WHERE id = 1") is closes
+    assert allowed("UPDATE d.main.items SET cat = 'open' WHERE id = 2") is reopens
+    assert allowed("UPDATE d.main.items SET price = 0 WHERE id = 1") is frees
+
+
+def test_insert_check(provider: Provider, server: Server, host: str) -> None:
+    server.add("d", provider.make([], {"main.items": {"select": True, "insert": {"check": "price > 0"}}}))
+    client = connect(host, "ann/1")
+    with pytest.raises(duckdb.Error, match="insert policy"):
+        run_within(client, "INSERT INTO d.main.items VALUES (1, 'a', 0, 'x')")
+    run_within(client, "INSERT INTO d.main.items VALUES (1, 'a', 1, 'x')")
+    assert provider.stored() == [(1, "a", 1.0, "x")]

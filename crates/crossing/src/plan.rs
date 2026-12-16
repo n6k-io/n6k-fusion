@@ -18,7 +18,9 @@ use datafusion_substrait::substrait::proto::NamedStruct;
 use serde_json::{Value as Json, json};
 
 use crate::error::LinkError;
+use crate::security::check_calls;
 use crate::session::SEAMS;
+use n6k_fusion_core::database::Database;
 use n6k_fusion_core::write::{Action, Matched, ROW_ID, SOURCE, TARGET, Then, When};
 
 const SLICE_TYPE: &str = "type.googleapis.com/crossing.Slice";
@@ -50,6 +52,31 @@ pub fn unwrap_slices(node: Json) -> Result<Json, LinkError> {
         Json::Array(items) => items.into_iter().map(unwrap_slices).collect::<Result<_, _>>().map(Json::Array),
         other => Ok(other),
     }
+}
+
+/// Spells every key as the client does: the plan reader takes `named_table` for `namedTable`, and what checks a plan
+/// looks for the second.
+pub fn camel_cased(node: Json) -> Result<Json, LinkError> {
+    Ok(match node {
+        Json::Object(map) => {
+            let mut renamed = serde_json::Map::new();
+            for (key, value) in map {
+                let mut parts = key.split('_');
+                let mut camel = parts.next().unwrap_or_default().to_owned();
+                for part in parts {
+                    let mut letters = part.chars();
+                    camel.extend(letters.next().map(|c| c.to_ascii_uppercase()));
+                    camel.push_str(letters.as_str());
+                }
+                if renamed.insert(camel, camel_cased(value)?).is_some() {
+                    return Err(LinkError::invalid_input(format!("the plan spells {key:?} in two ways")));
+                }
+            }
+            Json::Object(renamed)
+        }
+        Json::Array(items) => Json::Array(items.into_iter().map(camel_cased).collect::<Result<_, _>>()?),
+        other => other,
+    })
 }
 
 /// Rewrites what DataFusion's plan reader refuses or misreads.
@@ -458,9 +485,10 @@ impl WriteSpec {
         plan: &Json,
         target: &SchemaRef,
         source: Option<&SchemaRef>,
+        database: &dyn Database,
     ) -> Result<(Action, Option<Expr>), LinkError> {
         let refuse = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
-        let scope = Scope::new(plan, &self.target_columns, target, source)?;
+        let scope = Scope::new(plan, &self.target_columns, target, source, database)?;
         let detail = &self.detail;
         let condition = scope.maybe(detail.get("condition")).await?;
         if detail["merge"].as_bool() == Some(true) {
@@ -513,18 +541,21 @@ impl WriteSpec {
 }
 
 /// Reads a write's expressions, with the client plan's function extensions.
-struct Scope {
+struct Scope<'a> {
     /// An extended expression, but for what it evaluates.
     base: Json,
     columns: Vec<Column>,
+    /// The link's, which the client asks which functions there are.
+    database: &'a dyn Database,
 }
 
-impl Scope {
+impl<'a> Scope<'a> {
     fn new(
         plan: &Json,
         target_columns: &[String],
         target: &SchemaRef,
         source: Option<&SchemaRef>,
+        database: &'a dyn Database,
     ) -> Result<Self, LinkError> {
         let field = |c: &String| target.field_with_name(c).map_err(|e| LinkError::invalid_input(e.to_string()));
         let mut types = target_columns.iter().map(|c| substrait_type(field(c)?.data_type())).collect::<Result<Vec<_>, _>>()?;
@@ -543,7 +574,7 @@ impl Scope {
                 base[key] = value.clone();
             }
         }
-        Ok(Self { base, columns })
+        Ok(Self { base, columns, database })
     }
 
     async fn all(&self, expressions: &[Json]) -> Result<Vec<Expr>, LinkError> {
@@ -556,6 +587,9 @@ impl Scope {
             named.map(|(i, e)| json!({ "expression": e, "outputNames": [format!("c{i}")] })).collect();
         let extended = serde_json::from_value(extended).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
         let read = from_substrait_extended_expr(&SessionContext::new().state(), &extended).await?;
+        for (expr, _) in &read.exprs {
+            check_calls(expr, &read.input_schema, self.database)?;
+        }
         read.exprs
             .into_iter()
             .map(|(expr, _)| {
@@ -661,6 +695,15 @@ mod tests {
         for bad in ["\\", "\\x", "\\x0", "\\n", "\\x+1", "\\x0é"] {
             assert!(unescaped(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn keys_are_camel_cased() {
+        let plan = json!({ "named_table": { "names": ["a_b"] }, "@type": "x_y", "baseSchema": [{ "type_variation_reference": 1 }] });
+        let spelled = json!({ "namedTable": { "names": ["a_b"] }, "@type": "x_y", "baseSchema": [{ "typeVariationReference": 1 }] });
+        assert_eq!(camel_cased(plan).unwrap(), spelled);
+        let twice = json!({ "read": { "named_table": {}, "namedTable": {} } });
+        assert!(camel_cased(twice).unwrap_err().message.contains("two ways"));
     }
 
     #[test]

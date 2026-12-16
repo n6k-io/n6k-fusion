@@ -15,17 +15,19 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, JoinType};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::utils::split_conjunction_owned;
 use datafusion::logical_expr::{Expr, LogicalPlan, TableScan, lit};
 use datafusion::optimizer::Optimizer;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionContext;
-use futures::TryStreamExt;
+use futures::StreamExt;
 
 use crate::checked::{Checked, checked};
 use crate::context::blocking;
 use crate::database::{Commits, Database, Deleter, Inserter, Merger, Rpc, TableInfo, Updater};
 use crate::error::{ErrorKind, ProviderError};
+use crate::memory::{self, Kept};
 use crate::split::visible;
 use crate::transaction::Transaction;
 use crate::visible::typed;
@@ -75,6 +77,7 @@ struct Statement {
     inserts: bool,
     updates: bool,
     deletes: bool,
+    kept: Vec<Arc<Kept>>,
 }
 
 #[derive(Clone)]
@@ -93,7 +96,7 @@ impl Statement {
     /// Calls the one hook that takes all of it; blocking.
     fn apply(self) -> Result<(), String> {
         let (mixes, count) = (self.mixes(), self.changes.count());
-        let Self { table, hooks, changes, sets, inserts, updates, deletes } = self;
+        let Self { table, hooks, changes, sets, inserts, updates, deletes, kept } = self;
         let schema = &table.arrow_schema;
         let all: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         let columns: Vec<String> = all.iter().filter(|c| sets.contains(*c)).cloned().collect();
@@ -101,7 +104,7 @@ impl Statement {
         let part = |batches: &[RecordBatch], columns: &[String]| -> Result<Rows> {
             let at = columns.iter().map(|c| schema.index_of(c)).collect::<Result<Vec<_>, _>>()?;
             let batches = batches.iter().map(|b| b.project(&at)).collect::<Result<_, _>>()?;
-            Ok(Rows { schema: Arc::new(schema.project(&at)?), batches })
+            Ok(Rows { schema: Arc::new(schema.project(&at)?), batches, kept: kept.clone() })
         };
         let set: Vec<String> = keys.iter().chain(&columns).cloned().collect();
         let parts = || Ok((part(&changes.inserts, &all)?, part(&changes.updates, &set)?, part(&changes.deletes, keys)?));
@@ -124,7 +127,11 @@ struct Held {
     statements: Mutex<Vec<Statement>>,
     /// The `ROW_ID` given to each row of a table so far, by its primary key.
     row_ids: Mutex<HashMap<String, HashMap<OwnedRow, i64>>>,
+    row_ids_kept: Mutex<Vec<MemoryReservation>>,
 }
+
+/// Beside a row's key, in the map that gives its `ROW_ID`.
+const ROW_ID_BYTES: usize = 96;
 
 impl Held {
     /// The `ROW_ID`s of rows with these primary keys.
@@ -133,6 +140,11 @@ impl Held {
         let rows = RowConverter::new(fields)?.convert_columns(keys.columns())?;
         let mut tables = self.row_ids.lock().expect("row ids lock poisoned");
         let ids = tables.entry(table.to_owned()).or_default();
+        let new = rows.iter().filter(|row| !ids.contains_key(&row.owned()));
+        let bytes = new.map(|row| row.data().len() + ROW_ID_BYTES).sum();
+        let held = memory::reservation("row ids");
+        held.try_grow(bytes)?;
+        self.row_ids_kept.lock().expect("row ids lock poisoned").push(held);
         let given = rows.iter().map(|row| {
             let next = ids.len() as i64;
             *ids.entry(row.owned()).or_insert(next)
@@ -180,8 +192,8 @@ impl<S: Store> Database for S {
         match plan {
             Plan::Read(plan) => {
                 let schema = Arc::new(plan.schema().as_arrow().clone());
-                let batches = read(self, &held, &plan).await?;
-                Ok(output(Rows { schema, batches }))
+                let (batches, kept) = read(self, &held, &plan).await?;
+                Ok(output(Rows::new(schema, batches, kept)))
             }
             Plan::Write(write) => self::write(self, &held, *write).await,
         }
@@ -197,7 +209,11 @@ impl<S: Store> Database for S {
 }
 
 fn output(rows: Rows) -> Output {
-    let batches = futures::stream::iter(rows.batches.into_iter().map(Ok));
+    let kept = rows.kept;
+    let batches = futures::stream::iter(rows.batches).map(move |batch| {
+        let _ = &kept;
+        Ok(batch)
+    });
     Output::Rows(Box::pin(RecordBatchStreamAdapter::new(rows.schema, batches)))
 }
 
@@ -226,7 +242,7 @@ fn scan_of(plan: &LogicalPlan) -> Option<(&TableScan, Option<&Expr>)> {
     }
 }
 
-async fn read<S: Store>(store: &S, held: &Held, plan: &LogicalPlan) -> Result<Vec<RecordBatch>> {
+async fn read<S: Store>(store: &S, held: &Held, plan: &LogicalPlan) -> Result<(Vec<RecordBatch>, Kept)> {
     let (scan, predicate) =
         scan_of(plan).ok_or_else(|| DataFusionError::NotImplemented(format!("a {} node", plan.display())))?;
     let schema = scan.table_name.schema().unwrap_or_default();
@@ -234,7 +250,7 @@ async fn read<S: Store>(store: &S, held: &Held, plan: &LogicalPlan) -> Result<Ve
     let wanted: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
     let mut hints: Vec<Expr> = predicate.cloned().map(split_conjunction_owned).unwrap_or_default();
     hints.extend(scan.filters.iter().cloned());
-    let batches = visible_rows(store, held, &table, &wanted, visible(scan)?.as_ref(), hints).await?;
+    let (batches, mut counted) = visible_rows(store, held, &table, &wanted, visible(scan)?.as_ref(), hints).await?;
     let context = SessionContext::new();
     let checks = predicate.into_iter().chain(&scan.filters).cloned();
     let checks = checks.map(|e| checked(e, &scan.projected_schema).map(|e| e.data));
@@ -251,9 +267,11 @@ async fn read<S: Store>(store: &S, held: &Held, plan: &LogicalPlan) -> Result<Ve
         skip -= skipped;
         let batch = batch.slice(skipped, left.min(batch.num_rows() - skipped));
         left -= batch.num_rows();
+        counted.add(&batch)?;
         kept.push(batch);
     }
-    Ok(kept)
+    counted.only(&kept)?;
+    Ok((kept, counted))
 }
 
 fn info<S: Store>(store: &S, schema: &str, table: &str) -> Result<TableInfo> {
@@ -288,7 +306,7 @@ async fn visible_rows<S: Store>(
     wanted: &[String],
     visible: Option<&Expr>,
     hints: Vec<Expr>,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<(Vec<RecordBatch>, Kept)> {
     let all = &table.arrow_schema;
     let mut columns: Vec<String> = wanted.iter().filter(|c| !is_row_id(table, c)).cloned().collect();
     let numbered = columns.len() < wanted.len();
@@ -312,6 +330,7 @@ async fn visible_rows<S: Store>(
         columns.extend(all.fields().first().map(|f| f.name().clone()));
     }
     let batches = store.scan(&table.schema, &table.name, &columns, &filters).await?;
+    let mut kept = Kept::of(&batches)?;
     let fields = columns.iter().map(|c| all.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>()?;
     let schema = Arc::new(Schema::new(fields));
     let check = visible
@@ -320,7 +339,7 @@ async fn visible_rows<S: Store>(
     let answer = Arc::new(Schema::new(
         wanted.iter().map(|c| table.readable().field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>()?,
     ));
-    batches
+    let shown = batches
         .into_iter()
         .map(|batch| {
             let mut batch = RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec())?;
@@ -335,9 +354,13 @@ async fn visible_rows<S: Store>(
                 _ => Ok(Arc::clone(batch.column(schema.index_of(c)?))),
             });
             let columns = columns.collect::<Result<Vec<_>>>()?;
-            Ok(RecordBatch::try_new_with_options(Arc::clone(&answer), columns, &rows)?)
+            let batch = RecordBatch::try_new_with_options(Arc::clone(&answer), columns, &rows)?;
+            kept.add(&batch)?;
+            Ok(batch)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    kept.only(&shown)?;
+    Ok((shown, kept))
 }
 
 fn refuse<T>(message: String) -> Result<T> {
@@ -390,6 +413,7 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         inserts: false,
         updates: false,
         deletes: false,
+        kept: Vec::new(),
     });
     let all: Vec<String> = table.arrow_schema.fields().iter().map(|f| f.name().clone()).collect();
     let merges = matches!(write.action, Action::Merge(_));
@@ -442,23 +466,35 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         None => None,
         Some(Source::Rows(rows)) => Some(rows),
         Some(Source::Plan(plan)) => {
-            let batches = read(store, held, &plan).await?;
-            Some(Rows { schema: Arc::new(plan.schema().as_arrow().clone()), batches })
+            let (batches, kept) = read(store, held, &plan).await?;
+            Some(Rows::new(Arc::new(plan.schema().as_arrow().clone()), batches, kept))
         }
     };
+    if given.is_some() {
+        // Its rows are the source's.
+        statement.kept.extend(source.iter().flat_map(|rows| rows.kept.iter().cloned()));
+    }
     let own = match given {
         Some(columns) => Changes { inserts: whole(&table, &columns, source)?, ..Changes::default() },
         None => {
             let wanted: Vec<String> = table.readable().fields().iter().map(|f| f.name().clone()).collect();
-            let rows = visible_rows(store, held, &table, &wanted, write.select.filter(), Vec::new()).await?;
+            let (rows, mut kept) = visible_rows(store, held, &table, &wanted, write.select.filter(), Vec::new()).await?;
             let readable = concat_batches(&table.readable(), &rows)?;
+            kept.add(&readable)?;
+            drop(rows);
+            kept.only([&readable])?;
             let old = readable.project(&(0..all.len()).collect::<Vec<_>>())?;
             let pairs = Pairs::find(&readable, source.as_ref(), write.condition, &whens).await?;
             pairs.changes(&old, &whens, merges, (write.update.filter(), write.delete.filter()))?
         }
     };
+    let mut kept = Kept::beside(&statement.kept);
+    for batch in [&own.inserts, &own.updates, &own.deletes].into_iter().flatten() {
+        kept.add(batch)?;
+    }
+    statement.kept.push(Arc::new(kept));
     for (batches, verb, policy) in
-        [(&own.inserts, "insert", write.insert.filter()), (&own.updates, "update", write.update.filter())]
+        [(&own.inserts, "insert", write.insert_check.filter()), (&own.updates, "update", write.update_check.filter())]
     {
         for batch in batches {
             if !all_meet(batch, policy)? {
@@ -470,7 +506,7 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         }
     }
     let answer =
-        if write.returning { output(own.returned(&table.arrow_schema, merges)?) } else { Output::Count(own.count()) };
+        if write.returning { output(own.returned(&table.arrow_schema, merges, &statement.kept)?) } else { Output::Count(own.count()) };
     statement.changes.inserts.extend(own.inserts);
     statement.changes.updates.extend(own.updates);
     statement.changes.deletes.extend(own.deletes);
@@ -483,7 +519,7 @@ impl Changes {
         [&self.inserts, &self.updates, &self.deletes].into_iter().flatten().map(RecordBatch::num_rows).sum()
     }
 
-    fn returned(&self, table: &SchemaRef, merges: bool) -> Result<Rows> {
+    fn returned(&self, table: &SchemaRef, merges: bool, kept: &[Arc<Kept>]) -> Result<Rows> {
         let mut fields = table.fields().to_vec();
         if merges {
             fields.push(Arc::new(Field::new(MERGE_ACTION, DataType::Utf8, true)));
@@ -499,7 +535,7 @@ impl Changes {
                 batches.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
             }
         }
-        Ok(Rows { schema, batches })
+        Ok(Rows { schema, batches, kept: kept.to_vec() })
     }
 }
 
@@ -533,6 +569,7 @@ struct Pairs {
     batch: RecordBatch,
     schema: DFSchema,
     context: SessionContext,
+    _kept: Kept,
 }
 
 fn numbered(rows: &RecordBatch, number: &str) -> Result<RecordBatch> {
@@ -546,11 +583,16 @@ fn numbered(rows: &RecordBatch, number: &str) -> Result<RecordBatch> {
 impl Pairs {
     async fn find(old: &RecordBatch, source: Option<&Rows>, on: Option<Expr>, whens: &[When]) -> Result<Self> {
         let rules = Optimizer::new().rules.into_iter().chain([Arc::new(Checked) as _]).collect();
-        let state = SessionStateBuilder::new().with_default_features().with_optimizer_rules(rules).build();
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rules(rules)
+            .with_runtime_env(memory::runtime()?)
+            .build();
         let context = SessionContext::new_with_state(state);
         let of = |batch: RecordBatch, name: &str| -> Result<_> {
             context.read_table(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?))?.alias(name)
         };
+        let mut kept = Kept::default();
         let target = of(numbered(old, TARGET_ROW)?, TARGET)?;
         let on = on.unwrap_or_else(|| lit(true));
         let frame = match source {
@@ -562,6 +604,9 @@ impl Pairs {
                 let batches = source.batches.iter();
                 let batches = batches.map(|b| RecordBatch::try_new(Arc::clone(&schema), b.columns().to_vec()));
                 let rows = concat_batches(&schema, &batches.collect::<Result<Vec<_>, _>>()?)?;
+                if source.batches.len() > 1 {
+                    kept.add(&rows)?;
+                }
                 let source = of(numbered(&rows, SOURCE_ROW)?, SOURCE)?;
                 let needs = |matched| whens.iter().any(|w| w.matched == matched);
                 let kind = match (needs(Matched::TargetOnly), needs(Matched::SourceOnly)) {
@@ -575,10 +620,17 @@ impl Pairs {
         };
         let schema = frame.schema().clone();
         let arrow = Arc::new(schema.as_arrow().clone());
-        let batches: Vec<RecordBatch> = frame.execute_stream().await?.try_collect().await?;
-        let batches = batches.iter().map(|b| RecordBatch::try_new(Arc::clone(&arrow), b.columns().to_vec()));
-        let batch = concat_batches(&arrow, &batches.collect::<Result<Vec<_>, _>>()?)?;
-        Ok(Self { batch, schema, context })
+        let mut found = frame.execute_stream().await?;
+        let mut batches = Vec::new();
+        while let Some(batch) = found.next().await {
+            let batch = RecordBatch::try_new(Arc::clone(&arrow), batch?.columns().to_vec())?;
+            kept.add(&batch)?;
+            batches.push(batch);
+        }
+        let batch = concat_batches(&arrow, &batches)?;
+        kept.add(&batch)?;
+        kept.only([&batch])?;
+        Ok(Self { batch, schema, context, _kept: kept })
     }
 
     fn rows(&self, number: &str) -> Option<&UInt32Array> {
