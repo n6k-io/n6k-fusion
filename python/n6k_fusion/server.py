@@ -60,6 +60,10 @@ class Server:
         def delete(schema: str, table: str, keys: Any) -> None:
             self._resolve(database.delete(f"{schema}.{table}", pa.table(keys)))
 
+        def merge(schema: str, table: str, inserts: Any, updates: Any, columns: list[str], deletes: Any) -> None:
+            rows = pa.table(inserts), pa.table(updates), columns, pa.table(deletes)
+            self._resolve(database.merge(f"{schema}.{table}", *rows))
+
         self._core.add_scanning(
             name,
             tables,
@@ -67,6 +71,7 @@ class Server:
             insert if database._overrides("insert") else None,
             update if database._overrides("update") else None,
             delete if database._overrides("delete") else None,
+            merge if database._overrides("merge") else None,
             grants,
         )
 

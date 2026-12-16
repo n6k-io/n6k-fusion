@@ -23,7 +23,9 @@ PLAN\n<ends_transaction 0|1>\n<streams>\n<slice,slice,...>\n<substrait json>
 ```
 
 (`CrossingPlanFrame` in `include/internal/control_frames.hpp`.) Every relation tree is wrapped in a
-`crossing.Slice` `extensionSingle`; other crossing extensions are `Seam`, `Write`, `MaterializedCte`, `CteRef`.
+`crossing.Slice` `extensionSingle`; other crossing extensions are `Seam`, `Write`, `MaterializedCte`, `CteRef`,
+`DistinctOn` (`ON CONFLICT` from a table) and some n6k-fusion does not serve. It puts a CTE's definition wherever the CTE
+is read, and makes `DISTINCT ON` the first row of each window.
 
 Far → near, as pykit's server does it with `ends_transaction = 1`:
 
@@ -58,16 +60,31 @@ With `ends_transaction = 0`, far replies `DONE` (or `ERROR\n<type>\n<message>`) 
 pykit's server calls its insert hook during step 1–3, so a rolled-back insert still reaches Python. n6k-fusion
 holds a Python table's rows until `COMMIT`; into a Postgres table they go at step 3, in its transaction.
 
-## An update or delete
+## Several slices in one plan
 
-`PLAN` with `ends_transaction = 0`; the root `Slice` wraps a `crossing.Write` `extensionLeaf` (`verb` 2 or 3)
-with no input: `targetColumns`, `condition` (absent for every row) and, for UPDATE, `setColumns` and `values`,
-Substrait expressions over `targetColumns`. Far replies as for an insert, without the near → far streams: the
-affected count on stream 1, `STREAM_END` on it, `DONE`; then `COMMIT`/`ROLLBACK`.
+`INSERT INTO t SELECT … FROM t` is two: slice 0 sends near the rows it reads, and slice 1 takes them back. Far answers
+slice 0 while it waits for slice 1's rows, and writes only once every read has ended.
 
-A change to a Postgres table runs there with the statement, in its transaction. For a Python table,
-n6k-fusion reads the rows as `SELECT targetColumns, values FROM table WHERE condition` (the client plan's function
-extensions kept), applies the grant's filter, and holds primary keys (and new values) until `COMMIT`.
+A `MERGE` whose values near works out is a read, then a `Write` for each clause, each with rows of its own. Near sends a
+slice's rows only once it has the count of the one before. They are one statement: a Python table gets one `merge`.
+
+## Any other write
+
+`PLAN` with `ends_transaction = 0`. The root `Slice` wraps a `crossing.Write`: an `extensionLeaf` if it has no source, else
+an `extensionSingle` over it, a relation of `sourceWidth` columns that may read any database open on the socket.
+
+- `verb`: 1 INSERT, 2 UPDATE, 3 DELETE. `merge`: a `MERGE`, whatever the verb; `ON CONFLICT` arrives as one.
+- Expressions are over `targetColumns`, then the source's columns: `condition` (absent for every row; a MERGE's `ON`), and
+  `values` for `setColumns`.
+- `actions`, a MERGE's clauses in order: `when`, `type`, `condition`, `columns`, `values`.
+- `returning`: the table's columns, and for a MERGE `merge_action`. Far then sends rows where it would send the count.
+
+The rest is as for an insert.
+
+**Row ids.** Where `TABLES_LIST` says `row_ids: true`, near may read a `rowid` (`BIGINT`): the place after the table's last
+column in a read's `projection`, which `baseSchema` does not name. It writes by it with `rowid` as the last of
+`targetColumns`. It does so where it must work out a value or condition itself. One holds for its transaction: in
+Postgres, where the row lies (`ctid`); for a Python table, a number given to each primary key.
 
 ## Several databases in one plan (`catalog_plans`)
 

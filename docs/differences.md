@@ -16,8 +16,8 @@ DataFusion's answer can differ from what the same SQL gives in DuckDB. Each is p
   an INSERT leaves out take Postgres's defaults.
 - An UPDATE or DELETE needs the `select` grant too, and reaches only the rows that grant's filter keeps. Its condition
   compares columns as they are served, so it changes the rows a SELECT with that condition returns.
-- `UPDATE … FROM`, `DELETE … USING` and a subquery in a condition are refused. A client may send an UPDATE as the first
-  when it computes the new values itself, as for a list.
+- A `MERGE`, and an `INSERT … ON CONFLICT`, is an UPDATE, a DELETE and an INSERT in one statement, on any version of
+  Postgres. A row another transaction inserts meanwhile is a unique violation, where Postgres's `ON CONFLICT` would meet it.
 - Two transactions changing one row: the second fails, as does an UPDATE or DELETE on its own.
 - A client's expression that can fail on a row's value runs after the grant's filter, so its error cannot tell of a
   hidden row; it then uses no index.
@@ -42,6 +42,19 @@ Types DuckDB or Arrow has no equal for are served as another:
   attached clients (`CATALOG_INVALIDATED`). A granted table that is gone, or whose filter names a column that is, is
   logged and no longer served.
 
+## Writes
+
+Any statement may read any databases and write a table of one (`tests/test_statements.py`). Its source is read where the
+table is, if one database holds all of both, and otherwise by the server, which hands over the rows.
+
+- A `MERGE` clause that takes a row its grant does not let it reach leaves the row as it is; no later clause gets it.
+- A `MERGE` that would change a row twice is an error.
+- `RETURNING` needs the `select` grant, and fails the statement if that grant hides a row it wrote.
+- An UPDATE, DELETE or MERGE of a Python table needs a primary key, and cannot set it. A statement that mixes inserts,
+  updates and deletes needs its `merge` hook.
+- `RETURNING` from a Python table answers with the rows its hook will be given at `COMMIT`. An INSERT that leaves a column
+  out cannot have one.
+
 ## Transactions
 
 A client transaction that reads or writes Postgres is one Postgres transaction, on a connection of its own. Pinned in
@@ -58,7 +71,7 @@ Python tables have no transactions. A write to one is held until `COMMIT`, hande
 
 | Databases written | Allowed |
 |---|---|
-| any of Python tables | one write, on its own |
+| any of Python tables | one statement's writes, on their own |
 | one of Postgres | any number of writes |
 | several | no: that needs two-phase commit |
 

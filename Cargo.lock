@@ -2616,6 +2616,8 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "datafusion",
+ "datafusion-federation",
+ "futures",
  "rmpv",
  "thiserror",
  "tokio",
@@ -2645,7 +2647,6 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "datafusion",
- "datafusion-federation",
  "datafusion-table-providers",
  "futures",
  "n6k-fusion-core",

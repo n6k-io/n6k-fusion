@@ -57,6 +57,7 @@ Filter = tuple[str, str, object]
 InsertFn = Callable[[pa.Table], object]
 UpdateFn = Callable[[pa.Table, list[str]], object]
 DeleteFn = Callable[[pa.Table], object]
+MergeFn = Callable[[pa.Table, pa.Table, list[str], pa.Table], object]
 
 
 class Database:
@@ -104,6 +105,14 @@ class Database:
         """A DELETE, at COMMIT: the primary keys of the rows it deleted."""
         raise NotImplementedError
 
+    def merge(
+        self, table: str, inserts: pa.Table, updates: pa.Table, columns: list[str], deletes: pa.Table
+    ) -> None:
+        """One statement that changes rows in more than one way (``MERGE``, ``ON CONFLICT DO UPDATE``), at COMMIT:
+        ``inserts`` is what ``insert`` is given, ``updates`` and ``columns`` what ``update`` is, and ``deletes`` what
+        ``delete`` is. Any may hold no rows. Raising fails the commit, and must leave nothing changed."""
+        raise NotImplementedError
+
     def _computes_tables(self) -> bool:
         return type(self).scan is not Database.scan
 
@@ -125,6 +134,7 @@ class Database:
         on_insert: InsertFn | None = None,
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
+        on_merge: MergeFn | None = None,
     ) -> TableFn: ...
 
     @overload
@@ -138,6 +148,7 @@ class Database:
         on_insert: InsertFn | None = None,
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
+        on_merge: MergeFn | None = None,
     ) -> Callable[[TableFn], TableFn]: ...
 
     def table(
@@ -150,6 +161,7 @@ class Database:
         on_insert: InsertFn | None = None,
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
+        on_merge: MergeFn | None = None,
     ) -> Any:
         """``fn`` is called for each scan of the table, so twice by a query that joins it to itself.
         Without ``arrow_schema``, it is also called once here to learn the schema. Without ``fn``, a decorator.
@@ -158,7 +170,11 @@ class Database:
         COMMIT; raising fails the commit. ``on_insert(rows)`` gets the rows in the table's schema, columns the
         INSERT left out null; it is called for an INSERT of no rows too. ``on_update(rows, columns)`` gets the primary key, then the
         ``columns`` the UPDATE set, with their new values. ``on_delete(keys)`` gets the primary
-        keys. UPDATE and DELETE need ``primary_keys``."""
+        keys. UPDATE and DELETE need ``primary_keys``. ``on_merge(inserts, updates, columns, deletes)`` is called
+        instead for a statement that changes rows in more than one way, as ``Database.merge`` says.
+
+        ``RETURNING`` answers with the rows the hook will be given, before it is: store them as they are. An INSERT
+        that leaves a column out cannot have one, since a hook may fill the column in."""
         self._refuse_if_computed()
         if fn is None:
             return lambda f: self.table(
@@ -169,6 +185,7 @@ class Database:
                 on_insert=on_insert,
                 on_update=on_update,
                 on_delete=on_delete,
+                on_merge=on_merge,
             )
         schema, table = _split(name)
         resolved = arrow_schema if arrow_schema is not None else fn().schema
@@ -183,6 +200,13 @@ class Database:
             None if on_insert is None else (lambda rows: on_insert(pa.table(rows))),
             None if on_update is None else (lambda rows, columns: on_update(pa.table(rows), columns)),
             None if on_delete is None else (lambda keys: on_delete(pa.table(keys))),
+            None
+            if on_merge is None
+            else (
+                lambda inserts, updates, columns, deletes: on_merge(
+                    pa.table(inserts), pa.table(updates), columns, pa.table(deletes)
+                )
+            ),
         )
         return fn
 
