@@ -65,3 +65,32 @@ jobs:
       - uses: ./.github/actions/postgres
       - run: uv sync --locked
       - run: uv run --no-sync pytest -m ""
+
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-latest, protoc: osx-aarch_64 }
+          - { runner: windows-latest, protoc: win64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROTOC_VERSION: "34.1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install
+      - name: Install protoc
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-${{ matrix.protoc }}.zip"
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: Swatinem/rust-cache@v2.9.3
+      # The Postgres action only works on Linux.
+      - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python --exclude n6k-fusion-provider-postgres
+      - run: uv sync --locked --no-default-groups
+      - run: uv run --no-sync python scripts/smoke.py

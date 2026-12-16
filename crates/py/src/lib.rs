@@ -283,10 +283,7 @@ impl PyConnection {
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         let connection = Connection::new(Arc::clone(&server.served), Arc::new(values), runtime, sender);
-        Ok(Self {
-            inner: Some(connection.with_text(text)),
-            outbound: Arc::new(Mutex::new(receiver)),
-        })
+        Ok(Self { inner: Some(connection.with_text(text)), outbound: Arc::new(Mutex::new(receiver)) })
     }
 
     /// `(frames to send, close the socket after sending them)`.

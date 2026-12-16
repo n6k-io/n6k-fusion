@@ -15,7 +15,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::expr::{AggregateFunctionParams, WindowFunctionDefinition, WindowFunctionParams};
 use datafusion::logical_expr::{
-    Aggregate, Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, Sort, TableScan, TableType, Window,
+    Aggregate, Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, Sort, TableScan, TableType,
+    Window,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
@@ -41,7 +42,9 @@ struct Named {
 
 #[derive(Debug)]
 enum StandsFor {
-    Table { visible: Option<Expr> },
+    Table {
+        visible: Option<Expr>,
+    },
     View {
         plan: LogicalPlan,
         /// Whether it leaves out rows of what it reads.
@@ -91,9 +94,9 @@ fn replaced(plan: LogicalPlan, what: &dyn Fn(&Named) -> Result<LogicalPlan>) -> 
             plan = plan.filter(filter.clone())?;
         }
         if let Some(wanted) = &scan.projection {
-            let columns = wanted.iter().map(|i| {
-                Expr::Column(Column::new(Some(scan.table_name.clone()), table.schema.field(*i).name()))
-            });
+            let columns = wanted
+                .iter()
+                .map(|i| Expr::Column(Column::new(Some(scan.table_name.clone()), table.schema.field(*i).name())));
             plan = plan.project(columns.collect::<Vec<_>>())?;
         }
         if scan.fetch.is_some() || scan.skip.is_some() {
@@ -117,7 +120,12 @@ fn scan(name: &Name, schema: &SchemaRef, stands_for: StandsFor) -> Arc<dyn Table
 
 /// The view `table` of `part`'s, for a client's plan to name: `expanded` puts its rows there, once what the client
 /// wrote has been checked.
-pub fn table(part: &Arc<Part>, table: &TableInfo, plan: LogicalPlan, visible: Option<Expr>) -> Result<Arc<dyn TableProvider>> {
+pub fn table(
+    part: &Arc<Part>,
+    table: &TableInfo,
+    plan: LogicalPlan,
+    visible: Option<Expr>,
+) -> Result<Arc<dyn TableProvider>> {
     let plan = replaced(plan, &|base| {
         let StandsFor::Table { visible } = &base.stands_for else {
             return Err(DataFusionError::Internal(format!("{:?} is a view within a view", base.name)));
@@ -178,7 +186,10 @@ pub struct Viewed {
 
 impl Viewed {
     /// With those of `views`, `(schema, name, SQL)`, that fit. One may read those before it.
-    pub fn of_those_that_fit(inner: &Arc<dyn Database>, views: Vec<(String, String, String)>) -> Result<(Self, Problems)> {
+    pub fn of_those_that_fit(
+        inner: &Arc<dyn Database>,
+        views: Vec<(String, String, String)>,
+    ) -> Result<(Self, Problems)> {
         let planner = Planner::new()?;
         for table in inner.tables() {
             planner.add(&table)?;
@@ -450,7 +461,9 @@ fn widened(exprs: &[Expr], input: &LogicalPlan) -> Result<Option<Vec<Expr>>> {
     for expr in exprs {
         let wide = expr.clone().transform(|e| {
             let sums = |name: &str, args: &[Expr]| {
-                Ok::<_, DataFusionError>(name == "sum" && args.len() == 1 && args[0].get_type(input.schema())?.is_integer())
+                Ok::<_, DataFusionError>(
+                    name == "sum" && args.len() == 1 && args[0].get_type(input.schema())?.is_integer(),
+                )
             };
             Ok(match e {
                 Expr::AggregateFunction(mut call) if sums(call.func.name(), &call.params.args)? => {
