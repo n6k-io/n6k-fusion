@@ -8,6 +8,7 @@ pub mod held;
 pub mod memory;
 pub mod split;
 pub mod transaction;
+pub mod view;
 pub mod visible;
 pub mod write;
 

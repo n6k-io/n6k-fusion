@@ -1,11 +1,11 @@
 import logging
 import threading
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, NamedTuple
 
 from n6k_fusion import _core
-from n6k_fusion.grants import Grants, Specs, specs_of
+from n6k_fusion.grants import Grants, Specs, Verbs, specs_of, split_name
 
 if TYPE_CHECKING:
     from n6k_fusion.server import Server
@@ -13,6 +13,9 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 Problems = list[tuple[str, str]]
+ViewFn = Callable[[], str]
+
+_ALL: Specs = [(None, [(verb, None, None) for verb in ("select", "insert", "update", "delete", "call")])]
 
 
 class Change(NamedTuple):
@@ -56,6 +59,7 @@ class Provider:
     def __init__(self, grants: Grants | None) -> None:
         # `None` is for one that has none of its own, not for one that grants nothing.
         self._grants: Specs | None = None if grants is None else specs_of(grants)
+        self._views: list[tuple[str, str, str]] = []
         # Held while what is served of it changes, on any server.
         self._lock = threading.RLock()
         self._serving: list[tuple[weakref.ref[Server], str]] = []
@@ -84,8 +88,61 @@ class Provider:
             self._servers.append(server)
 
     def _govern(self, database: _core.Database) -> tuple[_core.Database, Problems]:
-        """``database`` under the grants of this, whatever servers grant of it."""
-        return (database, []) if self._grants is None else database.governed(self._grants)
+        """``database`` with the views of this, under its grants, whatever servers grant of it."""
+        unfit: Problems = []
+        if self._views:
+            database, unfit = database.viewed(self._views)
+        if self._grants is None:
+            return database, unfit
+        governed, problems = database.governed(self._grants)
+        # That there is no such table to grant says less than why the view is not there.
+        return governed, list({**dict(problems), **dict(unfit)}.items())
+
+    def view(self, name: str, *, grants: Verbs | None = None) -> Callable[[ViewFn], ViewFn]:
+        """A decorator of a function that gives the SQL of a view: one ``SELECT``, as DataFusion reads it, over the tables
+        of this and the views before it, as ``schema.name`` or, in ``main``, ``name``. It is called once, here. A view is
+        read only, and its columns are those of its ``SELECT``.
+
+        ``grants`` is ``{"select": True | "filter"}``, over the view's columns. Without, every client reads all of it.
+
+        A view reads its tables as the owner: what they are granted is not asked, and **their filters do not apply**. One
+        over a table that each client sees its own rows of shows all of them, unless it has a filter too. But what
+        another server serves (``Server.provider``) shows here only what that server grants.
+
+        Where it is served already, attached clients are told. SQL or a grant that does not fit fails here; where it is
+        not yet served, when it is added to a server (``Functions``: here)."""
+
+        def add(fn: ViewFn) -> ViewFn:
+            self._add_view(name, fn(), {"select": True} if grants is None else grants)
+            return fn
+
+        return add
+
+    def add_view(self, name: str, sql: str, *, grants: Verbs | None = None) -> None:
+        """As ``view``, but without ``grants`` a grant of ``"*"`` is for it, or it is not served until ``set_grants`` names
+        it."""
+        # One without grants of its own shows all there is, which is not for a view to be part of unasked.
+        self._add_view(name, sql, {} if grants is None and self._grants is None else grants)
+
+    def _add_view(self, name: str, sql: str, verbs: Verbs | None) -> None:
+        of = split_name(name)
+        added = ".".join(of)
+        if unfit := [verb for verb, rows in (verbs or {}).items() if verb != "select" and rows is not False]:
+            raise ValueError(f"{added}: a view is read only, and {unfit[0]} cannot be granted")
+        own = [] if verbs is None else specs_of({added: verbs})
+        with self._lock:
+            before = self._views, self._grants
+            self._views = [*self._views, (*of, sql)]
+            if own:
+                self._grants = [*(_ALL if self._grants is None else self._grants), *own]
+            try:
+                if any(view[:2] == of for view in before[0]):
+                    raise ValueError(f"{added} is already a view")
+                if (database := self._current()) is not None:
+                    self._replace(database, added=added)
+            except ValueError:
+                self._views, self._grants = before
+                raise
 
     def set_grants(self, grants: Grants) -> None:
         """Replaces all the grants of this, those given with a table or an RPC too, from each client's next statement on.

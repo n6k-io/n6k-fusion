@@ -16,6 +16,7 @@ use n6k_fusion_core::database::Database;
 use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::split::{self, Part};
 use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::view;
 use n6k_fusion_core::write::Rows;
 
 /// Where a session holds the rows a client sends for a statement: the catalog, then the schema, of tables named by
@@ -74,7 +75,11 @@ pub fn session(
             };
             let grant = database.grant(&table.schema, &table.name, "select");
             if grant.given() {
-                let provider = split::table(&part, table.readable(), grant.filter().cloned());
+                let visible = grant.filter().cloned();
+                let provider = match database.view(&table.schema, &table.name) {
+                    Some(plan) => view::table(&part, &table, plan?, visible)?,
+                    None => split::table(&part, table.readable(), visible),
+                };
                 schema.register_table(table.name, provider)?;
             }
         }

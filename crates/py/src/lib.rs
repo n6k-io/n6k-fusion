@@ -7,6 +7,7 @@ use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::datafusion_common::ScalarValue;
 use n6k_fusion_core::grants::{Governed, GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_core::view::Viewed;
 use n6k_fusion_crossing::Sent;
 use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
@@ -108,6 +109,13 @@ impl PyDatabase {
         let files: Arc<dyn Any + Send + Sync> = Arc::clone(&self.inner) as _;
         let files = files.downcast::<FilesDatabase>().map_err(|_| PyValueError::new_err("not a database of files"))?;
         opening(py, files.added(table)).map(Self::of)
+    }
+
+    /// It with `views` too, `(schema, name, SQL)`s, and those that do not fit it: `(schema.name, why)`s.
+    fn viewed(&self, py: Python<'_>, views: Vec<(String, String, String)>) -> PyResult<(Self, Problems)> {
+        let viewed = py.detach(|| Viewed::of_those_that_fit(&self.inner, views));
+        let (viewed, problems) = viewed.map_err(|e| PyValueError::new_err(e.strip_backtrace()))?;
+        Ok((Self::of(viewed), problems))
     }
 
     /// It as `grants` show it, and what of it they do not fit: `(schema.name, why)`s.

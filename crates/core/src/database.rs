@@ -147,6 +147,11 @@ pub struct Rpc {
 pub trait Database: Any + Send + Sync {
     fn tables(&self) -> Vec<TableInfo>;
 
+    /// The plan of one of its `tables` that is a view (`view::Viewed`), over tables that need not be among them.
+    fn view(&self, _schema: &str, _name: &str) -> Option<Result<LogicalPlan, DataFusionError>> {
+        None
+    }
+
     /// Whether `execute` can run `read`, whose tables are all this database's. On a no, the server asks of its
     /// parts and does the rest itself; a scan on its own is always a yes.
     fn can_run(&self, read: &LogicalPlan) -> bool;

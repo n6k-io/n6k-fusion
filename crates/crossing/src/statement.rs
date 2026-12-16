@@ -39,6 +39,7 @@ use n6k_fusion_core::database::Database;
 use n6k_fusion_core::memory::{self, Kept};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::view;
 use n6k_fusion_core::write::{Action, Output, Plan, Rows, Source, Then, Write, fitted};
 
 /// Crossing names result columns by position.
@@ -480,7 +481,7 @@ impl Statement {
         let logical = from_substrait_plan(&ctx.state(), &plan).await?;
         check_logical(&logical, &reachable)?;
         check_functions(&logical, &*self.database)?;
-        Ok(null_aware_in(logical)?)
+        Ok(view::expanded(null_aware_in(logical)?)?)
     }
 
     async fn send_count(&self, slice: i64, count: usize) -> Result<(), LinkError> {

@@ -303,6 +303,11 @@ impl Database for Governed {
             .collect()
     }
 
+    fn view(&self, schema: &str, name: &str) -> Option<Result<LogicalPlan, DataFusionError>> {
+        self.granted(schema, name, "select")?;
+        self.inner.view(schema, name)
+    }
+
     fn can_run(&self, read: &LogicalPlan) -> bool {
         self.inner.can_run(read)
     }
