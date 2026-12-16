@@ -1,4 +1,4 @@
-//! What one transaction may write (docs/objective.md).
+//! What one transaction may write (docs/objective.md). Two Postgres databases: `two_phase.rs`.
 
 use std::sync::Arc;
 
@@ -9,28 +9,27 @@ use n6k_fusion_testing::memory::{Memory, Row, batch, row};
 use n6k_fusion_testing::plans::{self, captured};
 use n6k_fusion_testing::{run, serving};
 
-use crate::upstream::{InPostgres, open};
+use crate::upstream::InPostgres;
 
 fn held() -> Vec<Row> {
     vec![row(2, "b", 2.0, "y"), row(4, "d", 10.0, "y")]
 }
 
-/// `db` and `other` have no transactions; `pg` and `pg2` do.
-struct Four {
+/// `db` and `other` have no transactions; `pg` does.
+struct Three {
     postgres: InPostgres,
     db: Arc<Memory>,
     other: Arc<Memory>,
     client: Client,
 }
 
-impl Four {
+impl Three {
     async fn start() -> Self {
         let postgres = InPostgres::make(&held()).await;
-        let pg2 = open(&["items"]).await;
         let [db, other] = [(); 2].map(|()| Arc::new(Memory::new(&held())));
-        let all: [(&str, Arc<dyn Database>); 4] =
-            [("db", db.clone()), ("other", other.clone()), ("pg", postgres.database()), ("pg2", pg2)];
-        let client = Client::new(&serving(all), &["db", "other", "pg", "pg2"]).await;
+        let all: [(&str, Arc<dyn Database>); 3] =
+            [("db", db.clone()), ("other", other.clone()), ("pg", postgres.database())];
+        let client = Client::new(&serving(all), &["db", "other", "pg"]).await;
         Self { postgres, db, other, client }
     }
 
@@ -62,22 +61,20 @@ const REFUSED: &[(Step, Step, &str)] = &[
     (("insert", "db"), ("insert", "pg"), "does not support transactions"),
     (("insert", "pg"), ("insert", "db"), "does not support transactions"),
     (("insert", "pg"), ("delete", "db"), "does not support transactions"),
-    // Two that have transactions, but not two-phase commit.
-    (("insert", "pg"), ("insert", "pg2"), "two-phase commit"),
 ];
 
 async fn refused(on_one_link: bool) {
     for (first, second, why) in REFUSED {
-        let mut four = Four::start().await;
-        let link = four.client.link(1, Some("a"));
-        let then = if on_one_link { link } else { four.client.link(2, Some("a")) };
-        four.run(link, *first).await.unwrap();
-        let error = four.run(then, *second).await.unwrap_err();
+        let mut three = Three::start().await;
+        let link = three.client.link(1, Some("a"));
+        let then = if on_one_link { link } else { three.client.link(2, Some("a")) };
+        three.run(link, *first).await.unwrap();
+        let error = three.run(then, *second).await.unwrap_err();
         assert!(error.contains(why), "{first:?} {second:?}: {error}");
         if !on_one_link {
-            four.client.end(link, "COMMIT").await.unwrap_err();
+            three.client.end(link, "COMMIT").await.unwrap_err();
         }
-        four.assert_nothing_saved().await;
+        three.assert_nothing_saved().await;
     }
 }
 
@@ -100,13 +97,13 @@ fn allowed() {
     ];
     run(async {
         for steps in allowed {
-            let mut four = Four::start().await;
-            let link = four.client.link(1, Some("a"));
+            let mut three = Three::start().await;
+            let link = three.client.link(1, Some("a"));
             for step in steps {
-                four.run(link, *step).await.unwrap_or_else(|e| panic!("{steps:?}, {step:?}: {e}"));
+                three.run(link, *step).await.unwrap_or_else(|e| panic!("{steps:?}, {step:?}: {e}"));
             }
-            four.client.end(link, "COMMIT").await.unwrap();
-            let saved = (four.db.stored().len(), four.postgres.stored().await.len());
+            three.client.end(link, "COMMIT").await.unwrap();
+            let saved = (three.db.stored().len(), three.postgres.stored().await.len());
             assert_eq!(saved, if steps.contains(&("insert", "pg")) { (2, 3) } else { (3, 2) }, "{steps:?}");
         }
     });
@@ -115,13 +112,13 @@ fn allowed() {
 #[test]
 fn transactions_do_not_count_together() {
     run(async {
-        let mut four = Four::start().await;
-        let (a, b) = (four.client.link(1, Some("a")), four.client.link(1, Some("b")));
-        four.run(a, ("insert", "db")).await.unwrap();
-        four.run(b, ("insert", "other")).await.unwrap();
-        four.client.end(a, "COMMIT").await.unwrap();
-        four.client.end(b, "COMMIT").await.unwrap();
-        assert_eq!((four.db.stored().len(), four.other.stored().len()), (3, 3));
+        let mut three = Three::start().await;
+        let (a, b) = (three.client.link(1, Some("a")), three.client.link(1, Some("b")));
+        three.run(a, ("insert", "db")).await.unwrap();
+        three.run(b, ("insert", "other")).await.unwrap();
+        three.client.end(a, "COMMIT").await.unwrap();
+        three.client.end(b, "COMMIT").await.unwrap();
+        assert_eq!((three.db.stored().len(), three.other.stored().len()), (3, 3));
     });
 }
 
@@ -129,69 +126,15 @@ fn transactions_do_not_count_together() {
 #[test]
 fn commit_that_postgres_refuses() {
     run(async {
-        let mut four = Four::start().await;
+        let mut three = Three::start().await;
         let unique = "ALTER TABLE main.items ADD CONSTRAINT one_name UNIQUE (name) DEFERRABLE INITIALLY DEFERRED;
                       INSERT INTO main.items VALUES (5, 'n')";
-        four.postgres.admin.batch_execute(unique).await.unwrap();
-        let link = four.client.link(3, Some("a"));
-        four.run(link, ("insert", "pg")).await.unwrap();
-        let error = four.client.end(link, "COMMIT").await.unwrap_err();
+        three.postgres.admin.batch_execute(unique).await.unwrap();
+        let link = three.client.link(3, Some("a"));
+        three.run(link, ("insert", "pg")).await.unwrap();
+        let error = three.client.end(link, "COMMIT").await.unwrap_err();
         assert!(error.contains("Constraint") && error.contains("one_name"), "{error}");
-        four.postgres.settles().await;
-        assert_eq!(four.postgres.stored().await.len(), 3);
-    });
-}
-
-// Two with two-phase commit
-
-const OTHERS: &str = "CREATE TABLE main.others (id bigint UNIQUE DEFERRABLE INITIALLY DEFERRED, name text,
-                          price double precision, cat text);
-                      ALTER TABLE main.items DROP CONSTRAINT items_pkey, ADD UNIQUE (id) DEFERRABLE INITIALLY DEFERRED";
-
-/// Inserts 9 into `pg`'s items and `pg2`'s others, and commits.
-async fn write_both(taken_in: Option<&str>) -> (Result<(), String>, [i64; 2], InPostgres) {
-    let postgres = InPostgres::make(&[]).await;
-    let on: String = postgres.admin.query_one("SHOW max_prepared_transactions", &[]).await.unwrap().get(0);
-    assert_ne!(on, "0", "Postgres has two-phase commit off: set max_prepared_transactions and restart it");
-    postgres.admin.batch_execute(OTHERS).await.unwrap();
-    if let Some(table) = taken_in {
-        postgres.admin.batch_execute(&format!("INSERT INTO main.{table} VALUES (9)")).await.unwrap();
-    }
-    let served = serving([("pg", postgres.database()), ("pg2", open(&["others"]).await as Arc<dyn Database>)]);
-    let mut client = Client::new(&served, &["pg", "pg2"]).await;
-    let link = client.link(1, None);
-    let rows = n6k_fusion_testing::client::ipc(&batch(&[row(9, "n", 1.0, "x")]));
-    let outcome = async {
-        for (catalog, table) in [("pg", "items"), ("pg2", "others")] {
-            let plan = captured("insert", &[("catalog", catalog.into()), ("table", table.into())]);
-            client.insert_with(link, &plan, &rows);
-            client.reply(link).await?;
-        }
-        client.end(link, "COMMIT").await
-    }
-    .await;
-    postgres.settles().await;
-    let counts = [
-        postgres.count("SELECT count(*) FROM main.items").await,
-        postgres.count("SELECT count(*) FROM main.others").await,
-    ];
-    (outcome, counts, postgres)
-}
-
-#[test]
-fn two_with_two_phase_commit_are_both_saved() {
-    let (outcome, counts, _) = run(write_both(None));
-    assert_eq!((outcome, counts), (Ok(()), [1, 1]));
-}
-
-#[test]
-fn two_with_two_phase_commit_fail_together() {
-    run(async {
-        for (taken_in, before) in [("items", [1, 0]), ("others", [0, 1])] {
-            let (outcome, counts, postgres) = write_both(Some(taken_in)).await;
-            outcome.unwrap_err();
-            assert_eq!(counts, before, "{taken_in}");
-            assert_eq!(postgres.count("SELECT count(*) FROM pg_prepared_xacts").await, 0);
-        }
+        three.postgres.settles().await;
+        assert_eq!(three.postgres.stored().await.len(), 3);
     });
 }

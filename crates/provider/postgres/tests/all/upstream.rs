@@ -15,13 +15,14 @@ const DATABASE: &str = "n6k_fusion_rust";
 /// Every test uses the same tables.
 static TABLES: Mutex<()> = Mutex::const_new(());
 
-async fn connect(database: &str) -> Client {
+const PORT: u16 = 5432;
+
+pub async fn connect(database: &str, port: u16) -> Result<Client, tokio_postgres::Error> {
     let user = std::env::var("USER").unwrap();
-    let (client, connection) = tokio_postgres::connect(&format!("host=localhost user={user} dbname={database}"), NoTls)
-        .await
-        .expect("these tests need a Postgres on localhost");
+    let at = format!("host=localhost port={port} user={user} dbname={database}");
+    let (client, connection) = tokio_postgres::connect(&at, NoTls).await?;
     tokio::spawn(connection);
-    client
+    Ok(client)
 }
 
 pub struct InPostgres {
@@ -30,14 +31,14 @@ pub struct InPostgres {
     _alone: MutexGuard<'static, ()>,
 }
 
-/// Another connection of the server's to the same database, with `tables` of `main`.
-pub async fn open(tables: &[&str]) -> Arc<SqlDatabase> {
+/// `tables` of `main`, as the server opens them.
+pub async fn open(database: &str, port: u16, tables: &[&str]) -> Arc<SqlDatabase> {
     let params = HashMap::from(
         [
             ("host", "localhost"),
-            ("port", "5432"),
+            ("port", &port.to_string()),
             ("user", &std::env::var("USER").unwrap()),
-            ("db", DATABASE),
+            ("db", database),
             ("sslmode", "disable"),
         ]
         .map(|(name, value)| (name.to_owned(), value.to_owned())),
@@ -49,12 +50,12 @@ pub async fn open(tables: &[&str]) -> Arc<SqlDatabase> {
 impl Provider for InPostgres {
     async fn make(rows: &[Row]) -> Self {
         let alone = TABLES.lock().await;
-        let postgres = connect("postgres").await;
+        let postgres = connect("postgres", PORT).await.expect("these tests need a Postgres on localhost");
         let exists = postgres.query("SELECT 1 FROM pg_database WHERE datname = $1", &[&DATABASE]).await.unwrap();
         if exists.is_empty() {
             postgres.batch_execute(&format!("CREATE DATABASE {DATABASE}")).await.unwrap();
         }
-        let admin = connect(DATABASE).await;
+        let admin = connect(DATABASE, PORT).await.unwrap();
         admin
             .batch_execute(
                 "SET client_min_messages = warning;
@@ -71,7 +72,7 @@ impl Provider for InPostgres {
             admin.execute(insert, &[id, name, price, cat]).await.unwrap();
         }
         admin.execute("INSERT INTO main.hidden VALUES (1, $1, 1, 'x')", &[&SECRET]).await.unwrap();
-        Self { admin, served: open(&["items", "hidden"]).await, _alone: alone }
+        Self { admin, served: open(DATABASE, PORT, &["items", "hidden"]).await, _alone: alone }
     }
 
     fn database(&self) -> Arc<dyn Database> {
