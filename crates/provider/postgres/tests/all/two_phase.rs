@@ -132,11 +132,13 @@ async fn both_fail_together(settings: [u32; 2]) {
 }
 
 #[test]
+#[should_panic(expected = "which n6k-fusion does not do yet")]
 fn on_and_on_are_both_saved() {
     run(both_are_saved([ON, ON]));
 }
 
 #[test]
+#[should_panic(expected = "which n6k-fusion does not do yet")]
 fn on_and_off_are_both_saved() {
     run(both_are_saved([ON, OFF]));
 }

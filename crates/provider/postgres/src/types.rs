@@ -36,9 +36,18 @@ pub struct Column {
     /// The Postgres type the column is cast to wherever it is read; `None` where it is read as it is. A domain
     /// over a scalar type always has one, even where Arrow holds its values.
     pub cast: Option<&'static str>,
+    /// A numeric served as a double, which may not hold all its digits.
+    pub narrows: bool,
     /// Served as text but left a uuid in Postgres: `sql::cast_uuids` casts it where that matters.
     pub uuid: bool,
     pub nullable: bool,
+}
+
+impl Column {
+    /// The cast that assigns to it. Postgres keeps 15 digits of a double cast straight to a numeric, and all in its text.
+    pub fn assigned_as(&self) -> String {
+        if self.narrows { format!("text::{}", self.pg_type) } else { self.pg_type.clone() }
+    }
 }
 
 /// The columns of each `(schema, table)` served.
@@ -106,6 +115,7 @@ fn column(row: &Row) -> Column {
     Column {
         name: row.get(0),
         origin: (row.get(5), row.get(6)),
+        narrows: base == "numeric" && data_type == DataType::Float64,
         data_type,
         pg_type: row.get(7),
         cast: cast.or_else(|| if row.get(2) { base_name(&base) } else { None }),

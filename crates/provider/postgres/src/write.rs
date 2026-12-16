@@ -102,7 +102,7 @@ impl<'a> Writer<'a> {
                         Some(columns) => {
                             let column = self.column(&columns[i])?;
                             let field = Field::new(&column.name, column.data_type.clone(), true);
-                            (column.name.clone(), column.pg_type.clone(), fitted(values, &field)?)
+                            (column.name.clone(), column.assigned_as(), fitted(values, &field)?)
                         }
                         None => {
                             let field = Field::new(format!("c{i}"), sendable(values.data_type()), true);
@@ -158,7 +158,7 @@ impl<'a> Writer<'a> {
 
     fn assignments(&self, scope: &Scope<'_>, set: &[(String, Expr)]) -> Result<Vec<(String, String)>> {
         set.iter()
-            .map(|(name, value)| Ok((quoted(name), format!("{}::{}", scope.expr(value)?, self.column(name)?.pg_type))))
+            .map(|(name, value)| Ok((quoted(name), format!("{}::{}", scope.expr(value)?, self.column(name)?.assigned_as()))))
             .collect()
     }
 
@@ -178,7 +178,7 @@ impl<'a> Writer<'a> {
                     Some(from) => {
                         let mut items = Vec::new();
                         for (i, name) in columns.iter().enumerate() {
-                            items.push(format!("{FROM}.c{i}::{}", self.column(name)?.pg_type));
+                            items.push(format!("{FROM}.c{i}::{}", self.column(name)?.assigned_as()));
                         }
                         let names: Vec<String> = columns.iter().map(|c| quoted(c)).collect();
                         let (names, items) = (names.join(", "), items.join(", "));

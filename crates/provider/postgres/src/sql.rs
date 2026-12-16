@@ -68,6 +68,8 @@ struct Named {
     sql: Column,
     /// What it is read as, where that is not its own type.
     cast: Option<DataType>,
+    /// Read through `exact_double`.
+    narrows: bool,
     uuid: bool,
 }
 
@@ -117,7 +119,7 @@ impl Writer<'_> {
             .into_iter()
             .zip(relation.uuid)
             .enumerate()
-            .map(|(i, (plan, uuid))| Named { plan, sql: Column::new(Some(name.as_str()), format!("c{i}")), cast: None, uuid })
+            .map(|(i, (plan, uuid))| Named { plan, sql: Column::new(Some(name.as_str()), format!("c{i}")), cast: None, narrows: false, uuid })
             .collect();
         Ok(From { sql: format!("({}) AS \"{name}\"", relation.sql), columns })
     }
@@ -241,7 +243,7 @@ impl Writer<'_> {
             let sql = Column::new(Some(name.as_str()), format!("c{i}"));
             if column == ROW_ID && !served.iter().any(|c| c.name == ROW_ID) {
                 items.push(row_id(&table));
-                columns.push(Named { plan, sql, cast: None, uuid: false });
+                columns.push(Named { plan, sql, cast: None, narrows: false, uuid: false });
                 continue;
             }
             let column_served = served
@@ -249,7 +251,7 @@ impl Writer<'_> {
                 .find(|c| c.name == column)
                 .ok_or_else(|| DataFusionError::Plan(format!("{} has no column {column}", scan.table_name)))?;
             items.push(served_column(&table, column_served));
-            columns.push(Named { plan, sql, cast: None, uuid: column_served.uuid });
+            columns.push(Named { plan, sql, cast: None, narrows: false, uuid: column_served.uuid });
         }
         let mut read = format!(
             "{} FROM {}.{} AS \"{table}\"",
@@ -380,16 +382,11 @@ impl Writer<'_> {
             let one = format!("(SELECT ({}){cast} AS \"c0\") AS \"{name}\"", relation.sql);
             from.sql = if from.sql.is_empty() { one } else { format!("{} CROSS JOIN {one}", from.sql) };
             let column = Column::new(Some(name), "c0");
-            from.columns.push(Named { plan: column.clone(), sql: column.clone(), cast: None, uuid: false });
+            from.columns.push(Named { plan: column.clone(), sql: column.clone(), cast: None, narrows: false, uuid: false });
             Ok(Transformed::new(Expr::Column(column), true, TreeNodeRecursion::Jump))
         });
         render(cast_uuids(expr?.data, &from.columns)?, &from.columns)
     }
-}
-
-/// A numeric can be too large for the double it is served as.
-fn narrows(column: &Served) -> bool {
-    column.cast.is_some() && column.data_type == DataType::Float64
 }
 
 fn plan_can_fail(plan: &LogicalPlan, tables: &Tables) -> Result<bool> {
@@ -397,7 +394,7 @@ fn plan_can_fail(plan: &LogicalPlan, tables: &Tables) -> Result<bool> {
     plan.apply_with_subqueries(|node| {
         let schema = match node {
             LogicalPlan::TableScan(scan) => {
-                found |= table_of(tables, &scan.table_name)?.iter().any(narrows);
+                found |= table_of(tables, &scan.table_name)?.iter().any(|c| c.narrows);
                 DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?
             }
             // Without a schema every cast counts as one that can fail.
@@ -476,7 +473,8 @@ fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
     expr.exists(|e| Ok(!safe(e))).unwrap_or(true)
 }
 
-/// `expr`, over the columns of `table`, on its row called `name`: columns are read as they are served.
+/// `expr`, a grant's, over the columns of `table`, on its row called `name`: columns are read as they are served, but
+/// a numeric is rounded to its double, since an error would tell of a hidden row.
 pub fn row_expression(expr: &Expr, name: &str, table: &[Served]) -> Result<String> {
     let columns: Vec<Named> = table
         .iter()
@@ -484,6 +482,7 @@ pub fn row_expression(expr: &Expr, name: &str, table: &[Served]) -> Result<Strin
             plan: Column::from_name(&c.name),
             sql: Column::new(Some(name), &c.name),
             cast: c.cast.map(|_| c.data_type.clone()),
+            narrows: false,
             uuid: c.uuid,
         })
         .collect();
@@ -521,13 +520,14 @@ impl<'a> Scope<'a> {
             .map(|c| Named {
                 plan: Column::new(Some(TARGET), &c.name),
                 sql: Column::new(Some(row), &c.name),
-                cast: c.cast.map(|_| c.data_type.clone()),
+                cast: c.cast.filter(|_| !c.narrows).map(|_| c.data_type.clone()),
+                narrows: c.narrows,
                 uuid: c.uuid,
             })
             .collect();
         if has_row_id {
             let (plan, sql) = (Column::new(Some(TARGET), ROW_ID), Column::new(Some(row), CTID));
-            columns.push(Named { plan, sql, cast: None, uuid: false });
+            columns.push(Named { plan, sql, cast: None, narrows: false, uuid: false });
         }
         if let Some((name, fields, uuid)) = source {
             schema = schema.join(&DFSchema::try_from_qualified_schema(SOURCE, fields)?)?;
@@ -535,6 +535,7 @@ impl<'a> Scope<'a> {
                 plan: Column::new(Some(SOURCE), format!("c{i}")),
                 sql: Column::new(Some(name), format!("c{i}")),
                 cast: None,
+                narrows: false,
                 uuid: *uuid,
             }));
         }
@@ -549,12 +550,27 @@ impl<'a> Scope<'a> {
         let expr = coerced(expr.clone(), &self.schema)?;
         let read = expr.column_refs();
         let of_table = |c: &&Served| read.iter().any(|r| r.name == c.name && r.relation.as_ref().is_some_and(|r| r.table() == TARGET));
-        Ok(expression_can_fail(&expr, &self.schema) || self.table.iter().filter(of_table).any(narrows))
+        Ok(expression_can_fail(&expr, &self.schema) || self.table.iter().filter(of_table).any(|c| c.narrows))
     }
+}
+
+/// A numeric as a double, or an error naming its column if digits would be lost. Postgres raises one only from a failing
+/// cast; `left` makes that depend on the row, or it would fail when planned.
+fn exact_double(table: &str, column: &str) -> String {
+    let x = format!("\"{table}\".{}", quoted(column));
+    let said = format!("column \"{column}\": more digits than the DOUBLE it is served as can hold");
+    let said = said.replace('\\', "\\\\").replace('\'', "\\'");
+    format!(
+        "(CASE WHEN {x}::double precision::text::numeric <> {x} \
+         THEN (E'{said}' || left({x}::text, 0))::double precision ELSE {x}::double precision END)"
+    )
 }
 
 /// A column as it is served: through its cast.
 pub fn served_column(table: &str, column: &Served) -> String {
+    if column.narrows {
+        return exact_double(table, &column.name);
+    }
     let cast = column.cast.map(|cast| format!("::{cast}")).unwrap_or_default();
     format!("\"{table}\".{}{cast}", quoted(&column.name))
 }
@@ -643,7 +659,7 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
             _ => Ok(Transformed::no(e)),
         })?
         .data;
-    Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?)?))
+    Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?, columns)?))
 }
 
 fn as_text_of(value: impl std::fmt::Display, data_type: DataType) -> Result<Transformed<Expr>> {
@@ -651,16 +667,18 @@ fn as_text_of(value: impl std::fmt::Display, data_type: DataType) -> Result<Tran
     Ok(Transformed::yes(Expr::Cast(Cast::new(Box::new(text), data_type))))
 }
 
-fn quote_for_postgres(mut expr: SqlExpr) -> Result<SqlExpr> {
-    match expr.visit(&mut Quote) {
+fn quote_for_postgres(mut expr: SqlExpr, columns: &[Named]) -> Result<SqlExpr> {
+    match expr.visit(&mut Quote { columns }) {
         ControlFlow::Continue(()) => Ok(expr),
         ControlFlow::Break(refusal) => Err(DataFusionError::Plan(refusal)),
     }
 }
 
-struct Quote;
+struct Quote<'a> {
+    columns: &'a [Named],
+}
 
-impl VisitorMut for Quote {
+impl VisitorMut for Quote<'_> {
     type Break = String;
 
     fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<String> {
@@ -672,7 +690,7 @@ impl VisitorMut for Quote {
                 }
                 ControlFlow::Continue(())
             }
-            Value::Number(..) | Value::Boolean(_) | Value::Null => ControlFlow::Continue(()),
+            Value::EscapedStringLiteral(_) | Value::Number(..) | Value::Boolean(_) | Value::Null => ControlFlow::Continue(()),
             other => ControlFlow::Break(format!("n6k-fusion does not send the literal {other:?} to postgres")),
         }
     }
@@ -692,14 +710,26 @@ impl VisitorMut for Quote {
         let SqlExpr::CompoundIdentifier(name) = expr else {
             return ControlFlow::Continue(());
         };
-        if let [row, column] = &name[..]
-            && column.value == CTID
-        {
-            let parsed = Parser::new(&ParsedAs {}).try_with_sql(&row_id(&row.value)).and_then(|mut p| p.parse_expr());
-            match parsed {
-                Ok(parsed) => *expr = parsed,
-                Err(e) => return ControlFlow::Break(e.to_string()),
-            }
+        let [row, column] = &name[..] else {
+            return ControlFlow::Continue(());
+        };
+        let narrowed = self.columns.iter().find(|c| {
+            c.narrows
+                && c.sql.relation.as_ref().is_some_and(|r| r.table() == row.value)
+                && c.sql.name.replace('"', "\"\"") == column.value
+        });
+        let sql = match narrowed {
+            Some(narrowed) => exact_double(&row.value, &narrowed.sql.name),
+            None if column.value == CTID => row_id(&row.value),
+            None => return ControlFlow::Continue(()),
+        };
+        match Parser::new(&ParsedAs {}).try_with_sql(&sql).and_then(|mut p| p.parse_expr()) {
+            Ok(parsed) => *expr = parsed,
+            Err(e) => return ControlFlow::Break(e.to_string()),
+        }
+        if narrowed.is_some() {
+            // Parsing undid its quoting.
+            expr.visit(&mut Quote { columns: &[] })?;
         }
         ControlFlow::Continue(())
     }
@@ -728,7 +758,7 @@ mod tests {
         }
         for s in strings.iter().filter(|s| !s.is_empty()) {
             let value = SqlExpr::Value(Value::SingleQuotedString(s.clone()).into());
-            let text = format!("SELECT {} AS {}", quote_for_postgres(value).unwrap(), quoted(s));
+            let text = format!("SELECT {} AS {}", quote_for_postgres(value, &[]).unwrap(), quoted(s));
             assert_eq!(read_select(&text), (s.clone(), s.clone()), "{text}");
         }
     }
@@ -765,6 +795,6 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_quote() {
-        assert!(quote_for_postgres(parsed("$$x$$")).is_err());
+        assert!(quote_for_postgres(parsed("$$x$$"), &[]).is_err());
     }
 }

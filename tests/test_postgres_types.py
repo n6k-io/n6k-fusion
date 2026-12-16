@@ -4,7 +4,7 @@
 import duckdb
 import psycopg
 import pytest
-from helpers import TYPES, PgAttach, add_postgres, quoted, run_within
+from helpers import TYPES, PgAttach, add_postgres, quoted, rows, run_within
 from n6k_fusion import Server
 
 
@@ -142,3 +142,57 @@ def test_hidden_numeric_that_does_not_fit_is_not_told_of(amounts: psycopg.Connec
     amounts.execute(f"INSERT INTO public.amounts VALUES (1, 1.25), (2, {TOO_LONG})")
     client = pg_attach(public__amounts={"select": "n = 1"})
     assert run_within(client, "SELECT amount FROM pg.public.amounts WHERE amount > 1") == [(1.25,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE pg.public.amounts SET n = 9 WHERE amount > 1",
+        "UPDATE pg.public.amounts SET amount = amount + 1",
+        "DELETE FROM pg.public.amounts WHERE amount > 1",
+    ],
+    ids=["update", "assign", "delete"],
+)
+def test_change_that_reads_a_numeric_that_does_not_fit(amounts: psycopg.Connection, pg_attach: PgAttach, sql: str) -> None:
+    amounts.execute(f"INSERT INTO public.amounts VALUES (1, 1.25), (2, {TOO_LONG})")
+    stored = rows(amounts, "SELECT * FROM public.amounts ORDER BY n")
+    client = pg_attach(public__amounts={"select": True, "update": True, "delete": True})
+    with pytest.raises(duckdb.Error, match="amount"):
+        run_within(client, sql)
+    assert rows(amounts, "SELECT * FROM public.amounts ORDER BY n") == stored
+
+
+def test_change_does_not_tell_of_a_hidden_numeric(amounts: psycopg.Connection, pg_attach: PgAttach) -> None:
+    amounts.execute(f"INSERT INTO public.amounts VALUES (1, 1.25), (2, {TOO_LONG})")
+    client = pg_attach(public__amounts={"select": "n = 1", "update": True, "delete": True})
+    run_within(client, "UPDATE pg.public.amounts SET amount = amount + 1 WHERE amount > 1")
+    assert rows(amounts, "SELECT amount::text FROM public.amounts WHERE n = 1") == [("2.25",)]
+    run_within(client, "DELETE FROM pg.public.amounts WHERE amount > 1")
+    assert rows(amounts, "SELECT n FROM public.amounts") == [(2,)]
+
+
+@pytest.mark.parametrize(
+    "sql, written",
+    [
+        ("INSERT INTO pg.public.amounts VALUES (2, 12345678901234568)", 12345678901234568),
+        ("INSERT INTO pg.public.amounts SELECT 2, amount FROM pg.public.amounts", 12345678901234568),
+        ("UPDATE pg.public.amounts SET n = 2, amount = amount + 2", 12345678901234570),
+    ],
+    ids=["insert", "insert-select", "update"],
+)
+def test_every_digit_is_written(amounts: psycopg.Connection, pg_attach: PgAttach, sql: str, written: int) -> None:
+    amounts.execute("INSERT INTO public.amounts VALUES (1, 12345678901234568)")
+    run_within(pg_attach(public__amounts={"select": True, "insert": True, "update": True}), sql)
+    assert rows(amounts, f"SELECT amount = {written} FROM public.amounts WHERE n = 2") == [(True,)]
+
+
+def test_numeric_that_does_not_fit_under_an_odd_name(amounts: psycopg.Connection, pg_attach: PgAttach) -> None:
+    name = quoted('odd "na\\me')
+    amounts.execute(f"ALTER TABLE public.amounts RENAME amount TO {name}".encode())
+    amounts.execute(f"INSERT INTO public.amounts VALUES (1, 1.25), (2, {TOO_LONG})")
+    client = pg_attach(public__amounts={"select": True, "update": True})
+    assert run_within(client, f"SELECT {name} FROM pg.public.amounts WHERE n = 1") == [(1.25,)]
+    for sql in (f"SELECT {name} FROM pg.public.amounts", f"UPDATE pg.public.amounts SET n = 9 WHERE {name} > 1"):
+        with pytest.raises(duckdb.Error) as error:
+            run_within(client, sql)
+        assert 'odd "na\\me' in str(error.value)
