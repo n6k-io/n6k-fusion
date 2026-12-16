@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/crossing", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/testing"]
+members = ["crates/core", "crates/crossing", "crates/provider/files", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/testing"]
 
 [workspace.package]
 version = "0.0.1"
@@ -10,6 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 n6k-fusion-core = { path = "crates/core" }
 n6k-fusion-crossing = { path = "crates/crossing" }
+n6k-fusion-provider-files = { path = "crates/provider/files" }
 n6k-fusion-provider-postgres = { path = "crates/provider/postgres" }
 n6k-fusion-provider-python = { path = "crates/provider/python" }
 n6k-fusion-testing = { path = "crates/testing" }

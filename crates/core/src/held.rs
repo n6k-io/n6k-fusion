@@ -218,7 +218,7 @@ fn output(rows: Rows) -> Output {
 }
 
 /// A scan, or a filter on one.
-fn scan_of(plan: &LogicalPlan) -> Option<(&TableScan, Option<&Expr>)> {
+pub fn scan_of(plan: &LogicalPlan) -> Option<(&TableScan, Option<&Expr>)> {
     match plan {
         LogicalPlan::TableScan(scan) => Some((scan, None)),
         LogicalPlan::Filter(filter) => {

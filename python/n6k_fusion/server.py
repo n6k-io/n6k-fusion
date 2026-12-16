@@ -14,6 +14,7 @@ from n6k_fusion._core import Connection
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._text import TextHandler, TextSession
 from n6k_fusion.database import Database, Filter, _grant_specs, _split
+from n6k_fusion.files import Files
 from n6k_fusion.postgres import Postgres
 
 _log = logging.getLogger(__name__)
@@ -60,6 +61,10 @@ class Server:
         grants = None if database._grants is None else _grant_specs(database._grants)
         if isinstance(database, Postgres):
             self._core.add_postgres(name, database._params, grants or [], database._include)
+            return
+        if isinstance(database, Files):
+            paths = [(*_split(table), path) for table, path in database._paths.items()]
+            self._core.add_files(name, paths, grants, database._include)
             return
         if not database._computes_tables():
             self._core.add(name, database._core, grants, database._include)

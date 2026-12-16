@@ -1,0 +1,107 @@
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from helpers import connect, run_within
+from n6k_fusion import Files, Server
+
+MB = 1 << 20
+OWN = {"main.events": {"select": "tenant = $tenant"}}
+Serve = Callable[..., Callable[..., list[tuple[object, ...]]]]
+
+
+def write(path: Path, **columns: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(columns), path)
+
+
+@pytest.fixture
+def serve(server: Server, host: str) -> Serve:
+    """Serves ``main.events`` as ``d``, and gives a function that queries it as a tenant."""
+
+    def serve(path: Path | str, grants: dict[str, dict[str, Any]] | None = None) -> Callable[..., Any]:
+        server.add("d", Files({"main.events": str(path)}, grants=grants))
+
+        def ask(sql: str, tenant: int = 1) -> list[tuple[object, ...]]:
+            client = connect(host, f"ann/{tenant}")
+            try:
+                return run_within(client, sql)
+            finally:
+                client.close()
+
+        return ask
+
+    return serve
+
+
+def test_each_tenant_reads_its_own_rows(tmp_path: Path, serve: Serve) -> None:
+    write(tmp_path / "a.parquet", id=[1, 2], tenant=[1, 2])
+    write(tmp_path / "b.parquet", id=[3, 4], tenant=[2, 1])
+    ask = serve(tmp_path / "*.parquet", OWN)
+    assert ask("SELECT id FROM d.main.events ORDER BY id", 1) == [(1,), (4,)]
+    assert ask("SELECT id FROM d.main.events ORDER BY id", 2) == [(2,), (3,)]
+    assert ask("SELECT count(*) FROM d.main.events WHERE id > 1", 1) == [(1,)]
+
+
+@pytest.mark.parametrize("path", ["", "*.parquet"], ids=["directory", "glob"])
+def test_partition_of_another_tenant_is_not_opened(tmp_path: Path, serve: Serve, path: str) -> None:
+    write(tmp_path / "tenant=1" / "a.parquet", id=[1, 2])
+    write(tmp_path / "tenant=2" / "a.parquet", id=[3])
+    ask = serve(f"{tmp_path}/{path}", OWN)
+    assert ask("SELECT * FROM d.main.events", 2) == [(3, "2")]
+    (tmp_path / "tenant=2" / "a.parquet").write_bytes(b"not parquet")
+    assert ask("SELECT * FROM d.main.events ORDER BY id", 1) == [(1, "1"), (2, "1")]
+    with pytest.raises(duckdb.Error):
+        ask("SELECT * FROM d.main.events", 2)
+
+
+def test_new_file_is_read(tmp_path: Path, serve: Serve) -> None:
+    write(tmp_path / "a.parquet", id=[1])
+    ask = serve(tmp_path / "*.parquet")
+    assert ask("SELECT count(*) FROM d.main.events") == [(1,)]
+    write(tmp_path / "b.parquet", id=[2])
+    assert ask("SELECT id FROM d.main.events ORDER BY id") == [(1,), (2,)]
+
+
+def test_limit(tmp_path: Path, serve: Serve) -> None:
+    write(tmp_path / "a.parquet", id=list(range(100)))
+    ask = serve(tmp_path / "a.parquet")
+    assert ask("SELECT id FROM d.main.events WHERE id >= 10 LIMIT 3 OFFSET 2") == [(12,), (13,), (14,)]
+
+
+@pytest.mark.parametrize("grants", [None, {"main.events": {"select": True, "insert": True}}], ids=["none", "insert"])
+def test_write_is_refused(tmp_path: Path, serve: Serve, grants: dict[str, dict[str, Any]] | None) -> None:
+    write(tmp_path / "a.parquet", id=[1])
+    ask = serve(tmp_path / "*.parquet", grants)
+    with pytest.raises(duckdb.Error):
+        ask("INSERT INTO d.main.events VALUES (2)")
+    assert ask("SELECT * FROM d.main.events") == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "path, message", [("*.parquet", "no files"), ("*.orc", "orc"), ("s3://bucket/*.parquet", "s3")]
+)
+def test_bad_path_fails_at_add(tmp_path: Path, server: Server, path: str, message: str) -> None:
+    path = path if "://" in path else f"{tmp_path}/{path}"
+    with pytest.raises(ValueError, match=f"main.events.*{message}"):
+        server.add("d", Files({"main.events": path}))
+
+
+def test_table_over_the_memory_limit_streams(tmp_path: Path, web: Any) -> None:
+    small = Server(client_memory_limit=4 * MB)
+    for n in range(16):
+        write(tmp_path / f"{n}.parquet", id=list(range(1024)), name=[f"{n}-{i}-{'x' * 1000}" for i in range(1024)])
+    small.add("d", Files({"main.events": f"{tmp_path}/"}))
+    n = next(web.numbers)
+    web.servers[n] = small
+    try:
+        client = connect(f"127.0.0.1:{web.port}/{n}", "ann/1")
+        found = run_within(client, "SELECT count(*), sum(length(reverse(name))) > 16000000 FROM d.main.events", 60)
+        assert found == [(16 * 1024, True)]
+        client.close()
+    finally:
+        del web.servers[n]

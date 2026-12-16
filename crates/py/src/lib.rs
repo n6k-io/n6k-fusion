@@ -11,6 +11,7 @@ use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_crossing::Sent;
+use n6k_fusion_provider_files::FilesDatabase;
 use n6k_fusion_provider_postgres::SqlDatabase;
 use n6k_fusion_provider_python::{PyFunctionDatabase, scalar_to_python, scan_database};
 use pyo3::exceptions::PyValueError;
@@ -157,6 +158,23 @@ impl PyServer {
         self.serve(name, Arc::clone(&database) as Arc<dyn Database>, Some(grants.clone()), include)?;
         self.postgres.lock().expect("postgres lock poisoned").insert(name.to_owned(), (database, grants));
         Ok(())
+    }
+
+    /// `tables`: `(schema, table, path)`.
+    #[pyo3(signature = (name, tables, grants = None, include = None))]
+    fn add_files(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        tables: Vec<(String, String, String)>,
+        grants: Option<Vec<GrantTuple>>,
+        include: Option<&str>,
+    ) -> PyResult<()> {
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        let database = py
+            .detach(|| runtime.block_on(FilesDatabase::open(tables)))
+            .map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
+        self.serve(name, Arc::new(database), grants, include)
     }
 
     fn remove(&self, name: &str) -> PyResult<()> {

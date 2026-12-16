@@ -2642,6 +2642,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "n6k-fusion-provider-files"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "datafusion",
+ "futures",
+ "n6k-fusion-core",
+ "n6k-fusion-testing",
+ "tempfile",
+]
+
+[[package]]
 name = "n6k-fusion-provider-postgres"
 version = "0.0.1"
 dependencies = [
@@ -2676,6 +2688,7 @@ version = "0.0.1"
 dependencies = [
  "n6k-fusion-core",
  "n6k-fusion-crossing",
+ "n6k-fusion-provider-files",
  "n6k-fusion-provider-postgres",
  "n6k-fusion-provider-python",
  "pyo3",
