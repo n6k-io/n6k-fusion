@@ -62,7 +62,7 @@ fn named_table_that_is_gone_is_a_problem() {
             .unwrap();
         let (again, problems) = postgres.database().reopened().await.unwrap().unwrap();
         assert_eq!(names(&*again), ["main.items"]);
-        assert_eq!(again.table("main", "items").unwrap().arrow_schema.fields().len(), 5);
+        assert_eq!(again.table("main", "items").unwrap().columns.iter().count(), 5);
         assert_eq!(problems.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["main.hidden"]);
     });
 }

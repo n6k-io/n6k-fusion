@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
-use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::logical_plan::table_scan;
 use datafusion::logical_expr::{Expr, LogicalPlan};
@@ -15,7 +14,7 @@ use n6k_fusion_core::database::{Answer, Deleter, Grant, Inserter, Rpc, RpcFuncti
 use n6k_fusion_core::functions;
 use n6k_fusion_core::memory::RowReservation;
 use n6k_fusion_core::store::{ScannedRows, Store};
-use n6k_fusion_core::types::Type;
+use n6k_fusion_core::types::{Columns, Type};
 use n6k_fusion_core::write::{self, Action, Plan, Source, Write};
 
 /// `(id, name, price, cat)`
@@ -129,8 +128,7 @@ pub fn info(table: &str, schema: &SchemaRef, verbs: &[&'static str]) -> TableInf
     TableInfo {
         schema: "main".to_owned(),
         name: table.to_owned(),
-        arrow_schema: Arc::clone(schema),
-        schema_ipc: std::mem::take(StreamWriter::try_new(Vec::new(), schema).unwrap().get_mut()),
+        columns: Columns::try_from(schema.as_ref()).unwrap(),
         primary_keys: vec!["id".to_owned()],
         unique_keys: Vec::new(),
         row_ids: true,

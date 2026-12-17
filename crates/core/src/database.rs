@@ -5,8 +5,6 @@ use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::arrow::error::ArrowError;
-use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 pub use datafusion::logical_expr::Expr;
@@ -15,7 +13,7 @@ use futures::stream::BoxStream;
 
 use crate::context::Context;
 use crate::transaction::Transaction;
-use crate::types::Type;
+use crate::types::{Columns, Type};
 use crate::write::{Output, Plan, ROW_ID, Rows};
 
 #[derive(Debug, thiserror::Error)]
@@ -28,22 +26,16 @@ pub enum DatabaseError {
     NotServed(String),
 }
 
-/// `schema` as `TableInfo::schema_ipc` holds it.
-pub fn schema_ipc(schema: &Schema) -> Result<Vec<u8>, ArrowError> {
-    Ok(std::mem::take(StreamWriter::try_new(Vec::new(), schema)?.get_mut()))
-}
-
 /// What `TABLES_LIST` and `TABLE_SCHEMA` say about a table.
 #[derive(Clone)]
 pub struct TableInfo {
     pub schema: String,
     pub name: String,
-    pub arrow_schema: SchemaRef,
-    pub schema_ipc: Vec<u8>,
+    pub columns: Columns,
     pub primary_keys: Vec<String>,
     /// The columns of each unique constraint but the primary key.
     pub unique_keys: Vec<Vec<String>>,
-    /// Whether its rows have a `ROW_ID`, which is not in `arrow_schema`.
+    /// Whether its rows have a `ROW_ID`, which is not in `columns`.
     pub row_ids: bool,
     pub verbs: Vec<&'static str>,
 }
@@ -52,9 +44,9 @@ impl TableInfo {
     /// Its columns, and `ROW_ID` if it has one.
     pub fn readable(&self) -> SchemaRef {
         if !self.row_ids {
-            return Arc::clone(&self.arrow_schema);
+            return Arc::clone(self.columns.arrow());
         }
-        let mut fields = self.arrow_schema.fields().to_vec();
+        let mut fields = self.columns.arrow().fields().to_vec();
         fields.push(Arc::new(Field::new(ROW_ID, DataType::Int64, true)));
         Arc::new(Schema::new(fields))
     }

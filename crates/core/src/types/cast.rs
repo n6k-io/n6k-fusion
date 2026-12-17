@@ -31,6 +31,32 @@ impl Cast {
     }
 }
 
+impl Type {
+    /// `values` as this, or an error if that would change one.
+    pub fn fit(&self, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
+        self.fit_of(&Field::new("", values.data_type().clone(), true), values)
+    }
+
+    /// `fit`, of values whose field may say more than how they are held.
+    pub(super) fn fit_of(&self, field: &Field, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
+        if holds_no_value(values.data_type()) {
+            return strict(values, &self.into()).ok_or_else(|| TypeError::DoesNotFit(self.clone()));
+        }
+        Cast::new(&Type::try_from(field)?, self)?.apply(values)
+    }
+}
+
+/// Only NULLs, or lists of them: those are of any type.
+fn holds_no_value(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Null => true,
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            holds_no_value(item.data_type())
+        }
+        _ => false,
+    }
+}
+
 fn castable(from: &Type, to: &Type) -> bool {
     match (from, to) {
         _ if from == to => true,

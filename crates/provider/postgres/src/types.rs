@@ -10,17 +10,16 @@ use datafusion::arrow::array::{
     Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Schema,
-    SchemaRef, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
+    DataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, SchemaRef,
+    Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
 };
 use datafusion::error::{DataFusionError, Result};
+use n6k_fusion_core::types::{self, Columns, Decimal, Float, Int};
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type};
 use tokio_postgres::{Client, Row};
 
-const MAX_DECIMAL_DIGITS: i32 = 38;
 /// 2000-01-01, Postgres's epoch, from 1970-01-01.
 const EPOCH_DAYS: i32 = 10_957;
 const EPOCH_MICROS: i64 = 946_684_800_000_000;
@@ -30,7 +29,7 @@ pub struct Column {
     pub name: String,
     /// Its table's oid and its number there, as Postgres describes result columns.
     pub origin: (u32, i16),
-    pub data_type: DataType,
+    pub data_type: types::Type,
     /// Its own type, without a length: a cast to `varchar(3)` would cut a value that assignment refuses.
     pub pg_type: String,
     /// The Postgres type the column is cast to wherever it is read; `None` where it is read as it is. A domain
@@ -53,10 +52,11 @@ impl Column {
 /// The columns of each `(schema, table)` served.
 pub type Tables = HashMap<(String, String), Vec<Column>>;
 
-pub fn arrow_schema(columns: &[Column]) -> SchemaRef {
-    Arc::new(Schema::new(
-        columns.iter().map(|c| Field::new(&c.name, c.data_type.clone(), c.nullable)).collect::<Vec<_>>(),
-    ))
+/// As they are served.
+pub fn served(columns: &[Column]) -> Columns {
+    let column =
+        |c: &Column| types::Column { name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable };
+    Columns::new(columns.iter().map(column).collect())
 }
 
 pub struct Described {
@@ -111,11 +111,11 @@ ORDER BY i.indexrelid";
 fn column(row: &Row) -> Column {
     let base: String = row.get(3);
     let uuid = base == "uuid";
-    let (data_type, cast) = if uuid { (DataType::Utf8, None) } else { served(&base, row.get(4)) };
+    let (data_type, cast) = if uuid { (types::Type::Text, None) } else { type_of(&base, row.get(4)) };
     Column {
         name: row.get(0),
         origin: (row.get(5), row.get(6)),
-        narrows: base == "numeric" && data_type == DataType::Float64,
+        narrows: base == "numeric" && data_type == types::Type::Float(Float::F64),
         data_type,
         pg_type: row.get(7),
         cast: cast.or_else(|| if row.get(2) { base_name(&base) } else { None }),
@@ -168,61 +168,66 @@ pub fn sent_as(data_type: &DataType) -> CodecResult<String> {
     }
 }
 
-/// The nearest type `encode` takes.
-pub fn sendable(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::Int8 | DataType::UInt8 => DataType::Int16,
-        DataType::UInt16 => DataType::Int32,
-        DataType::UInt32 => DataType::Int64,
-        DataType::Null | DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
-        DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
-        DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Microsecond),
-        DataType::Timestamp(_, zone) => DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
-        DataType::List(item) => {
-            DataType::List(Arc::new(item.as_ref().clone().with_data_type(sendable(item.data_type()))))
-        }
-        other => other.clone(),
+/// The one `encode` takes that is nearest. A timestamp finer than Postgres's may then not fit.
+pub fn sendable(of: &types::Type) -> types::Type {
+    use types::Type;
+    match of {
+        Type::Int(Int::I8 | Int::U8) => Type::Int(Int::I16),
+        Type::Int(Int::U16) => Type::Int(Int::I32),
+        Type::Int(Int::U32) => Type::Int(Int::I64),
+        Type::Int(Int::U64) => Type::Decimal(Decimal::new(20, 0).expect("a size there is")),
+        Type::Timestamp(_) => Type::Timestamp(TimeUnit::Microsecond),
+        Type::List(item) => Type::List(Box::new(sendable(item))),
+        Type::Boolean
+        | Type::Int(Int::I16 | Int::I32 | Int::I64)
+        | Type::Float(_)
+        | Type::Decimal(_)
+        | Type::Text
+        | Type::Binary
+        | Type::Date
+        | Type::Time
+        | Type::TimestampTz => of.clone(),
     }
 }
 
-/// The Arrow type a Postgres type is served as, and the cast that gets it there.
-fn served(base: &str, modifier: i32) -> (DataType, Option<&'static str>) {
-    let text = (DataType::Utf8, Some("text"));
+/// What a Postgres type is served as, and the cast that gets it there.
+fn type_of(base: &str, modifier: i32) -> (types::Type, Option<&'static str>) {
+    use types::Type;
+    let text = (Type::Text, Some("text"));
     if let Some(element) = base.strip_prefix('_') {
-        return match served(element, modifier) {
-            (data_type, None) => (DataType::List(Arc::new(Field::new("item", data_type, true))), None),
+        return match type_of(element, modifier) {
+            (item, None) => (Type::List(Box::new(item)), None),
             _ => text,
         };
     }
-    let data_type = match base {
-        "bool" => DataType::Boolean,
-        "int2" => DataType::Int16,
-        "int4" => DataType::Int32,
-        "int8" => DataType::Int64,
-        "float4" => DataType::Float32,
-        "float8" => DataType::Float64,
-        "text" | "varchar" => DataType::Utf8,
-        "bytea" => DataType::Binary,
-        "date" => DataType::Date32,
-        "time" => DataType::Time64(TimeUnit::Microsecond),
-        "timestamp" => DataType::Timestamp(TimeUnit::Microsecond, None),
-        "timestamptz" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+    let of = match base {
+        "bool" => Type::Boolean,
+        "int2" => Type::Int(Int::I16),
+        "int4" => Type::Int(Int::I32),
+        "int8" => Type::Int(Int::I64),
+        "float4" => Type::Float(Float::F32),
+        "float8" => Type::Float(Float::F64),
+        "text" | "varchar" => Type::Text,
+        "bytea" => Type::Binary,
+        "date" => Type::Date,
+        "time" => Type::Time,
+        "timestamp" => Type::Timestamp(TimeUnit::Microsecond),
+        "timestamptz" => Type::TimestampTz,
         "numeric" => match decimal(modifier) {
-            Some(decimal) => decimal,
-            None => return (DataType::Float64, Some("double precision")),
+            Some(decimal) => Type::Decimal(decimal),
+            None => return (Type::Float(Float::F64), Some("double precision")),
         },
         _ => return text,
     };
-    (data_type, None)
+    (of, None)
 }
 
 /// `numeric(p, s)`'s modifier is `((p << 16) | s) + 4`, with `s` in 11 bits, signed.
-fn decimal(modifier: i32) -> Option<DataType> {
+fn decimal(modifier: i32) -> Option<Decimal> {
     let packed = modifier.checked_sub(4).filter(|m| *m >= 0)?;
     let precision = (packed >> 16) & 0xffff;
     let scale = ((packed & 0x7ff) ^ 1024) - 1024;
-    (precision <= MAX_DECIMAL_DIGITS && (0..=precision).contains(&scale))
-        .then_some(DataType::Decimal128(precision as u8, scale as i8))
+    Decimal::new(precision.try_into().ok()?, scale.try_into().ok()?)
 }
 
 fn base_name(base: &str) -> Option<&'static str> {
@@ -289,11 +294,8 @@ pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| in_column(e.to_string()))?;
             let array = decode(sent[i].type_(), field.data_type(), &values).map_err(in_column)?;
-            if array.data_type() == field.data_type() {
-                return Ok(array);
-            }
-            let strict = CastOptions { safe: false, ..Default::default() };
-            cast_with_options(&array, field.data_type(), &strict).map_err(|e| in_column(e.to_string()))
+            let wanted = types::Type::try_from(field.as_ref());
+            wanted.and_then(|wanted| wanted.fit(&array)).map_err(|e| in_column(e.to_string()))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new_with_options(Arc::clone(schema), columns, &options)?)
@@ -664,8 +666,8 @@ mod tests {
     #[test]
     fn decimals_by_modifier() {
         let modifier = |p: i32, s: i32| ((p << 16) | (s & 0x7ff)) + 4;
-        assert_eq!(decimal(modifier(12, 4)), Some(DataType::Decimal128(12, 4)));
-        assert_eq!(decimal(modifier(38, 0)), Some(DataType::Decimal128(38, 0)));
+        assert_eq!(decimal(modifier(12, 4)), Decimal::new(12, 4));
+        assert_eq!(decimal(modifier(38, 0)), Decimal::new(38, 0));
         assert_eq!(decimal(modifier(39, 0)), None);
         assert_eq!(decimal(modifier(3, -2)), None);
         assert_eq!(decimal(modifier(2, 5)), None);

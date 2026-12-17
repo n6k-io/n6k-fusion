@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -22,11 +22,11 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
 use crate::context::Context;
-use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, schema_ipc};
+use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo};
 use crate::fence::{Fence, plan_can_fail};
 use crate::split::{self, Part};
 use crate::transaction::Transaction;
-use crate::types::Type;
+use crate::types::{ColumnError, Columns, Type};
 use crate::write::{Output, Plan};
 
 const SELECT: &str = "select";
@@ -142,7 +142,7 @@ pub fn table(
     };
     let plan = shown(plan, visible)?;
     let stands_for = StandsFor::View { hides: hides(&plan)?, fails: plan_can_fail(&plan, &fails)?, plan };
-    Ok(placeholder_table(&name, &table.arrow_schema, stands_for))
+    Ok(placeholder_table(&name, table.columns.arrow(), stands_for))
 }
 
 /// Whether `plan` leaves out rows of what it reads. What the scans leave out is not read.
@@ -333,7 +333,7 @@ impl Planner {
             self.catalog.register_schema(&table.schema, Arc::new(MemorySchemaProvider::new()))?;
         }
         let name = (table.schema.clone(), table.name.clone());
-        let provider = placeholder_table(&name, &table.arrow_schema, StandsFor::Table { visible: None });
+        let provider = placeholder_table(&name, table.columns.arrow(), StandsFor::Table { visible: None });
         let schema = self.catalog.schema(&table.schema).expect("registered above");
         schema.register_table(table.name.clone(), provider).map(drop)
     }
@@ -345,12 +345,10 @@ impl Planner {
         // Typed now, so that its columns are what they will be when it runs.
         let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
         let plan = served(checked_sums(plan)?)?;
-        let arrow_schema: SchemaRef = Arc::new(plan.schema().as_arrow().clone());
         let info = TableInfo {
             schema: schema.to_owned(),
             name: name.to_owned(),
-            schema_ipc: schema_ipc(&arrow_schema)?,
-            arrow_schema,
+            columns: Columns::try_from(plan.schema().as_arrow())?,
             primary_keys: Vec::new(),
             unique_keys: Vec::new(),
             row_ids: false,
@@ -396,25 +394,19 @@ fn served(plan: LogicalPlan) -> Result<LogicalPlan> {
             return Err(DataFusionError::Plan(format!("two of its columns are named {:?}", field.name())));
         }
         let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        let served = served_type(field.data_type());
+        let served = match field.data_type() {
+            // A NULL on its own has no type.
+            DataType::Null => DataType::Int32,
+            _ => {
+                let served = Type::try_from(field.as_ref());
+                DataType::from(&served.map_err(|error| ColumnError { column: field.name().clone(), error })?)
+            }
+        };
         let column = if served == *field.data_type() { column } else { cast(column, served) };
         Ok(column.alias(field.name()))
     });
     let columns = columns.collect::<Result<Vec<_>>>()?;
     Projection::try_new(columns, Arc::new(plan)).map(LogicalPlan::Projection)
-}
-
-/// A client's plan has no name for the types DataFusion's own functions give: `row_number` is unsigned, `date_trunc` in
-/// nanoseconds.
-fn served_type(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
-        DataType::UInt8 => DataType::Int16,
-        DataType::UInt16 | DataType::Null => DataType::Int32,
-        DataType::UInt32 | DataType::UInt64 => DataType::Int64,
-        DataType::Timestamp(_, zone) => DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
-        other => other.clone(),
-    }
 }
 
 fn cast(expr: Expr, to: DataType) -> Expr {

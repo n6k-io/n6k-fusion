@@ -76,7 +76,7 @@ const WINDOWS: &[&str] = &[
 ];
 
 /// The name of a type, whether it is supported or not.
-pub fn sql_type(data_type: &DataType) -> String {
+fn sql_type(data_type: &DataType) -> String {
     let of = Type::try_from(&Field::new("", data_type.clone(), true));
     of.map_or_else(|_| data_type.to_string(), |of| of.to_string())
 }

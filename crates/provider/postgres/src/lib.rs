@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -19,7 +18,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
 use crate::transaction::{Transaction, stream};
-use crate::types::{Described, Tables, arrow_schema, describe};
+use crate::types::{Described, Tables, describe};
 use crate::write::Writer;
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
 use n6k_fusion_core::split;
@@ -56,16 +55,13 @@ impl PostgresDatabase {
         let mut described = Tables::new();
         let mut tables = Vec::new();
         for Described { schema, name, columns, primary_key, unique_keys, row_ids } in found {
-            let arrow_schema = arrow_schema(&columns);
-            let mut writer = StreamWriter::try_new(Vec::new(), &arrow_schema).map_err(|e| e.to_string())?;
-            let schema_ipc = std::mem::take(writer.get_mut());
-            let row_ids = row_ids && !arrow_schema.fields().iter().any(|f| f.name().eq_ignore_ascii_case(ROW_ID));
+            let served = types::served(&columns);
+            let row_ids = row_ids && !served.iter().any(|c| c.name.eq_ignore_ascii_case(ROW_ID));
             described.insert((schema.clone(), name.clone()), columns);
             tables.push(TableInfo {
                 schema,
                 name,
-                arrow_schema,
-                schema_ipc,
+                columns: served,
                 primary_keys: primary_key,
                 unique_keys,
                 row_ids,

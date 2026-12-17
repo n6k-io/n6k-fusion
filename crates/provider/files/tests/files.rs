@@ -125,7 +125,7 @@ fn reopened_is_as_the_files_are_now() {
         writer.write(&ids).unwrap();
         writer.close().unwrap();
         let (changed, problems) = files.database().reopened().await.unwrap().unwrap();
-        assert_eq!(changed.table("main", "hidden").unwrap().arrow_schema.fields().len(), 1);
+        assert_eq!(changed.table("main", "hidden").unwrap().columns.iter().count(), 1);
         assert_eq!(problems, []);
 
         std::fs::remove_file(&hidden).unwrap();

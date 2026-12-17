@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion::error::DataFusionError;
 
 pub use cast::Cast;
 pub use columns::{Column, Columns};
@@ -91,6 +92,18 @@ pub enum TypeError {
 pub struct ColumnError {
     pub column: String,
     pub error: TypeError,
+}
+
+impl From<TypeError> for DataFusionError {
+    fn from(error: TypeError) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
+impl From<ColumnError> for DataFusionError {
+    fn from(error: ColumnError) -> Self {
+        Self::External(Box::new(error))
+    }
 }
 
 /// Arrow may hold the values in another way than the type's own: `Cast` makes them that.

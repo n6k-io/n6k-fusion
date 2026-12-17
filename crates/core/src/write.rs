@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{Field, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
@@ -129,12 +127,6 @@ pub fn coerced(expr: Expr, schema: &Arc<DFSchema>) -> Result<Expr> {
     let context = SimplifyContext::builder().with_schema(Arc::clone(schema)).with_current_time().build();
     let simplifier = ExprSimplifier::new(context);
     simplifier.simplify(simplifier.coerce(expr, schema)?)
-}
-
-/// `values` as a column takes them: one that does not fit is an error.
-pub fn fitted(values: &ArrayRef, field: &Field) -> Result<ArrayRef> {
-    let options = CastOptions { safe: false, ..Default::default() };
-    Ok(cast_with_options(values, field.data_type(), &options)?)
 }
 
 /// `expr` over the columns of `schema`, typed and simplified as DataFusion does a plan's.

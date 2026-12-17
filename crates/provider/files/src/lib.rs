@@ -81,6 +81,10 @@ impl Database for FilesDatabase {
         self.tables.iter().map(|t| t.info.clone()).collect()
     }
 
+    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
+        self.tables.iter().any(|t| t.info.schema == schema && t.info.name == table && t.reading_can_fail())
+    }
+
     fn can_run(&self, read: &LogicalPlan) -> bool {
         scan_of(read).is_some()
     }

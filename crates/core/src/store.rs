@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, new_null_array};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::DFSchema;
@@ -28,8 +28,8 @@ use crate::error::{ErrorKind, ProviderError};
 use crate::memory::{self, RowReservation};
 use crate::split;
 use crate::transaction::Transaction;
-use crate::types::Type;
-use crate::write::{Action, Matched, Output, Plan, ROW_ID, Rows, Source, Then, When, Write, fitted, typed};
+use crate::types::{Columns, Type};
+use crate::write::{Action, Matched, Output, Plan, ROW_ID, Rows, Source, Then, When, Write, typed};
 
 /// What a `Store` reads.
 pub struct ScannedRows {
@@ -108,7 +108,7 @@ impl Statement {
     fn apply(self) -> Result<(), String> {
         let (mixes, count) = (self.mixes(), self.changes.count());
         let Self { table, hooks, changes, sets, inserts, updates, deletes, kept } = self;
-        let schema = &table.arrow_schema;
+        let schema = table.columns.arrow();
         let all: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         let columns: Vec<String> = all.iter().filter(|c| sets.contains(*c)).cloned().collect();
         let keys = &table.primary_keys;
@@ -307,8 +307,8 @@ fn info<S: Store>(store: &S, schema: &str, table: &str) -> Result<TableInfo> {
 }
 
 /// Whether a `Store`'s table can have `row_ids`: its rows are told apart by key, and no column has the name.
-pub fn can_have_row_ids(primary_keys: &[String], schema: &SchemaRef) -> bool {
-    !primary_keys.is_empty() && !schema.fields().iter().any(|f| f.name().eq_ignore_ascii_case(ROW_ID))
+pub fn can_have_row_ids(primary_keys: &[String], columns: &Columns) -> bool {
+    !primary_keys.is_empty() && !columns.iter().any(|c| c.name.eq_ignore_ascii_case(ROW_ID))
 }
 
 fn is_row_id(table: &TableInfo, column: &str) -> bool {
@@ -330,7 +330,7 @@ async fn visible_rows<S: Store>(
     visible: Option<&Expr>,
     hints: Vec<Expr>,
 ) -> Result<(Vec<RecordBatch>, RowReservation)> {
-    let all = &table.arrow_schema;
+    let all = table.columns.arrow();
     let mut columns: Vec<String> = wanted.iter().filter(|c| !is_row_id(table, c)).cloned().collect();
     let numbered = columns.len() < wanted.len();
     if numbered {
@@ -419,7 +419,7 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         deletes: false,
         kept: Vec::new(),
     });
-    let all: Vec<String> = table.arrow_schema.fields().iter().map(|f| f.name().clone()).collect();
+    let all: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
     let merges = matches!(write.action, Action::Merge(_));
     let mut given = None;
     let whens = match write.action {
@@ -507,7 +507,7 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         shown: if write.returning { write.select.filter() } else { None },
     })?;
     let answer = if write.returning {
-        output(own.returned(&table.arrow_schema, merges, &statement.kept)?)
+        output(own.returned(table.columns.arrow(), merges, &statement.kept)?)
     } else {
         Output::Count(own.count())
     };
@@ -520,7 +520,6 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
 
 /// The rows an INSERT gives `columns` of, with nulls for the rest.
 fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option<Rows>) -> Result<Vec<RecordBatch>> {
-    let schema = &table.arrow_schema;
     let given = match source {
         Some(rows) => rows.batches,
         None => {
@@ -529,12 +528,13 @@ fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option
         }
     };
     let whole = |batch: RecordBatch| {
-        let values = schema.fields().iter().map(|field| match columns.iter().position(|c| c == field.name()) {
-            Some(i) => fitted(batch.column(i), field),
-            None => Ok(new_null_array(field.data_type(), batch.num_rows())),
+        let values = table.columns.iter().map(|column| match columns.iter().position(|c| *c == column.name) {
+            Some(i) => Ok(column.data_type.fit(batch.column(i))?),
+            None => Ok(new_null_array(&(&column.data_type).into(), batch.num_rows())),
         });
+        let values = values.collect::<Result<Vec<_>>>()?;
         let count = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-        Ok(RecordBatch::try_new_with_options(Arc::clone(schema), values.collect::<Result<Vec<_>>>()?, &count)?)
+        Ok(RecordBatch::try_new_with_options(Arc::clone(table.columns.arrow()), values, &count)?)
     };
     given.into_iter().map(whole).collect()
 }

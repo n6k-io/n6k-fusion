@@ -1,12 +1,10 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::new_null_array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
-use super::{Cast, ColumnError, Type, TypeError};
-use crate::database::schema_ipc;
+use super::{ColumnError, Type, TypeError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
@@ -46,8 +44,10 @@ impl Columns {
         &self.arrow
     }
 
-    pub fn ipc(&self) -> Result<Vec<u8>, ArrowError> {
-        schema_ipc(&self.arrow)
+    /// The schema, as an Arrow stream begins.
+    pub fn ipc(&self) -> Vec<u8> {
+        let mut writer = StreamWriter::try_new(Vec::new(), &self.arrow).expect("every type has an Arrow form");
+        std::mem::take(writer.get_mut())
     }
 
     /// `batch` as these, by place. Any it has after them are left out.
@@ -55,13 +55,7 @@ impl Columns {
         let given = batch.schema_ref();
         let fitted = self.columns.iter().enumerate().map(|(at, column)| {
             let values = batch.columns().get(at).ok_or_else(|| column.wrong(TypeError::Missing))?;
-            let fitted = match values.data_type() {
-                DataType::Null => Ok(new_null_array(&(&column.data_type).into(), values.len())),
-                _ => Type::try_from(given.field(at))
-                    .and_then(|from| Cast::new(&from, &column.data_type))
-                    .and_then(|cast| cast.apply(values)),
-            };
-            let fitted = fitted.map_err(|e| column.wrong(e))?;
+            let fitted = column.data_type.fit_of(given.field(at), values).map_err(|e| column.wrong(e))?;
             if !column.nullable && fitted.null_count() > 0 {
                 return Err(column.wrong(TypeError::Null));
             }

@@ -27,6 +27,35 @@ pub fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
     }
 }
 
+/// One Substrait has none for, by name.
+pub fn named(name: &str) -> Json {
+    json!({ "userDefined": {
+        "nullability": "NULLABILITY_NULLABLE", "typeReference": 0, "typeParameters": [{ "string": name }]
+    } })
+}
+
+/// As a client says it.
+pub fn said(of: &Type) -> Json {
+    let kind = match of {
+        Type::Int(Int::U8 | Int::U16 | Int::U32 | Int::U64)
+        | Type::Timestamp(TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond) => {
+            return named(&of.to_string());
+        }
+        Type::List(item) => return json!({ "list": { "nullability": "NULLABILITY_NULLABLE", "type": said(item) } }),
+        Type::Time => "time",
+        Type::Timestamp(TimeUnit::Microsecond) => "timestamp",
+        Type::TimestampTz => "timestampTz",
+        Type::Boolean
+        | Type::Int(Int::I8 | Int::I16 | Int::I32 | Int::I64)
+        | Type::Float(_)
+        | Type::Decimal(_)
+        | Type::Text
+        | Type::Binary
+        | Type::Date => return readable(of),
+    };
+    json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } })
+}
+
 /// As DataFusion's reader takes it.
 pub fn readable(of: &Type) -> Json {
     let (kind, mut body) = match of {

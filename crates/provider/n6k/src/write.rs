@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{cast, concat_batches, filter_record_batch};
-use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Column as Named, DFSchema, TableReference};
 use datafusion::error::{DataFusionError, Result};
@@ -18,10 +18,12 @@ use n6k_fusion_core::database::TableInfo;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::memory::RowReservation;
 use n6k_fusion_core::store::output;
+use n6k_fusion_core::types::{self, Columns, Type};
 use n6k_fusion_core::write::{
     Action, MERGE_ACTION, Matched, Output, ROW_ID, Rows, SOURCE, Source, TARGET, Then, When, Write, coerced,
 };
 use n6k_fusion_crossing::extension::{Clause, ClauseThen, ClauseWhen, Verb};
+use n6k_fusion_crossing::types::said;
 use serde_json::{Value as Json, json};
 
 use crate::client::RemoteError;
@@ -77,7 +79,7 @@ impl Target<'_> {
         write.returning_types = self.columns.iter().map(|c| c.remote.clone()).collect();
         if merges {
             write.returning.push(MERGE_ACTION.to_owned());
-            write.returning_types.extend(substrait(&DataType::Utf8));
+            write.returning_types.push(said(&Type::Text));
         }
         write.returning.len()
     }
@@ -87,23 +89,19 @@ impl Target<'_> {
         self.columns.iter().any(|c| c.cast)
     }
 
-    /// The schema of what a write answers with.
-    fn answer_schema(&self, merges: bool) -> SchemaRef {
-        let mut fields = self.table.arrow_schema.fields().to_vec();
+    /// What a write answers with.
+    fn answer_columns(&self, merges: bool) -> Columns {
+        let mut columns: Vec<_> = self.table.columns.iter().cloned().collect();
         if merges {
-            fields.push(Arc::new(Field::new(MERGE_ACTION, DataType::Utf8, true)));
+            columns.push(types::Column { name: MERGE_ACTION.to_owned(), data_type: Type::Text, nullable: true });
         }
-        Arc::new(Schema::new(fields))
+        Columns::new(columns)
     }
 }
 
 /// A source of rows that are sent, and how many columns it has.
 fn sent(schema: &SchemaRef) -> Result<(RowsFrom, usize)> {
-    let types = schema.fields().iter().map(|f| match substrait(f.data_type()) {
-        Some(json) => Ok(json),
-        None => refuse(format!("a remote takes no {}", f.data_type())),
-    });
-    let types = types.collect::<Result<Vec<_>>>()?;
+    let types = schema.fields().iter().map(|f| substrait(f.data_type())).collect::<Result<Vec<_>, _>>()?;
     let width = types.len();
     Ok((RowsFrom::Sent(types), width))
 }
@@ -132,11 +130,10 @@ fn expressions(write: &Write) -> Vec<&Expr> {
     all
 }
 
-/// `rows` as values of `fields`, by place.
-fn cast_to_fields(rows: &Rows, fields: Vec<Field>) -> Result<Rows> {
-    let schema = Arc::new(Schema::new(fields));
-    let batches = rows.batches.iter().map(|batch| served(batch, &schema)).collect::<Result<_>>()?;
-    Ok(Rows { schema, batches, kept: rows.kept.clone() })
+/// `rows` as `columns`, by place.
+fn fitted(rows: &Rows, columns: &Columns) -> Result<Rows> {
+    let batches = rows.batches.iter().map(|batch| served(batch, columns)).collect::<Result<_>>()?;
+    Ok(Rows { schema: Arc::clone(columns.arrow()), batches, kept: rows.kept.clone() })
 }
 
 /// An error if it takes a column an INSERT leaves out to tell whether `policy` holds: only the remote knows its default.
@@ -250,9 +247,12 @@ impl N6kDatabase {
                 .run(transaction, target, Ready { plan, rows: vec![None] }, write.returning.then_some(false))
                 .await;
         };
-        let fields =
-            given.iter().map(|c| table.arrow_schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>()?;
-        let rows = cast_to_fields(&self.rows(transaction, source).await?, fields)?;
+        let columns = given.iter().map(|c| {
+            let column = table.columns.get(c).cloned();
+            column.ok_or_else(|| DataFusionError::Plan(format!("{}.{} has no column {c:?}", table.schema, table.name)))
+        });
+        let columns = Columns::new(columns.collect::<Result<_>>()?);
+        let rows = fitted(&self.rows(transaction, source).await?, &columns)?;
         let new = Changes { inserts: rows.batches.clone(), ..Changes::default() };
         new.check(&Policies {
             schema: &write.schema,
@@ -286,7 +286,7 @@ impl N6kDatabase {
         let places =
             target.columns.iter().map(|c| given_rows.schema.index_of(&c.name)).collect::<Result<Vec<_>, _>>()?;
         let batches = given_rows.batches.iter().map(|b| b.project(&places)).collect::<Result<_, _>>()?;
-        Ok(output(Rows { schema: Arc::clone(&table.arrow_schema), batches, kept: given_rows.kept }))
+        Ok(output(Rows { schema: Arc::clone(table.columns.arrow()), batches, kept: given_rows.kept }))
     }
 
     /// An UPDATE, DELETE or MERGE for the remote to work out, and whether it answers as a MERGE.
@@ -388,7 +388,7 @@ impl N6kDatabase {
             names,
             write.select.filter(),
         )?;
-        let rows = crate::answer(Arc::clone(transaction).read(written).await?, Arc::clone(&schema));
+        let rows = crate::answer(Arc::clone(transaction).read(written).await?, &schema)?;
         let check = here.map(|v| condition(&v, &schema)).transpose()?;
         let mut kept = RowReservation::default();
         let mut batches: Vec<RecordBatch> = Vec::new();
@@ -430,7 +430,7 @@ impl N6kDatabase {
         }
         if write.returning {
             let rows =
-                changes.with_first_columns(target.columns.len())?.returned(&table.arrow_schema, merges, &[kept])?;
+                changes.with_first_columns(target.columns.len())?.returned(table.columns.arrow(), merges, &[kept])?;
             return Ok(output(rows));
         }
         Ok(Output::Count(count))
@@ -488,7 +488,7 @@ impl N6kDatabase {
         let mut count = 0;
         let mut batches = Vec::new();
         let mut kept = RowReservation::default();
-        let schema = target.answer_schema(returns == Some(true));
+        let columns = target.answer_columns(returns == Some(true));
         for (slice, rows) in (0..).zip(&ready.rows) {
             // The remote takes a slice's rows only once it has answered the one before.
             if let Some(rows) = rows {
@@ -497,7 +497,7 @@ impl N6kDatabase {
             while let Some(answer) = link.next(slice).await? {
                 for batch in answer {
                     if returns.is_some() {
-                        let batch = served(&batch, &schema)?;
+                        let batch = served(&batch, &columns)?;
                         kept.add(&batch)?;
                         batches.push(batch);
                     } else {
@@ -515,7 +515,7 @@ impl N6kDatabase {
         }
         link.discard_rest().await?;
         Ok(match returns {
-            Some(_) => output(Rows::new(schema, batches, kept)),
+            Some(_) => output(Rows::new(Arc::clone(columns.arrow()), batches, kept)),
             None => Output::Count(
                 usize::try_from(count).map_err(|_| RemoteError::unexpected(format!("{count} rows written")))?,
             ),
@@ -561,7 +561,7 @@ impl Slice {
                 writer.call(
                     "equal",
                     &DataType::Boolean,
-                    vec![field_as(place, target.columns.get(place))?, field(source + i)],
+                    vec![field_as(place, target.columns.get(place)), field(source + i)],
                 )
             });
             let pairs = pairs.collect::<Result<Vec<_>>>()?;
@@ -620,7 +620,7 @@ impl<'a> Expressions<'a> {
         let expr = coerced(expr.clone(), &self.schema)?;
         let place = |column: &Named| {
             let place = self.schema.index_of_column(column)?;
-            field_as(place, self.columns.get(place))
+            Ok(field_as(place, self.columns.get(place)))
         };
         writer.expression(&expr, &Scope { place: Some(&place), schema: &self.schema })
     }

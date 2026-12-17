@@ -37,7 +37,7 @@ impl Rows {
             return Ok(Self::All);
         };
         let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
-        let schema = Arc::new(DFSchema::try_from(table.arrow_schema.as_ref().clone()).map_err(explain)?);
+        let schema = Arc::new(DFSchema::try_from(table.columns.arrow().as_ref().clone()).map_err(explain)?);
         let expr = ctx.parse_sql_expr(&sql, &schema).map_err(explain)?;
         let bound = !has_placeholders(&expr);
         if bound {
