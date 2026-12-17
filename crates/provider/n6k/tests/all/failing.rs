@@ -15,7 +15,9 @@ use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
+use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, batch, info, insert_into_items, items, row, scan_of_items};
+use n6k_fusion_testing::plans::all_of;
 use n6k_fusion_testing::{run, serving};
 use rmpv::Value;
 use tokio::sync::Notify;
@@ -152,7 +154,7 @@ fn garbled_listing_is_not_a_catalog_that_is_gone() {
         let garbled = Arc::new(AtomicBool::new(false));
         let here = Here(serving([("remote", Arc::new(Memory::new(&[])) as _)]));
         let remote = Remote::new(Garbles { here, garbled: Arc::clone(&garbled) }, "");
-        let (database, _) = N6kDatabase::open(&remote, "remote").await.unwrap();
+        let database = N6kDatabase::open(&remote, "remote").await.unwrap();
         garbled.store(true, Ordering::SeqCst);
         let error = database.reopened().await.err().expect("it was taken to be gone");
         assert!(error.contains("a table without a name"), "{error}");
@@ -160,15 +162,20 @@ fn garbled_listing_is_not_a_catalog_that_is_gone() {
 }
 
 #[test]
-fn catalog_that_is_gone_has_no_tables() {
+fn catalog_that_is_refused_keeps_its_tables() {
     run(async {
         let served = serving([("remote", Arc::new(Memory::new(&[])) as _)]);
         let database = opened(Arc::clone(&served), "remote").await;
         served.remove("remote").unwrap();
-        let (now, problems) = database.reopened().await.unwrap().unwrap();
-        assert!(now.tables().is_empty());
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(problems[0].1.contains("no database named remote"), "{problems:?}");
+        let error = database.reopened().await.err().expect("it was taken to be gone");
+        assert!(error.contains("no database named remote"), "{error}");
+
+        let mut client = Client::new(&serving([("it", database as _)]), &["it"]).await;
+        let error = client.alone(1, &all_of(&["main", "items"])).await.unwrap_err();
+        assert!(error.contains("\"it\" is unavailable: its remote n6k server says: "), "{error}");
+        let entry = served.add("remote", Vec::new()).unwrap();
+        served.finish_opening("remote", &entry, Arc::new(Memory::new(&[])));
+        assert!(client.alone(1, &all_of(&["main", "items"])).await.is_ok());
     });
 }
 
@@ -247,7 +254,7 @@ impl Dial for EndsEarly {
 
 async fn ends_early(at: fn(&Header) -> bool) -> N6kDatabase {
     let here = Here(serving([("remote", Arc::new(Memory::new(&[row(1, "a", 1.0, "x")])) as _)]));
-    N6kDatabase::open(&Remote::new(EndsEarly { here, at }, ""), "remote").await.unwrap().0
+    N6kDatabase::open(&Remote::new(EndsEarly { here, at }, ""), "remote").await.unwrap()
 }
 
 #[test]

@@ -126,7 +126,12 @@ impl Connection {
             Some(_) => return vec![err(id, ns, "InvalidInputException", "the named of RPC_SCALAR are not a map")],
         };
         let call = {
-            let Some(rpc) = self.sessions[&ns].database.rpc(schema, function_name) else {
+            let session = &self.sessions[&ns];
+            let broken = session.database.unservable();
+            if let Some(broken) = broken.iter().find(|of| of.is_rpc && of.is(schema, function_name)) {
+                return vec![err(id, ns, "InvalidInputException", &broken.message(&session.name))];
+            }
+            let Some(rpc) = session.database.rpc(schema, function_name) else {
                 return vec![err(
                     id,
                     ns,

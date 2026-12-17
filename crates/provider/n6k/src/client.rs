@@ -12,6 +12,7 @@ use datafusion::error::DataFusionError;
 use futures::{SinkExt, StreamExt};
 use log::debug;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::outage::Outage;
 use n6k_fusion_crossing::frame::*;
 use rmpv::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -43,7 +44,18 @@ pub enum RemoteError {
     Lost(String),
 }
 
+const UNREACHABLE: &str = "its remote n6k server cannot be reached";
+
 impl RemoteError {
+    /// To a client, of a catalog that could not be opened.
+    fn told(&self) -> String {
+        match self {
+            Self::Said { .. } => "its remote n6k server refuses this one".to_owned(),
+            Self::NotServed(message) => format!("its remote n6k server says: {message}"),
+            Self::Unexpected(_) | Self::Lost(_) => UNREACHABLE.to_owned(),
+        }
+    }
+
     pub fn said(header: &Header) -> Self {
         Self::Said {
             kind: header.str("exception_type").unwrap_or_default().to_owned(),
@@ -58,6 +70,10 @@ impl RemoteError {
 
 impl From<RemoteError> for DataFusionError {
     fn from(error: RemoteError) -> Self {
+        if let RemoteError::Lost(why) = &error {
+            log::warn!(target: LOG, "the connection to a remote n6k server was lost: {why}");
+            return ProviderError::of(ErrorKind::Down, UNREACHABLE);
+        }
         let kind = match &error {
             // Spelled one way on a link, and another in a reply.
             RemoteError::Said { kind, .. } => match kind.trim_end_matches("Exception") {
@@ -65,6 +81,7 @@ impl From<RemoteError> for DataFusionError {
                 "TransactionContext" | "Transaction" => ErrorKind::Transaction,
                 "Permission" => ErrorKind::Permission,
                 "Not implemented" | "NotImplemented" => ErrorKind::NotImplemented,
+                "IO" => ErrorKind::Unavailable,
                 _ => ErrorKind::Other,
             },
             RemoteError::Unexpected(_) | RemoteError::NotServed(_) | RemoteError::Lost(_) => ErrorKind::Other,
@@ -83,6 +100,11 @@ pub struct Wire {
 #[async_trait]
 pub trait Dial: Send + Sync + 'static {
     async fn dial(&self) -> Result<Wire, String>;
+
+    /// In logs.
+    fn at(&self) -> String {
+        "a remote n6k server".to_owned()
+    }
 }
 
 pub struct WebSocket(String);
@@ -106,6 +128,10 @@ impl WebSocket {
 
 #[async_trait]
 impl Dial for WebSocket {
+    fn at(&self) -> String {
+        self.0.clone()
+    }
+
     async fn dial(&self) -> Result<Wire, String> {
         let config = WebSocketConfig::default().max_message_size(Some(MOST_MESSAGE)).max_frame_size(Some(MOST_MESSAGE));
         let connected = timeout(STALL, tokio_tungstenite::connect_async_with_config(&self.0, Some(config), true));
@@ -476,17 +502,46 @@ pub struct Remote {
     dial: Box<dyn Dial>,
     token: String,
     idle: Mutex<Vec<Socket>>,
+    /// By catalog.
+    outages: Mutex<HashMap<String, Arc<Outage>>>,
 }
 
 impl Remote {
     pub fn new(dial: impl Dial, token: &str) -> Arc<Self> {
         static IDS: AtomicU64 = AtomicU64::new(1);
         let id = IDS.fetch_add(1, Ordering::Relaxed);
-        Arc::new(Self { id, dial: Box::new(dial), token: token.to_owned(), idle: Mutex::default() })
+        Arc::new(Self {
+            id,
+            dial: Box::new(dial),
+            token: token.to_owned(),
+            idle: Mutex::default(),
+            outages: Mutex::default(),
+        })
     }
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Whether `catalog` can be opened.
+    pub fn outage(&self, catalog: &str) -> Arc<Outage> {
+        let mut outages = self.outages.lock().expect("outages lock poisoned");
+        let new = || Arc::new(Outage::new(format!("{catalog} of {}", self.dial.at())));
+        Arc::clone(outages.entry(catalog.to_owned()).or_insert_with(new))
+    }
+
+    /// Notes whether `catalog` could be opened.
+    pub fn note<T>(&self, catalog: &str, opened: &Result<T, RemoteError>) {
+        match opened {
+            Ok(_) => self.outage(catalog).end(),
+            Err(error) => drop(self.outage(catalog).begin(error.told(), error.to_string())),
+        }
+    }
+
+    /// As `lend`, with an error for clients.
+    pub async fn lend_to_client(self: &Arc<Self>, catalog: &str) -> Result<(Lent, Opened), DataFusionError> {
+        let lent = self.lend(catalog).await;
+        lent.map_err(|error| self.outage(catalog).begin(error.told(), error.to_string()))
     }
 
     /// A socket of its own, which is not shared.
@@ -507,6 +562,12 @@ impl Remote {
 
     /// A socket with `catalog` open, until what is lent is dropped.
     pub async fn lend(self: &Arc<Self>, catalog: &str) -> Result<(Lent, Opened), RemoteError> {
+        let lent = self.find_or_connect(catalog).await;
+        self.note(catalog, &lent);
+        lent
+    }
+
+    async fn find_or_connect(self: &Arc<Self>, catalog: &str) -> Result<(Lent, Opened), RemoteError> {
         while let Some(socket) = self.take_idle() {
             let mut lent = Lent { socket: Some(socket), remote: Arc::clone(self) };
             match lent.open(catalog).await {

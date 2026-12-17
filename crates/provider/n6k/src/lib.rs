@@ -30,8 +30,9 @@ use datafusion::prelude::SessionContext;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::checked::with_overflow_errors;
-use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo};
+use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo, Unservable};
 use n6k_fusion_core::functions;
+use n6k_fusion_core::outage::Outage;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::types::{ColumnError, Columns, Float, Type};
@@ -56,11 +57,12 @@ pub struct N6kDatabase {
     columns: Tables,
     calls: Calls,
     rpcs: Vec<(String, String, Arc<Rpc>)>,
+    unservable: Vec<Unservable>,
 }
 
 impl N6kDatabase {
-    /// Connects, and opens `catalog`. Its tables that cannot be served are left out, and given with why.
-    pub async fn open(remote: &Arc<Remote>, catalog: &str) -> Result<(Self, Problems), RemoteError> {
+    /// Connects, and opens `catalog`.
+    pub async fn open(remote: &Arc<Remote>, catalog: &str) -> Result<Self, RemoteError> {
         let (lent, opened) = remote.lend(catalog).await?;
         let listed = match fetch_listing(&lent, &opened).await {
             Ok(listed) => listed,
@@ -71,13 +73,17 @@ impl N6kDatabase {
                 return Err(RemoteError::Unexpected(error.to_string()));
             }
         };
-        let Listed { tables, columns, calls, rpcs, problems } = listed;
+        let Listed { tables, columns, calls, rpcs, unservable } = listed;
         let rpcs = rpcs.into_iter().map(|(schema, name, params)| {
             let function = rpc::Call::new(remote, catalog, &schema, &name, &params);
             (schema, name, Arc::new(Rpc { params, function: Arc::new(function) }))
         });
         let rpcs = rpcs.collect();
-        Ok((Self { remote: Arc::clone(remote), catalog: catalog.to_owned(), tables, columns, calls, rpcs }, problems))
+        Ok(Self { remote: Arc::clone(remote), catalog: catalog.to_owned(), tables, columns, calls, rpcs, unservable })
+    }
+
+    pub fn outage(&self) -> Arc<Outage> {
+        self.remote.outage(&self.catalog)
     }
 
     async fn read(&self, transaction: Arc<Transaction>, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
@@ -204,7 +210,7 @@ struct Listed {
     columns: Tables,
     calls: Calls,
     rpcs: Vec<(String, String, Vec<Param>)>,
-    problems: Problems,
+    unservable: Vec<Unservable>,
 }
 
 async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
@@ -219,7 +225,7 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
         let rows = lists.into_iter().flatten().map(|given| row(given).ok_or(key));
         rows.collect::<Result<_, _>>().map_err(|key| RemoteError::unexpected(format!("a row of {key} that is no map")))
     };
-    let (mut tables, mut columns, mut problems) = (Vec::new(), HashMap::new(), Problems::new());
+    let (mut tables, mut columns, mut unservable) = (Vec::new(), HashMap::new(), Vec::new());
     let mut asked = VecDeque::new();
     for row in rows("tables")? {
         let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a table without a name"))?.to_owned();
@@ -236,7 +242,8 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
         let served = match served.collect::<Result<Vec<_>, _>>() {
             Ok(served) => served,
             Err(error) => {
-                problems.push((format!("{schema}.{name}"), error.to_string()));
+                let told = "its schema has a type that is not supported";
+                unservable.push(Unservable { schema, name, is_rpc: false, why: error.to_string(), told });
                 continue;
             }
         };
@@ -275,17 +282,24 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
             let schema = row.str("schema").unwrap_or("main").to_owned();
             match rpc::params(&row) {
                 Ok(params) => rpcs.push((schema, name, params)),
-                Err(why) => problems.push((format!("{schema}.{name}"), why)),
+                Err(why) => {
+                    let told = "its parameters are not supported";
+                    unservable.push(Unservable { schema, name, is_rpc: true, why, told });
+                }
             }
         }
     }
-    Ok(Listed { tables, columns, calls, rpcs, problems })
+    Ok(Listed { tables, columns, calls, rpcs, unservable })
 }
 
 #[async_trait]
 impl Database for N6kDatabase {
     fn tables(&self) -> Vec<TableInfo> {
         self.tables.clone()
+    }
+
+    fn unservable(&self) -> Vec<Unservable> {
+        self.unservable.clone()
     }
 
     /// A numeric of Postgres's is read as a double, or fails. The remote does not say which those are.
@@ -318,19 +332,10 @@ impl Database for N6kDatabase {
         }
     }
 
-    /// With no tables, where the remote no longer serves it.
+    /// An error too where the remote does not serve it: that may be for a while.
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
-        match Self::open(&self.remote, &self.catalog).await {
-            Ok((opened, problems)) => Ok(Some((Arc::new(opened), problems))),
-            Err(RemoteError::NotServed(message)) => {
-                let gone = self.tables.iter().map(|t| (format!("{}.{}", t.schema, t.name), message.clone())).collect();
-                let (remote, catalog) = (Arc::clone(&self.remote), self.catalog.clone());
-                let (columns, calls) = (HashMap::new(), Calls::new());
-                let empty = Self { remote, catalog, tables: Vec::new(), columns, calls, rpcs: Vec::new() };
-                Ok(Some((Arc::new(empty), gone)))
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        let opened = Self::open(&self.remote, &self.catalog).await.map_err(|e| e.to_string())?;
+        Ok(Some((Arc::new(opened), Problems::new())))
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {

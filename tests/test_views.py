@@ -122,8 +122,8 @@ def test_over_what_another_server_grants(provider: Provider, server: Server, hos
     inner.set_grants("a", {"main.items": {"select": "name = 'bob'"}})
     assert ids(client, "d.main.v") == [2]
     inner.set_grants("a", {"main.hidden": {"select": True}})
-    assert_eventually_equals(lambda: tables(client), ["hidden"])
-    with pytest.raises(duckdb.Error):
+    assert_eventually_equals(lambda: tables(client), ["hidden", "v"])
+    with pytest.raises(duckdb.Error, match='"d.main.v" cannot be served'):
         ids(client, "d.main.v")
     inner.set_grants("a", READ)
     assert_eventually_equals(lambda: tables(client), ["items", "v"])
@@ -217,7 +217,10 @@ def test_sync(reset_postgres: None, server: Server, host: str, caplog: pytest.Lo
         conn.execute("ALTER TABLE main.items RENAME COLUMN name TO who")
         made.sync()  # type: ignore[attr-defined]
         assert "main.v" in caplog.text and "main.w" in caplog.text and "main.x" not in caplog.text
-        assert_eventually_equals(lambda: tables(client), ["hidden", "items", "x"])
+        for view in ("v", "w"):
+            with pytest.raises(duckdb.Error, match=f'"d.main.{view}" cannot be served'):
+                run_within(client, f"SELECT * FROM d.main.{view}")
+        assert len(run_within(client, "SELECT * FROM d.main.x")) == 4
         conn.execute("ALTER TABLE main.items RENAME COLUMN who TO name")
         conn.execute("ALTER TABLE main.items ALTER COLUMN id TYPE integer")
     made.sync()  # type: ignore[attr-defined]

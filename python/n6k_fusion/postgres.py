@@ -18,7 +18,7 @@ class _PostgresBackend(Backend):
 
 class Postgres(Provider):
     """A Postgres database. ``tables`` are those it has to grant (``["schema.table"]``); without, all the
-    tables and views ``user`` may read, but no partition of another. Those are found when a server opens it and at each
+    tables and views ``user`` may read, of which there must be one, but no partition of another. Those are found when a server opens it and at each
     ``sync``, so a grant of ``"*"`` then shows a table made since.
     Connects once added to a server, on a thread. Each client transaction that reads or
     writes it has a connection of its own; a read outside one uses a shared pool."""
@@ -45,6 +45,8 @@ class Postgres(Provider):
 
     def sync(self) -> None:
         """Takes up changes to its tables, such as an ``ALTER TABLE``, wherever it is served. Attached clients are told,
-        and need not attach again; open transactions go on. A table that is gone, or that its grant no longer fits, is
-        logged and not served until a sync finds it whole. Blocks: from async code, use ``asyncio.to_thread``."""
+        and need not attach again; open transactions go on. A table that is gone is logged and not
+        served. One that its grant no longer fits, or that may no longer be read, is logged and stays listed: what reads
+        it fails with that, until a sync finds it whole. Raises if Postgres cannot be reached, and what was served still
+        is. Blocks: from async code, use ``asyncio.to_thread``."""
         self._backend.sync()

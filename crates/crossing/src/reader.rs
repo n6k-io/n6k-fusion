@@ -230,6 +230,10 @@ impl<'a> Reader<'a> {
 #[async_trait]
 impl SubstraitConsumer for Reader<'_> {
     async fn resolve_table_ref(&self, name: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
+        let broken = self.session.and_then(|session| session.why_broken(name.catalog(), name.schema()?, name.table()));
+        if let Some(why) = broken {
+            return Err(invalid(why));
+        }
         let found = self.session.and_then(|session| session.find(name.catalog(), name.schema()?, name.table()));
         let Some((part, table)) = found else {
             let gone = self.session.and_then(|session| session.why_gone(name.catalog()?));

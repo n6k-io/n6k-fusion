@@ -4,7 +4,7 @@ use n6k_fusion_core::database::Database;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::run;
 
-use crate::upstream::{InPostgres, open, open_all};
+use crate::upstream::{InPostgres, open, open_all, try_open};
 
 fn names(database: &dyn Database) -> Vec<String> {
     database.tables().into_iter().map(|t| format!("{}.{}", t.schema, t.name)).collect()
@@ -48,6 +48,34 @@ fn all_of_them_are_opened_where_none_are_named() {
         assert_eq!(problems, []);
         let gone = "DROP SCHEMA side, closed CASCADE; DROP OWNED BY";
         postgres.admin.batch_execute(&format!("{gone} {user}; DROP ROLE {user}")).await.unwrap();
+    });
+}
+
+#[test]
+fn what_the_user_has_no_privilege_for() {
+    run(async {
+        let postgres = InPostgres::make(&[]).await;
+        let user = "n6k_fusion_limited";
+        let role = format!(
+            "DO $$ BEGIN CREATE ROLE {user} LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+             DROP OWNED BY {user}"
+        );
+        postgres.admin.batch_execute(&role).await.unwrap();
+        let error = try_open(user, None).await.err().unwrap();
+        assert_eq!(error, "the user may read no table of it");
+        let grant = format!("GRANT USAGE ON SCHEMA main TO {user}; GRANT SELECT, INSERT (id) ON main.items TO {user}");
+        postgres.admin.batch_execute(&grant).await.unwrap();
+        let error = try_open(user, Some(&["items", "hidden"])).await.err().unwrap();
+        assert_eq!(error, "main.hidden: the user has no SELECT privilege on it");
+
+        let items = try_open(user, Some(&["items"])).await.unwrap();
+        let refused =
+            ["select", "insert", "update", "delete"].map(|verb| items.refuses("main", "items", verb).is_some());
+        assert_eq!(refused, [false, false, true, true]);
+        postgres.admin.batch_execute(&format!("REVOKE ALL ON main.items FROM {user}")).await.unwrap();
+        let (again, _) = items.refreshed().await.unwrap().unwrap();
+        assert_eq!(again.unservable().len(), 1);
+        postgres.admin.batch_execute(&format!("DROP OWNED BY {user}; DROP ROLE {user}")).await.unwrap();
     });
 }
 

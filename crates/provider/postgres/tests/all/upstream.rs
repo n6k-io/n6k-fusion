@@ -42,12 +42,20 @@ pub async fn open_all(user: &str) -> Arc<PostgresDatabase> {
     opened(user, DATABASE, PORT, None).await
 }
 
+pub async fn try_open(user: &str, tables: Option<&[&str]>) -> Result<PostgresDatabase, String> {
+    let tables = tables.map(|tables| tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect());
+    PostgresDatabase::connect(params(user, DATABASE, PORT), tables).await
+}
+
 async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<PostgresDatabase> {
-    let params = HashMap::from(
+    Arc::new(PostgresDatabase::connect(params(user, database, port), tables).await.unwrap())
+}
+
+fn params(user: &str, database: &str, port: u16) -> HashMap<String, String> {
+    HashMap::from(
         [("host", "localhost"), ("port", &port.to_string()), ("user", user), ("db", database), ("sslmode", "disable")]
             .map(|(name, value)| (name.to_owned(), value.to_owned())),
-    );
-    Arc::new(PostgresDatabase::connect(params, tables).await.unwrap())
+    )
 }
 
 impl Provider for InPostgres {

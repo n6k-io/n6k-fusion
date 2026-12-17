@@ -31,7 +31,8 @@ class Provider:
     ``{"using": "filter", "check": "filter"}``: the rows it reaches, and what they must be afterwards. Without
     ``check``, ``using`` is for both; without ``using``, it reaches every row. An ``insert`` may be
     ``{"check": "filter"}``. ``update`` and ``delete`` need ``select`` granted too, and reach only the rows its filter
-    keeps as well. What they name must exist when a server opens it, and their filters fit it."""
+    keeps as well. What they name must exist when a server opens it, and be able to do what is granted,
+    and their filters fit it."""
 
     def __init__(self, backend: Backend) -> None:
         self._backend = backend
@@ -93,7 +94,8 @@ class Provider:
 
     def set_grants(self, grants: Grants) -> None:
         """Replaces all the grants of this, those given with a table or an RPC too, from each client's next statement on.
-        Attached clients are told. A table that a server's own grants then no longer fit is logged and not served there."""
+        Attached clients are told. A table that a server's own grants then no longer fit is logged, and what reads it there fails
+        with that."""
         specs = specs_of(grants)
         with self._backend.locked_after_opening():
             log_unserved(self._backend.provided.set_grants(specs, self._backend.database()), [])

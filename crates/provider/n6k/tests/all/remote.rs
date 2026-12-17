@@ -42,7 +42,7 @@ impl Dial for Here {
 }
 
 pub async fn opened(served: Arc<Served>, catalog: &str) -> Arc<N6kDatabase> {
-    Arc::new(N6kDatabase::open(&Remote::new(Here(served), ""), catalog).await.unwrap().0)
+    Arc::new(N6kDatabase::open(&Remote::new(Here(served), ""), catalog).await.unwrap())
 }
 
 pub struct OfRemote {

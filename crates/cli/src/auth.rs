@@ -52,6 +52,17 @@ impl Auth {
         }
     }
 
+    /// Reads what it takes to tell who a client is.
+    pub async fn ready(&self) -> Result<(), String> {
+        match self {
+            Self::None | Self::ApiKey(_) => Ok(()),
+            Self::Oidc(oidc) => {
+                let keys = oidc.keys(None).await.map_err(|e| format!("the issuer's keys could not be read: {e}"))?;
+                if keys.keys.is_empty() { Err("the issuer has no keys".to_owned()) } else { Ok(()) }
+            }
+        }
+    }
+
     /// Who the client is, by its token.
     pub async fn context(&self, token: &str) -> Result<Context, Refused> {
         match self {

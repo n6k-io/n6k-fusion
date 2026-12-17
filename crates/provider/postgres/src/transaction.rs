@@ -19,6 +19,7 @@ use tokio_postgres::{Row, RowStream};
 
 use crate::connector::{Connector, postgres_error};
 use crate::types::{Tables, decode_rows};
+use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::{memory, transaction};
 
 const BATCH_ROWS: usize = 2048;
@@ -134,7 +135,18 @@ impl Begun {
     /// Postgres answers the `COMMIT` of an aborted transaction with `ROLLBACK`, and no error. Any other statement in it
     /// is one.
     async fn commit(&self) -> Result<()> {
-        self.run(async |client| client.batch_execute("SELECT 1; COMMIT").await).await
+        let done = self.run(async |client| client.batch_execute("SELECT 1; COMMIT").await).await;
+        done.map_err(|error| {
+            let DataFusionError::External(source) = error.find_root() else { return error };
+            match source.downcast_ref::<ProviderError>() {
+                Some(ProviderError { kind: ErrorKind::Down, .. }) => {
+                    let lost = "the connection to Postgres was lost during COMMIT: what was written there may or may not \
+                                be saved";
+                    ProviderError::of(ErrorKind::Transaction, lost)
+                }
+                _ => error,
+            }
+        })
     }
 }
 

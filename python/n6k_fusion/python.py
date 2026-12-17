@@ -268,7 +268,7 @@ class PythonDatabase(Provider):
     def remove_table(self, name: str) -> None:
         """Attached clients are told. The grants given for it go with it, but not those of a server (``Server.add``), which
         hold again for another table of its name. ``ValueError`` if a table is derived from it. A view that reads it is
-        logged and not served until there is another."""
+        logged and stays listed: what reads it fails with that, until there is another."""
         backend = self._backend
         key = schema, table = split_name(name)
         of = f"{schema}.{table}"

@@ -100,7 +100,7 @@ impl Transaction {
     }
 
     async fn open_link(&self) -> Result<Link> {
-        let (lent, opened) = self.remote.lend(&self.catalog).await?;
+        let (lent, opened) = self.remote.lend_to_client(&self.catalog).await?;
         Ok(Link::open(lent, opened.ns)?)
     }
 

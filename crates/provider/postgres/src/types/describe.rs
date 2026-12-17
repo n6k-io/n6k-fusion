@@ -51,17 +51,27 @@ pub struct Described {
     pub unique_keys: Vec<Vec<String>>,
     /// Whether a row's `ctid` tells it from every other: not where a table has others beneath it.
     pub row_ids: bool,
+    /// What the user has the privilege to do, of `PRIVILEGES`.
+    pub allowed: [bool; 4],
 }
+
+/// The order `TABLES` gives them in. One of any column is enough.
+pub const PRIVILEGES: [&str; 4] = ["select", "insert", "update", "delete"];
 
 /// Those named, or all the user may read.
 const TABLES: &str = "
 SELECT c.oid, n.nspname::text, c.relname::text,
-       c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = c.oid)
+       c.relkind = 'r' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = c.oid),
+       ARRAY[u.use AND pg_catalog.has_any_column_privilege(c.oid, 'SELECT'),
+             u.use AND pg_catalog.has_any_column_privilege(c.oid, 'INSERT'),
+             u.use AND pg_catalog.has_any_column_privilege(c.oid, 'UPDATE'),
+             u.use AND pg_catalog.has_table_privilege(c.oid, 'DELETE')]
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     CROSS JOIN LATERAL (SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE')) AS u(use)
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND CASE
   WHEN $1::text[] IS NOT NULL THEN (n.nspname::text, c.relname::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))
   ELSE NOT c.relispartition AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-       AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+       AND u.use AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
   END
 ORDER BY n.nspname, c.relname";
 
@@ -134,7 +144,16 @@ pub async fn describe(
         let oid: u32 = row.get(0);
         let (primary_key, unique_keys) = keys.remove(&oid).unwrap_or_default();
         let columns = columns.remove(&oid)?;
-        Some(Described { schema: row.get(1), name: row.get(2), columns, primary_key, unique_keys, row_ids: row.get(3) })
+        let allowed: Vec<bool> = row.get(4);
+        Some(Described {
+            schema: row.get(1),
+            name: row.get(2),
+            columns,
+            primary_key,
+            unique_keys,
+            row_ids: row.get(3),
+            allowed: allowed.try_into().expect("TABLES gives four"),
+        })
     });
     Ok(described.collect())
 }

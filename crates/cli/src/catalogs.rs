@@ -1,17 +1,23 @@
-//! What is served: opened after the server listens, tried again until it opens, and kept as its source is now.
+//! What is served: all of it opened before the server listens, and kept as its source is now.
 
 use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use futures::FutureExt;
+use futures::future::join_all;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::grants::{Governed, GrantSpec};
-use n6k_fusion_crossing::served::{Served, ServedDatabase};
+use n6k_fusion_core::outage::Outage;
+use n6k_fusion_crossing::error::log_panic;
+use n6k_fusion_crossing::served::Served;
 use n6k_fusion_provider_files::FilesDatabase;
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::{CHANNEL, Changes, PostgresDatabase, TRIGGER, WatchError};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
@@ -23,6 +29,8 @@ use crate::config::{Catalog, Config};
 const OPENS: Duration = Duration::from_secs(60);
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+/// How often an outage is looked at.
+const LOOKS: Duration = Duration::from_millis(500);
 
 /// What the source has, before its grants.
 #[derive(Clone)]
@@ -92,7 +100,10 @@ fn cannot_watch(name: &str, why: &WatchError) -> String {
     }
 }
 
-async fn open(name: &str, connection: &Connection) -> Result<(Base, Source), String> {
+/// What it has to be reached at, if anything, tells whether it can be.
+type Reached = Option<Arc<Outage>>;
+
+async fn open(name: &str, connection: &Connection) -> Result<(Base, Source, Reached), String> {
     let opening = async {
         match connection {
             Connection::Postgres { params, refresh } => {
@@ -109,28 +120,41 @@ async fn open(name: &str, connection: &Connection) -> Result<(Base, Source), Str
                         Source::Postgres(changes)
                     }
                 };
-                Ok((Base::Postgres(Arc::new(database)), source))
+                let outage = database.outage();
+                Ok((Base::Postgres(Arc::new(database)), source, Some(outage)))
             }
             Connection::Files(files) => {
                 let database = FilesDatabase::open(files.clone()).await?;
-                Ok((Base::Other(Arc::new(database)), Source::Still))
+                Ok((Base::Other(Arc::new(database)), Source::Still, None))
             }
             Connection::N6k { url, token, catalog } => {
                 let remote = Remote::new(WebSocket::new(url)?, token);
                 let listener = Listener::new(&remote);
                 listener.add(catalog).await.map_err(|e| e.to_string())?;
-                let (database, problems) = N6kDatabase::open(&remote, catalog).await.map_err(|e| e.to_string())?;
-                not_served(name, &problems);
-                Ok((Base::Other(Arc::new(database)), Source::N6k(listener)))
+                let database = N6kDatabase::open(&remote, catalog).await.map_err(|e| e.to_string())?;
+                let outage = database.outage();
+                Ok((Base::Other(Arc::new(database)), Source::N6k(listener), Some(outage)))
             }
         }
     };
     timeout(OPENS, opening).await.unwrap_or_else(|_| Err(format!("it did not open within {}s", OPENS.as_secs())))
 }
 
-fn not_served(name: &str, problems: &Problems) {
+/// Of what `name` served `before`, and what it does `now`.
+fn log_changes(name: &str, before: &dyn Database, now: &dyn Database, problems: &Problems) {
+    let of = |schema: &str, table: &str| format!("{schema}.{table}");
+    let broken: Vec<String> = now.unservable().iter().map(|b| of(&b.schema, &b.name)).collect();
     for (of, why) in problems {
-        warn!("{name}: not serving {of}: {why}");
+        match broken.contains(of) {
+            true => error!("{name}: {of} cannot be served: {why}"),
+            false => warn!("{name}: not serving {of}: {why}"),
+        }
+    }
+    for table in before.tables().iter().filter(|t| now.table(&t.schema, &t.name).is_none()) {
+        let of = of(&table.schema, &table.name);
+        if !problems.iter().any(|(named, _)| *named == of) {
+            warn!("{name}: not serving {of}: it is gone");
+        }
     }
 }
 
@@ -142,96 +166,127 @@ fn governed(base: &Base, grants: &[GrantSpec], knows_clients: bool) -> Result<Ar
             .bind(&Context::default())
             .map_err(|e| format!("{e}: only clients that sign in by OIDC have values"))?;
     }
+    if governed.tables().is_empty() && governed.rpcs().is_empty() {
+        return Err("nothing of it is granted, or there is nothing in it".to_owned());
+    }
     Ok(Arc::new(governed))
+}
+
+struct Opened {
+    base: Base,
+    source: Source,
+    outage: Reached,
+    database: Arc<dyn Database>,
+}
+
+async fn open_governed(name: &str, catalog: &Catalog, knows_clients: bool) -> Result<Opened, String> {
+    let (base, source, outage) = open(name, &catalog.connection).await?;
+    let database = governed(&base, &catalog.grants, knows_clients)?;
+    Ok(Opened { base, source, outage, database })
+}
+
+/// What a `Config` says to serve, open.
+pub struct AllOpened(Vec<(String, Catalog, Opened)>);
+
+/// All of it, or what is wrong with each that does not open.
+pub async fn open_all(config: Config, knows_clients: bool) -> Result<AllOpened, Vec<String>> {
+    let opening = config.into_iter().map(async |(name, catalog)| {
+        let opened = open_governed(&name, &catalog, knows_clients).await;
+        (name, catalog, opened)
+    });
+    let (mut all, mut problems) = (Vec::new(), Vec::new());
+    for (name, catalog, opened) in join_all(opening).await {
+        match opened {
+            Ok(opened) => all.push((name, catalog, opened)),
+            Err(why) => problems.push(format!("{name}: {why}")),
+        }
+    }
+    if problems.is_empty() { Ok(AllOpened(all)) } else { Err(problems) }
 }
 
 struct State {
     grants: Vec<GrantSpec>,
-    /// Until it has been opened, or has failed to.
-    entry: Option<Arc<ServedDatabase>>,
-    base: Option<Base>,
+    base: Base,
+    /// `base`, under its grants.
+    database: Arc<dyn Database>,
 }
 
 struct One {
     name: String,
     served: Arc<Served>,
-    knows_clients: bool,
     state: Arc<Mutex<State>>,
-    retry: Notify,
+    max_downtime: RwLock<Option<Duration>>,
+    /// Told why the server cannot go on.
+    failures: UnboundedSender<String>,
 }
 
 impl One {
     fn publish(&self, state: &mut State, base: Base, database: Arc<dyn Database>) {
-        state.base = Some(base);
-        match state.entry.take() {
-            Some(entry) => {
-                self.served.finish_opening(&self.name, &entry, database);
-            }
-            None => {
-                let _ = self.served.replace(&self.name, database);
-            }
-        }
-    }
-
-    async fn opened(&self, connection: &Connection) -> Result<Source, String> {
-        let (base, source) = open(&self.name, connection).await?;
-        let mut state = self.state.lock().await;
-        let database = governed(&base, &state.grants, self.knows_clients)?;
-        self.publish(&mut state, base, database);
-        Ok(source)
-    }
-
-    async fn opened_at_last(&self, connection: &Connection) -> Source {
-        let name = &self.name;
-        let mut said = String::new();
-        let mut wait = FIRST_WAIT;
-        loop {
-            match self.opened(connection).await {
-                Ok(source) => {
-                    info!("{name} is open");
-                    return source;
-                }
-                Err(why) if why == said => debug!("{name} is still not open"),
-                Err(why) => {
-                    error!("{name} is not open, and will be tried again: {why}");
-                    said = why;
-                }
-            }
-            if let Some(entry) = self.state.lock().await.entry.take() {
-                self.served.fail_opening(name, &entry, format!("{name} is not available: see the server's log"));
-            }
-            tokio::select! {
-                () = sleep(wait) => wait = (wait * 2).min(LONGEST_WAIT),
-                () = self.retry.notified() => wait = FIRST_WAIT,
-            }
-        }
+        (state.base, state.database) = (base, Arc::clone(&database));
+        // It is not there once a reload has removed it, and this is then about to be stopped.
+        let _ = self.served.replace(&self.name, database);
     }
 
     async fn refresh(&self) -> Result<(), String> {
         let mut state = self.state.lock().await;
-        let Some(base) = &state.base else {
-            return Ok(());
-        };
-        if let Some((base, mut problems)) = base.refreshed().await? {
-            let (governed, unfit) = Governed::of_those_that_fit(&base.database(), state.grants.clone());
+        if let Some((base, mut problems)) = state.base.refreshed().await? {
+            let before = Arc::clone(&state.database);
+            let (governed, unfit) = Governed::of_those_that_fit(&base.database(), state.grants.clone(), Some(&*before));
             problems.extend(unfit);
-            not_served(&self.name, &problems);
+            log_changes(&self.name, &*before, &governed, &problems);
             self.publish(&mut state, base, Arc::new(governed));
             info!("{}: its schema was read again", self.name);
         }
         Ok(())
     }
 
-    async fn run(self: Arc<Self>, connection: Connection, source: Option<Source>) {
-        let mut source = match source {
-            Some(source) => source,
-            None => self.opened_at_last(&connection).await,
+    fn set_max_downtime(&self, max: Option<Duration>) {
+        *self.max_downtime.write().expect("max_downtime lock poisoned") = max;
+    }
+
+    /// Waits until it has been down for too long, and says so.
+    async fn down_for_too_long(&self, outage: Reached) -> String {
+        let Some(outage) = outage else {
+            return std::future::pending().await;
         };
+        loop {
+            sleep(LOOKS).await;
+            let max = *self.max_downtime.read().expect("max_downtime lock poisoned");
+            if let (Some(max), Some(down)) = (max, outage.down())
+                && down.since.elapsed() > max
+            {
+                let max = humantime::format_duration(max);
+                return format!("{} has been down for longer than its max_downtime of {max}: {}", self.name, down.why);
+            }
+        }
+    }
+
+    async fn run(self: Arc<Self>, source: Source, outage: Reached) {
+        let follows = async {
+            tokio::select! {
+                () = self.follow(source, outage.clone()) => {}
+                why = self.down_for_too_long(outage.clone()) => drop(self.failures.send(why)),
+            }
+        };
+        if let Err(panic) = AssertUnwindSafe(follows).catch_unwind().await {
+            log_panic(&self.name, &*panic);
+            let _ = self.failures.send(format!("{}: what keeps it up to date has failed", self.name));
+        }
+    }
+
+    async fn follow(&self, mut source: Source, outage: Reached) {
         loop {
             source.changed(&self.name).await;
             let mut wait = FIRST_WAIT;
+            let mut said = String::new();
             while let Err(why) = self.refresh().await {
-                warn!("{}: its schema could not be read again: {why}", self.name);
+                // An outage is logged as such.
+                if why == said || outage.as_ref().is_some_and(|outage| outage.down().is_some()) {
+                    debug!("{}: its schema could still not be read again: {why}", self.name);
+                } else {
+                    error!("{}: its schema could not be read again, and will be: {why}", self.name);
+                    said = why;
+                }
                 sleep(wait).await;
                 wait = (wait * 2).min(LONGEST_WAIT);
             }
@@ -252,18 +307,16 @@ impl Drop for Running {
 }
 
 impl Running {
-    fn new(one: Arc<One>, connection: Connection, source: Option<Source>) -> Self {
-        let task = tokio::spawn(Arc::clone(&one).run(connection.clone(), source));
+    fn new(one: Arc<One>, connection: Connection, source: Source, outage: Reached) -> Self {
+        let task = tokio::spawn(Arc::clone(&one).run(source, outage));
         Self { connection, one, task }
     }
 }
 
 /// A reload that can no longer fail.
 enum Change {
-    /// It has not been opened yet, by the same connection.
-    Grants(OwnedMutexGuard<State>),
     Governed(OwnedMutexGuard<State>, Base, Arc<dyn Database>),
-    Connection(Option<OwnedMutexGuard<State>>, Base, Source, Arc<dyn Database>),
+    Connection(Option<OwnedMutexGuard<State>>, Opened),
 }
 
 pub type AllDocs = Arc<BTreeMap<String, Docs>>;
@@ -273,35 +326,44 @@ pub struct Catalogs {
     knows_clients: bool,
     running: Mutex<BTreeMap<String, Running>>,
     docs: RwLock<AllDocs>,
+    failures: UnboundedSender<String>,
 }
 
-fn docs_of(config: &Config) -> AllDocs {
-    Arc::new(config.iter().map(|(name, catalog)| (name.clone(), catalog.docs.clone())).collect())
+fn docs_of<'a>(catalogs: impl Iterator<Item = (&'a String, &'a Catalog)>) -> AllDocs {
+    Arc::new(catalogs.map(|(name, catalog)| (name.clone(), catalog.docs.clone())).collect())
 }
 
 impl Catalogs {
-    /// Returns at once: a client that opens one waits for it.
-    pub async fn start(served: Arc<Served>, knows_clients: bool, config: Config) -> Result<Arc<Self>, String> {
-        let docs = RwLock::new(docs_of(&config));
-        let catalogs = Self { served, knows_clients, running: Mutex::default(), docs };
+    /// And what tells why the server cannot go on.
+    pub async fn start(
+        served: Arc<Served>,
+        knows_clients: bool,
+        AllOpened(opened): AllOpened,
+    ) -> Result<(Arc<Self>, UnboundedReceiver<String>), String> {
+        let docs = RwLock::new(docs_of(opened.iter().map(|(name, catalog, _)| (name, catalog))));
+        let (failures, failed) = unbounded_channel();
+        let catalogs = Self { served, knows_clients, running: Mutex::default(), docs, failures };
         let mut running = catalogs.running.lock().await;
-        for (name, Catalog { connection, grants, .. }) in config {
-            let one = catalogs.listed(&name, grants)?;
-            running.insert(name, Running::new(one, connection, None));
+        for (name, catalog, opened) in opened {
+            let one = catalogs.serve(&name, catalog, opened)?;
+            running.insert(name, one);
         }
         drop(running);
-        Ok(Arc::new(catalogs))
+        Ok((Arc::new(catalogs), failed))
     }
 
-    fn listed(&self, name: &str, grants: Vec<GrantSpec>) -> Result<Arc<One>, String> {
+    fn serve(&self, name: &str, catalog: Catalog, opened: Opened) -> Result<Running, String> {
+        let Opened { base, source, outage, database } = opened;
         let entry = self.served.add(name, Vec::new()).map_err(|e| e.to_string())?;
-        Ok(Arc::new(One {
+        self.served.finish_opening(name, &entry, Arc::clone(&database));
+        let one = Arc::new(One {
             name: name.to_owned(),
             served: Arc::clone(&self.served),
-            knows_clients: self.knows_clients,
-            state: Arc::new(Mutex::new(State { grants, entry: Some(entry), base: None })),
-            retry: Notify::new(),
-        }))
+            state: Arc::new(Mutex::new(State { grants: catalog.grants, base, database })),
+            max_downtime: RwLock::new(catalog.max_downtime),
+            failures: self.failures.clone(),
+        });
+        Ok(Running::new(one, catalog.connection, source, outage))
     }
 
     pub fn docs(&self) -> AllDocs {
@@ -311,7 +373,7 @@ impl Catalogs {
     /// Serves `config` instead, or goes on as before if any of it cannot be.
     pub async fn reload(&self, config: Config) -> Result<(), String> {
         let mut running = self.running.lock().await;
-        let docs = docs_of(&config);
+        let docs = docs_of(config.iter());
         let mut changes = Vec::new();
         for (name, catalog) in config {
             let change = self.change(&name, running.get(&name), &catalog);
@@ -322,29 +384,26 @@ impl Catalogs {
             running.remove(&name);
             let _ = self.served.remove(&name);
         }
-        for (change, name, Catalog { connection, grants, .. }) in changes {
+        for (change, name, catalog) in changes {
             match change {
-                Change::Grants(mut state) => {
-                    state.grants = grants;
-                    running[&name].one.retry.notify_one();
-                }
                 Change::Governed(mut state, base, database) => {
-                    state.grants = grants;
+                    state.grants = catalog.grants;
+                    running[&name].one.set_max_downtime(catalog.max_downtime);
                     running[&name].one.publish(&mut state, base, database);
                 }
-                Change::Connection(state, base, source, database) => {
-                    let one = match running.remove(&name) {
-                        Some(before) => Arc::clone(&before.one),
-                        None => self.listed(&name, Vec::new())?,
+                Change::Connection(state, opened) => {
+                    let now = match (running.remove(&name), state) {
+                        (Some(before), Some(mut state)) => {
+                            let one = Arc::clone(&before.one);
+                            state.grants = catalog.grants;
+                            one.set_max_downtime(catalog.max_downtime);
+                            one.publish(&mut state, opened.base, opened.database);
+                            drop(state);
+                            Running::new(one, catalog.connection, opened.source, opened.outage)
+                        }
+                        _ => self.serve(&name, catalog, opened)?,
                     };
-                    let mut state = match state {
-                        Some(state) => state,
-                        None => Arc::clone(&one.state).lock_owned().await,
-                    };
-                    state.grants = grants;
-                    one.publish(&mut state, base, database);
-                    drop(state);
-                    running.insert(name, Running::new(one, connection, Some(source)));
+                    running.insert(name, now);
                 }
             }
         }
@@ -357,33 +416,27 @@ impl Catalogs {
         match running {
             Some(running) if running.connection == *connection => {
                 let state = Arc::clone(&running.one.state).lock_owned().await;
-                let Some(base) = state.base.clone() else {
-                    return Ok(Change::Grants(state));
+                let base = match state.base.refreshed().await? {
+                    None => state.base.clone(),
+                    Some((now, problems)) => {
+                        if !problems.is_empty() {
+                            let problems: Vec<_> = problems.iter().map(|(of, why)| format!("{of}: {why}")).collect();
+                            return Err(problems.join("; "));
+                        }
+                        now
+                    }
                 };
-                let base = base.refreshed().await?.map_or(base, |(now, _)| now);
                 let database = governed(&base, grants, self.knows_clients)?;
                 Ok(Change::Governed(state, base, database))
             }
             running => {
-                let (base, source) = open(name, connection).await?;
-                let database = governed(&base, grants, self.knows_clients)?;
+                let opened = open_governed(name, catalog, self.knows_clients).await?;
                 let state = match running {
                     Some(running) => Some(Arc::clone(&running.one.state).lock_owned().await),
                     None => None,
                 };
-                Ok(Change::Connection(state, base, source, database))
+                Ok(Change::Connection(state, opened))
             }
         }
     }
-}
-
-/// Opens each, and says what is wrong with any.
-pub async fn check(config: &Config, knows_clients: bool) -> Vec<String> {
-    let mut problems = Vec::new();
-    for (name, Catalog { connection, grants, .. }) in config {
-        let opened = open(name, connection).await;
-        let checked = opened.and_then(|(base, _)| governed(&base, grants, knows_clients).map(drop));
-        problems.extend(checked.err().map(|why| format!("{name}: {why}")));
-    }
-    problems
 }

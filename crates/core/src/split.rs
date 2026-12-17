@@ -29,6 +29,7 @@ use futures::TryStreamExt;
 
 use crate::context::{self, Scope};
 use crate::database::Database;
+use crate::error::unavailable;
 use crate::transaction::Transactions;
 use crate::write::{Output, Plan};
 
@@ -51,6 +52,13 @@ impl fmt::Debug for Part {
 
 impl Part {
     async fn read(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
+        let rows = self.rows(plan).await.map_err(|error| unavailable(&self.name, error))?;
+        let (schema, name) = (rows.schema(), self.name.clone());
+        let rows = rows.map_err(move |error| unavailable(&name, error));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
+    }
+
+    async fn rows(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let transaction = match &self.transactions {
             Some(transactions) => transactions.get_or_begin(&self.name, &*self.database).await?,
             None => self.database.begin(true).await?,

@@ -89,7 +89,7 @@ struct Flags {
     #[arg(long, value_name = "MIB", default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
     client_memory_limit: u32,
 
-    /// Open everything, say what is wrong with it, and exit
+    /// Open everything as it would be to start, say what is wrong with it, and exit
     #[arg(long)]
     check: bool,
 
@@ -177,17 +177,24 @@ async fn run(flags: Flags) -> Result<(), String> {
     let auth = auth(&flags)?;
     let knows_clients = matches!(auth, Auth::Oidc(_));
     let config = config::load(&flags.connections, &flags.perms)?;
+    let names: Vec<String> = config.keys().cloned().collect();
+    let (ready, opened) = tokio::join!(auth.ready(), catalogs::open_all(config, knows_clients));
+    let opened = match (ready, opened) {
+        (Ok(()), Ok(opened)) => opened,
+        (ready, opened) => {
+            let problems: Vec<String> = ready.err().into_iter().chain(opened.err().into_iter().flatten()).collect();
+            return Err(problems.join("\n"));
+        }
+    };
     if flags.check {
-        let problems = catalogs::check(&config, knows_clients).await;
-        return if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) };
+        return Ok(());
     }
     let listener = bound(flags.addr.as_deref()).await?;
     let at = listener.local_addr().map_err(|e| e.to_string())?;
 
-    let names: Vec<String> = config.keys().cloned().collect();
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
     let served = Arc::new(Served::within(memory, flags.idle_transaction_timeout, Events::default()));
-    let catalogs = Catalogs::start(Arc::clone(&served), knows_clients, config).await?;
+    let (catalogs, mut failures) = Catalogs::start(Arc::clone(&served), knows_clients, opened).await?;
     if matches!(auth, Auth::None) {
         warn!("--no-auth: anyone who can reach {at} is served");
     }
@@ -205,13 +212,23 @@ async fn run(flags: Flags) -> Result<(), String> {
     let serving = axum::serve(listener, service).with_graceful_shutdown(async move {
         let _ = closing.wait_for(|closing| *closing).await;
     });
-    let serving = tokio::spawn(async move { serving.await });
+    let mut serving = tokio::spawn(async move { serving.await });
     info!("listening on {at}");
     for name in names {
         info!("attach with: ATTACH 'n6k://{}' AS {name} (TYPE n6k);", dialable(at));
     }
 
-    signalled(&flags, &catalogs).await?;
+    let stopped_by = tokio::select! {
+        signalled = signalled(&flags, &catalogs) => signalled,
+        Some(why) = failures.recv() => Err(why),
+        served = &mut serving => {
+            return Err(match served {
+                Ok(Err(why)) => format!("no longer listening: {why}"),
+                Err(why) => format!("no longer listening: {why}"),
+                Ok(Ok(())) => "no longer listening".to_owned(),
+            });
+        }
+    };
     info!("shutting down");
     let _ = close.send(true);
     let stopped = timeout(GRACE, async {
@@ -223,7 +240,7 @@ async fn run(flags: Flags) -> Result<(), String> {
     if stopped.await.is_err() {
         warn!("stopped with clients still connected");
     }
-    Ok(())
+    stopped_by
 }
 
 fn dialable(at: SocketAddr) -> String {
