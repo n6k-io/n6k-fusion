@@ -27,7 +27,7 @@ pub async fn connect(database: &str, port: u16) -> Result<Client, tokio_postgres
 
 pub struct InPostgres {
     pub admin: Client,
-    served: Arc<PostgresDatabase>,
+    pub served: Arc<PostgresDatabase>,
     _alone: MutexGuard<'static, ()>,
 }
 

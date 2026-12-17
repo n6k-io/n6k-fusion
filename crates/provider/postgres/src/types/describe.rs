@@ -7,7 +7,7 @@ use tokio_postgres::{Client, Row};
 
 use super::{Base, of_base};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Column {
     pub name: String,
     /// Its table's oid and its number there, as Postgres describes result columns.

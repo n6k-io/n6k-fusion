@@ -4,6 +4,7 @@ mod connector;
 mod sql;
 mod transaction;
 mod types;
+mod watch;
 mod write;
 
 use std::any::Any;
@@ -19,6 +20,7 @@ use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
 use crate::transaction::{Transaction, stream};
 use crate::types::{Described, Tables, describe};
+pub use crate::watch::{CHANNEL, Changes, TRIGGER, WatchError};
 use crate::write::Writer;
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
 use n6k_fusion_core::split;
@@ -72,6 +74,18 @@ impl PostgresDatabase {
         let missing = missing.map(|(s, t)| (format!("{s}.{t}"), "no such table, or it has no columns".to_owned()));
         let missing = missing.collect();
         Ok((Self { asked, tables, connector, described: Arc::new(described) }, missing))
+    }
+
+    /// It as it is now, as `reopened` gives it; `None` if it is as it was.
+    pub async fn refreshed(&self) -> Result<Option<(Self, Problems)>, String> {
+        let keys = |table: &TableInfo| (table.primary_keys.clone(), table.unique_keys.clone(), table.row_ids);
+        let (now, problems) = Self::open(Arc::clone(&self.connector), self.asked.clone()).await?;
+        let same = now.described == self.described && now.tables.iter().map(keys).eq(self.tables.iter().map(keys));
+        Ok((!same).then_some((now, problems)))
+    }
+
+    pub async fn changes(&self) -> Result<Changes, WatchError> {
+        Changes::of(Arc::clone(&self.connector)).await
     }
 }
 

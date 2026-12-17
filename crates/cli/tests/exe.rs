@@ -1,0 +1,397 @@
+//! Starts the exe, and is its client. Serves files alone: Postgres has tests of its own.
+#![cfg(unix)]
+
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::routing::get;
+use axum::{Json, Router};
+use datafusion::parquet::arrow::ArrowWriter;
+use futures::{SinkExt, StreamExt};
+use jsonwebtoken::jwk::Jwk;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use n6k_fusion_core::database::Database;
+use n6k_fusion_crossing::frame::{self, *};
+use n6k_fusion_provider_n6k::{N6kDatabase, Remote, WebSocket};
+use n6k_fusion_testing::client::Client;
+use n6k_fusion_testing::memory::{batch, row, rows};
+use n6k_fusion_testing::plans::all_of;
+use n6k_fusion_testing::{run, serving};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+const FILES: &str = "lake: { files: { items: items.parquet, hidden: items.parquet } }";
+const ALL: &str = "catalogs: { lake: { tables: { items: { select: true } } } }";
+const SOON: Duration = Duration::from_secs(15);
+
+/// Where the exe finds what it serves: three rows, the first two of the category `x`.
+struct Folder(TempDir);
+
+impl Folder {
+    fn new(connections: &str, perms: &str) -> Self {
+        let folder = Self(TempDir::new().unwrap());
+        let rows = batch(&[row(1, "ann", 1.0, "x"), row(2, "bob", 2.0, "x"), row(3, "cy", 3.0, "y")]);
+        let file = File::create(folder.path().join("items.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, rows.schema(), None).unwrap();
+        writer.write(&rows).unwrap();
+        writer.close().unwrap();
+        folder.write("connections.yml", connections);
+        folder.write("perms.yml", perms);
+        folder
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.path().join(name), text).unwrap();
+    }
+
+    fn command(&self, flags: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_n6k-fusion"));
+        command.arg("--connections").arg(self.path().join("connections.yml"));
+        command.arg("--perms").arg(self.path().join("perms.yml")).args(flags);
+        command.env_remove("PORT").stderr(Stdio::piped());
+        command
+    }
+
+    fn start(&self, flags: &[&str]) -> Exe {
+        self.start_at("127.0.0.1:0", flags)
+    }
+
+    fn start_at(&self, addr: &str, flags: &[&str]) -> Exe {
+        let mut child = self.command(flags).args(["--addr", addr]).spawn().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (sender, log) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+        });
+        let mut exe = Exe { child, log: Mutex::new(log), said: String::new(), at: String::new() };
+        let line = exe.says("listening on ");
+        exe.at = line.rsplit(' ').next().unwrap().to_owned();
+        exe
+    }
+
+    fn checked(&self, flags: &[&str]) -> (bool, String) {
+        let done = self.command(flags).arg("--check").output().unwrap();
+        (done.status.success(), String::from_utf8(done.stderr).unwrap())
+    }
+}
+
+struct Exe {
+    child: Child,
+    log: Mutex<Receiver<String>>,
+    said: String,
+    at: String,
+}
+
+impl Drop for Exe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Exe {
+    fn says(&mut self, what: &str) -> String {
+        let until = Instant::now() + SOON;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let line = self
+                .log
+                .get_mut()
+                .unwrap()
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no {what:?} in:\n{}", self.said));
+            self.said.push_str(&line);
+            self.said.push('\n');
+            if line.contains(what) {
+                return line;
+            }
+        }
+    }
+
+    fn signal(&self, name: &str) {
+        assert!(Command::new("kill").args([name, &self.child.id().to_string()]).status().unwrap().success());
+    }
+
+    async fn open(&self, token: &str, catalog: &str) -> Result<N6kDatabase, String> {
+        let remote = Remote::new(WebSocket::new(&format!("n6k://{}", self.at)).unwrap(), token);
+        N6kDatabase::open(&remote, catalog).await.map(|(database, _)| database).map_err(|e| e.to_string())
+    }
+
+    /// The ids of `main.items`.
+    async fn read(&self, token: &str, catalog: &str) -> Result<Vec<i64>, String> {
+        let database: Arc<dyn Database> = Arc::new(self.open(token, catalog).await?);
+        let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
+        let read = client.alone(1, &all_of(&["main", "items"])).await?;
+        let mut ids: Vec<i64> = rows(&read).into_iter().map(|row| row.0).collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+}
+
+type Raw = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn raw(exe: &Exe, token: &str) -> Raw {
+    let (mut socket, _) = connect_async(format!("ws://{}/ws", exe.at)).await.unwrap();
+    let hello = vec![
+        ("t", FT_HELLO.into()),
+        ("protocol_version", PROTOCOL_VERSION.into()),
+        ("token", token.into()),
+        ("capabilities", strings(&["crossing", "mcp"])),
+    ];
+    socket.send(Message::Binary(frame::encode(hello, &[]).into())).await.unwrap();
+    socket
+}
+
+async fn heard(socket: &mut Raw) -> frame::Header {
+    match next(socket).await {
+        Message::Binary(raw) => decode(&raw).unwrap().0,
+        other => panic!("not a frame: {other:?}"),
+    }
+}
+
+async fn next(socket: &mut Raw) -> Message {
+    loop {
+        let message = tokio::time::timeout(SOON, socket.next()).await.unwrap().unwrap().unwrap();
+        if !message.is_ping() {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn serves_what_is_granted() {
+    let perms = "catalogs: { lake: { tables: { items: { select: \"cat = 'x'\" } } } }";
+    let folder = Folder::new(FILES, perms);
+    let exe = folder.start(&["--api-key", "s3cret"]);
+    run(async {
+        assert_eq!(exe.read("s3cret", "lake").await, Ok(vec![1, 2]));
+        let names = |database: &N6kDatabase| database.tables().into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(names(&exe.open("s3cret", "lake").await.unwrap()), ["items"]);
+        assert!(exe.open("s3cret", "pond").await.is_err());
+        for token in ["", "wr0ng"] {
+            assert_eq!(exe.open(token, "lake").await.err().as_deref(), Some("unauthorized"));
+        }
+        let get = |path: &str| reqwest::get(format!("http://{}{path}", exe.at));
+        assert_eq!(get("/healthz").await.unwrap().text().await.unwrap(), "ok\n");
+        let mode: Value = get("/.well-known/n6k-auth").await.unwrap().json().await.unwrap();
+        assert_eq!(mode, json!({ "mode": "api_key" }));
+    });
+    let Exe { said, .. } = &exe;
+    assert!(!said.contains("wr0ng") && !said.contains("s3cret"), "{said}");
+}
+
+#[test]
+fn listens_before_it_has_opened_anything() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let connections = format!("{FILES}\nlate: {{ n6k: 'n6k://{}' }}", silent.local_addr().unwrap());
+    let perms =
+        "catalogs: { lake: { tables: { items: { select: true } } }, late: { tables: { '*': { select: true } } } }";
+    let folder = Folder::new(&connections, perms);
+    let exe = folder.start(&["--no-auth"]);
+    run(async {
+        assert_eq!(exe.read("", "lake").await, Ok(vec![1, 2, 3]));
+        let mut socket = raw(&exe, "").await;
+        assert_eq!(heard(&mut socket).await.frame_type(), FT_HELLO_ACK);
+        let open = vec![("t", FT_OPEN.into()), ("ns", 1.into()), ("catalog", "late".into())];
+        socket.send(Message::Binary(frame::encode(open, &[]).into())).await.unwrap();
+        assert_eq!(heard(&mut socket).await.frame_type(), FT_OPEN_PENDING);
+    });
+}
+
+#[test]
+fn what_fails_to_open_is_tried_again() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let connections = format!("up: {{ n6k: {{ url: 'n6k://{free}', token: key, catalog: lake }} }}");
+    let folder = Folder::new(&connections, "catalogs: { up: { tables: { '*': { select: true } } } }");
+    let mut exe = folder.start(&["--no-auth"]);
+    exe.says("up is not open, and will be tried again");
+    run(async {
+        let why = exe.open("", "up").await.err().unwrap();
+        assert_eq!(why, "up is not available: see the server's log");
+    });
+    let upstream = Folder::new(FILES, ALL);
+    let _upstream = upstream.start_at(&free, &["--api-key", "key"]);
+    exe.says("up is open");
+    run(async { assert_eq!(exe.read("", "up").await, Ok(vec![1, 2, 3])) });
+}
+
+#[test]
+fn reloads() {
+    let folder = Folder::new(FILES, ALL);
+    let mut exe = folder.start(&["--no-auth"]);
+    run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![1, 2, 3])) });
+
+    folder.write("perms.yml", "catalogs: { lake: { tables: { items: { select: id = 2 } } } }");
+    exe.signal("-HUP");
+    exe.says("reloaded");
+    run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![2])) });
+
+    for (connections, perms, why) in [
+        (FILES, "catalogs: { lake: { tables: { items: { selct: true } } } }", "\"selct\" is not one of"),
+        (FILES, "catalogs: { lake: { tables: { gone: { select: true } } } }", "no such table to grant"),
+        ("lake: { files: { items: gone.parquet } }", ALL, "gone.parquet"),
+    ] {
+        folder.write("connections.yml", connections);
+        folder.write("perms.yml", perms);
+        exe.signal("-HUP");
+        let said = exe.says("not reloaded, and serving as before");
+        assert!(said.contains(why), "{said}");
+        run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![2])) });
+    }
+
+    folder.write("connections.yml", "pond: { files: { items: items.parquet } }");
+    folder.write("perms.yml", "catalogs: { pond: { tables: { items: { select: true } } } }");
+    exe.signal("-HUP");
+    exe.says(" reloaded");
+    run(async {
+        assert_eq!(exe.read("", "pond").await, Ok(vec![1, 2, 3]));
+        assert!(exe.open("", "lake").await.is_err());
+    });
+}
+
+#[test]
+fn stops_when_told_to() {
+    let folder = Folder::new(FILES, ALL);
+    let mut exe = folder.start(&["--no-auth"]);
+    run(async {
+        let mut socket = raw(&exe, "").await;
+        assert_eq!(heard(&mut socket).await.frame_type(), FT_HELLO_ACK);
+        exe.signal("-TERM");
+        match next(&mut socket).await {
+            Message::Close(Some(close)) => assert_eq!(u16::from(close.code), 1001),
+            other => panic!("not closed: {other:?}"),
+        }
+        drop(socket);
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while exe.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "it goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(exe.child.wait().unwrap().success());
+}
+
+#[test]
+fn checks() {
+    let check = |connections: &str, perms: &str, flags: &[&str]| Folder::new(connections, perms).checked(flags);
+    let (fine, said) = check(FILES, ALL, &["--no-auth"]);
+    assert!(fine, "{said}");
+    let tenant = "catalogs: { lake: { tables: { items: { select: cat = $tenant } } } }";
+    for (connections, perms, flags, why) in [
+        (FILES, ALL, &[][..], "give one of --api-key, --oidc-issuer-url or --no-auth"),
+        (FILES, ALL, &["--no-auth", "--api-key", "k"], "give one of --api-key, --oidc-issuer-url or --no-auth"),
+        (FILES, ALL, &["--oidc-issuer-url", "http://x"], "--oidc-issuer-url needs --oidc-audience"),
+        ("lake: { files: { items: '${N6K_GONE}' } }", ALL, &["--no-auth"], "N6K_GONE is not set"),
+        ("lake: { files: { items: gone.parquet } }", ALL, &["--no-auth"], "gone.parquet"),
+        (FILES, tenant, &["--api-key", "k"], "only clients that sign in by OIDC have values"),
+    ] {
+        let (fine, said) = check(connections, perms, flags);
+        assert!(!fine && said.contains(why), "{said}");
+    }
+}
+
+fn key(pem: &[u8]) -> EncodingKey {
+    EncodingKey::from_ec_pem(pem).unwrap()
+}
+
+/// An OIDC issuer of one key, named `one`.
+async fn issuer() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut public = Jwk::from_encoding_key(&key(include_bytes!("keys/issuer.pem")), Algorithm::ES256).unwrap();
+    public.common.key_id = Some("one".to_owned());
+    let keys = json!({ "keys": [public] });
+    let found = json!({ "issuer": url, "jwks_uri": format!("{url}/keys") });
+    let router = Router::new()
+        .route("/.well-known/openid-configuration", get(move || async { Json(found) }))
+        .route("/keys", get(move || async { Json(keys) }));
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    url
+}
+
+#[test]
+fn oidc() {
+    let perms = "
+catalogs:
+  lake:
+    description: Things
+    prompts: { of: { args: { who: { required: true } }, template: 'Things of {{ who }}' } }
+    tables: { items: { select: cat = $tenant, description: One thing } }";
+    run(async {
+        let issuer = issuer().await;
+        let folder = Folder::new(FILES, perms);
+        let exe = folder.start(&["--oidc-issuer-url", &issuer, "--oidc-audience", "us"]);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let token = |pem: &[u8], kid: &str, changes: Value| {
+            let mut claims = json!({ "iss": issuer, "aud": "us", "exp": now + 600, "sub": "ann", "tenant": "x" });
+            for (name, value) in changes.as_object().unwrap() {
+                claims[name] = value.clone();
+            }
+            let header = Header { kid: Some(kid.to_owned()), ..Header::new(Algorithm::ES256) };
+            encode(&header, &claims, &key(pem)).unwrap()
+        };
+        let (ours, other) = (&include_bytes!("keys/issuer.pem")[..], &include_bytes!("keys/other.pem")[..]);
+        let ann = token(ours, "one", json!({}));
+        assert_eq!(exe.read(&ann, "lake").await, Ok(vec![1, 2]));
+        assert_eq!(exe.read(&token(ours, "one", json!({ "tenant": "y" })), "lake").await, Ok(vec![3]));
+        for (what, refused) in [
+            ("expired", token(ours, "one", json!({ "exp": now - 600 }))),
+            ("not yet", token(ours, "one", json!({ "nbf": now + 600 }))),
+            ("for others", token(ours, "one", json!({ "aud": "them" }))),
+            ("of another issuer", token(ours, "one", json!({ "iss": "http://them" }))),
+            ("signed by another", token(other, "one", json!({}))),
+            ("of an unknown key", token(ours, "two", json!({}))),
+            ("no token", "ann".to_owned()),
+            ("nothing", String::new()),
+        ] {
+            assert_eq!(exe.open(&refused, "lake").await.err().as_deref(), Some("unauthorized"), "{what}");
+        }
+        let without = exe.open(&token(ours, "one", json!({ "tenant": null })), "lake").await;
+        assert!(without.err().unwrap().contains("tenant"));
+
+        mcp(&exe, &ann).await;
+    });
+}
+
+async fn mcp(exe: &Exe, token: &str) {
+    let mut socket = raw(exe, token).await;
+    while heard(&mut socket).await.frame_type() != FT_HELLO_ACK {}
+    let mut ask = async |id: u64, method: &str, params: Value| -> Value {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        socket.send(Message::text(request.to_string())).await.unwrap();
+        let Message::Text(answer) = next(&mut socket).await else { panic!("not text") };
+        if method == "initialize" {
+            let done = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            socket.send(Message::text(done.to_string())).await.unwrap();
+        }
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["id"], id);
+        answer
+    };
+    let client = json!({ "name": "test", "version": "1" });
+    let start = json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client });
+    assert_eq!(ask(1, "initialize", start).await["result"]["serverInfo"]["name"], "n6k-fusion");
+    let answer = ask(2, "tools/call", json!({ "name": "whoami", "arguments": {} })).await;
+    let who: Value = serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&who["auth"], &who["claims"]["sub"]), (&json!("oidc"), &json!("ann")));
+    let answer = ask(3, "resources/read", json!({ "uri": "n6k://docs/lake" })).await;
+    assert_eq!(answer["result"]["contents"][0]["text"], "# lake\n\nThings\n\n## items\n\nOne thing\n");
+    assert_eq!(ask(4, "resources/list", json!({})).await["result"]["resources"].as_array().unwrap().len(), 3);
+    let answer = ask(5, "prompts/get", json!({ "name": "lake_of", "arguments": { "who": "ann" } })).await;
+    assert_eq!(answer["result"]["messages"][0]["content"]["text"], "Things of ann");
+    assert!(ask(6, "prompts/get", json!({ "name": "lake_of" })).await["error"].is_object());
+}
