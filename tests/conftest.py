@@ -39,10 +39,11 @@ def database() -> PythonDatabase:
 
 
 @pytest.fixture(autouse=True)
-def released() -> Iterator[None]:
+def released(request: pytest.FixtureRequest) -> Iterator[None]:
     """A server keeps its Postgres connections until collected; the tests together would use them all."""
     yield
-    gc.collect()
+    if "pg_tables" in request.fixturenames:
+        gc.collect()
 
 
 @pytest.fixture
