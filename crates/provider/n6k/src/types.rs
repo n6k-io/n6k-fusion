@@ -1,6 +1,8 @@
 //! A remote table's columns: what the remote has them as, and what they are served as.
 
 use base64::Engine;
+use std::sync::Arc;
+
 use datafusion::arrow::datatypes::{DataType, Field};
 use n6k_fusion_core::types::{Decimal, Type, TypeError, UNSUPPORTED};
 use n6k_fusion_crossing::types::{named, said};
@@ -69,6 +71,31 @@ fn opaque(metadata: &str) -> Option<String> {
     Some(if name == "time_tz" { "TIME WITH TIME ZONE".to_owned() } else { name.to_uppercase() })
 }
 
+/// What the remote calls a type of its own that holds others: DuckDB's name, built of those of the types it holds.
+fn remote_name(field: &Field) -> Option<String> {
+    if let Ok(of) = Type::try_from(field) {
+        return Some(of.to_string());
+    }
+    if field.extension_type_name().is_some() {
+        return None;
+    }
+    Some(match field.data_type() {
+        DataType::Map(entries, _) => {
+            let DataType::Struct(parts) = entries.data_type() else { return None };
+            let [key, value] = &parts[..] else { return None };
+            format!("MAP({}, {})", remote_name(key)?, remote_name(value)?)
+        }
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            format!("{}[]", remote_name(item)?)
+        }
+        DataType::Struct(fields) => {
+            let field = |f: &Arc<Field>| Some(format!("\"{}\" {}", f.name().replace('"', "\"\""), remote_name(f)?));
+            format!("STRUCT({})", fields.iter().map(field).collect::<Option<Vec<_>>>()?.join(", "))
+        }
+        _ => return None,
+    })
+}
+
 impl Column {
     pub fn of(field: &Field) -> Result<Self, TypeError> {
         let metadata = field.extension_type_metadata().unwrap_or_default();
@@ -98,8 +125,13 @@ impl Column {
             }
             _ => {}
         }
-        let data_type = Type::try_from(field)?;
-        Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None })
+        match Type::try_from(field) {
+            Ok(data_type) => Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None }),
+            Err(error) => match remote_name(field) {
+                Some(called) => as_text(name, named(&called), &called),
+                None => Err(error),
+            },
+        }
     }
 }
 

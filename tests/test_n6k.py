@@ -370,29 +370,14 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     assert run_within(client, "SELECT n FROM d.types WHERE u8 > n") == [(1,)]
 
 
-def test_table_of_a_type_not_served(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
-    of_duckdb.con.execute("CREATE TABLE src.odd (a BIGINT, b MAP(INTEGER, INTEGER))")
-    url = of_duckdb.serve()
-    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING))
-    with pytest.raises(ValueError, match=r"d: main\.odd: .*to leave it out of"):
-        wait_until_open(server)
-    server.remove("d")
-    without = {**EVERYTHING, "main.odd": {"select": False}}
-    server.add("d", N6kRemote(url).provider("src", grants=without))
-    wait_until_open(server)
-    client = connect(host, "ann/1")
-    assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
-    with pytest.raises(duckdb.Error, match="odd"):
-        run_within(client, "SELECT * FROM d.odd")
-
-
 def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
-    of_duckdb.con.execute("CREATE TABLE src.bits AS SELECT 1 AS a, '101'::BIT AS b")
+    of_duckdb.con.execute("CREATE TABLE src.bits AS SELECT 1 AS a, '101'::BIT AS b, MAP {1: [2]} AS m, [MAP {'k': 1}] AS l")
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     client = connect(host, "ann/1")
-    assert run_within(client, "SELECT a, b::VARCHAR FROM d.bits") == [(1, "101")]
-    with pytest.raises(duckdb.Error, match='column "b": BIT is not a type n6k-fusion supports'):
-        run_within(client, "SELECT b FROM d.bits")
+    assert run_within(client, "SELECT a, b::VARCHAR, m::VARCHAR, l::VARCHAR FROM d.bits") == [(1, "101", "{1=[2]}", "[{k=1}]")]
+    for column, named in [("b", "BIT"), ("m", r"MAP\(INTEGER, INTEGER\[\]\)"), ("l", r"MAP\(VARCHAR, INTEGER\)\[\]")]:
+        with pytest.raises(duckdb.Error, match=f'column "{column}": {named} is not a type n6k-fusion supports'):
+            run_within(client, f"SELECT {column} FROM d.bits")
 
 
 def read_many(url: str, server: Server, host: str, n: int) -> None:

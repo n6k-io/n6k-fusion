@@ -21,7 +21,7 @@ use datafusion::arrow::datatypes::TimeUnit;
 use datafusion_substrait::substrait::proto::r#type::{UserDefined, parameter::Parameter};
 use serde_json::{Value as Json, json};
 
-use n6k_fusion_core::types::{ColumnError, Type, TypeError};
+use n6k_fusion_core::types::{Type, TypeError};
 
 trait InPlan {
     /// As a client says it.
@@ -76,10 +76,10 @@ pub fn readable(of: &Type) -> Json {
     in_plan(of).readable()
 }
 
-/// An error for the first column of `batch` with a value a client would not hold exactly.
-pub fn check_sent(batch: &RecordBatch) -> Result<(), ColumnError> {
-    for (field, values) in batch.schema().fields().iter().zip(batch.columns()) {
-        let wrong = |error| ColumnError { column: field.name().clone(), error };
+/// An error for the first column of `batch` with a value a client would not hold exactly. A client names them by place.
+pub fn check_sent(batch: &RecordBatch) -> Result<(), String> {
+    for (at, (field, values)) in batch.schema().fields().iter().zip(batch.columns()).enumerate() {
+        let wrong = |error: TypeError| format!("column {} of the result: {error}, which holds microseconds", at + 1);
         let of = Type::try_from(field.as_ref()).map_err(wrong)?;
         sent(&of, values).map_err(wrong)?;
     }
