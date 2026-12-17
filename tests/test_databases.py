@@ -202,12 +202,15 @@ async def test_include_conditions(server: Server, host: str, include: str, there
     assert names == (["d", "db"] if there else ["db"])
 
 
-@pytest.mark.parametrize("include, told", [("$missing = 1", False), ("$sub", True)], ids=["missing", "no condition"])
+@pytest.mark.parametrize(
+    "include, told", [("$missing = 1", 'no "missing"'), ("$sub", "not a condition")], ids=["missing", "no condition"]
+)
 def test_include_that_fails_is_logged(
-    server: Server, host: str, caplog: pytest.LogCaptureFixture, include: str, told: bool
+    server: Server, host: str, caplog: pytest.LogCaptureFixture, include: str, told: str
 ) -> None:
     server.add("d", PythonDatabase(), grants={}, include=include)
-    with pytest.raises(duckdb.Error, match="no database named d"):
-        connect(host, "ann/1")
+    for _ in range(2):
+        with pytest.raises(duckdb.Error, match="no database named d"):
+            connect(host, "ann/1")
     time.sleep(0.2)
-    assert ("not a condition" in caplog.text) is told
+    assert caplog.text.count(told) == 1

@@ -5,7 +5,7 @@ mod http;
 mod mcp;
 mod socket;
 
-use std::io::IsTerminal;
+use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -140,8 +140,24 @@ fn given(flag: &Option<String>) -> Option<String> {
     flag.clone().filter(|value| !value.is_empty())
 }
 
+/// None is any. One that is empty is refused, since it would be too.
+fn origins(flags: &Flags) -> Result<Vec<String>, String> {
+    if flags.allow_origin.iter().any(|origin| origin.trim().is_empty()) {
+        return Err("--allow-origin is empty: give an origin, or * for any".to_owned());
+    }
+    Ok(flags.allow_origin.clone())
+}
+
 fn auth(flags: &Flags) -> Result<Auth, String> {
     let (issuer, audience) = (given(&flags.oidc_issuer_url), given(&flags.oidc_audience));
+    let client = given(&flags.oidc_client_id);
+    if issuer.is_none() && (flags.no_auth || given(&flags.api_key).is_some()) {
+        for (flag, value) in [("--oidc-audience", &audience), ("--oidc-client-id", &client)] {
+            if value.is_some() {
+                return Err(format!("{flag} needs --oidc-issuer-url"));
+            }
+        }
+    }
     match (given(&flags.api_key), issuer, flags.no_auth) {
         (Some(key), None, false) => Ok(Auth::ApiKey(key)),
         (None, Some(issuer), false) => {
@@ -166,6 +182,7 @@ async fn bound(addr: Option<&str>) -> Result<TcpListener, String> {
     let listener = match addr.strip_prefix(':') {
         Some(port) => match TcpListener::bind(format!("[::]:{port}")).await {
             Ok(listener) => Ok(listener),
+            Err(e) if e.kind() == ErrorKind::AddrInUse => Err(e),
             Err(_) => TcpListener::bind(format!("0.0.0.0:{port}")).await,
         },
         None => TcpListener::bind(&addr).await,
@@ -174,7 +191,7 @@ async fn bound(addr: Option<&str>) -> Result<TcpListener, String> {
 }
 
 async fn run(flags: Flags) -> Result<(), String> {
-    let auth = auth(&flags)?;
+    let (auth, origins) = (auth(&flags)?, origins(&flags)?);
     let knows_clients = matches!(auth, Auth::Oidc(_));
     let config = config::load(&flags.connections, &flags.perms)?;
     let names: Vec<String> = config.keys().cloned().collect();
@@ -203,7 +220,7 @@ async fn run(flags: Flags) -> Result<(), String> {
     let connected = Arc::new(AtomicUsize::new(0));
     let web = Web {
         host: Arc::new(Host { served, catalogs: Arc::clone(&catalogs), auth, closing: closing.clone() }),
-        origins: flags.allow_origin.iter().filter(|origin| !origin.is_empty()).cloned().collect(),
+        origins,
         max_connections: flags.max_connections,
         connected: Arc::clone(&connected),
         resource: resource(&flags),
