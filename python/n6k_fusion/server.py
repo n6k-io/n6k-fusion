@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import inspect
+import itertools
 import logging
 import threading
 import traceback
@@ -20,6 +21,7 @@ from n6k_fusion.grants import Grants, Specs, specs_of
 from n6k_fusion.provider import Problems, Provider, apply, warn
 
 _log = logging.getLogger(__name__)
+_ids = itertools.count(1)
 
 Authenticate = Callable[[str], Awaitable[dict[str, object]] | dict[str, object]]
 
@@ -117,6 +119,8 @@ class Server:
         if idle_timeout is not None and not 0 < idle_timeout < float("inf"):
             raise ValueError("idle_timeout is a positive number of seconds, or None")
         self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout, on_event is not None)
+        self._id = next(_ids)
+        weakref.finalize(self, _log.debug, "server %d: collected", self._id).atexit = False
         self._databases: dict[str, _Served] = {}
         # Held while one of them is added, removed or found to be open, and never for long.
         self._lock = threading.Lock()
@@ -150,6 +154,7 @@ class Server:
 
     def _open(self, name: str, served: _Served, entry: _core.Entry) -> None:
         provider = served.provider
+        _log.debug("server %d: opening %s, a %s", self._id, name, type(provider).__name__)
         try:
             provider._ready()
             with provider._lock, provider._opened_here():
@@ -167,10 +172,12 @@ class Server:
                         provider._serving.append((here, name))
         except BaseException as exc:
             why = _why(exc)
+            _log.debug("server %d: %s failed to open: %s", self._id, name, why)
             if self._core.failed(name, entry, why):
                 _log.error("a database is not served: %s", why, exc_info=exc)
             served.opening.set_result(why)
         else:
+            _log.debug("server %d: %s opened, and served: %s", self._id, name, served.is_open)
             served.opening.set_result(None if served.is_open else f"{name} was removed before it was open")
 
     async def finalize(self) -> None:
@@ -217,6 +224,7 @@ class Server:
         """Stops serving ``name``, and tells the clients it was there for. A statement that runs on it finishes, and a
         transaction that has used it may still commit. The next statement on it is refused. So too wherever it is served
         by way of ``provider``."""
+        _log.debug("server %d: removing %s", self._id, name)
         with self._lock:
             served = self._entry(name)
             if not served.is_open:
@@ -270,6 +278,8 @@ class Server:
         self._loop = asyncio.get_running_loop()
         if self._on_event is not None and (self._telling is None or self._telling.get_loop() is not self._loop):
             self._telling = self._loop.create_task(_tell(self._core, self._on_event))
+        client = "{}:{}".format(*(websocket.client or ("?", "?")))
+        _log.debug("server %d: client %s: accepting", self._id, client)
         await websocket.accept()
         tasks: list[asyncio.Task[Any]] = []
         connection: Connection | None = None
@@ -331,9 +341,10 @@ class Server:
             with contextlib.suppress(WebSocketDisconnect):
                 await send(_core.hello_err(refused.exception_type, refused.message))
                 await websocket.close(code=refused.code)
-        except WebSocketDisconnect:
-            pass
+        except WebSocketDisconnect as gone:
+            _log.debug("server %d: client %s: disconnected (%s)", self._id, client, gone.code)
         finally:
+            _log.debug("server %d: client %s: over", self._id, client)
             if session is not None:
                 session._over = True
             if connection is not None:
