@@ -98,7 +98,7 @@ fn offers_only_the_capabilities_it_has() {
 
 #[test]
 fn has_function_answers() {
-    let cases: [(&str, &[&str], bool); 14] = [
+    let cases: [(&str, &[&str], bool); 15] = [
         ("*", &["DOUBLE", "DOUBLE"], true),
         ("count_star", &[], true),
         ("sum", &["DOUBLE"], true),
@@ -114,7 +114,8 @@ fn has_function_answers() {
         ("no_such_function", &[], false),
         ("count", &["TIMESTAMP_NS"], true),
         ("sum", &["UBIGINT"], false),
-        ("count", &["STRUCT(a INTEGER)"], false),
+        ("count", &["STRUCT(a INTEGER)"], true),
+        ("count", &["STRUCT(a BIT)"], false),
     ];
     run(async {
         let mut client = client().await;

@@ -7,12 +7,14 @@ mod decimal;
 mod float;
 mod int;
 mod list;
+mod structure;
 mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
 
 use datafusion::arrow::datatypes::TimeUnit;
+use datafusion_substrait::substrait::proto::r#type::{UserDefined, parameter::Parameter};
 use serde_json::{Value as Json, json};
 
 use n6k_fusion_core::types::{Type, TypeError};
@@ -40,6 +42,7 @@ fn in_plan(of: &Type) -> &dyn InPlan {
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::List(item) => item,
+        Type::Struct(fields) => fields,
     }
 }
 
@@ -66,8 +69,8 @@ pub fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
     } else if is("timestampTz") {
         Some(Ok(Type::TimestampTz))
     } else if is("struct") && node.get("names").is_none() {
-        // DataFusion's error is of its fields' names. With names, it is a table's columns.
-        Some(Err(TypeError::Unsupported("STRUCT".to_owned())))
+        // Its fields have no names. With names, it is a table's columns.
+        Some(Err(TypeError::Unsupported("a STRUCT without names".to_owned())))
     } else {
         None
     }
@@ -77,6 +80,14 @@ pub fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
 fn substrait(kind: &str, mut body: Json) -> Json {
     body["nullability"] = "NULLABILITY_NULLABLE".into();
     json!({ kind: body })
+}
+
+/// One that is still given by name where DataFusion reads it: `readable` has no other way to say it.
+pub fn of_named(named: &UserDefined) -> Option<Result<Type, TypeError>> {
+    match named.type_parameters.first()?.parameter.as_ref()? {
+        Parameter::String(name) => Some(name.parse()),
+        _ => None,
+    }
 }
 
 /// One Substrait has none for, by name.

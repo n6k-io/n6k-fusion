@@ -31,6 +31,11 @@ pub(super) trait Definition {
 
     fn name(&self) -> String;
 
+    /// How many types it is within.
+    fn depth(&self) -> usize {
+        0
+    }
+
     /// Whether there is a cast to it from another type.
     fn takes(&self, from: &Type) -> bool {
         can_cast_types(&from.into(), &self.arrow())

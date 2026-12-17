@@ -8,6 +8,7 @@ mod float;
 mod int;
 mod list;
 mod moments;
+mod structure;
 mod text;
 mod time;
 mod timestamp;
@@ -60,5 +61,6 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::List(item) => item,
+        Type::Struct(fields) => fields,
     }
 }

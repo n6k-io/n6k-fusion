@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, ListArray, StringArray, StructArray, Time64MicrosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef, UInt64Type};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::Result;
 use datafusion::logical_expr::Expr;
@@ -46,6 +47,19 @@ fn cases() -> Vec<Case> {
     let decimal_type = json!({ "decimal": { "nullability": "NULLABILITY_NULLABLE", "precision": 10, "scale": 2 } });
     let zoned = TimestampMicrosecondArray::from(vec![Some(1_000_001), None]).with_timezone("UTC");
     let unsigned = ListArray::from_iter_primitive::<UInt64Type, _, _>(vec![Some(vec![Some(u64::MAX), None]), None]);
+    let fields = vec![Field::new("a", DataType::UInt64, true), Field::new("b c", DataType::Utf8, true)];
+    let values: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(vec![Some(u64::MAX), None])),
+        Arc::new(StringArray::from(vec![None, Some("x")])),
+    ];
+    let structs = StructArray::new(fields.into(), values, Some(NullBuffer::from(vec![true, false])));
+    let of_structs = ListArray::new(
+        Arc::new(Field::new("item", structs.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([2, 0]),
+        Arc::new(structs.clone()),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let structure = named("STRUCT(a UBIGINT, \"b c\" VARCHAR)");
     vec![
         case(nullable_type("bool"), Arc::new(BooleanArray::from(vec![Some(true), None])), "true"),
         case(nullable_type("i8"), Arc::new(Int8Array::from(vec![Some(i8::MIN), None])), "-128"),
@@ -81,6 +95,8 @@ fn cases() -> Vec<Case> {
         ),
         case(nullable_type("timestampTz"), Arc::new(zoned), "1970-01-01 00:00:01.000001+00"),
         Case { named: list_of(named("UBIGINT")), held: Arc::new(unsigned), text: None },
+        Case { named: structure.clone(), held: Arc::new(structs), text: None },
+        Case { named: list_of(structure), held: Arc::new(of_structs), text: None },
     ]
 }
 
@@ -208,6 +224,17 @@ fn inserted_value_that_does_not_fit_is_refused() {
     });
 }
 
+#[test]
+fn struct_literals_are_refused() {
+    run(async {
+        let (mut client, _) = client_of(&(Arc::new(Int64Array::from(vec![1])) as _)).await;
+        let constant = cast(literal("string", "{'a': 1}"), &named("STRUCT(a INTEGER)"));
+        let select = plans::select(read(&nullable_type("i64")), 1, &[constant]);
+        let error = client.alone(1, &plans::query(select, 1)).await.unwrap_err();
+        assert!(error.contains("does not serve struct literals yet"), "{error}");
+    });
+}
+
 /// By a name, and by what Substrait and DataFusion know but fusion does not.
 #[test]
 fn others_are_refused_by_name() {
@@ -217,7 +244,7 @@ fn others_are_refused_by_name() {
     } });
     let others = [
         (named("UHUGEINT"), "UHUGEINT"),
-        (named("STRUCT(a INTEGER)"), "STRUCT(a INTEGER)"),
+        (named("STRUCT(a BIT)"), "STRUCT(a BIT)"),
         (list_of(named("BIT")), "BIT"),
         (structure, "STRUCT"),
         (large, "Decimal256"),

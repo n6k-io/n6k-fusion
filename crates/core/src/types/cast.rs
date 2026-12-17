@@ -79,7 +79,7 @@ mod tests {
     use datafusion::arrow::array::{
         AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
         Float32Array, Float64Array, Int8Array, Int32Array, Int64Array, LargeListArray, ListArray, StringArray,
-        Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        StructArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, TimestampSecondArray,
     };
     use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
     use datafusion::arrow::datatypes::{Float64Type, Int8Type, Int64Type};
@@ -210,8 +210,26 @@ mod tests {
     }
 
     #[test]
+    fn structs() {
+        let there = NullBuffer::from(vec![true, false, true]);
+        let of = |values: ArrayRef, nullable| {
+            let fields = vec![Field::new("a", values.data_type().clone(), nullable)].into();
+            StructArray::new(fields, vec![values], Some(there.clone()))
+        };
+        let given = of(Arc::new(Int64Array::from(vec![1, 1 << 40, 3])), false);
+        let made = of(Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])), true);
+        fits(given.clone(), "STRUCT(a INTEGER)", made.clone());
+        fits(given.slice(1, 2), "STRUCT(a INTEGER)", made.slice(1, 2));
+        does_not_fit(of(Arc::new(Int64Array::from(vec![1 << 40, 1, 1])), true), "STRUCT(a INTEGER)");
+    }
+
+    #[test]
     fn types_that_do_not_cast() {
         for (from, to) in [
+            ("STRUCT(a BIGINT)", "STRUCT(b BIGINT)"),
+            ("STRUCT(a BIGINT)", "STRUCT(a BIGINT, b BIGINT)"),
+            ("STRUCT(a BIGINT)", "VARCHAR"),
+            ("BIGINT", "STRUCT(a BIGINT)"),
             ("TIMESTAMPTZ", "TIMESTAMP"),
             ("BIGINT", "BIGINT[]"),
             ("VARCHAR", "VARCHAR[]"),

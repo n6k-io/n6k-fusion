@@ -6,10 +6,7 @@ use datafusion::arrow::datatypes::{DataType, Field};
 
 use super::cast::{castable, converted};
 use super::definition::{Definition, strict};
-use super::{Type, TypeError};
-
-/// A client may name a type: one nested deeper could overflow the stack, which kills the process.
-const DEEPEST: usize = 64;
+use super::{DEEPEST, Type, TypeError};
 
 /// Its items'.
 impl Definition for Box<Type> {
@@ -40,6 +37,10 @@ impl Definition for Box<Type> {
 
     fn name(&self) -> String {
         format!("{}[]", self.as_ref())
+    }
+
+    fn depth(&self) -> usize {
+        1 + self.definition().depth()
     }
 
     /// Arrow would make a list of any one value.

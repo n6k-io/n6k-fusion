@@ -46,6 +46,7 @@ mod tests {
             ("TIMESTAMP", "TIMESTAMP_NS", "TIMESTAMP_NS"),
             ("TIMESTAMP", "TIMESTAMP_MS", "TIMESTAMP"),
             ("INTEGER[]", "BIGINT[]", "BIGINT[]"),
+            ("STRUCT(a INTEGER, b DATE)", "STRUCT(a BIGINT, b DATE)", "STRUCT(a BIGINT, b DATE)"),
             ("VARCHAR", "VARCHAR", "VARCHAR"),
         ] {
             assert_eq!(of(one).common(&of(other)), Ok(of(expected)), "{one} {other}");
@@ -69,6 +70,9 @@ mod tests {
             ("TIME", "TIMESTAMP"),
             ("BIGINT[]", "DOUBLE[]"),
             ("BIGINT", "BIGINT[]"),
+            ("STRUCT(a BIGINT)", "STRUCT(b BIGINT)"),
+            ("STRUCT(a BIGINT)", "STRUCT(a BIGINT, b BIGINT)"),
+            ("STRUCT(a BIGINT)", "BIGINT"),
         ] {
             let (one, other) = (of(one), of(other));
             assert_eq!(one.common(&other), Err(TypeError::NoCommon(one.clone(), other.clone())));
@@ -110,5 +114,7 @@ mod tests {
         assert!(!of("TIMESTAMP").widens_to(&of("TIMESTAMP_NS")));
         assert!(!of("BIGINT").widens_to(&of("INTEGER")));
         assert!(!of("BIGINT").widens_to(&of("DOUBLE")));
+        assert!(of("STRUCT(a INTEGER)").widens_to(&of("STRUCT(a BIGINT)")));
+        assert!(!of("STRUCT(a TIMESTAMP)").widens_to(&of("STRUCT(a TIMESTAMP_NS)")));
     }
 }

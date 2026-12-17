@@ -58,7 +58,7 @@ fn same_value(value: &ScalarValue, of: &Type, to: &Type) -> Option<ScalarValue> 
     let held = value.to_array().ok().filter(|_| to.takes_constant(of))?;
     let made = to.fit(&held).ok()?;
     // `fit` gives the nearest float.
-    if matches!(of, Type::Float(_) | Type::List(_)) && of.fit(&made).ok()? != held {
+    if matches!(of, Type::Float(_) | Type::List(_) | Type::Struct(_)) && of.fit(&made).ok()? != held {
         return None;
     }
     ScalarValue::try_from_array(&made, 0).ok()

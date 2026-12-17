@@ -17,6 +17,7 @@ use crate::error::LinkError;
 use crate::extension::{self, CROSSING, ClauseThen, ClauseWhen, Seam, Verb};
 use crate::reader::Reader;
 use crate::types;
+use n6k_fusion_core::types::Type as Served;
 use n6k_fusion_core::write::{Action, Matched, SOURCE, TARGET, Then, When};
 
 /// A write, as it is read.
@@ -75,7 +76,7 @@ fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
 /// Substrait's takes a relation's `detail` only as bytes: its place in `details`, where it is put.
 ///
 /// A type that `types::unread` tells of. An untyped null: it has no such type. Bytes, sent as their text with `\xNN`
-/// escapes: it would keep the escapes. A list sent as its text: it would make a list of that one text.
+/// escapes: it would keep the escapes. A list or struct sent as its text: it would make a list of that one text.
 fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(), LinkError> {
     if let Some(unread) = types::unread(node) {
         *node = types::readable(&unread?);
@@ -94,6 +95,9 @@ fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(
     {
         if cast.pointer("/type/list").is_some() {
             return Err(LinkError::not_implemented("n6k-fusion does not serve list literals yet"));
+        }
+        if let Some(Ok(Served::Struct(_))) = cast.get("type").and_then(types::unread) {
+            return Err(LinkError::not_implemented("n6k-fusion does not serve struct literals yet"));
         }
         if cast.pointer("/type/binary").is_some() {
             let bytes = base64::engine::general_purpose::STANDARD.encode(unescaped(text)?);

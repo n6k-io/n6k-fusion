@@ -19,7 +19,7 @@ use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion::error::Result;
-use n6k_fusion_core::types::{Decimal, Float, Int, Type};
+use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
 pub use codec::{Encoded, decode_rows, encode};
@@ -74,6 +74,8 @@ trait InPostgres {
     }
 }
 
+impl InPostgres for Fields {}
+
 fn in_postgres(of: &Type) -> &dyn InPostgres {
     match of {
         Type::Boolean => &boolean::Boolean,
@@ -87,6 +89,7 @@ fn in_postgres(of: &Type) -> &dyn InPostgres {
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::List(item) => item,
+        Type::Struct(fields) => fields,
     }
 }
 

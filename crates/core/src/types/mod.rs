@@ -16,6 +16,7 @@ mod int;
 mod list;
 mod moments;
 mod numbers;
+mod structure;
 mod text;
 mod time;
 mod timestamp;
@@ -50,7 +51,14 @@ pub enum Type {
     /// In microseconds, and UTC.
     TimestampTz,
     List(Box<Type>),
+    /// Its fields, of which there is at least one, and none of the name of another.
+    Struct(Fields),
 }
+
+pub type Fields = Vec<(String, Type)>;
+
+/// A client may name a type: one nested deeper could overflow the stack, which kills the process.
+const DEEPEST: usize = 64;
 
 impl Type {
     fn definition(&self) -> &dyn Definition {
@@ -66,6 +74,7 @@ impl Type {
             Self::Timestamp(unit) => unit,
             Self::TimestampTz => &timestamp_tz::TimestampTz,
             Self::List(item) => item,
+            Self::Struct(fields) => fields,
         }
     }
 }
@@ -82,6 +91,7 @@ const KNOWN: &[Known] = &[
     Known::of::<TimeUnit>(),
     Known::of::<timestamp_tz::TimestampTz>(),
     Known::of::<Box<Type>>(),
+    Known::of::<Fields>(),
 ];
 
 /// How to tell a type before there is a `Type` to ask.
@@ -171,6 +181,7 @@ impl FromStr for Type {
 
     fn from_str(name: &str) -> Result<Self, TypeError> {
         let found = KNOWN.iter().find_map(|known| (known.from_name)(name.trim()));
+        let found = found.filter(|of| of.definition().depth() <= DEEPEST);
         found.ok_or_else(|| TypeError::Unsupported(name.to_owned()))
     }
 }
@@ -179,7 +190,7 @@ impl FromStr for Type {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::{Fields, IntervalUnit};
+    use datafusion::arrow::datatypes::IntervalUnit;
 
     use super::*;
 
@@ -202,7 +213,11 @@ mod tests {
         let list = |of: &Type| Type::List(Box::new(of.clone()));
         let lists: Vec<Type> = scalars.iter().map(list).collect();
         let nested: Vec<Type> = lists.iter().map(list).collect();
-        [scalars, lists, nested].concat()
+        let names = ["a", "With Space", "q\"uote", "select", "é,)(", "x[]"];
+        let fields = scalars.iter().chain(&lists).enumerate();
+        let whole = Type::Struct(fields.map(|(i, of)| (format!("{}{i}", names[i % 6]), of.clone())).collect());
+        let structs = vec![whole.clone(), list(&whole), Type::Struct(vec![("inner".to_owned(), list(&whole))])];
+        [scalars, lists, nested, structs].concat()
     }
 
     fn of(data_type: DataType) -> Result<Type, TypeError> {
@@ -233,6 +248,13 @@ mod tests {
             ("HUGEINT", decimal(38, 0)),
             ("DECIMAL(5)", decimal(5, 0)),
             ("decimal (5, 2)[]", Type::List(Box::new(decimal(5, 2)))),
+            (
+                "struct( Xy  decimal(5,2) [] ,\"b\"\"c\" TIMESTAMP WITH TIME ZONE)",
+                Type::Struct(vec![
+                    ("Xy".to_owned(), Type::List(Box::new(decimal(5, 2)))),
+                    ("b\"c".to_owned(), Type::TimestampTz),
+                ]),
+            ),
         ] {
             assert_eq!(name.parse(), Ok(expected), "{name}");
         }
@@ -241,6 +263,8 @@ mod tests {
     #[test]
     fn names_of_no_type() {
         let deep = format!("BIGINT{}", "[]".repeat(1_000_000));
+        let deep_struct = format!("{}BIGINT{}", "STRUCT(a ".repeat(100_000), ")".repeat(100_000));
+        let deep_in_both = format!("{}BIGINT{}", "STRUCT(a ".repeat(33), "[])".repeat(33));
         for name in [
             "MONEY",
             "",
@@ -249,8 +273,21 @@ mod tests {
             "DECIMAL(3,4)",
             "DECIMAL(0,0)",
             "DECIMAL(3,-1)",
-            "STRUCT(a INTEGER)",
+            "STRUCT",
+            "STRUCT()",
+            "STRUCT(a)",
+            "STRUCT(a MONEY)",
+            "STRUCT(a INTEGER",
+            "STRUCT(a INTEGER))",
+            "STRUCT(a INTEGER,)",
+            "STRUCT(a INTEGER) (b INTEGER)",
+            "STRUCT(\"a INTEGER)",
+            "STRUCT(a INTEGER, a BIGINT)",
+            "BIGINT[3]",
+            &"STRUCT(a ".repeat(100_000),
             &deep,
+            &deep_struct,
+            &deep_in_both,
         ] {
             assert_eq!(name.parse::<Type>(), Err(TypeError::Unsupported(name.to_owned())));
         }
@@ -291,6 +328,7 @@ mod tests {
 
     #[test]
     fn arrow_types_that_are_not_supported() {
+        let field = |name: &str, of: DataType| Field::new(name, of, true);
         for data_type in [
             DataType::Null,
             DataType::Float16,
@@ -298,9 +336,13 @@ mod tests {
             DataType::Decimal128(10, -2),
             DataType::Duration(TimeUnit::Second),
             DataType::Interval(IntervalUnit::MonthDayNano),
-            DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int64, true)])),
+            DataType::Struct(Default::default()),
+            DataType::Struct(vec![field("a", DataType::Int64), field("a", DataType::Utf8)].into()),
         ] {
             assert_eq!(of(data_type.clone()), Err(TypeError::Unsupported(data_type.to_string())));
         }
+        let inside = DataType::Duration(TimeUnit::Second);
+        let error = of(DataType::Struct(vec![field("a", inside.clone())].into())).unwrap_err();
+        assert_eq!(error, TypeError::Unsupported(inside.to_string()));
     }
 }

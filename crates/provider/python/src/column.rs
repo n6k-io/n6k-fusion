@@ -17,7 +17,7 @@ use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use crate::types::in_python;
 
@@ -47,6 +47,7 @@ pub enum Kind {
     DateTime,
     Decimal,
     List,
+    Dict,
 }
 
 impl Kind {
@@ -62,6 +63,7 @@ impl Kind {
             Kind::DateTime => "datetime",
             Kind::Decimal => "Decimal",
             Kind::List => "list",
+            Kind::Dict => "dict",
         }
     }
 }
@@ -87,6 +89,8 @@ fn kind(value: &Bound<'_, PyAny>) -> PyResult<Kind> {
         Kind::Bytes
     } else if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
         Kind::List
+    } else if value.is_instance_of::<PyDict>() {
+        Kind::Dict
     } else if is_a(value, &DATETIME, "datetime", "datetime")? {
         Kind::DateTime
     } else if is_a(value, &DATE, "datetime", "date")? {
@@ -107,24 +111,23 @@ fn is_numpy(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 fn cells<'py>(items: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>) -> PyResult<Vec<Cell<'py>>> {
-    items
-        .map(|item| {
-            let mut item = item?;
-            if item.is_none() {
-                return Ok(None);
-            }
-            let plain = item.is_exact_instance_of::<PyInt>()
-                || item.is_exact_instance_of::<PyFloat>()
-                || item.is_exact_instance_of::<PyString>();
-            if !plain && is_numpy(&item)? {
-                item = item.call_method0("tolist")?;
-                if item.is_none() {
-                    return Ok(None);
-                }
-            }
-            Ok(Some((kind(&item)?, item)))
-        })
-        .collect()
+    items.map(|item| cell(item?)).collect()
+}
+
+pub fn cell(mut item: Bound<'_, PyAny>) -> PyResult<Cell<'_>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    let plain = item.is_exact_instance_of::<PyInt>()
+        || item.is_exact_instance_of::<PyFloat>()
+        || item.is_exact_instance_of::<PyString>();
+    if !plain && is_numpy(&item)? {
+        item = item.call_method0("tolist")?;
+        if item.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some((kind(&item)?, item)))
 }
 
 /// A column, of the type `to` or else the one its values tell.
@@ -173,6 +176,7 @@ fn told_by(cells: &[Cell<'_>]) -> PyResult<Type> {
         Some(Kind::Time) => Type::Time,
         Some(Kind::Decimal) => Type::Decimal(Decimal::DEFAULT),
         Some(Kind::List) => Type::List(Box::new(told_by(&items_of(cells)?.1)?)),
+        Some(Kind::Dict) => return wrong(format!("its dicts do not tell the types of their fields: {DECLARE}")),
         Some(Kind::DateTime) => {
             let mut zoned =
                 cells.iter().flatten().map(|(_, value)| Ok::<_, PyErr>(!value.call_method0("utcoffset")?.is_none()));
