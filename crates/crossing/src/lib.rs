@@ -4,6 +4,7 @@ pub mod event;
 pub mod frame;
 mod idle;
 mod plan;
+mod reader;
 mod rpc;
 mod security;
 pub mod served;

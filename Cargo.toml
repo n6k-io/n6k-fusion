@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/core", "crates/crossing", "crates/provider/files", "crates/provider/n6k", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/testing"]
+members = ["crates/core", "crates/crossing", "crates/provider/files", "crates/provider/n6k", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/testing"]
 
 [workspace.package]
 version = "0.0.1"

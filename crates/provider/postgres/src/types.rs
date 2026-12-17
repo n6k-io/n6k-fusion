@@ -25,7 +25,7 @@ const MAX_DECIMAL_DIGITS: i32 = 38;
 const EPOCH_DAYS: i32 = 10_957;
 const EPOCH_MICROS: i64 = 946_684_800_000_000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Column {
     pub name: String,
     /// Its table's oid and its number there, as Postgres describes result columns.

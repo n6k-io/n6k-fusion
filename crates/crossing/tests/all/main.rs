@@ -9,6 +9,7 @@ mod memory;
 mod nested;
 mod opening;
 mod pieces;
+mod recorded;
 mod security;
 mod wire;
 mod writes;

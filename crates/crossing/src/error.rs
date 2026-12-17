@@ -19,6 +19,10 @@ impl LinkError {
         Self { exception_type: "Permission", message: message.into() }
     }
 
+    pub fn refused(what: impl std::fmt::Display) -> Self {
+        Self::permission(format!("n6k-fusion refuses {what}"))
+    }
+
     pub fn interrupted(message: impl Into<String>) -> Self {
         Self { exception_type: "INTERRUPT", message: message.into() }
     }

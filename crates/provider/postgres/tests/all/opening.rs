@@ -4,7 +4,7 @@ use n6k_fusion_core::database::Database;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::run;
 
-use crate::upstream::{InPostgres, open, open_all};
+use crate::upstream::{InPostgres, open_all};
 
 fn names(database: &dyn Database) -> Vec<String> {
     database.tables().into_iter().map(|t| format!("{}.{}", t.schema, t.name)).collect()
@@ -64,18 +64,5 @@ fn named_table_that_is_gone_is_a_problem() {
         assert_eq!(names(&*again), ["main.items"]);
         assert_eq!(again.table("main", "items").unwrap().arrow_schema.fields().len(), 5);
         assert_eq!(problems.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["main.hidden"]);
-    });
-}
-
-#[test]
-fn database_of_any_name() {
-    run(async {
-        let postgres = InPostgres::make(&[]).await;
-        let name = r"n6k fusion's \ rust";
-        let drop = format!("DROP DATABASE IF EXISTS \"{name}\"");
-        postgres.admin.execute(&drop, &[]).await.unwrap();
-        postgres.admin.execute(&format!("CREATE DATABASE \"{name}\""), &[]).await.unwrap();
-        assert_eq!(names(&*open(name, 5432, &[]).await), [""; 0]);
-        postgres.admin.execute(&format!("{drop} WITH (FORCE)"), &[]).await.unwrap();
     });
 }

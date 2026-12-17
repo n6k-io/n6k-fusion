@@ -28,7 +28,7 @@ pub enum Output {
     Count(usize),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Rows {
     pub schema: SchemaRef,
     pub batches: Vec<RecordBatch>,
