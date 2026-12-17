@@ -527,7 +527,9 @@ impl Statement {
     ) -> Result<(), LinkError> {
         let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {
-            let batch = positional(&batch?)?;
+            let batch = batch?;
+            crate::types::check_sent(&batch)?;
+            let batch = positional(&batch)?;
             rows.send(&batch).await?;
             count.fetch_add(batch.num_rows() as u64, Ordering::SeqCst);
         }

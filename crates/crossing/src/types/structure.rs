@@ -1,12 +1,17 @@
-use n6k_fusion_core::types::{Fields, Type};
+use datafusion::arrow::array::{ArrayRef, AsArray};
+use n6k_fusion_core::types::{Fields, Type, TypeError};
 use serde_json::Value as Json;
 
-use super::{InPlan, named, to_client};
+use super::{InPlan, named, sent, to_client};
 
 impl InPlan for Fields {
     /// Substrait's own has no names for its fields.
     fn said(&self) -> Json {
         named(&Type::Struct(self.clone()).to_string())
+    }
+
+    fn sent(&self, values: &ArrayRef) -> Result<(), TypeError> {
+        self.iter().zip(values.as_struct().columns()).try_for_each(|((_, of), values)| sent(of, values))
     }
 
     fn to_client(&self) -> Option<Type> {

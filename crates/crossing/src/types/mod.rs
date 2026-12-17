@@ -16,12 +16,12 @@ mod time;
 mod timestamp;
 mod timestamp_tz;
 
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion_substrait::substrait::proto::r#type::{UserDefined, parameter::Parameter};
 use serde_json::{Value as Json, json};
 
-use n6k_fusion_core::types::{Type, TypeError};
+use n6k_fusion_core::types::{ColumnError, Type, TypeError};
 
 trait InPlan {
     /// As a client says it.
@@ -35,6 +35,11 @@ trait InPlan {
     /// What a client that has no such type calls it; `None` if every client has it.
     fn to_client(&self) -> Option<Type> {
         None
+    }
+
+    /// An error if a client would not hold all of `values` exactly.
+    fn sent(&self, _values: &ArrayRef) -> Result<(), TypeError> {
+        Ok(())
     }
 
     /// A value of it, in an array of one, as a literal Substrait has; `None` if it goes as its text.
@@ -69,6 +74,20 @@ pub fn said(of: &Type) -> Json {
 
 pub fn readable(of: &Type) -> Json {
     in_plan(of).readable()
+}
+
+/// An error for the first column of `batch` with a value a client would not hold exactly.
+pub fn check_sent(batch: &RecordBatch) -> Result<(), ColumnError> {
+    for (field, values) in batch.schema().fields().iter().zip(batch.columns()) {
+        let wrong = |error| ColumnError { column: field.name().clone(), error };
+        let of = Type::try_from(field.as_ref()).map_err(wrong)?;
+        sent(&of, values).map_err(wrong)?;
+    }
+    Ok(())
+}
+
+fn sent(of: &Type, values: &ArrayRef) -> Result<(), TypeError> {
+    in_plan(of).sent(values)
 }
 
 pub fn to_client(of: &Type) -> Option<Type> {
