@@ -109,7 +109,8 @@ def test_grants_of_a_replaced_table(functions: PythonDatabase, con: duckdb.DuckD
         functions.table("items", lambda: {"other": [1]}, replace=True)
     functions.set_grants({"*": {"select": "id > 2"}})
     functions.table("items", lambda: {"id": [2, 3]}, replace=True)
-    assert_eventually_equals(lambda: rows(con), [(3,)])
+    assert_eventually_equals(lambda: columns(con), ITEMS)
+    assert rows(con) == [(3,)]
 
 
 def test_removed_table_leaves_an_rpc_of_its_name_as_it_was(
@@ -156,9 +157,12 @@ def test_derived_of_a_replaced_table(functions: PythonDatabase, con: duckdb.Duck
     functions.table("items", lambda: {"name": ["a"]}, replace=True)
     with pytest.raises(duckdb.Error, match="KeyError.*id"):
         rows(con, "twice")
-    assert_eventually_equals(lambda: rows(con), [("a",)])
+    twice = ("twice", "id", "BIGINT")
+    assert_eventually_equals(lambda: columns(con), [("items", "name", "VARCHAR"), twice])
+    assert rows(con) == [("a",)]
     second.derive("twice", replace=True)(lambda rows: {"n": [len(rows["name"])]})
-    assert_eventually_equals(lambda: rows(con, "twice"), [(1,)])
+    assert_eventually_equals(lambda: columns(con), [("items", "name", "VARCHAR"), ("twice", "n", "BIGINT")])
+    assert rows(con, "twice") == [(1,)]
 
 
 def test_table_with_derived_is_not_removed(functions: PythonDatabase, con: duckdb.DuckDBPyConnection) -> None:

@@ -1,4 +1,4 @@
-"""The captured read queries: same rows as pykit's DuckDB server, and the whole query runs on the server."""
+"""Read queries: same rows as local DuckDB, and the whole query runs on the server."""
 
 import math
 
@@ -24,47 +24,19 @@ ORDERS = pa.table(
     }
 )
 
-# Rows as pykit's DuckDB server returned them, sorted by repr.
 QUERIES = {
-    "scan": (
-        "SELECT * FROM db.main.items",
-        [(1, "a", 1.5, "x"), (2, "b", 2.0, "y"), (3, "c", 3.25, "x"), (4, "d", 10.0, "y")],
-    ),
-    "project_filter": (
-        "SELECT name, price*2 AS p2 FROM db.main.items WHERE price > 2 AND cat = 'x'",
-        [("c", 6.5)],
-    ),
-    "limit_sort": (
-        "SELECT * FROM db.main.items ORDER BY price DESC LIMIT 2",
-        [(3, "c", 3.25, "x"), (4, "d", 10.0, "y")],
-    ),
-    "agg": (
-        "SELECT cat, count(*), sum(price), avg(price) FROM db.main.items GROUP BY cat",
-        [("x", 2, 4.75, 2.375), ("y", 2, 12.0, 6.0)],
-    ),
-    "join": (
-        "SELECT i.name, o.qty FROM db.main.items i JOIN db.main.orders o ON o.item_id = i.id",
-        [("a", 2), ("c", 1), ("c", 5)],
-    ),
+    "scan": "SELECT * FROM db.main.items",
+    "project_filter": "SELECT name, price*2 AS p2 FROM db.main.items WHERE price > 2 AND cat = 'x'",
+    "limit_sort": "SELECT * FROM db.main.items ORDER BY price DESC LIMIT 2",
+    "agg": "SELECT cat, count(*), sum(price), avg(price) FROM db.main.items GROUP BY cat",
+    "join": "SELECT i.name, o.qty FROM db.main.items i JOIN db.main.orders o ON o.item_id = i.id",
     "in_like_case": (
-        (
-            "SELECT CASE WHEN price > 3 THEN 'hi' ELSE 'lo' END, upper(name) FROM db.main.items "
-            "WHERE id IN (1,2) OR name LIKE 'c%'"
-        ),
-        [("hi", "C"), ("lo", "A"), ("lo", "B")],
+        "SELECT CASE WHEN price > 3 THEN 'hi' ELSE 'lo' END, upper(name) FROM db.main.items "
+        "WHERE id IN (1,2) OR name LIKE 'c%'"
     ),
-    "window": (
-        "SELECT id, row_number() OVER (PARTITION BY cat ORDER BY price) FROM db.main.items",
-        [(1, 1), (2, 1), (3, 2), (4, 2)],
-    ),
-    "union": (
-        "SELECT id FROM db.main.items UNION ALL SELECT oid FROM db.main.orders",
-        [(1,), (10,), (11,), (12,), (2,), (3,), (4,)],
-    ),
-    "near_join": (
-        "SELECT i.name, v.x FROM db.main.items i JOIN (VALUES (1,'one'),(2,'two')) v(id,x) USING (id)",
-        [("a", "one"), ("b", "two")],
-    ),
+    "window": "SELECT id, row_number() OVER (PARTITION BY cat ORDER BY price) FROM db.main.items",
+    "union": "SELECT id FROM db.main.items UNION ALL SELECT oid FROM db.main.orders",
+    "near_join": "SELECT i.name, v.x FROM db.main.items i JOIN (VALUES (1,'one'),(2,'two')) v(id,x) USING (id)",
 }
 
 
@@ -78,8 +50,13 @@ def db(database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnect
 
 @pytest.mark.parametrize("name", list(QUERIES))
 def test_rows_match_duckdb(db: duckdb.DuckDBPyConnection, name: str) -> None:
-    sql, expected = QUERIES[name]
-    assert sorted(run_within(db, sql), key=repr) == expected
+    local = duckdb.connect()
+    local.execute("ATTACH ':memory:' AS db")
+    for table, rows in (("items", ITEMS), ("orders", ORDERS)):
+        local.register("rows", rows)
+        local.execute(f"CREATE TABLE db.main.{table} AS FROM rows")
+    expected = sorted(local.execute(QUERIES[name]).fetchall(), key=repr)
+    assert sorted(run_within(db, QUERIES[name]), key=repr) == expected
 
 
 EDGES = pa.table(
@@ -151,7 +128,7 @@ def explain(db: duckdb.DuckDBPyConnection, sql: str) -> str:
 
 @pytest.mark.parametrize("name", list(QUERIES))
 def test_runs_entirely_on_server(db: duckdb.DuckDBPyConnection, name: str) -> None:
-    plan = explain(db, QUERIES[name][0])
+    plan = explain(db, QUERIES[name])
     assert plan.startswith("╭─ Crossing Remote"), plan
 
 

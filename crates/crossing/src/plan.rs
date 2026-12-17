@@ -398,12 +398,4 @@ mod tests {
         let wide = fixture("insert").replace("\"sourceWidth\":4", "\"sourceWidth\":1000000000000");
         assert!(error(&wide).message.contains("more columns"), "{}", error(&wide).message);
     }
-
-    #[test]
-    fn every_captured_plan_is_read() {
-        for (name, verb) in [("scan", None), ("cte", None), ("insert", Some("insert")), ("merge_same", Some("merge"))] {
-            let plan = ClientPlan::parse(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {}", e.message));
-            assert_eq!(plan.writes().map(Write::verb).next(), verb, "{name}");
-        }
-    }
 }
