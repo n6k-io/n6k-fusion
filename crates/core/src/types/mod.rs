@@ -12,8 +12,10 @@ mod constant;
 mod date;
 mod decimal;
 mod definition;
+mod duration;
 mod float;
 mod int;
+mod interval;
 mod list;
 mod moments;
 mod null;
@@ -33,6 +35,7 @@ use datafusion::error::DataFusionError;
 pub use cast::Cast;
 pub use columns::{Column, Columns};
 pub use decimal::Decimal;
+pub use duration::Duration;
 pub use float::Float;
 pub use int::Int;
 
@@ -54,6 +57,9 @@ pub enum Type {
     Timestamp(TimeUnit),
     /// In microseconds, and UTC.
     TimestampTz,
+    Duration(Duration),
+    /// Months, days and nanoseconds, each apart.
+    Interval,
     List(Box<Type>),
     /// Its fields, of which there is at least one, and none of the name of another.
     Struct(Fields),
@@ -78,6 +84,8 @@ impl Type {
             Self::Time => &time::Time,
             Self::Timestamp(unit) => unit,
             Self::TimestampTz => &timestamp_tz::TimestampTz,
+            Self::Duration(duration) => duration,
+            Self::Interval => &interval::Interval,
             Self::List(item) => item,
             Self::Struct(fields) => fields,
         }
@@ -96,6 +104,8 @@ const KNOWN: &[Known] = &[
     Known::of::<time::Time>(),
     Known::of::<TimeUnit>(),
     Known::of::<timestamp_tz::TimestampTz>(),
+    Known::of::<Duration>(),
+    Known::of::<interval::Interval>(),
     Known::of::<Box<Type>>(),
     Known::of::<Fields>(),
 ];
@@ -200,8 +210,6 @@ impl FromStr for Type {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::IntervalUnit;
-
     use super::*;
 
     fn every() -> Vec<Type> {
@@ -218,9 +226,15 @@ mod tests {
             Type::Date,
             Type::Time,
             Type::TimestampTz,
+            Type::Interval,
         ];
-        let scalars: Vec<Type> =
-            ints.into_iter().chain(units.map(Type::Timestamp)).chain(decimals).chain(others).collect();
+        let scalars: Vec<Type> = ints
+            .into_iter()
+            .chain(units.map(Type::Timestamp))
+            .chain(units.map(Duration).map(Type::Duration))
+            .chain(decimals)
+            .chain(others)
+            .collect();
         let list = |of: &Type| Type::List(Box::new(of.clone()));
         let lists: Vec<Type> = scalars.iter().map(list).collect();
         let nested: Vec<Type> = lists.iter().map(list).collect();
@@ -345,14 +359,12 @@ mod tests {
             DataType::Float16,
             DataType::Decimal256(50, 2),
             DataType::Decimal128(10, -2),
-            DataType::Duration(TimeUnit::Second),
-            DataType::Interval(IntervalUnit::MonthDayNano),
             DataType::Struct(Default::default()),
             DataType::Struct(vec![field("a", DataType::Int64), field("a", DataType::Utf8)].into()),
         ] {
             assert_eq!(of(data_type.clone()), Err(TypeError::Unsupported(data_type.to_string())));
         }
-        let inside = DataType::Duration(TimeUnit::Second);
+        let inside = DataType::Float16;
         let error = of(DataType::Struct(vec![field("a", inside.clone())].into())).unwrap_err();
         assert_eq!(error, TypeError::Unsupported(inside.to_string()));
     }

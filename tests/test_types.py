@@ -16,6 +16,7 @@ NAMED: dict[str, tuple[pa.DataType, Any, str]] = {
     "TIMESTAMP_S": (pa.timestamp("s"), 1, "1970-01-01 00:00:01"),
     "TIMESTAMP_MS": (pa.timestamp("ms"), 1, "1970-01-01 00:00:00.001"),
     "TIMESTAMP_NS": (pa.timestamp("ns"), 1, "1970-01-01 00:00:00.000000001"),
+    "INTERVAL": (pa.duration("ms"), 86_401_000, "1 day 00:00:01"),
     "UBIGINT[]": (pa.list_(pa.uint64()), [2**64 - 1, None], "[18446744073709551615, NULL]"),
 }
 
@@ -41,8 +42,8 @@ def test_read_filtered_and_inserted(
 
 
 def test_unsupported_column_is_refused_when_declared(database: PythonDatabase) -> None:
-    schema = pa.schema({"id": pa.int64(), "took": pa.duration("s")})
-    with pytest.raises(ValueError, match=r"took: Duration\(s\) is not a type n6k-fusion supports"):
+    schema = pa.schema({"id": pa.int64(), "took": pa.float16()})
+    with pytest.raises(ValueError, match=r"took: Float16 is not a type n6k-fusion supports"):
         database.table("t", dict, returns=schema)
 
 

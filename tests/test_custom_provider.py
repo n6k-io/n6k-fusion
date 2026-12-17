@@ -105,11 +105,11 @@ class Odd(ReadOnly):
     is_odd = True
 
     def tables(self) -> dict[str, pa.Schema]:
-        odd = {"main.odd": pa.schema({"id": pa.int64(), "took": pa.duration("s")})}
+        odd = {"main.odd": pa.schema({"id": pa.int64(), "took": pa.float16()})}
         return {"main.people": PEOPLE, **(odd if self.is_odd else {})}
 
 
-UNSUPPORTED = r"main\.odd: took: Duration\(s\) is not a type n6k-fusion supports"
+UNSUPPORTED = r"main\.odd: took: Float16 is not a type n6k-fusion supports"
 
 
 def test_unsupported_column_fails_at_opening(server: Server) -> None:

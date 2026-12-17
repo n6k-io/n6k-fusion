@@ -4,8 +4,10 @@ mod binary;
 mod boolean;
 mod date;
 mod decimal;
+mod duration;
 mod float;
 mod int;
+mod interval;
 mod list;
 mod moments;
 mod null;
@@ -70,6 +72,7 @@ pub static KINDS: &[&Kind] = &[
     &timestamp::DATETIME,
     &date::DATE,
     &time::TIME,
+    &duration::TIMEDELTA,
     &decimal::DECIMAL,
 ];
 
@@ -86,6 +89,8 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::Time => &time::Time,
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
+        Type::Duration(duration) => duration,
+        Type::Interval => &interval::Interval,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }

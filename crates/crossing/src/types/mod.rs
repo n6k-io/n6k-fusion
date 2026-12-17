@@ -4,8 +4,10 @@ mod binary;
 mod boolean;
 mod date;
 mod decimal;
+mod duration;
 mod float;
 mod int;
+mod interval;
 mod list;
 mod null;
 mod structure;
@@ -54,6 +56,8 @@ fn in_plan(of: &Type) -> &dyn InPlan {
         Type::Time => &time::Time,
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
+        Type::Duration(duration) => duration,
+        Type::Interval => &interval::Interval,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }

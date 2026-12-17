@@ -84,7 +84,6 @@ impl TryFrom<&Schema> for Columns {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{Array, ArrayRef, Int32Array, Int64Array, NullArray};
-    use datafusion::arrow::datatypes::TimeUnit;
 
     use super::*;
 
@@ -106,10 +105,8 @@ mod tests {
 
     #[test]
     fn unsupported_column_is_named() {
-        let schema = Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("took", DataType::Duration(TimeUnit::Second), true),
-        ]);
+        let schema =
+            Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("took", DataType::Float16, true)]);
         let error = Columns::try_from(&schema).unwrap_err();
         assert_eq!(error.column, "took");
         assert!(matches!(error.error, TypeError::Unsupported(_)), "{error}");

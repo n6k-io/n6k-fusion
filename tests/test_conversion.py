@@ -181,6 +181,8 @@ NUMPY: dict[str, tuple[Any, str, list[Any]]] = {
     "days": (np.array(["2024-01-02", "NaT"], "M8[D]"), "DATE", [date(2024, 1, 2), None]),
     "months": (np.array(["2024-02"], "M8[M]"), "DATE", [date(2024, 2, 1)]),
     "microseconds": (np.array([NOON, None], "M8[us]"), "TIMESTAMP", [NOON, None]),
+    "lengths": (np.array([90, "NaT"], "m8[s]"), "INTERVAL", [timedelta(seconds=90), None]),
+    "timedeltas": (np.array([timedelta(1, 2, 3), None], object), "INTERVAL", [timedelta(1, 2, 3), None]),
     "masked": (np.ma.masked_array([1, 2], [False, True]), "BIGINT", [1, None]),
     "masked time": (
         np.ma.masked_array(np.array([NOON, NOON], "M8[us]"), [False, True]),

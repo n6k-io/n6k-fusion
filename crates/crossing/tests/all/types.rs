@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, NullArray, StringArray, StructArray, Time64MicrosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DurationMillisecondArray, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, ListArray, NullArray,
+    StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
+use datafusion::arrow::datatypes::{DataType, Field, IntervalMonthDayNano, Schema, SchemaRef, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::Result;
 use datafusion::logical_expr::Expr;
@@ -94,11 +94,21 @@ fn cases() -> Vec<Case> {
             "1970-01-01 00:00:00.000000001",
         ),
         case(nullable_type("timestampTz"), Arc::new(zoned), "1970-01-01 00:00:01.000001+00"),
+        case(
+            named("INTERVAL"),
+            Arc::new(DurationMillisecondArray::from(vec![Some(86_401_000), None])),
+            "1 day 00:00:01",
+        ),
+        Case { named: named("INTERVAL"), held: intervals(), text: None },
         Case { named: named("\"NULL\""), held: Arc::new(NullArray::new(2)), text: None },
         Case { named: list_of(named("UBIGINT")), held: Arc::new(unsigned), text: None },
         Case { named: structure.clone(), held: Arc::new(structs), text: None },
         Case { named: list_of(structure), held: Arc::new(of_structs), text: None },
     ]
+}
+
+fn intervals() -> ArrayRef {
+    Arc::new(IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(1, 2, 3000)), None]))
 }
 
 /// `main.held (v)`
@@ -222,6 +232,36 @@ fn inserted_value_that_does_not_fit_is_refused() {
         client.insert_with(link, &insert(&nullable_type("i32")), &ipc(&Holds::new(&sent).held));
         let error = client.reply(link).await.unwrap_err();
         assert!(error.contains("does not fit exactly in a INTEGER"), "{error}");
+    });
+}
+
+#[test]
+fn interval_constant_is_read() {
+    run(async {
+        let held = intervals();
+        let (mut client, _) = client_of(&held).await;
+        let constant = cast(literal("string", "1 month 2 days 00:00:00.000003"), &named("INTERVAL"));
+        let select = plans::select(read(&named("INTERVAL")), 1, &[constant]);
+        let rows = client.alone(1, &plans::query(select, 1)).await.unwrap();
+        assert_eq!(rows[0].column(0).slice(0, 1).as_ref(), held.slice(0, 1).as_ref());
+    });
+}
+
+#[test]
+fn intervals_are_not_compared() {
+    run(async {
+        let (mut client, _) = client_of(&intervals()).await;
+        let mut functions = Functions::default();
+        let constant = cast(literal("string", "1 day"), &named("INTERVAL"));
+        let equal = functions.call("equal", "bool", &[field(0), constant]);
+        let filtered = filter(read(&named("INTERVAL")), equal);
+        let sorted = json!({ "sort": { "input": read(&named("INTERVAL")), "sorts": [
+            { "expr": field(0), "direction": "SORT_DIRECTION_ASC_NULLS_LAST" }
+        ] } });
+        for relation in [filtered, sorted] {
+            let error = client.alone(1, &functions.declared_in(plans::query(relation, 1))).await.unwrap_err();
+            assert!(error.contains("INTERVAL values cannot be compared"), "{error}");
+        }
     });
 }
 
