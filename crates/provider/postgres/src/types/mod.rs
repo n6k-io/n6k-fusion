@@ -28,6 +28,7 @@ pub use describe::{Column, Described, Tables, describe, served};
 use codec::{CodecResult, Items};
 
 type Decoded = CodecResult<ArrayRef>;
+type Decode = fn(&PgType, &DataType, &[Option<&[u8]>]) -> Option<Decoded>;
 
 /// What a Postgres type is served as.
 struct Base {
@@ -95,7 +96,7 @@ const KNOWN: &[Known] = &[
 /// How to tell a type before there is a `Type` to ask.
 struct Known {
     from_base: fn(&str, i32) -> Option<Base>,
-    decode: fn(&PgType, &DataType, &[Option<&[u8]>]) -> Option<Decoded>,
+    decode: Decode,
 }
 
 impl Known {

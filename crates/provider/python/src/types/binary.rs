@@ -1,0 +1,25 @@
+use std::sync::Arc;
+
+use datafusion::arrow::array::{ArrayRef, AsArray, BinaryArray};
+use n6k_fusion_core::types::Type;
+use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::PyBytes;
+
+use super::InPython;
+use crate::column::{self, Cell, Kind};
+use crate::rows::{self, Values};
+
+pub(super) struct Binary;
+
+impl InPython for Binary {
+    fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
+        let bytes = column::each(cells, &Type::Binary, &[Kind::Bytes], |_, v| Ok(v.extract::<PyBackedBytes>()?))?;
+        Ok(Arc::new(bytes.iter().map(Option::as_deref).collect::<BinaryArray>()))
+    }
+
+    fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {
+        let values = values.as_binary::<i32>();
+        rows::each(py, values, |at| Ok(PyBytes::new(py, values.value(at)).into_any()))
+    }
+}

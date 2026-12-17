@@ -10,6 +10,7 @@ mod rows;
 mod rpc;
 mod scan;
 mod schema;
+mod types;
 
 pub use callbacks::{PyFunctionDatabase, scan_database};
 pub use convert::{PyLoaded, Session, scalar_to_python};

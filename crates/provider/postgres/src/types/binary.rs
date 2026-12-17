@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray};
+use datafusion::arrow::array::{Array, AsArray, BinaryArray};
 use datafusion::arrow::datatypes::DataType;
 use n6k_fusion_core::types::Type;
 use tokio_postgres::types::Type as PgType;

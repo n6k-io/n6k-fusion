@@ -1,0 +1,64 @@
+//! What each type is in Python. Each has a file of its own, as in `n6k_fusion_core::types`.
+
+mod binary;
+mod boolean;
+mod date;
+mod decimal;
+mod float;
+mod int;
+mod list;
+mod moments;
+mod text;
+mod time;
+mod timestamp;
+mod timestamp_tz;
+
+use datafusion::arrow::array::{Array, ArrayRef};
+use n6k_fusion_core::types::Type;
+use pyo3::prelude::*;
+
+use crate::column::Cell;
+use crate::rows::{Values, in_place};
+
+pub trait InPython {
+    /// Arrow values that fit it, if they are what Python has for one.
+    fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef>;
+
+    fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>>;
+
+    /// Whether it is made of a numpy array whose `dtype.kind` is `kind`: of a bool, number or time.
+    fn takes_numpy(&self, _kind: char) -> bool {
+        false
+    }
+
+    /// The numpy type that reads an array's memory as it is.
+    fn numpy_type(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// `None` where it is an array of what `to_python` gives.
+    fn to_numpy<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let (Some(dtype), Some(width)) = (self.numpy_type(), values.data_type().primitive_width()) else {
+            return Ok(None);
+        };
+        let data = values.to_data();
+        let memory = data.buffers()[0].slice_with_length(data.offset() * width, data.len() * width);
+        in_place(py, memory, dtype).map(Some)
+    }
+}
+
+pub fn in_python(of: &Type) -> &dyn InPython {
+    match of {
+        Type::Boolean => &boolean::Boolean,
+        Type::Int(int) => int,
+        Type::Float(float) => float,
+        Type::Decimal(size) => size,
+        Type::Text => &text::Text,
+        Type::Binary => &binary::Binary,
+        Type::Date => &date::Date,
+        Type::Time => &time::Time,
+        Type::Timestamp(unit) => unit,
+        Type::TimestampTz => &timestamp_tz::TimestampTz,
+        Type::List(item) => item,
+    }
+}

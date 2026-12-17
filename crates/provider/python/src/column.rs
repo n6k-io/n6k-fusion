@@ -4,32 +4,30 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
-    Int64Array, ListArray, PrimitiveArray, StringArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+    ArrayRef, ArrowPrimitiveType, BooleanArray, Date32Array, PrimitiveArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
 };
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::datatypes::{
-    Field, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type,
 };
 use n6k_fusion_core::types::{Decimal, Float, Int, Type, TypeError};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
-const DAY_US: i64 = 86_400_000_000;
-/// `date(1970, 1, 1).toordinal()`
-const EPOCH: i64 = 719_163;
+use crate::types::in_python;
 
-fn wrong<T>(why: impl Into<String>) -> PyResult<T> {
+pub const DAY_US: i64 = 86_400_000_000;
+
+pub fn wrong<T>(why: impl Into<String>) -> PyResult<T> {
     Err(PyValueError::new_err(why.into()))
 }
 
-fn does_not_fit<T>(to: &Type) -> PyResult<T> {
+pub fn does_not_fit<T>(to: &Type) -> PyResult<T> {
     wrong(TypeError::DoesNotFit(to.clone()).to_string())
 }
 
@@ -38,7 +36,7 @@ pub fn fitted(values: &ArrayRef, to: &Type) -> PyResult<ArrayRef> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Bool,
     Int,
     Float,
@@ -102,7 +100,7 @@ fn kind(value: &Bound<'_, PyAny>) -> PyResult<Kind> {
     })
 }
 
-type Cell<'py> = Option<(Kind, Bound<'py, PyAny>)>;
+pub type Cell<'py> = Option<(Kind, Bound<'py, PyAny>)>;
 
 fn is_numpy(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     value.hasattr("__array_interface__")
@@ -190,7 +188,7 @@ fn told_by(cells: &[Cell<'_>]) -> PyResult<Type> {
 }
 
 /// How many items each list has, and all of them.
-fn items_of<'py>(cells: &[Cell<'py>]) -> PyResult<(Vec<usize>, Vec<Cell<'py>>)> {
+pub fn items_of<'py>(cells: &[Cell<'py>]) -> PyResult<(Vec<usize>, Vec<Cell<'py>>)> {
     let mut lengths = Vec::with_capacity(cells.len());
     let mut items = Vec::new();
     for cell in cells {
@@ -203,7 +201,7 @@ fn items_of<'py>(cells: &[Cell<'py>]) -> PyResult<(Vec<usize>, Vec<Cell<'py>>)> 
     Ok((lengths, items))
 }
 
-fn each<'py, T>(
+pub fn each<'py, T>(
     cells: &[Cell<'py>],
     to: &Type,
     takes: &[Kind],
@@ -217,112 +215,8 @@ fn each<'py, T>(
     cells.iter().map(one).collect()
 }
 
-fn of_cells(cells: &[Cell<'_>], to: &Type) -> PyResult<ArrayRef> {
-    let values: ArrayRef = match to {
-        Type::Boolean => Arc::new(BooleanArray::from(each(cells, to, &[Kind::Bool], |_, v| v.extract::<bool>())?)),
-        Type::Float(_) => {
-            let float = |kind, v: &Bound<'_, PyAny>| match v.extract::<f64>() {
-                Ok(float) if kind != Kind::Int || v.eq(float)? => Ok(float),
-                _ => does_not_fit(to),
-            };
-            Arc::new(Float64Array::from(each(cells, to, &[Kind::Float, Kind::Int], float)?))
-        }
-        Type::Int(Int::U64) => {
-            let int = |_, v: &Bound<'_, PyAny>| v.extract::<u64>().or_else(|_| does_not_fit(to));
-            Arc::new(UInt64Array::from(each(cells, to, &[Kind::Int], int)?))
-        }
-        Type::Int(_) => {
-            let int = |_, v: &Bound<'_, PyAny>| v.extract::<i64>().or_else(|_| does_not_fit(to));
-            Arc::new(Int64Array::from(each(cells, to, &[Kind::Int], int)?))
-        }
-        Type::Text => Arc::new(StringArray::from(each(cells, to, &[Kind::Str], |_, v| v.extract::<String>())?)),
-        Type::Binary => {
-            let bytes = each(cells, to, &[Kind::Bytes], |_, v| Ok(v.extract::<PyBackedBytes>()?))?;
-            Arc::new(bytes.iter().map(Option::as_deref).collect::<BinaryArray>())
-        }
-        Type::Date => Arc::new(Date32Array::from(each(cells, to, &[Kind::Date], |_, v| Ok(days(v)? as i32))?)),
-        Type::Time => {
-            let time = |_, v: &Bound<'_, PyAny>| {
-                if !v.getattr("tzinfo")?.is_none() {
-                    return wrong("a value has a timezone, and a TIME has none");
-                }
-                time_of_day(v)
-            };
-            Arc::new(Time64MicrosecondArray::from(each(cells, to, &[Kind::Time], time)?))
-        }
-        Type::Timestamp(_) => {
-            let values = each(cells, to, &[Kind::DateTime], |_, v| moment(v, false))?;
-            Arc::new(TimestampMicrosecondArray::from(values))
-        }
-        Type::TimestampTz => {
-            let values = each(cells, to, &[Kind::DateTime], |_, v| moment(v, true))?;
-            Arc::new(TimestampMicrosecondArray::from(values).with_timezone("UTC"))
-        }
-        Type::Decimal(size) => {
-            let digits = each(cells, to, &[Kind::Decimal, Kind::Int], |_, v| unscaled(v, *size))?;
-            let sized = Decimal128Array::from(digits).with_precision_and_scale(size.precision(), size.scale() as i8);
-            Arc::new(sized.map_err(|e| PyValueError::new_err(e.to_string()))?)
-        }
-        Type::List(item) => {
-            each(cells, to, &[Kind::List], |_, _| Ok(()))?;
-            let (lengths, items) = items_of(cells)?;
-            let items = of_cells(&items, item)?;
-            let there = NullBuffer::from_iter(cells.iter().map(Option::is_some));
-            let item = Arc::new(Field::new("item", items.data_type().clone(), true));
-            let lists = ListArray::try_new(item, OffsetBuffer::from_lengths(lengths), items, Some(there));
-            Arc::new(lists.map_err(|e| PyValueError::new_err(e.to_string()))?)
-        }
-    };
-    fitted(&values, to)
-}
-
-/// Since 1970.
-fn days(date: &Bound<'_, PyAny>) -> PyResult<i64> {
-    Ok(date.call_method0("toordinal")?.extract::<i64>()? - EPOCH)
-}
-
-/// In microseconds.
-fn time_of_day(of: &Bound<'_, PyAny>) -> PyResult<i64> {
-    let part = |name| of.getattr(name)?.extract::<i64>();
-    let seconds = (part("hour")? * 60 + part("minute")?) * 60 + part("second")?;
-    Ok(seconds * 1_000_000 + part("microsecond")?)
-}
-
-/// In microseconds since 1970, in UTC if it is to have a timezone.
-fn moment(value: &Bound<'_, PyAny>, zoned: bool) -> PyResult<i64> {
-    let local = days(value)? * DAY_US + time_of_day(value)?;
-    let offset = value.call_method0("utcoffset")?;
-    match (zoned, offset.is_none()) {
-        (false, true) => Ok(local),
-        (false, false) => wrong("a value has a timezone, and a TIMESTAMP has none"),
-        (true, true) => wrong("a value has no timezone, and a TIMESTAMP WITH TIME ZONE needs one"),
-        (true, false) => {
-            let part = |name| offset.getattr(name)?.extract::<i64>();
-            let seconds = part("days")? * 86_400 + part("seconds")?;
-            Ok(local - seconds * 1_000_000 - part("microseconds")?)
-        }
-    }
-}
-
-fn unscaled(value: &Bound<'_, PyAny>, size: Decimal) -> PyResult<i128> {
-    let shown: String =
-        value.call_method1("__format__", (if value.is_instance_of::<PyInt>() { "d" } else { "f" },))?.extract()?;
-    let (negative, digits) = shown.strip_prefix('-').map_or((false, shown.as_str()), |digits| (true, digits));
-    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
-    if !whole.bytes().all(|b| b.is_ascii_digit()) {
-        return wrong("a value is NaN or infinite, and no DECIMAL is");
-    }
-    let (part, scale) = (part.trim_end_matches('0'), usize::from(size.scale()));
-    if part.len() > scale {
-        return wrong(format!("a value has more than {scale} decimal places"));
-    }
-    let digits = format!("{whole}{part:0<scale$}");
-    let digits = digits.trim_start_matches('0');
-    if digits.len() > usize::from(size.precision()) {
-        return wrong(format!("a value has too many digits for a {}", Type::Decimal(size)));
-    }
-    let value: i128 = if digits.is_empty() { 0 } else { digits.parse().expect("at most 38 digits") };
-    Ok(if negative { -value } else { value })
+pub fn of_cells(cells: &[Cell<'_>], to: &Type) -> PyResult<ArrayRef> {
+    fitted(&in_python(to).of_cells(cells)?, to)
 }
 
 /// `None` where its `tolist` is to be read instead.
@@ -341,14 +235,7 @@ fn of_numpy(array: &Bound<'_, PyAny>, to: Option<&Type>) -> PyResult<Option<Arra
         }
         array = array.call_method1("filled", (dtype.getattr("type")?.call1(("NaT", "us"))?,))?;
     }
-    let fits = |to: &Type| match kind {
-        'b' => matches!(to, Type::Boolean),
-        'i' | 'u' => matches!(to, Type::Int(_) | Type::Float(_) | Type::Decimal(_)),
-        'f' => matches!(to, Type::Float(_)),
-        'M' => matches!(to, Type::Date | Type::Timestamp(_)),
-        'm' => matches!(to, Type::Time),
-        _ => true,
-    };
+    let fits = |to: &Type| !matches!(kind, 'b' | 'i' | 'u' | 'f' | 'M' | 'm') || in_python(to).takes_numpy(kind);
     if let Some(to) = to.filter(|to| !fits(to)) {
         return wrong(format!("its values are of type {}, not a {to}", dtype.str()?));
     }
