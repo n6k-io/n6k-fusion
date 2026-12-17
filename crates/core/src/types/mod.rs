@@ -33,7 +33,7 @@ use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::error::DataFusionError;
 
 pub use cast::Cast;
-pub use columns::{Column, Columns, UNSUPPORTED};
+pub use columns::{Column, Columns, UNSUPPORTED, UNSUPPORTED_NAME};
 pub use decimal::Decimal;
 pub use duration::Duration;
 pub use float::Float;

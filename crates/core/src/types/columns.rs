@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, new_null_array};
+use datafusion::arrow::array::{Array, ArrayRef, StringArray};
 use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::writer::StreamWriter;
@@ -18,6 +18,9 @@ pub struct Column {
     /// Why it may not be read as it is, where its own type is not supported: it is then held as text (`unsupported`).
     pub unsupported: Option<TypeError>,
 }
+
+/// The name of `UNSUPPORTED`.
+pub const UNSUPPORTED_NAME: &str = "n6k_unsupported";
 
 /// What the client is told a column is that is not supported: in DuckDB's own serialization, a `VARCHAR` by the name
 /// `n6k_unsupported`. The client does not drop a cast of that to a `VARCHAR`.
@@ -130,8 +133,11 @@ impl Columns {
         let fitted = self.columns.iter().enumerate().map(|(at, column)| {
             let values = batch.columns().get(at).ok_or_else(|| column.wrong(TypeError::Missing))?;
             let fitted = match &column.unsupported {
-                // It is never read.
-                Some(TypeError::Unsupported(_)) => new_null_array(&DataType::Utf8, values.len()),
+                // No text holds it, and it is never read: only which are NULL.
+                Some(TypeError::Unsupported(_)) => {
+                    let empty = StringArray::from(vec![""; values.len()]);
+                    Arc::new(StringArray::new(empty.offsets().clone(), empty.values().clone(), values.logical_nulls()))
+                }
                 Some(_) => as_text(values).ok_or_else(|| column.wrong(TypeError::DoesNotFit(Type::Text)))?,
                 None => column.data_type.fit_of(given.field(at), values).map_err(|e| column.wrong(e))?,
             };
@@ -166,7 +172,7 @@ impl TryFrom<&Schema> for Columns {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{Int32Array, Int64Array, NullArray, StringArray};
+    use datafusion::arrow::array::{FixedSizeBinaryArray, Int32Array, Int64Array, NullArray};
     use datafusion::arrow::compute::cast;
 
     use super::*;
@@ -203,8 +209,11 @@ mod tests {
         let reasons = [TypeError::OnlyAsText("Float16".to_owned()), TypeError::Unsupported("arrow.uuid".to_owned())];
         assert_eq!(columns.iter().map(|c| c.unsupported.clone().unwrap()).collect::<Vec<_>>(), reasons);
         let halves = cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16).unwrap();
-        let made = columns.fit(&batch(vec![halves, Arc::new(NullArray::new(2))])).unwrap();
+        let unreadable =
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size([Some([7u8]), None].into_iter(), 1).unwrap();
+        let made = columns.fit(&batch(vec![halves, Arc::new(unreadable)])).unwrap();
         assert_eq!(made.column(0).as_ref(), &StringArray::from(vec![Some("1.5"), None]) as &dyn Array);
+        assert_eq!(made.column(1).logical_nulls().unwrap().iter().collect::<Vec<_>>(), [true, false]);
         assert_eq!(
             columns.supported().unwrap_err().to_string(),
             "column \"half\": Float16 is not a type n6k-fusion supports"
