@@ -307,7 +307,7 @@ TYPES: dict[str, tuple[str, str, str, str | None]] = {
     "time_": ("time", "'23:59:59.123456'", "TIME", None),
     "timestamp_": ("timestamp", "'2024-02-29 12:34:56.789012'", "TIMESTAMP", None),
     "timestamptz_": ("timestamptz", "'2024-02-29 12:34:56.789012+05'", "TIMESTAMP WITH TIME ZONE", None),
-    "interval_": ("interval", "'1 mon 2 days 03:00'", "VARCHAR", "text"),
+    "interval_": ("interval", "'1 mon 2 days 03:00'", "INTERVAL", None),
     "json_": ("json", """'{"a": [1, null]}'""", "VARCHAR", "text"),
     "jsonb_": ("jsonb", """'{"b": "x''y"}'""", "VARCHAR", "text"),
     "enum_": ("n6k_level", "'high'", "VARCHAR", "text"),

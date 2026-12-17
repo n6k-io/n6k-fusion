@@ -63,7 +63,7 @@ impl Definition for Duration {
         let counts = strict(value, &DataType::Int64)?;
         let nanos = i128::from(counts.as_primitive::<Int64Type>().value(0)) * self.nanos();
         let micros = (nanos % 1000 == 0).then_some(nanos % DAY / 1000)?;
-        Some(format!("{} days {micros} microseconds", nanos / DAY))
+        Some(format!("{} days {}", nanos / DAY, interval::clock_of(micros)))
     }
 
     fn common(&self, other: &Type) -> Option<Type> {

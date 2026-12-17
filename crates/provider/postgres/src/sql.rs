@@ -612,7 +612,7 @@ fn literal(value: ScalarValue) -> Result<Transformed<Expr>> {
         return Ok(Transformed::no(literal(value)));
     }
     match types::exactly(&value)? {
-        Some(same) => Ok(Transformed::yes(literal(same))),
+        Some(same) => self::literal(same).map(|made| Transformed::yes(made.data)),
         None => unsupported(format!("the value {value}")),
     }
 }

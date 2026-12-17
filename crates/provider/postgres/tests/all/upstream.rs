@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::{Client, NoTls};
 
 /// Not the Python tests' database: both may run at once.
-const DATABASE: &str = "n6k_fusion_rust";
+pub const DATABASE: &str = "n6k_fusion_rust";
 
 /// Every test uses the same tables.
 static TABLES: Mutex<()> = Mutex::const_new(());

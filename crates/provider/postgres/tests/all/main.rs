@@ -4,6 +4,7 @@ mod aborted;
 mod changes;
 mod contract;
 mod idle;
+mod intervals;
 mod opening;
 mod several;
 mod shared;

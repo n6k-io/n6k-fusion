@@ -6,8 +6,10 @@ mod codec;
 mod date;
 mod decimal;
 mod describe;
+mod duration;
 mod float;
 mod int;
+mod interval;
 mod list;
 mod moments;
 mod null;
@@ -20,7 +22,7 @@ use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
-use n6k_fusion_core::types::{Decimal, Duration, Fields, Float, Int, Type};
+use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
 pub use codec::{Encoded, decode_rows, encode};
@@ -82,11 +84,7 @@ trait InPostgres {
     }
 }
 
-impl InPostgres for Duration {}
-impl InPostgres for Interval {}
 impl InPostgres for Fields {}
-
-struct Interval;
 
 fn in_postgres(of: &Type) -> &dyn InPostgres {
     match of {
@@ -102,7 +100,7 @@ fn in_postgres(of: &Type) -> &dyn InPostgres {
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::Duration(duration) => duration,
-        Type::Interval => &Interval,
+        Type::Interval => &interval::Interval,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }
@@ -119,6 +117,7 @@ const KNOWN: &[Known] = &[
     Known::of::<time::Time>(),
     Known::of::<TimeUnit>(),
     Known::of::<timestamp_tz::TimestampTz>(),
+    Known::of::<interval::Interval>(),
     Known::of::<Box<Type>>(),
 ];
 

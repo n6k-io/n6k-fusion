@@ -36,7 +36,7 @@ impl Definition for Interval {
     fn write_constant(&self, value: &ArrayRef) -> Option<String> {
         let of = value.as_primitive_opt::<IntervalMonthDayNanoType>()?.value(0);
         let micros = (of.nanoseconds % 1000 == 0).then_some(of.nanoseconds / 1000)?;
-        Some(format!("{} months {} days {micros} microseconds", of.months, of.days))
+        Some(format!("{} months {} days {}", of.months, of.days, clock_of(i128::from(micros))))
     }
 
     fn takes(&self, from: &Type) -> bool {
@@ -50,6 +50,13 @@ impl Definition for Interval {
             _ => strict(values, &HELD),
         }
     }
+}
+
+/// `[-]hours:minutes:seconds.micros`, which databases read whatever the hours. A count of microseconds they may not.
+pub(super) fn clock_of(micros: i128) -> String {
+    let (sign, micros) = if micros < 0 { ("-", -micros) } else { ("", micros) };
+    let seconds = micros / 1_000_000;
+    format!("{sign}{}:{:02}:{:02}.{:06}", seconds / 3600, seconds / 60 % 60, seconds % 60, micros % 1_000_000)
 }
 
 /// Arrow's own reader takes no `04:05:06`, as databases write it.
