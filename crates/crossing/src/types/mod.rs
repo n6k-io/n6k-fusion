@@ -1,0 +1,85 @@
+//! A `Type` in a plan. Each has a file of its own, as in `n6k_fusion_core::types`.
+
+mod binary;
+mod boolean;
+mod date;
+mod decimal;
+mod float;
+mod int;
+mod list;
+mod text;
+mod time;
+mod timestamp;
+mod timestamp_tz;
+
+use datafusion::arrow::datatypes::TimeUnit;
+use serde_json::{Value as Json, json};
+
+use n6k_fusion_core::types::{Type, TypeError};
+
+trait InPlan {
+    /// As a client says it.
+    fn said(&self) -> Json;
+
+    /// As DataFusion's reader takes it.
+    fn readable(&self) -> Json {
+        self.said()
+    }
+}
+
+fn in_plan(of: &Type) -> &dyn InPlan {
+    match of {
+        Type::Boolean => &boolean::Boolean,
+        Type::Int(int) => int,
+        Type::Float(float) => float,
+        Type::Decimal(size) => size,
+        Type::Text => &text::Text,
+        Type::Binary => &binary::Binary,
+        Type::Date => &date::Date,
+        Type::Time => &time::Time,
+        Type::Timestamp(unit) => unit,
+        Type::TimestampTz => &timestamp_tz::TimestampTz,
+        Type::List(item) => item,
+    }
+}
+
+pub fn said(of: &Type) -> Json {
+    in_plan(of).said()
+}
+
+pub fn readable(of: &Type) -> Json {
+    in_plan(of).readable()
+}
+
+/// What `node` is, if it is a type that DataFusion does not read as a client means it: one Substrait has none for, which
+/// is given by name, or a `time`, `timestamp` or `timestampTz`, deprecated and all in microseconds, of which it refuses
+/// the first and last and takes `timestamp` for seconds.
+pub fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
+    if let Some(name) = node.pointer("/userDefined/typeParameters/0/string") {
+        return Some(name.as_str()?.parse());
+    }
+    let is = |kind: &str| node.get(kind).is_some_and(|body| body.get("nullability").is_some());
+    if is("time") {
+        Some(Ok(Type::Time))
+    } else if is("timestamp") {
+        Some(Ok(Type::Timestamp(TimeUnit::Microsecond)))
+    } else if is("timestampTz") {
+        Some(Ok(Type::TimestampTz))
+    } else if is("struct") && node.get("names").is_none() {
+        // DataFusion's error is of its fields' names. With names, it is a table's columns.
+        Some(Err(TypeError::Unsupported("STRUCT".to_owned())))
+    } else {
+        None
+    }
+}
+
+/// One Substrait has, with what else it says of it.
+fn substrait(kind: &str, mut body: Json) -> Json {
+    body["nullability"] = "NULLABILITY_NULLABLE".into();
+    json!({ kind: body })
+}
+
+/// One Substrait has none for, by name.
+pub fn named(name: &str) -> Json {
+    substrait("userDefined", json!({ "typeReference": 0, "typeParameters": [{ "string": name }] }))
+}

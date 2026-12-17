@@ -1,18 +1,39 @@
 //! The types fusion supports. One that has no `Type` is not served, read or written.
+//!
+//! Each has a file of its own. To add one, write that, and name it three times here: in `Type`, `Type::definition` and
+//! `KNOWN`. What each provider then does with it does not compile until it is said.
 
+mod binary;
+mod boolean;
 mod cast;
 mod columns;
 mod common;
+mod date;
+mod decimal;
+mod definition;
+mod float;
+mod int;
+mod list;
+mod moments;
+mod numbers;
+mod text;
+mod time;
+mod timestamp;
+mod timestamp_tz;
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::error::DataFusionError;
 
 pub use cast::Cast;
 pub use columns::{Column, Columns};
+pub use decimal::Decimal;
+pub use float::Float;
+pub use int::Int;
+
+use definition::Definition;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -31,48 +52,48 @@ pub enum Type {
     List(Box<Type>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Int {
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Float {
-    F32,
-    F64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Decimal {
-    precision: u8,
-    scale: u8,
-}
-
-impl Decimal {
-    /// Of one whose size is not said: 29 digits before the point, and 9 after.
-    pub const DEFAULT: Self = Self { precision: 38, scale: 9 };
-
-    /// The widest whole number.
-    pub const WHOLE: Self = Self { precision: 38, scale: 0 };
-
-    /// `None` for a size that Arrow's 128 bits cannot hold.
-    pub fn new(precision: u8, scale: u8) -> Option<Self> {
-        ((1..=38).contains(&precision) && scale <= precision).then_some(Self { precision, scale })
+impl Type {
+    fn definition(&self) -> &dyn Definition {
+        match self {
+            Self::Boolean => &boolean::Boolean,
+            Self::Int(int) => int,
+            Self::Float(float) => float,
+            Self::Decimal(size) => size,
+            Self::Text => &text::Text,
+            Self::Binary => &binary::Binary,
+            Self::Date => &date::Date,
+            Self::Time => &time::Time,
+            Self::Timestamp(unit) => unit,
+            Self::TimestampTz => &timestamp_tz::TimestampTz,
+            Self::List(item) => item,
+        }
     }
+}
 
-    pub fn precision(self) -> u8 {
-        self.precision
-    }
+const KNOWN: &[Known] = &[
+    Known::of::<boolean::Boolean>(),
+    Known::of::<Int>(),
+    Known::of::<Float>(),
+    Known::of::<Decimal>(),
+    Known::of::<text::Text>(),
+    Known::of::<binary::Binary>(),
+    Known::of::<date::Date>(),
+    Known::of::<time::Time>(),
+    Known::of::<TimeUnit>(),
+    Known::of::<timestamp_tz::TimestampTz>(),
+    Known::of::<Box<Type>>(),
+];
 
-    pub fn scale(self) -> u8 {
-        self.scale
+/// How to tell a type before there is a `Type` to ask.
+struct Known {
+    from_arrow: fn(&DataType) -> Option<Result<Type, TypeError>>,
+    from_extension: fn(&str, &DataType) -> Option<Type>,
+    from_name: fn(&str) -> Option<Type>,
+}
+
+impl Known {
+    const fn of<D: Definition>() -> Self {
+        Self { from_arrow: D::from_arrow, from_extension: D::from_extension, from_name: D::from_name }
     }
 }
 
@@ -117,155 +138,47 @@ impl TryFrom<&Field> for Type {
     type Error = TypeError;
 
     fn try_from(field: &Field) -> Result<Self, TypeError> {
-        match field.extension_type_name() {
-            None => of_arrow(field.data_type()),
-            Some("arrow.bool8") if *field.data_type() == DataType::Int8 => Ok(Self::Boolean),
-            Some(name) => Err(TypeError::Unsupported(name.to_owned())),
-        }
+        let Some(name) = field.extension_type_name() else {
+            return from_arrow(field.data_type());
+        };
+        let found = KNOWN.iter().find_map(|known| (known.from_extension)(name, field.data_type()));
+        found.ok_or_else(|| TypeError::Unsupported(name.to_owned()))
     }
 }
 
-fn of_arrow(data_type: &DataType) -> Result<Type, TypeError> {
-    let unsupported = || TypeError::Unsupported(data_type.to_string());
-    Ok(match data_type {
-        DataType::Boolean => Type::Boolean,
-        DataType::Int8 => Type::Int(Int::I8),
-        DataType::Int16 => Type::Int(Int::I16),
-        DataType::Int32 => Type::Int(Int::I32),
-        DataType::Int64 => Type::Int(Int::I64),
-        DataType::UInt8 => Type::Int(Int::U8),
-        DataType::UInt16 => Type::Int(Int::U16),
-        DataType::UInt32 => Type::Int(Int::U32),
-        DataType::UInt64 => Type::Int(Int::U64),
-        DataType::Float32 => Type::Float(Float::F32),
-        DataType::Float64 => Type::Float(Float::F64),
-        DataType::Decimal128(precision, scale) => {
-            let scale = u8::try_from(*scale).map_err(|_| unsupported())?;
-            Type::Decimal(Decimal::new(*precision, scale).ok_or_else(unsupported)?)
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Type::Text,
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => Type::Binary,
-        DataType::Date32 => Type::Date,
-        DataType::Time32(_) | DataType::Time64(_) => Type::Time,
-        DataType::Timestamp(unit, None) => Type::Timestamp(*unit),
-        DataType::Timestamp(_, Some(_)) => Type::TimestampTz,
-        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
-            Type::List(Box::new(Type::try_from(item.as_ref())?))
-        }
-        DataType::Dictionary(_, values) => of_arrow(values)?,
-        _ => return Err(unsupported()),
-    })
+fn from_arrow(held: &DataType) -> Result<Type, TypeError> {
+    if let DataType::Dictionary(_, values) = held {
+        return from_arrow(values);
+    }
+    let found = KNOWN.iter().find_map(|known| (known.from_arrow)(held));
+    found.unwrap_or_else(|| Err(TypeError::Unsupported(held.to_string())))
 }
 
 impl From<&Type> for DataType {
     fn from(of: &Type) -> Self {
-        match of {
-            Type::Boolean => Self::Boolean,
-            Type::Int(Int::I8) => Self::Int8,
-            Type::Int(Int::I16) => Self::Int16,
-            Type::Int(Int::I32) => Self::Int32,
-            Type::Int(Int::I64) => Self::Int64,
-            Type::Int(Int::U8) => Self::UInt8,
-            Type::Int(Int::U16) => Self::UInt16,
-            Type::Int(Int::U32) => Self::UInt32,
-            Type::Int(Int::U64) => Self::UInt64,
-            Type::Float(Float::F32) => Self::Float32,
-            Type::Float(Float::F64) => Self::Float64,
-            Type::Decimal(Decimal { precision, scale }) => Self::Decimal128(*precision, *scale as i8),
-            Type::Text => Self::Utf8,
-            Type::Binary => Self::Binary,
-            Type::Date => Self::Date32,
-            Type::Time => Self::Time64(TimeUnit::Microsecond),
-            Type::Timestamp(unit) => Self::Timestamp(*unit, None),
-            Type::TimestampTz => Self::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            Type::List(item) => Self::List(Arc::new(Field::new("item", Self::from(item.as_ref()), true))),
-        }
+        of.definition().arrow()
     }
 }
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Boolean => "BOOLEAN",
-            Self::Int(Int::I8) => "TINYINT",
-            Self::Int(Int::I16) => "SMALLINT",
-            Self::Int(Int::I32) => "INTEGER",
-            Self::Int(Int::I64) => "BIGINT",
-            Self::Int(Int::U8) => "UTINYINT",
-            Self::Int(Int::U16) => "USMALLINT",
-            Self::Int(Int::U32) => "UINTEGER",
-            Self::Int(Int::U64) => "UBIGINT",
-            Self::Float(Float::F32) => "FLOAT",
-            Self::Float(Float::F64) => "DOUBLE",
-            Self::Decimal(Decimal { precision, scale }) => return write!(f, "DECIMAL({precision},{scale})"),
-            Self::Text => "VARCHAR",
-            Self::Binary => "BLOB",
-            Self::Date => "DATE",
-            Self::Time => "TIME",
-            Self::Timestamp(TimeUnit::Second) => "TIMESTAMP_S",
-            Self::Timestamp(TimeUnit::Millisecond) => "TIMESTAMP_MS",
-            Self::Timestamp(TimeUnit::Microsecond) => "TIMESTAMP",
-            Self::Timestamp(TimeUnit::Nanosecond) => "TIMESTAMP_NS",
-            Self::TimestampTz => "TIMESTAMP WITH TIME ZONE",
-            Self::List(item) => return write!(f, "{item}[]"),
-        })
+        f.write_str(&self.definition().name())
     }
 }
-
-/// A client may name a type: one nested deeper could overflow the stack, which kills the process.
-const DEEPEST_LIST: usize = 64;
 
 impl FromStr for Type {
     type Err = TypeError;
 
     fn from_str(name: &str) -> Result<Self, TypeError> {
-        let unsupported = || TypeError::Unsupported(name.to_owned());
-        let upper = name.trim().to_ascii_uppercase();
-        let (mut item, mut depth) = (upper.as_str(), 0);
-        while let Some(inner) = item.strip_suffix("[]") {
-            (item, depth) = (inner.trim_end(), depth + 1);
-        }
-        if depth > DEEPEST_LIST {
-            return Err(unsupported());
-        }
-        let scalar = match item {
-            "BOOLEAN" => Self::Boolean,
-            "TINYINT" => Self::Int(Int::I8),
-            "SMALLINT" => Self::Int(Int::I16),
-            "INTEGER" => Self::Int(Int::I32),
-            "BIGINT" => Self::Int(Int::I64),
-            "UTINYINT" => Self::Int(Int::U8),
-            "USMALLINT" => Self::Int(Int::U16),
-            "UINTEGER" => Self::Int(Int::U32),
-            "UBIGINT" => Self::Int(Int::U64),
-            "FLOAT" => Self::Float(Float::F32),
-            "DOUBLE" => Self::Float(Float::F64),
-            "DECIMAL" => Self::Decimal(Decimal::DEFAULT),
-            // Arrow has no whole number of 128 bits. One of more digits does not fit, and is an error.
-            "HUGEINT" => Self::Decimal(Decimal::WHOLE),
-            "VARCHAR" => Self::Text,
-            "BLOB" => Self::Binary,
-            "DATE" => Self::Date,
-            "TIME" => Self::Time,
-            "TIMESTAMP_S" => Self::Timestamp(TimeUnit::Second),
-            "TIMESTAMP_MS" => Self::Timestamp(TimeUnit::Millisecond),
-            "TIMESTAMP" => Self::Timestamp(TimeUnit::Microsecond),
-            "TIMESTAMP_NS" => Self::Timestamp(TimeUnit::Nanosecond),
-            "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => Self::TimestampTz,
-            other => Self::Decimal(sized_decimal(other).ok_or_else(unsupported)?),
-        };
-        Ok((0..depth).fold(scalar, |item, _| Self::List(Box::new(item))))
+        let found = KNOWN.iter().find_map(|known| (known.from_name)(name.trim()));
+        found.ok_or_else(|| TypeError::Unsupported(name.to_owned()))
     }
-}
-
-fn sized_decimal(name: &str) -> Option<Decimal> {
-    let size = name.strip_prefix("DECIMAL")?.trim_start().strip_prefix('(')?.strip_suffix(')')?;
-    let (precision, scale) = size.split_once(',').unwrap_or((size, "0"));
-    Decimal::new(precision.trim().parse().ok()?, scale.trim().parse().ok()?)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use datafusion::arrow::datatypes::{Fields, IntervalUnit};
 
     use super::*;

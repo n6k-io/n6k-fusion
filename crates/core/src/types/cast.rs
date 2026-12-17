@@ -1,13 +1,10 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, UInt64Array};
-use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options, take};
-use datafusion::arrow::datatypes::{DataType, Field, Float32Type, Float64Type, TimeUnit};
+use datafusion::arrow::array::{Array, ArrayRef};
+use datafusion::arrow::datatypes::{DataType, Field};
 
+use super::definition::strict;
 use super::{Type, TypeError};
-
-/// Of all that a `DECIMAL(38, s)` holds, whatever `s` is.
-const FINEST_DECIMAL: DataType = DataType::Decimal256(76, 38);
 
 /// Changes no value, but that a `DOUBLE` as a `FLOAT`, and a text as either, is the nearest there is.
 #[derive(Clone, Debug)]
@@ -44,6 +41,11 @@ impl Type {
         }
         Cast::new(&Type::try_from(field)?, self)?.apply(values)
     }
+
+    /// Whether a constant of type `of` may be taken for one of this, where the two are compared.
+    pub fn takes_constant(&self, of: &Type) -> bool {
+        self == of || self.definition().takes_constant(of)
+    }
 }
 
 /// Only NULLs, or lists of them: those are of any type.
@@ -57,121 +59,30 @@ fn holds_no_value(data_type: &DataType) -> bool {
     }
 }
 
-fn castable(from: &Type, to: &Type) -> bool {
-    match (from, to) {
-        _ if from == to => true,
-        (Type::List(from), Type::List(to)) => castable(from, to),
-        // Arrow would make a list of the one value.
-        (_, Type::List(_)) | (Type::TimestampTz, Type::Timestamp(_)) => false,
-        _ => can_cast_types(&from.into(), &to.into()),
-    }
-}
-
-fn strict(values: &dyn Array, to: &DataType) -> Option<ArrayRef> {
-    cast_with_options(values, to, &CastOptions { safe: false, ..CastOptions::default() }).ok()
+pub(super) fn castable(from: &Type, to: &Type) -> bool {
+    from == to || to.definition().takes(from)
 }
 
 /// `None` if a value does not fit.
-fn converted(from: &Type, to: &Type, values: &ArrayRef) -> Option<ArrayRef> {
-    let wanted = DataType::from(to);
-    if *values.data_type() == wanted {
+pub(super) fn converted(from: &Type, to: &Type, values: &ArrayRef) -> Option<ArrayRef> {
+    if *values.data_type() == DataType::from(to) {
         return Some(Arc::clone(values));
     }
-    let values = &plain(from, values)?;
-    if let (Type::List(from), Type::List(to)) = (from, to) {
-        return converted_list(from, to, values);
+    if let DataType::Dictionary(_, held) = values.data_type() {
+        return converted(from, to, &strict(values, held)?);
     }
-    let made = strict(values, &wanted)?;
-    let same_as = |as_type: &DataType| Some(*strict(values, as_type)? == *strict(&made, as_type)?);
-    let fits = match (from, to) {
-        (_, Type::Text) => true,
-        (Type::Text, Type::Float(_)) => infinite(&made)? == says_infinity(values)?,
-        (Type::Float(_), Type::Float(_)) => infinite(&made)? == infinite(values)?,
-        // As text, 1.5 and 1.50 are not the same.
-        (Type::Text, Type::Decimal(_)) => same_as(&FINEST_DECIMAL)?,
-        (Type::Text, Type::Date | Type::Time | Type::Timestamp(_) | Type::TimestampTz) => {
-            strict(values, &DataType::Utf8)?.as_string::<i32>().iter().flatten().all(|text| moment_fits(text, to))
-        }
-        (Type::Text, _) => true,
-        _ => same_as(values.data_type())?,
-    };
-    fits.then_some(made)
-}
-
-/// `values` in a layout Arrow casts as what they are.
-fn plain(of: &Type, values: &ArrayRef) -> Option<ArrayRef> {
-    match (of, values.data_type()) {
-        (_, DataType::Dictionary(_, held)) => plain(of, &strict(values, held)?),
-        // `arrow.bool8`: any number but 0 is true.
-        (Type::Boolean, DataType::Int8) => strict(values, &DataType::Boolean),
-        (Type::Binary, DataType::FixedSizeBinary(_)) => strict(values, &DataType::Binary),
-        // Arrow takes a date from the zone's own clock.
-        (_, DataType::Timestamp(unit, Some(_))) => strict(values, &DataType::Timestamp(*unit, Some("UTC".into()))),
-        _ => Some(Arc::clone(values)),
-    }
-}
-
-fn converted_list(from: &Type, to: &Type, values: &ArrayRef) -> Option<ArrayRef> {
-    let lists = match values.data_type() {
-        DataType::List(_) => Arc::clone(values),
-        DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
-            strict(values, &DataType::List(Arc::clone(item)))?
-        }
-        _ => return None,
-    };
-    // Leaves out what is under a NULL or outside a slice: it is of no row, and need not fit.
-    let lists = take(&lists, &UInt64Array::from_iter_values(0..lists.len() as u64), None).ok()?;
-    let lists = lists.as_list::<i32>();
-    let items = converted(from, to, lists.values())?;
-    let item = Arc::new(Field::new("item", items.data_type().clone(), true));
-    Some(Arc::new(ListArray::try_new(item, lists.offsets().clone(), items, lists.nulls().cloned()).ok()?))
-}
-
-/// Which values are.
-fn infinite(floats: &ArrayRef) -> Option<Vec<bool>> {
-    Some(match floats.data_type() {
-        DataType::Float32 => {
-            floats.as_primitive::<Float32Type>().iter().map(|v| v.is_some_and(f32::is_infinite)).collect()
-        }
-        DataType::Float64 => {
-            floats.as_primitive::<Float64Type>().iter().map(|v| v.is_some_and(f64::is_infinite)).collect()
-        }
-        _ => return None,
-    })
-}
-
-fn says_infinity(texts: &ArrayRef) -> Option<Vec<bool>> {
-    let says = |text: Option<&str>| text.is_some_and(|text| text.to_ascii_lowercase().contains("inf"));
-    Some(strict(texts, &DataType::Utf8)?.as_string::<i32>().iter().map(says).collect())
-}
-
-/// Whether `to` holds all that a text Arrow has read as one says: it drops the rest.
-fn moment_fits(text: &str, to: &Type) -> bool {
-    let text = text.trim();
-    let clock = text.split_once(['T', 't', ' ']).map_or("", |(_, clock)| clock);
-    let digits = match to {
-        Type::Date => return clock.chars().all(|c| matches!(c, '0' | ':' | '.')),
-        // One with an offset would be moved to UTC.
-        Type::Timestamp(_) if !clock.chars().all(|c| matches!(c, '0'..='9' | ':' | '.')) => return false,
-        Type::Timestamp(TimeUnit::Second) => 0,
-        Type::Timestamp(TimeUnit::Millisecond) => 3,
-        Type::Timestamp(TimeUnit::Nanosecond) => 9,
-        _ => 6,
-    };
-    let fraction = text.split_once('.').map_or("", |(_, fraction)| fraction);
-    let end = fraction.find(|c: char| !c.is_ascii_digit()).unwrap_or(fraction.len());
-    fraction[..end].trim_end_matches('0').len() <= digits
+    to.definition().fitted(from, &from.definition().plain(values)?)
 }
 
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{
-        BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Float32Array,
-        Float64Array, Int8Array, Int32Array, Int64Array, LargeListArray, StringArray, Time64NanosecondArray,
-        TimestampMicrosecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
+        Float32Array, Float64Array, Int8Array, Int32Array, Int64Array, LargeListArray, ListArray, StringArray,
+        Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, TimestampSecondArray,
     };
     use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-    use datafusion::arrow::datatypes::{Int8Type, Int64Type};
+    use datafusion::arrow::datatypes::{Float64Type, Int8Type, Int64Type};
 
     use super::*;
 

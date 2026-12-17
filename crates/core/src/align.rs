@@ -52,22 +52,13 @@ fn constant(expr: &Expr) -> Option<ScalarValue> {
 
 /// `value` as `to`, if that is the same value. A number is none of a text's, which would be compared letter by letter.
 fn same_value(value: &ScalarValue, of: &Type, to: &Type) -> Option<ScalarValue> {
-    use Type::{Date, Decimal, Float, Int, List, Text, Timestamp, TimestampTz};
     if of == to {
         return Some(value.clone());
     }
-    let alike = match (of, to) {
-        (Text, List(_)) => false,
-        (Text, _) => true,
-        (Int(_) | Float(_) | Decimal(_), Int(_) | Float(_) | Decimal(_)) => true,
-        (Date | Timestamp(_), Date | Timestamp(_) | TimestampTz) => true,
-        (List(_), List(_)) => true,
-        _ => false,
-    };
-    let held = value.to_array().ok().filter(|_| alike)?;
+    let held = value.to_array().ok().filter(|_| to.takes_constant(of))?;
     let made = to.fit(&held).ok()?;
     // `fit` gives the nearest float.
-    if matches!(of, Float(_) | List(_)) && of.fit(&made).ok()? != held {
+    if matches!(of, Type::Float(_) | Type::List(_)) && of.fit(&made).ok()? != held {
         return None;
     }
     ScalarValue::try_from_array(&made, 0).ok()
