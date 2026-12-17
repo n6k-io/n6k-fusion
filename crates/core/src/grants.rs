@@ -13,9 +13,11 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
 
+use crate::align::aligned_expr;
 use crate::context::Context;
-use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo};
+use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, Unservable};
 use crate::transaction::Transaction;
+use crate::types::Type;
 use crate::write::{Output, Plan};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
@@ -36,13 +38,13 @@ impl Rows {
             return Ok(Self::All);
         };
         let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
-        let schema = Arc::new(DFSchema::try_from(table.arrow_schema.as_ref().clone()).map_err(explain)?);
+        let schema = Arc::new(DFSchema::try_from(table.columns.arrow().as_ref().clone()).map_err(explain)?);
         let expr = ctx.parse_sql_expr(&sql, &schema).map_err(explain)?;
-        let bound = !has_placeholders(&expr);
-        if bound {
-            ctx.create_physical_expr(expr.clone(), &schema).map_err(explain)?;
+        if has_placeholders(&expr) {
+            return Ok(Self::Where { sql, expr, schema, bound: false });
         }
-        Ok(Self::Where { sql, expr, schema, bound })
+        let expr = checked(ctx, expr, &schema).map_err(explain)?;
+        Ok(Self::Where { sql, expr, schema, bound: true })
     }
 
     fn is_bound(&self) -> bool {
@@ -55,8 +57,7 @@ impl Rows {
             return Ok(self.clone());
         };
         let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
-        let expr = bind(expr, context).map_err(explain)?;
-        ctx.create_physical_expr(expr.clone(), schema).map_err(explain)?;
+        let expr = bind(expr, context).and_then(|expr| checked(ctx, expr, schema)).map_err(explain)?;
         Ok(Self::Where { sql: sql.clone(), expr, schema: Arc::clone(schema), bound: true })
     }
 
@@ -66,6 +67,13 @@ impl Rows {
             Self::Where { expr, .. } => Grant::Where(expr.clone()),
         }
     }
+}
+
+/// `expr` as it is to run, if it can.
+fn checked(ctx: &SessionContext, expr: Expr, schema: &DFSchema) -> Result<Expr, DataFusionError> {
+    let expr = aligned_expr(expr, schema)?.data;
+    ctx.create_physical_expr(expr.clone(), schema)?;
+    Ok(expr)
 }
 
 fn has_placeholders(expr: &Expr) -> bool {
@@ -85,7 +93,11 @@ fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
                 .get(name)
                 .ok_or_else(|| DataFusionError::Plan(format!("the connection's context has no {name:?}")))?;
             let value = match &placeholder.field {
-                Some(field) => value.cast_to(field.data_type())?,
+                Some(field) if !value.is_null() => {
+                    let fitted = Type::try_from(field.as_ref())?.fit(&value.to_array()?)?;
+                    ScalarValue::try_from_array(&fitted, 0)?
+                }
+                Some(field) => ScalarValue::try_new_null(field.data_type())?,
                 None => value.clone(),
             };
             Ok(Transformed::yes(Expr::Literal(value, None)))
@@ -134,7 +146,8 @@ impl Include {
 
     fn evaluate(&self, context: &Context) -> Result<bool, DataFusionError> {
         let nothing = DFSchema::empty();
-        let check = SessionContext::new().create_physical_expr(bind(&self.expr, context)?, &nothing)?;
+        let expr = aligned_expr(bind(&self.expr, context)?, &nothing)?.data;
+        let check = SessionContext::new().create_physical_expr(expr, &nothing)?;
         let one = RecordBatchOptions::new().with_row_count(Some(1));
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one)?;
         match ScalarValue::try_from_array(&check.evaluate(&row)?.into_array(1)?, 0)? {
@@ -192,6 +205,8 @@ pub struct Governed {
     inner: Arc<dyn Database>,
     grants: HashMap<(String, String), Verbs>,
     calls: HashSet<(String, String)>,
+    /// Those granted that cannot be served, and what clients know of them, if anything. No verb of theirs is granted.
+    broken: Vec<(Unservable, Option<TableInfo>)>,
 }
 
 /// The verbs `specs` grant of `table`.
@@ -229,15 +244,32 @@ impl Governed {
     }
 
     pub fn new(inner: Arc<dyn Database>, specs: Vec<GrantSpec>) -> Result<Self, String> {
-        let (governed, problems) = Self::of_those_that_fit(&inner, specs);
-        match problems.into_iter().next() {
+        let refused = Self::refused(&*inner, &specs);
+        let (governed, problems) = Self::of_those_that_fit(&inner, specs, None);
+        match problems.into_iter().chain(refused).next() {
             Some((name, why)) => Err(format!("{name}: {why}")),
             None => Ok(governed),
         }
     }
 
-    /// As `new`, but without the tables and RPCs whose grants do not fit them, or that are not there.
-    pub fn of_those_that_fit(inner: &Arc<dyn Database>, specs: Vec<GrantSpec>) -> (Self, Problems) {
+    /// The verbs `specs` grant by name that `inner` can never do.
+    pub fn refused(inner: &dyn Database, specs: &[GrantSpec]) -> Problems {
+        let named = specs.iter().filter_map(|spec| Some((spec.on.as_ref()?, &spec.verbs)));
+        let verbs = named.flat_map(|(on, verbs)| verbs.iter().map(move |spec| (on, &spec.verb)));
+        let refused = verbs.filter_map(|((schema, name), verb)| {
+            let why = inner.refuses(schema, name, verb)?;
+            Some((format!("{schema}.{name}"), format!("{verb} cannot be granted: {why}")))
+        });
+        refused.collect()
+    }
+
+    /// As `new`, but without what is not there, and with what is there and cannot be served, or not under its grants, as
+    /// `broken`. `before` is what this replaces.
+    pub fn of_those_that_fit(
+        inner: &Arc<dyn Database>,
+        specs: Vec<GrantSpec>,
+        before: Option<&dyn Database>,
+    ) -> (Self, Problems) {
         let mut all = Vec::new();
         let mut own: BTreeMap<(String, String), Vec<VerbSpec>> = BTreeMap::new();
         for GrantSpec { on, verbs } in specs {
@@ -247,7 +279,9 @@ impl Governed {
             }
         }
         let ctx = SessionContext::new();
-        let mut fitting = Self { inner: Arc::clone(inner), grants: HashMap::new(), calls: HashSet::new() };
+        let mut fitting =
+            Self { inner: Arc::clone(inner), grants: HashMap::new(), calls: HashSet::new(), broken: Vec::new() };
+        let unservable = inner.unservable();
         let mut problems = Problems::new();
         if let Err(why) = known(&all) {
             problems.push(("*".to_owned(), why));
@@ -256,15 +290,23 @@ impl Governed {
         let tables: BTreeMap<_, _> =
             inner.tables().into_iter().map(|t| ((t.schema.clone(), t.name.clone()), t)).collect();
         let rpcs: BTreeSet<_> = inner.rpcs().into_iter().map(|(schema, name, _)| (schema, name)).collect();
-        let there = tables.keys().chain(&rpcs).cloned();
+        let unserved = unservable.iter().map(|of| (of.schema.clone(), of.name.clone()));
+        let there = tables.keys().chain(&rpcs).cloned().chain(unserved);
         let names: BTreeSet<(String, String)> = own.keys().cloned().chain(there).collect();
         for name in names {
             let (named, specs) = own.get(&name).map_or((false, &all), |own| (true, own));
             let calls = specs.iter().any(|s| s.verb == CALL);
             let reaches = specs.iter().any(|s| s.verb != CALL);
             let (table, rpc) = (tables.get(&name), rpcs.contains(&name));
+            let bad = unservable.iter().filter(|of| of.is(&name.0, &name.1));
+            let bad = bad.into_iter().find(|of| if of.is_rpc { calls } else { reaches });
             let fits = known(specs).and_then(|()| {
-                if named && (table.is_none() && !rpc || reaches && table.is_none()) {
+                if let Some(Unservable { why, .. }) = bad {
+                    let hint = if named { "" } else { "; to leave it out of \"*\", grant nothing of it by name" };
+                    return Err(format!("{why}{hint}"));
+                }
+                let is_there = table.is_some() || rpc || unservable.iter().any(|of| of.is(&name.0, &name.1));
+                if named && (!is_there || reaches && table.is_none()) {
                     return Err("no such table to grant".to_owned());
                 }
                 if named && calls && !rpc {
@@ -281,7 +323,20 @@ impl Governed {
                         fitting.grants.insert(name, verbs);
                     }
                 }
-                Err(why) => problems.push((format!("{}.{}", name.0, name.1), why)),
+                Err(why) => {
+                    problems.push((format!("{}.{}", name.0, name.1), why.clone()));
+                    if bad.is_none() && table.is_none() {
+                        continue;
+                    }
+                    let is_rpc = bad.is_some_and(|of| of.is_rpc);
+                    let told = bad.map_or("its schema changed and no longer fits its grant", |of| of.told);
+                    let known = table.cloned().or_else(|| before?.table(&name.0, &name.1)).filter(|_| !is_rpc);
+                    let known = known.map(|mut table| {
+                        table.verbs.retain(|verb| specs.iter().any(|spec| spec.verb == *verb));
+                        table
+                    });
+                    fitting.broken.push((Unservable { schema: name.0, name: name.1, is_rpc, why, told }, known));
+                }
             }
         }
         (fitting, problems)
@@ -306,7 +361,8 @@ impl Governed {
             }
             grants.insert((schema.clone(), table.clone()), bound_verbs);
         }
-        Ok(Some(Self { inner: inner.unwrap_or_else(|| Arc::clone(&self.inner)), grants, calls: self.calls.clone() }))
+        let inner = inner.unwrap_or_else(|| Arc::clone(&self.inner));
+        Ok(Some(Self { inner, grants, calls: self.calls.clone(), broken: self.broken.clone() }))
     }
 }
 
@@ -321,7 +377,16 @@ impl Database for Governed {
                 table.verbs.retain(|v| granted.contains_key(v));
                 Some(table)
             })
+            .chain(self.broken.iter().filter_map(|(_, known)| known.clone()))
             .collect()
+    }
+
+    fn unservable(&self) -> Vec<Unservable> {
+        self.broken.iter().map(|(of, _)| of.clone()).collect()
+    }
+
+    fn refuses(&self, schema: &str, table: &str, verb: &str) -> Option<String> {
+        self.inner.refuses(schema, table, verb)
     }
 
     fn view(&self, schema: &str, name: &str) -> Option<Result<LogicalPlan, DataFusionError>> {
@@ -365,7 +430,7 @@ impl Database for Governed {
         rpcs
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         self.inner.has_function(name, args)
     }
 

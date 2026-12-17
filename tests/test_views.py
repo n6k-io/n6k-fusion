@@ -7,7 +7,7 @@ from decimal import Decimal
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import assert_eventually_equals, connect, run_within
+from helpers import assert_eventually_equals, connect, run_within, wait_until_open
 from n6k_fusion import PythonDatabase, Server
 from providers import SECRET, InPostgres, Provider, Row, table_of
 
@@ -122,8 +122,8 @@ def test_over_what_another_server_grants(provider: Provider, server: Server, hos
     inner.set_grants("a", {"main.items": {"select": "name = 'bob'"}})
     assert ids(client, "d.main.v") == [2]
     inner.set_grants("a", {"main.hidden": {"select": True}})
-    assert_eventually_equals(lambda: tables(client), ["hidden"])
-    with pytest.raises(duckdb.Error):
+    assert_eventually_equals(lambda: tables(client), ["hidden", "v"])
+    with pytest.raises(duckdb.Error, match='"d.main.v" cannot be served'):
         ids(client, "d.main.v")
     inner.set_grants("a", READ)
     assert_eventually_equals(lambda: tables(client), ["items", "v"])
@@ -217,7 +217,10 @@ def test_sync(reset_postgres: None, server: Server, host: str, caplog: pytest.Lo
         conn.execute("ALTER TABLE main.items RENAME COLUMN name TO who")
         made.sync()  # type: ignore[attr-defined]
         assert "main.v" in caplog.text and "main.w" in caplog.text and "main.x" not in caplog.text
-        assert_eventually_equals(lambda: tables(client), ["hidden", "items", "x"])
+        for view in ("v", "w"):
+            with pytest.raises(duckdb.Error, match=f'"d.main.{view}" cannot be served'):
+                run_within(client, f"SELECT * FROM d.main.{view}")
+        assert len(run_within(client, "SELECT * FROM d.main.x")) == 4
         conn.execute("ALTER TABLE main.items RENAME COLUMN who TO name")
         conn.execute("ALTER TABLE main.items ALTER COLUMN id TYPE integer")
     made.sync()  # type: ignore[attr-defined]
@@ -394,8 +397,8 @@ def test_demo2(database: PythonDatabase, server: Server, host: str, name: str) -
 
 
 EXPRESSIONS: list[tuple[str, str | None, object]] = [
-    ("row_number() OVER (ORDER BY id)", "BIGINT", 1),
-    ("rank() OVER (ORDER BY id)", "BIGINT", 1),
+    ("row_number() OVER (ORDER BY id)", "UBIGINT", 1),
+    ("rank() OVER (ORDER BY id)", "UBIGINT", 1),
     ("NULL", "INTEGER", None),
     ("now() > TIMESTAMP '2020-01-01'", "BOOLEAN", True),
     ("CAST('2024-02-03' AS DATE)", "DATE", date(2024, 2, 3)),
@@ -444,3 +447,33 @@ def test_grants_can_be_taken_back_while_a_view_does_not_fit(reset_postgres: None
     assert_eventually_equals(lambda: tables(client), [])
     with pytest.raises(ValueError, match="main.v"):
         made.set_grants({"main.v": {"select": True}})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM main.items WHERE id = price",
+        "SELECT a.id FROM main.items a JOIN main.items b ON a.id = b.price",
+        "SELECT id FROM main.items UNION ALL SELECT price FROM main.items",
+        "SELECT id FROM main.items WHERE id IN (SELECT price FROM main.items)",
+        "SELECT CASE WHEN id = 1 THEN id ELSE price END AS x FROM main.items",
+    ],
+)
+def test_types_with_nothing_in_common_do_not_fit(database: PythonDatabase, server: Server, sql: str) -> None:
+    database.table("main.items", lambda: pa.table({"id": [1], "price": [1.5]}))
+    with pytest.raises(ValueError, match=r"main\.v.*a BIGINT and a DOUBLE cannot be compared without a cast"):
+        database.add_view("main.v", sql)
+        server.add("d", database)
+        wait_until_open(server)
+
+
+def test_types_with_one_in_common(database: PythonDatabase, server: Server, host: str) -> None:
+    rows = pa.table({"id": [1, 2], "small": pa.array([1, 3], pa.int32()), "price": [1.5, 2.5]})
+    database.table("main.items", lambda: rows)
+    sql = """SELECT small AS x FROM main.items WHERE price > 1 AND id < 1.5
+        UNION ALL SELECT id FROM main.items WHERE id IN (SELECT small FROM main.items) UNION ALL SELECT NULL"""
+    database.add_view("main.v", sql, grants={"select": True})
+    server.add("d", database)
+    client = connect(host, "ann/1")
+    assert run_within(client, "DESCRIBE d.main.v")[0][1] == "BIGINT"
+    assert run_within(client, "SELECT x FROM d.main.v ORDER BY x") == [(1,), (1,), (None,)]

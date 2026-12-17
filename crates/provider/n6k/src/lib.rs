@@ -17,10 +17,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
-use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchema, TableReference};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
@@ -31,12 +30,14 @@ use datafusion::prelude::SessionContext;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::checked::with_overflow_errors;
-use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo};
+use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo, Unservable};
 use n6k_fusion_core::functions;
+use n6k_fusion_core::outage::Outage;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
+use n6k_fusion_core::types::{ColumnError, Columns, Float, Type};
 use n6k_fusion_core::write::typed;
-use n6k_fusion_core::write::{Output, Plan, fitted};
+use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::*;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
@@ -56,11 +57,12 @@ pub struct N6kDatabase {
     columns: Tables,
     calls: Calls,
     rpcs: Vec<(String, String, Arc<Rpc>)>,
+    unservable: Vec<Unservable>,
 }
 
 impl N6kDatabase {
-    /// Connects, and opens `catalog`. Its tables that cannot be served are left out, and given with why.
-    pub async fn open(remote: &Arc<Remote>, catalog: &str) -> Result<(Self, Problems), RemoteError> {
+    /// Connects, and opens `catalog`.
+    pub async fn open(remote: &Arc<Remote>, catalog: &str) -> Result<Self, RemoteError> {
         let (lent, opened) = remote.lend(catalog).await?;
         let listed = match fetch_listing(&lent, &opened).await {
             Ok(listed) => listed,
@@ -71,19 +73,23 @@ impl N6kDatabase {
                 return Err(RemoteError::Unexpected(error.to_string()));
             }
         };
-        let Listed { tables, columns, calls, rpcs, problems } = listed;
+        let Listed { tables, columns, calls, rpcs, unservable } = listed;
         let rpcs = rpcs.into_iter().map(|(schema, name, params)| {
             let function = rpc::Call::new(remote, catalog, &schema, &name, &params);
             (schema, name, Arc::new(Rpc { params, function: Arc::new(function) }))
         });
         let rpcs = rpcs.collect();
-        Ok((Self { remote: Arc::clone(remote), catalog: catalog.to_owned(), tables, columns, calls, rpcs }, problems))
+        Ok(Self { remote: Arc::clone(remote), catalog: catalog.to_owned(), tables, columns, calls, rpcs, unservable })
+    }
+
+    pub fn outage(&self) -> Arc<Outage> {
+        self.remote.outage(&self.catalog)
     }
 
     async fn read(&self, transaction: Arc<Transaction>, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let rows = match (plan::read_statement(&plan, &self.columns, &self.calls), split::scan(&plan)) {
-            (Ok(written), _) => answer(transaction.read(written).await?, Arc::clone(&schema)),
+            (Ok(written), _) => answer(transaction.read(written).await?, &schema)?,
             (Err(_), Some((scan, visible))) => self.scan(transaction, scan, visible).await?,
             (Err(error), _) => return Err(error),
         };
@@ -141,7 +147,7 @@ impl N6kDatabase {
         let checks =
             here.iter().map(|v| condition(v, &schema)).chain(scan.filters.iter().map(|f| condition(f, &schema)));
         let checks = checks.collect::<Result<Vec<_>>>()?;
-        let rows = answer(transaction.read(written).await?, schema);
+        let rows = answer(transaction.read(written).await?, &schema)?;
         let places: Vec<usize> = (0..wanted.len()).collect();
         let state = (rows, checks, scan.skip.unwrap_or(0), scan.fetch.unwrap_or(usize::MAX));
         let rows = futures::stream::try_unfold(state, move |(mut rows, checks, mut skip, mut left)| {
@@ -183,18 +189,20 @@ fn condition(expr: &Expr, schema: &SchemaRef) -> Result<Arc<dyn PhysicalExpr>> {
 }
 
 /// What the remote answers, by place, as the columns of `schema`. It may send one for the rows to be counted by.
-fn answer(rows: BoxStream<'static, Result<RecordBatch>>, schema: SchemaRef) -> BoxStream<'static, Result<RecordBatch>> {
-    rows.map(move |batch| served(&batch?, &schema)).boxed()
+fn answer(
+    rows: BoxStream<'static, Result<RecordBatch>>,
+    schema: &SchemaRef,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let columns = Columns::try_from(schema.as_ref())?;
+    Ok(rows.map(move |batch| served(&batch?, &columns)).boxed())
 }
 
-fn served(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    if batch.num_columns() < schema.fields().len() {
-        let (sent, expected) = (batch.num_columns(), schema.fields().len());
+fn served(batch: &RecordBatch, columns: &Columns) -> Result<RecordBatch> {
+    let (sent, expected) = (batch.num_columns(), columns.arrow().fields().len());
+    if sent < expected {
         return Err(RemoteError::unexpected(format!("{sent} columns in place of {expected}")).into());
     }
-    let columns = batch.columns().iter().zip(schema.fields()).map(|(values, field)| fitted(values, field));
-    let count = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    Ok(RecordBatch::try_new_with_options(Arc::clone(schema), columns.collect::<Result<_>>()?, &count)?)
+    Ok(columns.fit(batch)?)
 }
 
 struct Listed {
@@ -202,7 +210,7 @@ struct Listed {
     columns: Tables,
     calls: Calls,
     rpcs: Vec<(String, String, Vec<Param>)>,
-    problems: Problems,
+    unservable: Vec<Unservable>,
 }
 
 async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
@@ -217,7 +225,7 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
         let rows = lists.into_iter().flatten().map(|given| row(given).ok_or(key));
         rows.collect::<Result<_, _>>().map_err(|key| RemoteError::unexpected(format!("a row of {key} that is no map")))
     };
-    let (mut tables, mut columns, mut problems) = (Vec::new(), HashMap::new(), Problems::new());
+    let (mut tables, mut columns, mut unservable) = (Vec::new(), HashMap::new(), Vec::new());
     let mut asked = VecDeque::new();
     for row in rows("tables")? {
         let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a table without a name"))?.to_owned();
@@ -227,24 +235,18 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
         let of = vec![("schema", schema.as_str().into()), ("table", name.as_str().into())];
         let (_, arrow) = socket.request(opened.ns, OP_TABLE_SCHEMA, of, free).await?;
         let remote = StreamReader::try_new(Cursor::new(arrow), None)?.schema();
-        let mut served = Vec::new();
-        for field in remote.fields() {
-            match Column::of(field) {
-                Some(column) => served.push(column),
-                None => {
-                    let why =
-                        format!("the type of its column {:?}, {}, is not served", field.name(), field.data_type());
-                    problems.push((format!("{schema}.{name}"), why));
-                    break;
-                }
+        let served = remote
+            .fields()
+            .iter()
+            .map(|field| Column::of(field).map_err(|error| ColumnError { column: field.name().clone(), error }));
+        let served = match served.collect::<Result<Vec<_>, _>>() {
+            Ok(served) => served,
+            Err(error) => {
+                let told = "its schema has a type that is not supported";
+                unservable.push(Unservable { schema, name, is_rpc: false, why: error.to_string(), told });
+                continue;
             }
-        }
-        if served.len() < remote.fields().len() {
-            continue;
-        }
-        let arrow_schema: SchemaRef = Arc::new(Schema::new(
-            served.iter().map(|c| Field::new(&c.name, c.data_type.clone(), true)).collect::<Vec<_>>(),
-        ));
+        };
         let verbs = row.strings("verbs");
         let unique = row.get("unique_keys").and_then(|k| k.as_array()).into_iter().flatten();
         let names = |key: &Value| key.as_array()?.iter().map(|c| c.as_str().map(str::to_owned)).collect();
@@ -253,8 +255,7 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
         tables.push(TableInfo {
             schema: schema.clone(),
             name: name.clone(),
-            schema_ipc: std::mem::take(StreamWriter::try_new(Vec::new(), &arrow_schema)?.get_mut()),
-            arrow_schema,
+            columns: plan::served(&served),
             primary_keys: row.strings("primary_keys"),
             unique_keys,
             row_ids: row.bool("row_ids").unwrap_or(true)
@@ -266,10 +267,11 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
     let mut calls = Calls::new();
     if opened.capabilities.iter().any(|c| c == "has_function") {
         for (name, args) in functions::calls() {
-            let ask = vec![("name", name.into()), ("args", strings(&args))];
+            let ask =
+                vec![("name", name.into()), ("args", strings(&args.iter().map(Type::to_string).collect::<Vec<_>>()))];
             let (answers, _) = socket.request(opened.ns, OP_HAS_FUNCTION, ask, free).await?;
             if answers.iter().any(|h| h.bool("exists") == Some(true)) {
-                calls.insert((name.to_owned(), args.into_iter().map(str::to_owned).collect()));
+                calls.insert((name.to_owned(), args));
             }
         }
     }
@@ -280,11 +282,14 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
             let schema = row.str("schema").unwrap_or("main").to_owned();
             match rpc::params(&row) {
                 Ok(params) => rpcs.push((schema, name, params)),
-                Err(why) => problems.push((format!("{schema}.{name}"), why)),
+                Err(why) => {
+                    let told = "its parameters are not supported";
+                    unservable.push(Unservable { schema, name, is_rpc: true, why, told });
+                }
             }
         }
     }
-    Ok(Listed { tables, columns, calls, rpcs, problems })
+    Ok(Listed { tables, columns, calls, rpcs, unservable })
 }
 
 #[async_trait]
@@ -293,10 +298,14 @@ impl Database for N6kDatabase {
         self.tables.clone()
     }
 
+    fn unservable(&self) -> Vec<Unservable> {
+        self.unservable.clone()
+    }
+
     /// A numeric of Postgres's is read as a double, or fails. The remote does not say which those are.
     fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
         let table = self.table(schema, table);
-        table.is_some_and(|t| t.arrow_schema.fields().iter().any(|f| *f.data_type() == DataType::Float64))
+        table.is_some_and(|t| t.columns.iter().any(|c| c.data_type == Type::Float(Float::F64)))
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
@@ -323,26 +332,17 @@ impl Database for N6kDatabase {
         }
     }
 
-    /// With no tables, where the remote no longer serves it.
+    /// An error too where the remote does not serve it: that may be for a while.
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
-        match Self::open(&self.remote, &self.catalog).await {
-            Ok((opened, problems)) => Ok(Some((Arc::new(opened), problems))),
-            Err(RemoteError::NotServed(message)) => {
-                let gone = self.tables.iter().map(|t| (format!("{}.{}", t.schema, t.name), message.clone())).collect();
-                let (remote, catalog) = (Arc::clone(&self.remote), self.catalog.clone());
-                let (columns, calls) = (HashMap::new(), Calls::new());
-                let empty = Self { remote, catalog, tables: Vec::new(), columns, calls, rpcs: Vec::new() };
-                Ok(Some((Arc::new(empty), gone)))
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        let opened = Self::open(&self.remote, &self.catalog).await.map_err(|e| e.to_string())?;
+        Ok(Some((Arc::new(opened), Problems::new())))
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         self.rpcs.clone()
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         functions::has_function(name, args)
     }
 }

@@ -32,7 +32,7 @@ class _CustomBackend(Backend):
     def open(self) -> _core.Database:
         provider = self.provider()
         assert provider is not None
-        schemas = {split_name(table): _core.Schema(schema) for table, schema in provider.tables().items()}
+        schemas = {split_name(table): _schema_of(table, schema) for table, schema in provider.tables().items()}
         keys = {split_name(table): list(columns) for table, columns in provider.primary_keys().items()}
         if unknown := sorted(f"{s}.{t}" for s, t in keys.keys() - schemas.keys()):
             raise ValueError(f"primary_keys names tables that tables() does not: {unknown}")
@@ -65,6 +65,13 @@ class _CustomBackend(Backend):
             delete if overrides("delete") else None,
             merge if overrides("merge") else None,
         )
+
+
+def _schema_of(table: str, declared: Any) -> _core.Schema:
+    try:
+        return _core.Schema(declared)
+    except ValueError as exc:
+        raise ValueError(f"{table}: {exc}") from exc
 
 
 async def _await_in_context(value: Any, current: _context.Current | str) -> Any:
@@ -121,6 +128,6 @@ class CustomProvider(Provider):
 
     def sync(self) -> None:
         """Calls ``tables`` and ``primary_keys`` again, wherever it is served. Attached clients are told, and need not attach
-        again. A table that is gone, or that its grant no longer fits, is logged and not served until a sync finds it
-        whole."""
+        again. A table that is gone is logged and not served. One that its grant no longer fits is logged and stays
+        listed: what reads it fails with that, until a sync finds it whole."""
         self._backend.sync()

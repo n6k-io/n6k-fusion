@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -9,6 +8,7 @@ use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTable
 use datafusion::execution::SessionState;
 use futures::TryStreamExt;
 use n6k_fusion_core::database::TableInfo;
+use n6k_fusion_core::types::Columns;
 
 const PARQUET: &str = "parquet";
 
@@ -51,23 +51,27 @@ impl Table {
         let config = ListingTableConfig::new(url).with_listing_options(options);
         let files = ListingTable::try_new(config.infer_schema(state).await.map_err(explain)?).map_err(explain)?;
 
-        let arrow_schema = files.schema();
-        if arrow_schema.fields().is_empty() {
+        let held = files.schema();
+        if held.fields().is_empty() {
             return Err(format!("{path}: its files have no columns"));
         }
-        let mut writer = StreamWriter::try_new(Vec::new(), &arrow_schema).map_err(|e| e.to_string())?;
-        let schema_ipc = std::mem::take(writer.get_mut());
         let info = TableInfo {
             schema: schema.to_owned(),
             name: name.to_owned(),
-            arrow_schema,
-            schema_ipc,
+            columns: Columns::try_from(held.as_ref()).map_err(|e| format!("{path}: {e}"))?,
             primary_keys: Vec::new(),
             unique_keys: Vec::new(),
             row_ids: false,
             verbs: vec!["select"],
         };
         Ok(Self { info, files })
+    }
+
+    /// Whether a value may not fit the type its column is served as.
+    pub fn reading_can_fail(&self) -> bool {
+        self.files.schema().fields().iter().zip(self.info.columns.arrow().fields()).any(|(held, served)| {
+            held.data_type() != served.data_type() && !matches!(served.data_type(), DataType::Utf8 | DataType::Binary)
+        })
     }
 }
 

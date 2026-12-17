@@ -105,13 +105,16 @@ def test_open_transaction_goes_on(pg: duckdb.DuckDBPyConnection, admin: psycopg.
 def test_filter_whose_column_is_gone(
     pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, upstream: Postgres, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Its table is no longer served, rather than served without its filter; the others are."""
+    """What reads its table fails, rather than be without its filter; the others are served."""
     admin.execute("ALTER TABLE public.orders RENAME COLUMN user_id TO buyer")
     with caplog.at_level(logging.WARNING, "n6k_fusion"):
         upstream.sync()
     assert "public.orders" in caplog.text and "user_id" in caplog.text
-    with pytest.raises(duckdb.Error):
-        run_within(pg, "SELECT * FROM pg.public.orders")
+    told = '"pg.public.orders" cannot be served: its schema changed and no longer fits its grant'
+    with pytest.raises(duckdb.Error, match=told) as refused:
+        run_within(pg, "SELECT oid FROM pg.public.orders")
+    assert "user_id" not in str(refused.value)
+    wait_for_tables(pg, [("orders",), ("users",)])
     assert len(run_within(pg, USERS)) == 3
     admin.execute("ALTER TABLE public.orders RENAME COLUMN buyer TO user_id")
     caplog.clear()

@@ -1,0 +1,266 @@
+//! Each type, as a client names it in a plan.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, ListArray, StringArray, StructArray, Time64MicrosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
+};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
+use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::error::Result;
+use datafusion::logical_expr::Expr;
+use n6k_fusion_core::database::{Inserter, TableInfo};
+use n6k_fusion_core::store::{ScannedRows, Store};
+use n6k_fusion_testing::client::{Client, ipc};
+use n6k_fusion_testing::memory::info;
+use n6k_fusion_testing::plans::{self, Functions, captured, field, filter, literal, nullable_type};
+use n6k_fusion_testing::{run, serving};
+use serde_json::{Value as Json, json};
+
+fn named(name: &str) -> Json {
+    json!({ "userDefined": {
+        "nullability": "NULLABILITY_NULLABLE", "typeReference": 0, "typeParameters": [{ "string": name }]
+    } })
+}
+
+fn list_of(item: Json) -> Json {
+    json!({ "list": { "nullability": "NULLABILITY_NULLABLE", "type": item } })
+}
+
+struct Case {
+    named: Json,
+    /// A value, and a NULL.
+    held: ArrayRef,
+    /// The value, if a plan can say it.
+    text: Option<&'static str>,
+}
+
+fn cases() -> Vec<Case> {
+    let case = |named, held, text| Case { named, held, text: Some(text) };
+    let decimal = Decimal128Array::from(vec![Some(-1250), None]).with_precision_and_scale(10, 2).unwrap();
+    let decimal_type = json!({ "decimal": { "nullability": "NULLABILITY_NULLABLE", "precision": 10, "scale": 2 } });
+    let zoned = TimestampMicrosecondArray::from(vec![Some(1_000_001), None]).with_timezone("UTC");
+    let unsigned = ListArray::from_iter_primitive::<UInt64Type, _, _>(vec![Some(vec![Some(u64::MAX), None]), None]);
+    let fields = vec![Field::new("a", DataType::UInt64, true), Field::new("b c", DataType::Utf8, true)];
+    let values: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(vec![Some(u64::MAX), None])),
+        Arc::new(StringArray::from(vec![None, Some("x")])),
+    ];
+    let structs = StructArray::new(fields.into(), values, Some(NullBuffer::from(vec![true, false])));
+    let of_structs = ListArray::new(
+        Arc::new(Field::new("item", structs.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([2, 0]),
+        Arc::new(structs.clone()),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let structure = named("STRUCT(a UBIGINT, \"b c\" VARCHAR)");
+    vec![
+        case(nullable_type("bool"), Arc::new(BooleanArray::from(vec![Some(true), None])), "true"),
+        case(nullable_type("i8"), Arc::new(Int8Array::from(vec![Some(i8::MIN), None])), "-128"),
+        case(nullable_type("i16"), Arc::new(Int16Array::from(vec![Some(-2), None])), "-2"),
+        case(nullable_type("i32"), Arc::new(Int32Array::from(vec![Some(-4), None])), "-4"),
+        case(nullable_type("i64"), Arc::new(Int64Array::from(vec![Some(-8), None])), "-8"),
+        case(named("UTINYINT"), Arc::new(UInt8Array::from(vec![Some(u8::MAX), None])), "255"),
+        case(named("USMALLINT"), Arc::new(UInt16Array::from(vec![Some(u16::MAX), None])), "65535"),
+        case(named("UINTEGER"), Arc::new(UInt32Array::from(vec![Some(u32::MAX), None])), "4294967295"),
+        case(named("UBIGINT"), Arc::new(UInt64Array::from(vec![Some(u64::MAX), None])), "18446744073709551615"),
+        case(nullable_type("fp32"), Arc::new(Float32Array::from(vec![Some(0.1), None])), "0.1"),
+        case(nullable_type("fp64"), Arc::new(Float64Array::from(vec![Some(0.1), None])), "0.1"),
+        case(decimal_type, Arc::new(decimal), "-12.50"),
+        case(nullable_type("string"), Arc::new(StringArray::from(vec![Some("it's"), None])), "it's"),
+        case(nullable_type("binary"), Arc::new(BinaryArray::from(vec![Some(&b"\x00a"[..]), None])), "\\x00a"),
+        case(nullable_type("date"), Arc::new(Date32Array::from(vec![Some(1), None])), "1970-01-02"),
+        case(nullable_type("time"), Arc::new(Time64MicrosecondArray::from(vec![Some(1), None])), "00:00:00.000001"),
+        case(named("TIMESTAMP_S"), Arc::new(TimestampSecondArray::from(vec![Some(1), None])), "1970-01-01 00:00:01"),
+        case(
+            named("TIMESTAMP_MS"),
+            Arc::new(TimestampMillisecondArray::from(vec![Some(1), None])),
+            "1970-01-01 00:00:00.001",
+        ),
+        case(
+            nullable_type("timestamp"),
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(1), None])),
+            "1970-01-01 00:00:00.000001",
+        ),
+        case(
+            named("TIMESTAMP_NS"),
+            Arc::new(TimestampNanosecondArray::from(vec![Some(1), None])),
+            "1970-01-01 00:00:00.000000001",
+        ),
+        case(nullable_type("timestampTz"), Arc::new(zoned), "1970-01-01 00:00:01.000001+00"),
+        Case { named: list_of(named("UBIGINT")), held: Arc::new(unsigned), text: None },
+        Case { named: structure.clone(), held: Arc::new(structs), text: None },
+        Case { named: list_of(structure), held: Arc::new(of_structs), text: None },
+    ]
+}
+
+/// `main.held (v)`
+struct Holds {
+    held: RecordBatch,
+    inserted: Arc<Mutex<Vec<RecordBatch>>>,
+}
+
+impl Holds {
+    fn new(values: &ArrayRef) -> Self {
+        let schema = Schema::new(vec![Field::new("v", values.data_type().clone(), true)]);
+        let held = RecordBatch::try_new(Arc::new(schema), vec![Arc::clone(values)]).unwrap();
+        Self { held, inserted: Arc::default() }
+    }
+}
+
+struct Keeps(Arc<Mutex<Vec<RecordBatch>>>);
+
+impl Inserter for Keeps {
+    fn insert(&self, _: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
+        self.0.lock().unwrap().extend(batches);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Store for Holds {
+    fn tables(&self) -> Vec<TableInfo> {
+        let table = info("held", &self.held.schema(), &["select", "insert"]);
+        vec![TableInfo { primary_keys: Vec::new(), row_ids: false, ..table }]
+    }
+
+    async fn scan(&self, _: &str, _: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
+        let wanted: Vec<usize> = columns.iter().map(|c| self.held.schema().index_of(c).unwrap()).collect();
+        Ok(vec![self.held.project(&wanted)?].into())
+    }
+
+    fn inserter(&self, _: &str, _: &str) -> Option<Arc<dyn Inserter>> {
+        Some(Arc::new(Keeps(Arc::clone(&self.inserted))))
+    }
+}
+
+fn read(named: &Json) -> Json {
+    json!({ "read": {
+        "baseSchema": { "names": ["v"], "struct": { "types": [named], "nullability": "NULLABILITY_REQUIRED" } },
+        "namedTable": { "names": ["db", "main", "held"] }
+    } })
+}
+
+fn cast(input: Json, to: &Json) -> Json {
+    json!({ "cast": { "type": to, "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
+}
+
+fn insert(named: &Json) -> Json {
+    let into = [("table", "held".into()), ("targetColumns", json!(["v"])), ("setColumns", json!(["v"]))];
+    let mut plan = captured("insert", &[&into[..], &[("sourceWidth", 1.into())]].concat());
+    let write = plan.pointer_mut("/relations/0/root/input/extensionSingle/input/extensionSingle").unwrap();
+    write["input"]["extensionLeaf"]["detail"]["types"] = json!([named]);
+    plan
+}
+
+async fn client_of(values: &ArrayRef) -> (Client, Arc<Mutex<Vec<RecordBatch>>>) {
+    let database = Holds::new(values);
+    let inserted = Arc::clone(&database.inserted);
+    (Client::new(&serving([("db", Arc::new(database))]), &["db"]).await, inserted)
+}
+
+#[track_caller]
+fn assert_holds(batches: &[RecordBatch], expected: &ArrayRef, case: &Json) {
+    let all = concat_batches(&batches.first().unwrap_or_else(|| panic!("no rows: {case}")).schema(), batches).unwrap();
+    assert_eq!(all.column(0), expected, "{case}");
+}
+
+#[test]
+fn each_is_read() {
+    run(async {
+        for Case { named, held, .. } in cases() {
+            let (mut client, _) = client_of(&held).await;
+            let rows = client.alone(1, &plans::query(read(&named), 1)).await;
+            assert_holds(&rows.unwrap_or_else(|e| panic!("{named}: {e}")), &held, &named);
+        }
+    });
+}
+
+#[test]
+fn each_is_compared_with_a_constant() {
+    run(async {
+        for Case { named, held, text } in cases() {
+            let Some(text) = text else { continue };
+            let (mut client, _) = client_of(&held).await;
+            let mut functions = Functions::default();
+            let constant = cast(literal("string", text), &named);
+            let equal = functions.call("equal", "bool", &[field(0), constant]);
+            let plan = functions.declared_in(plans::query(filter(read(&named), equal), 1));
+            let rows = client.alone(1, &plan).await.unwrap_or_else(|e| panic!("{named}: {e}"));
+            assert_holds(&rows, &held.slice(0, 1), &named);
+        }
+    });
+}
+
+#[test]
+fn each_is_inserted() {
+    run(async {
+        for Case { named, held, .. } in cases() {
+            let (mut client, inserted) = client_of(&held).await;
+            let link = client.link(1, None);
+            client.insert_with(link, &insert(&named), &ipc(&Holds::new(&held).held));
+            client.reply(link).await.unwrap_or_else(|e| panic!("{named}: {e}"));
+            client.end(link, "COMMIT").await.unwrap();
+            assert_holds(&inserted.lock().unwrap(), &held, &named);
+        }
+    });
+}
+
+#[test]
+fn inserted_value_that_does_not_fit_is_refused() {
+    run(async {
+        let (mut client, _) = client_of(&(Arc::new(Int32Array::from(vec![1])) as _)).await;
+        let sent: ArrayRef = Arc::new(Int64Array::from(vec![1 << 40]));
+        let link = client.link(1, None);
+        client.insert_with(link, &insert(&nullable_type("i32")), &ipc(&Holds::new(&sent).held));
+        let error = client.reply(link).await.unwrap_err();
+        assert!(error.contains("does not fit exactly in a INTEGER"), "{error}");
+    });
+}
+
+#[test]
+fn struct_literals_are_refused() {
+    run(async {
+        let (mut client, _) = client_of(&(Arc::new(Int64Array::from(vec![1])) as _)).await;
+        let constant = cast(literal("string", "{'a': 1}"), &named("STRUCT(a INTEGER)"));
+        let select = plans::select(read(&nullable_type("i64")), 1, &[constant]);
+        let error = client.alone(1, &plans::query(select, 1)).await.unwrap_err();
+        assert!(error.contains("does not serve struct literals yet"), "{error}");
+    });
+}
+
+/// By a name, and by what Substrait and DataFusion know but fusion does not.
+#[test]
+fn others_are_refused_by_name() {
+    let structure = json!({ "struct": { "types": [nullable_type("i64")], "nullability": "NULLABILITY_NULLABLE" } });
+    let large = json!({ "decimal": {
+        "nullability": "NULLABILITY_NULLABLE", "precision": 50, "scale": 0, "typeVariationReference": 1
+    } });
+    let others = [
+        (named("UHUGEINT"), "UHUGEINT"),
+        (named("STRUCT(a BIT)"), "STRUCT(a BIT)"),
+        (list_of(named("BIT")), "BIT"),
+        (structure, "STRUCT"),
+        (large, "Decimal256"),
+    ];
+    run(async {
+        let held: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        for (other, name) in others {
+            let (mut client, _) = client_of(&held).await;
+            let select = plans::select(read(&nullable_type("i64")), 1, &[cast(field(0), &other)]);
+            let read = client.alone(1, &plans::query(select, 1)).await.unwrap_err();
+            let link = client.link(1, None);
+            client.insert_with(link, &insert(&other), &ipc(&Holds::new(&held).held));
+            let insert = client.reply(link).await.unwrap_err();
+            for error in [read, insert] {
+                assert!(error.contains(name) && error.contains("is not a type n6k-fusion supports"), "{name}: {error}");
+            }
+        }
+    });
+}

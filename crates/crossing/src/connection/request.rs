@@ -1,6 +1,7 @@
 //! Requests: what the catalog holds, and RPCs.
 
 use super::*;
+use n6k_fusion_core::types::Type;
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
 fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
@@ -125,7 +126,12 @@ impl Connection {
             Some(_) => return vec![err(id, ns, "InvalidInputException", "the named of RPC_SCALAR are not a map")],
         };
         let call = {
-            let Some(rpc) = self.sessions[&ns].database.rpc(schema, function_name) else {
+            let session = &self.sessions[&ns];
+            let broken = session.database.unservable();
+            if let Some(broken) = broken.iter().find(|of| of.is_rpc && of.is(schema, function_name)) {
+                return vec![err(id, ns, "InvalidInputException", &broken.message(&session.name))];
+            }
+            let Some(rpc) = session.database.rpc(schema, function_name) else {
                 return vec![err(
                     id,
                     ns,
@@ -275,7 +281,7 @@ impl Connection {
                     Some(table) => vec![
                         encode(
                             vec![("t", FT_RESP_SCHEMA.into()), ("id", id.into()), ("ns", ns.into())],
-                            &table.schema_ipc,
+                            &table.columns.ipc(),
                         ),
                         resp_end(id, ns),
                     ],
@@ -298,12 +304,14 @@ impl Connection {
                             "the args of HAS_FUNCTION are not all types",
                         )];
                     }
+                    let types = args.iter().map(|name| name.parse()).collect::<Result<Vec<Type>, _>>();
+                    let exists = types.is_ok_and(|types| catalog.has_function(name, &types));
                     vec![encode(
                         vec![
                             ("t", FT_RESP_END.into()),
                             ("id", id.into()),
                             ("ns", ns.into()),
-                            ("exists", catalog.has_function(name, &args).into()),
+                            ("exists", exists.into()),
                         ],
                         &[],
                     )]

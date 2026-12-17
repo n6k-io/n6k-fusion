@@ -5,15 +5,18 @@ pub mod perms;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use n6k_fusion_core::grants::GrantSpec;
 
-use crate::config::connections::Connection;
+use crate::config::connections::{Connected, Connection};
 use crate::config::perms::Docs;
 
 #[derive(Clone)]
 pub struct Catalog {
     pub connection: Connection,
+    /// How long it may be down before the server stops.
+    pub max_downtime: Option<Duration>,
     pub grants: Vec<GrantSpec>,
     pub docs: Docs,
 }
@@ -30,15 +33,15 @@ pub fn load(connections: &Path, perms: &Path) -> Result<Config, String> {
 }
 
 fn joined(
-    connections: BTreeMap<String, Connection>,
+    connections: BTreeMap<String, Connected>,
     mut granted: BTreeMap<String, perms::Catalog>,
 ) -> Result<Config, String> {
     let mut config = Config::new();
     let mut problems = Vec::new();
-    for (name, connection) in connections {
+    for (name, Connected { connection, max_downtime }) in connections {
         match granted.remove(&name) {
             Some(perms::Catalog { grants, docs }) => {
-                config.insert(name, Catalog { connection, grants, docs });
+                config.insert(name, Catalog { connection, max_downtime, grants, docs });
             }
             None => problems.push(format!("{name} has a connection and no perms")),
         }

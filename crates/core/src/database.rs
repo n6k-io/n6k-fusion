@@ -5,8 +5,6 @@ use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::arrow::error::ArrowError;
-use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 pub use datafusion::logical_expr::Expr;
@@ -15,6 +13,7 @@ use futures::stream::BoxStream;
 
 use crate::context::Context;
 use crate::transaction::Transaction;
+use crate::types::{Columns, Type};
 use crate::write::{Output, Plan, ROW_ID, Rows};
 
 #[derive(Debug, thiserror::Error)]
@@ -27,22 +26,16 @@ pub enum DatabaseError {
     NotServed(String),
 }
 
-/// `schema` as `TableInfo::schema_ipc` holds it.
-pub fn schema_ipc(schema: &Schema) -> Result<Vec<u8>, ArrowError> {
-    Ok(std::mem::take(StreamWriter::try_new(Vec::new(), schema)?.get_mut()))
-}
-
 /// What `TABLES_LIST` and `TABLE_SCHEMA` say about a table.
 #[derive(Clone)]
 pub struct TableInfo {
     pub schema: String,
     pub name: String,
-    pub arrow_schema: SchemaRef,
-    pub schema_ipc: Vec<u8>,
+    pub columns: Columns,
     pub primary_keys: Vec<String>,
     /// The columns of each unique constraint but the primary key.
     pub unique_keys: Vec<Vec<String>>,
-    /// Whether its rows have a `ROW_ID`, which is not in `arrow_schema`.
+    /// Whether its rows have a `ROW_ID`, which is not in `columns`.
     pub row_ids: bool,
     pub verbs: Vec<&'static str>,
 }
@@ -51,9 +44,9 @@ impl TableInfo {
     /// Its columns, and `ROW_ID` if it has one.
     pub fn readable(&self) -> SchemaRef {
         if !self.row_ids {
-            return Arc::clone(&self.arrow_schema);
+            return Arc::clone(self.columns.arrow());
         }
-        let mut fields = self.arrow_schema.fields().to_vec();
+        let mut fields = self.columns.arrow().fields().to_vec();
         fields.push(Arc::new(Field::new(ROW_ID, DataType::Int64, true)));
         Arc::new(Schema::new(fields))
     }
@@ -94,6 +87,29 @@ pub enum Commits {
 
 /// The tables and RPCs of a database that cannot be served, as `schema.name`, and why.
 pub type Problems = Vec<(String, String)>;
+
+/// A table or RPC that is there, and cannot be served.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unservable {
+    pub schema: String,
+    pub name: String,
+    pub is_rpc: bool,
+    /// For the server's owner.
+    pub why: String,
+    /// For clients, who may not see what a grant or a view says.
+    pub told: &'static str,
+}
+
+impl Unservable {
+    pub fn is(&self, schema: &str, name: &str) -> bool {
+        self.schema == schema && self.name == name
+    }
+
+    /// For clients of what is served as `catalog`.
+    pub fn message(&self, catalog: &str) -> String {
+        format!("\"{catalog}.{}.{}\" cannot be served: {}", self.schema, self.name, self.told)
+    }
+}
 
 /// The rows of a table a verb reaches. Filters are over its columns, unqualified.
 #[derive(Clone, Debug)]
@@ -160,6 +176,16 @@ pub trait Database: Any + Send + Sync {
         None
     }
 
+    /// What of it cannot be served. One that clients knew of is among its `tables` too.
+    fn unservable(&self) -> Vec<Unservable> {
+        Vec::new()
+    }
+
+    /// Why no one can ever `verb` a table, whatever is granted.
+    fn refuses(&self, _schema: &str, _table: &str, _verb: &str) -> Option<String> {
+        None
+    }
+
     /// Whether a row of a table can fail to be read, for what it holds.
     fn reading_can_fail(&self, _schema: &str, _table: &str) -> bool {
         false
@@ -205,7 +231,7 @@ pub trait Database: Any + Send + Sync {
     }
 
     /// Whether a client may push `name(args)` to this database (`HAS_FUNCTION`).
-    fn has_function(&self, _name: &str, _args: &[String]) -> bool {
+    fn has_function(&self, _name: &str, _args: &[Type]) -> bool {
         false
     }
 

@@ -5,6 +5,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, Updater};
 use n6k_fusion_core::store::ScannedRows;
+use n6k_fusion_core::types::Columns;
 use n6k_fusion_core::write::Rows;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -81,14 +82,15 @@ impl Merger for PyWriteFunction {
 }
 
 fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyRows>> {
-    Py::new(py, PyRows { schema, batches })
+    let columns = Columns::try_from(schema.as_ref()).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Py::new(py, PyRows { columns, batches })
 }
 
 /// `scan(schema, table, columns, filters)`, `insert(schema, table, rows)`,
 /// `update(schema, table, rows, columns)`, `delete(schema, table, keys)`,
 /// `merge(schema, table, inserts, updates, columns, deletes)`.
 struct PyScanner {
-    schemas: HashMap<(String, String), SchemaRef>,
+    tables: HashMap<(String, String), Columns>,
     scan: Py<PyAny>,
     insert: Option<Py<PyAny>>,
     update: Option<Py<PyAny>>,
@@ -104,10 +106,10 @@ impl Scanner for PyScanner {
         columns: Vec<String>,
         filters: Vec<FilterHint>,
     ) -> Result<Vec<RecordBatch>, String> {
-        let all = self.schemas.get(&(schema.to_owned(), table.to_owned())).ok_or("no such table")?;
-        let wanted = columns.iter().map(|c| all.index_of(c)).collect::<Result<Vec<_>, _>>();
-        let wanted = wanted.and_then(|at| all.project(&at)).map_err(|e| e.to_string())?;
-        let expected = Expected { what: format!("{schema}.{table}: scan"), schema: Arc::new(wanted) };
+        let all = self.tables.get(&(schema.to_owned(), table.to_owned())).ok_or("no such table")?;
+        let wanted = columns.iter().map(|c| all.get(c).cloned().ok_or_else(|| format!("no column {c}")));
+        let wanted = Columns::new(wanted.collect::<Result<_, _>>()?);
+        let expected = Expected { what: format!("{schema}.{table}: scan"), columns: wanted };
         Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
             let hints = filters
                 .into_iter()
@@ -187,19 +189,19 @@ pub fn scan_database(
     update: Option<Py<PyAny>>,
     delete: Option<Py<PyAny>>,
     merge: Option<Py<PyAny>>,
-) -> PyResult<ScanDatabase> {
+) -> ScanDatabase {
     let tables = tables
         .into_iter()
         .map(|(schema, name, declared, primary_keys)| {
-            let (arrow_schema, schema_ipc) = declared.get().served()?;
-            Ok(ScanTable { schema, name, arrow_schema, schema_ipc, primary_keys })
+            let columns = declared.get().columns.clone();
+            ScanTable { schema, name, columns, primary_keys }
         })
-        .collect::<PyResult<Vec<_>>>()?;
-    let schemas = tables.iter().map(|t| ((t.schema.clone(), t.name.clone()), Arc::clone(&t.arrow_schema))).collect();
+        .collect::<Vec<_>>();
+    let columns = tables.iter().map(|t| ((t.schema.clone(), t.name.clone()), t.columns.clone())).collect();
     let writes =
         Writes { insert: insert.is_some(), update: update.is_some(), delete: delete.is_some(), merge: merge.is_some() };
-    let scanner = Arc::new(PyScanner { schemas, scan, insert, update, delete, merge });
-    Ok(ScanDatabase::new(tables, scanner, writes))
+    let scanner = Arc::new(PyScanner { tables: columns, scan, insert, update, delete, merge });
+    ScanDatabase::new(tables, scanner, writes)
 }
 
 #[pyclass(name = "FunctionDatabase")]
@@ -228,11 +230,10 @@ impl PyFunctionDatabase {
         on_delete: Option<Py<PyAny>>,
         on_merge: Option<Py<PyAny>>,
     ) -> PyResult<()> {
-        let (arrow_schema, schema_ipc) = returns.served()?;
-        let returns = Expected { what: format!("{schema}.{name}"), schema: Arc::clone(&arrow_schema) };
+        let columns = returns.columns.clone();
+        let returns = Expected { what: format!("{schema}.{name}"), columns: columns.clone() };
         let table = FunctionTable {
-            schema_ipc,
-            schema: arrow_schema,
+            columns,
             primary_keys,
             function: Arc::new(PyTableFunction { function, returns }),
             inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
@@ -265,7 +266,7 @@ impl PyFunctionDatabase {
         returns: &PySchema,
         function: Py<PyAny>,
     ) -> PyResult<()> {
-        let returns = Expected { what: format!("rpc {schema}.{name}"), schema: Arc::clone(&returns.schema) };
+        let returns = Expected { what: format!("rpc {schema}.{name}"), columns: returns.columns.clone() };
         let rpc = Rpc {
             params: params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect(),
             function: Arc::new(PyRpc { function: Arc::new(function), returns: Arc::new(returns) }),

@@ -20,7 +20,8 @@ use futures::StreamExt;
 use crate::checked::{Checked, with_overflow_errors};
 use crate::error::ProviderError;
 use crate::memory::{self, RowReservation};
-use crate::write::{MERGE_ACTION, Matched, Rows, SOURCE, TARGET, Then, When, fitted, typed};
+use crate::types::{ColumnError, Type};
+use crate::write::{MERGE_ACTION, Matched, Rows, SOURCE, TARGET, Then, When, typed};
 
 pub(crate) fn condition(values: &ArrayRef) -> Result<&BooleanArray> {
     values.as_any().downcast_ref().ok_or_else(|| DataFusionError::Plan("a filter is not a condition".to_owned()))
@@ -286,7 +287,11 @@ impl Pairs {
                 let values: BTreeMap<&str, &Expr> = set.iter().map(|(c, e)| (c.as_str(), e)).collect();
                 let columns =
                     schema.fields().iter().enumerate().map(|(i, field)| match values.get(field.name().as_str()) {
-                        Some(value) => fitted(&self.evaluate(value, &pairs)?, field),
+                        Some(value) => {
+                            let values = self.evaluate(value, &pairs)?;
+                            let fitted = Type::try_from(field.as_ref()).and_then(|of| of.fit(&values));
+                            Ok(fitted.map_err(|error| ColumnError { column: field.name().clone(), error })?)
+                        }
                         None => Ok(otherwise(i)),
                     });
                 Ok(RecordBatch::try_new(Arc::clone(&schema), columns.collect::<Result<Vec<_>>>()?)?)

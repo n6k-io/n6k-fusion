@@ -5,7 +5,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::datafusion_common::ScalarValue;
-use n6k_fusion_core::functions::sql_type;
 use n6k_fusion_core::grants::{GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::QueuedFrame;
@@ -122,7 +121,7 @@ impl PyDatabase {
     /// Its tables, `(schema, name, is a view, [(column, SQL type)])`s, and its RPCs, `(schema, name, parameters)`s.
     fn described(&self) -> (Vec<DescribedTable>, Vec<DescribedRpc>) {
         let tables = self.inner.tables().into_iter().map(|table| {
-            let columns = table.arrow_schema.fields().iter().map(|f| (f.name().clone(), sql_type(f.data_type())));
+            let columns = table.columns.iter().map(|c| (c.name.clone(), c.data_type.to_string()));
             let is_view = self.inner.view(&table.schema, &table.name).is_some();
             (table.schema, table.name, is_view, columns.collect())
         });
@@ -304,13 +303,13 @@ impl PyRemote {
         self.remote.id()
     }
 
-    /// And what of it cannot be served: `(schema.name, why)`s. From now on `next_change` tells of it.
-    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<(PyDatabase, Problems)> {
+    /// From now on `next_change` tells of it.
+    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<PyDatabase> {
         let opened = block_on_open(py, async {
             self.listener.add(catalog).await.map_err(|e| e.to_string())?;
             N6kDatabase::open(&self.remote, catalog).await.map_err(|e| e.to_string())
         });
-        opened.map(|(database, problems)| (PyDatabase::of(database), problems))
+        opened.map(PyDatabase::of)
     }
 
     /// Waits for a catalog to change, and names it; `None` once this is closed.
@@ -340,8 +339,8 @@ fn open_scanning(
     update: Option<Py<PyAny>>,
     delete: Option<Py<PyAny>>,
     merge: Option<Py<PyAny>>,
-) -> PyResult<PyDatabase> {
-    scan_database(tables, scan, insert, update, delete, merge).map(PyDatabase::of)
+) -> PyDatabase {
+    PyDatabase::of(scan_database(tables, scan, insert, update, delete, merge))
 }
 
 /// The tables and RPCs there are in it, and those added to it later.

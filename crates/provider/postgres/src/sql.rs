@@ -27,7 +27,7 @@ use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 
-use crate::types::{Column as Served, Tables, arrow_schema};
+use crate::types::{self, Column as Served, Tables};
 use n6k_fusion_core::fence::{Fence, expression_can_fail, plan_can_fail};
 use n6k_fusion_core::split;
 use n6k_fusion_core::write::typed;
@@ -276,7 +276,7 @@ impl SqlRenderer<'_> {
             quoted(scan.table_name.table()),
         );
         if let Some(visible) = visible {
-            let visible = row_expression(&typed(visible, &arrow_schema(served))?, &table, served)?;
+            let visible = row_expression(&typed(visible, types::served(served).arrow())?, &table, served)?;
             let fence = if self.fence { " OFFSET 0" } else { "" };
             read += &format!(" WHERE {visible}{fence}");
         }
@@ -418,7 +418,7 @@ pub fn row_expression(expr: &Expr, name: &str, table: &[Served]) -> Result<Strin
         .map(|c| Named {
             plan: Column::from_name(&c.name),
             sql: Column::new(Some(name), &c.name),
-            cast: c.cast.map(|_| c.data_type.clone()),
+            cast: c.cast.map(|_| (&c.data_type).into()),
             narrows: false,
             uuid: c.uuid,
         })
@@ -446,7 +446,7 @@ pub struct Scope<'a> {
 impl<'a> Scope<'a> {
     /// `row` and `source` are what the statement calls them.
     pub fn new(table: &'a [Served], row: &str, source: Option<(&str, &SchemaRef, &[bool])>) -> Result<Self> {
-        let mut fields = arrow_schema(table).fields().to_vec();
+        let mut fields = types::served(table).arrow().fields().to_vec();
         let has_row_id = !table.iter().any(|c| c.name == ROW_ID);
         if has_row_id {
             fields.push(Arc::new(Field::new(ROW_ID, DataType::Int64, true)));
@@ -457,7 +457,7 @@ impl<'a> Scope<'a> {
             .map(|c| Named {
                 plan: Column::new(Some(TARGET), &c.name),
                 sql: Column::new(Some(row), &c.name),
-                cast: c.cast.filter(|_| !c.narrows).map(|_| c.data_type.clone()),
+                cast: c.cast.filter(|_| !c.narrows).map(|_| (&c.data_type).into()),
                 narrows: c.narrows,
                 uuid: c.uuid,
             })
@@ -601,6 +601,15 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
             Expr::Literal(ScalarValue::Binary(Some(bytes)), _) => {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 cast_from_text_literal(format!("\\x{hex}"), DataType::Binary)
+            }
+            Expr::Literal(value, _) if !value.is_null() && !types::has(&value.data_type()) => {
+                match types::exactly(&value)? {
+                    Some(same) => Ok(Transformed::yes(Expr::Literal(same, None))),
+                    None => unsupported(format!("the value {value}")),
+                }
+            }
+            Expr::Cast(cast) if !types::has(cast.field.data_type()) => {
+                unsupported(format!("the type {}", cast.field.data_type()))
             }
             Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported(format!("the expression {e}")),
             _ => Ok(Transformed::no(e)),

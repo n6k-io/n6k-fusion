@@ -1,3 +1,4 @@
+pub mod align;
 pub mod changes;
 pub mod checked;
 pub mod context;
@@ -7,9 +8,11 @@ pub mod fence;
 pub mod functions;
 pub mod grants;
 pub mod memory;
+pub mod outage;
 pub mod split;
 pub mod store;
 pub mod transaction;
+pub mod types;
 pub mod view;
 pub mod write;
 

@@ -4,6 +4,7 @@ use datafusion::error::DataFusionError;
 
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::transaction::NotAllowed;
+use n6k_fusion_core::types::TypeError;
 
 /// An error that ends a link, spelled as DuckDB's `Exception::ExceptionTypeToString`.
 #[derive(Debug)]
@@ -64,9 +65,19 @@ impl From<DataFusionError> for LinkError {
             Some(ErrorKind::Transaction) => "TransactionContext",
             Some(ErrorKind::Permission) => "Permission",
             Some(ErrorKind::NotImplemented) => "Not implemented",
+            Some(ErrorKind::Down | ErrorKind::Unavailable) => "IO",
             Some(ErrorKind::Other) | None => "Invalid Input",
         };
         Self { exception_type, message: source.to_string() }
+    }
+}
+
+impl From<TypeError> for LinkError {
+    fn from(e: TypeError) -> Self {
+        match e {
+            TypeError::Unsupported(_) => Self::not_implemented(e.to_string()),
+            _ => Self::invalid_input(e.to_string()),
+        }
     }
 }
 
@@ -87,6 +98,7 @@ mod tests {
             (ErrorKind::Transaction, "TransactionContext"),
             (ErrorKind::Permission, "Permission"),
             (ErrorKind::NotImplemented, "Not implemented"),
+            (ErrorKind::Unavailable, "IO"),
             (ErrorKind::Other, "Invalid Input"),
         ] {
             let error = ProviderError { kind, message: "said".to_owned() };

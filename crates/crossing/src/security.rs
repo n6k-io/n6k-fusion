@@ -3,15 +3,17 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::Field;
 use datafusion::common::DFSchema;
-use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
 
 use crate::error::LinkError;
 use crate::reader::Name;
 use crate::session::{SEAMS, Seam};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::functions::undeclared;
+use n6k_fusion_core::types::Type;
 
 /// Only plain relational nodes, scanning only tables the reader has `named` or the rows of its `seams`.
 pub fn check_logical(plan: &LogicalPlan, named: &[Name], seams: &[Arc<Seam>]) -> Result<(), LinkError> {
@@ -60,12 +62,28 @@ pub fn check_logical(plan: &LogicalPlan, named: &[Name], seams: &[Arc<Seam>]) ->
     refusal.map_or(Ok(()), Err)
 }
 
-/// Every call in `expr` is one `database`, whose link the plan came on, says it has.
+/// Every call in `expr` is one `database`, whose link the plan came on, says it has, and every type one of fusion's.
 pub fn check_calls(expr: &Expr, schema: &DFSchema, database: &dyn Database) -> Result<(), LinkError> {
+    check_types(expr)?;
     match undeclared(expr, schema, |name, args| database.has_function(name, args))? {
         Some(call) => Err(LinkError::refused(format!("the function {call}"))),
         None => Ok(()),
     }
+}
+
+/// What a client names as a type Substrait has may still be none of fusion's.
+fn check_types(expr: &Expr) -> Result<(), LinkError> {
+    let mut unsupported = Ok(());
+    expr.apply(|e| {
+        let found = match e {
+            Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => Type::try_from(field.as_ref()),
+            Expr::Literal(value, _) => Type::try_from(&Field::new("", value.data_type(), true)),
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        unsupported = found.map(drop);
+        Ok(if unsupported.is_err() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(unsupported?)
 }
 
 /// `check_calls` of every expression in the plan.

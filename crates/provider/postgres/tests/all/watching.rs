@@ -14,7 +14,7 @@ const SOON: Duration = Duration::from_secs(5);
 const DROP: &str = "DROP EVENT TRIGGER IF EXISTS n6k_ddl; DROP FUNCTION IF EXISTS n6k_notify()";
 
 fn columns(database: &PostgresDatabase) -> usize {
-    database.table("main", "items").unwrap().arrow_schema.fields().len()
+    database.table("main", "items").unwrap().columns.iter().count()
 }
 
 #[test]
@@ -63,6 +63,12 @@ fn changes_are_heard() {
 
         postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl DISABLE").await.unwrap();
         assert!(matches!(postgres.served.changes().await, Err(WatchError::NoTrigger)));
+        postgres.admin.batch_execute(end).await.unwrap();
+        assert!(timeout(SOON, changes.next()).await.unwrap().is_err());
+        let deaf = timeout(Duration::from_secs(2), changes.next()).await;
+        assert!(deaf.is_err(), "it listens without a trigger");
+        postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl ENABLE").await.unwrap();
+        timeout(SOON, changes.next()).await.unwrap().unwrap();
         postgres.admin.batch_execute(DROP).await.unwrap();
     });
 }

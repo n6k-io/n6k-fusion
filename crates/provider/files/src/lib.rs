@@ -10,11 +10,12 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionConfig;
-use n6k_fusion_core::database::{Commits, Database, DatabaseError, Problems, TableInfo};
+use n6k_fusion_core::database::{Commits, Database, DatabaseError, Problems, TableInfo, Unservable};
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::memory;
 use n6k_fusion_core::store::scan_of;
 use n6k_fusion_core::transaction::Transaction;
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 
 use crate::table::Table;
@@ -25,6 +26,7 @@ pub type TableSpec = (String, String, String);
 pub struct FilesDatabase {
     asked: Vec<TableSpec>,
     tables: Vec<Arc<Table>>,
+    unservable: Vec<Unservable>,
 }
 
 impl FilesDatabase {
@@ -37,13 +39,18 @@ impl FilesDatabase {
         let state = session().map_err(|e| e.to_string())?;
         let mut tables = Vec::new();
         let mut problems = Problems::new();
+        let mut unservable = Vec::new();
         for (schema, name, path) in &asked {
             match Table::open(&state, schema, name, path).await {
                 Ok(table) => tables.push(Arc::new(table)),
-                Err(why) => problems.push((format!("{schema}.{name}"), why)),
+                Err(why) => {
+                    problems.push((format!("{schema}.{name}"), why.clone()));
+                    let (schema, name) = (schema.clone(), name.clone());
+                    unservable.push(Unservable { schema, name, is_rpc: false, why, told: "its files cannot be read" });
+                }
             }
         }
-        Ok((Self { asked, tables }, problems))
+        Ok((Self { asked, tables, unservable }, problems))
     }
 
     /// This database with one table more.
@@ -54,6 +61,7 @@ impl FilesDatabase {
         let mut one = Self::open(vec![table]).await?;
         one.asked.splice(..0, self.asked.iter().cloned());
         one.tables.splice(..0, self.tables.iter().cloned());
+        one.unservable.clone_from(&self.unservable);
         Ok(one)
     }
 }
@@ -78,6 +86,18 @@ impl Transaction for NoTransaction {
 impl Database for FilesDatabase {
     fn tables(&self) -> Vec<TableInfo> {
         self.tables.iter().map(|t| t.info.clone()).collect()
+    }
+
+    fn unservable(&self) -> Vec<Unservable> {
+        self.unservable.clone()
+    }
+
+    fn refuses(&self, _schema: &str, _table: &str, verb: &str) -> Option<String> {
+        (verb != "select").then(|| "it is read from files".to_owned())
+    }
+
+    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
+        self.tables.iter().any(|t| t.info.schema == schema && t.info.name == table && t.reading_can_fail())
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
@@ -114,7 +134,7 @@ impl Database for FilesDatabase {
         Ok(Some((Arc::new(opened), problems)))
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         n6k_fusion_core::functions::has_function(name, args)
     }
 }

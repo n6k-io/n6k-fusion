@@ -10,6 +10,7 @@ use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_core::transaction::Transaction;
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{batch, info, items, row, rows};
@@ -65,7 +66,7 @@ impl Database for OnlyScans {
         Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(read)])))))
     }
 
-    fn has_function(&self, _: &str, _: &[String]) -> bool {
+    fn has_function(&self, _: &str, _: &[Type]) -> bool {
         true
     }
 }

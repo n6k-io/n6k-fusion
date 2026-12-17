@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_empty_array};
+use datafusion::arrow::array::{Array, AsArray, RecordBatch, new_empty_array};
 use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
@@ -13,11 +13,12 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::sql::{Scope, quoted, relation, row_expression, served_column};
 use crate::transaction::{Transaction, collected};
-use crate::types::{Column as Served, Encoded, Tables, arrow_schema, decode_rows, encode, sendable, sent_as};
+use crate::types::{Column as Served, Encoded, Tables, decode_rows, encode, sendable, sent_as, served};
 use n6k_fusion_core::error::ProviderError;
 use n6k_fusion_core::memory::{self, RowReservation};
+use n6k_fusion_core::types::{self, ColumnError};
 use n6k_fusion_core::write::typed;
-use n6k_fusion_core::write::{Action, MERGE_ACTION, Matched, Output, Source, Then, When, Write, fitted};
+use n6k_fusion_core::write::{Action, MERGE_ACTION, Matched, Output, Source, Then, When, Write};
 
 /// What a statement calls the row it writes, and that of its source.
 const ROW: &str = "n6k_row";
@@ -65,7 +66,7 @@ impl<'a> Writer<'a> {
 
     /// A grant's filter on the row a statement writes; `None` for all.
     fn granted(&self, filter: Option<&Expr>) -> Result<Option<String>> {
-        filter.map(|f| row_expression(&typed(f, &arrow_schema(self.columns))?, ROW, self.columns)).transpose()
+        filter.map(|f| row_expression(&typed(f, served(self.columns).arrow())?, ROW, self.columns)).transpose()
     }
 
     /// `held` is to count what will be sent, twice: it is copied to be.
@@ -98,18 +99,23 @@ impl<'a> Writer<'a> {
                         }
                     };
                     let values = &values;
-                    let (name, pg_type, values): (String, String, ArrayRef) = match of_insert {
+                    let (name, pg_type, to) = match of_insert {
                         Some(columns) => {
                             let column = self.column(&columns[i])?;
-                            let field = Field::new(&column.name, column.data_type.clone(), true);
-                            (column.name.clone(), column.assigned_as(), fitted(values, &field)?)
+                            (column.name.clone(), column.assigned_as(), column.data_type.clone())
                         }
                         None => {
-                            let field = Field::new(format!("c{i}"), sendable(values.data_type()), true);
-                            let sent = sent_as(field.data_type()).map_err(refused)?;
-                            (field.name().clone(), sent, fitted(values, &field)?)
+                            let to = match values.data_type() {
+                                DataType::Null => types::Type::Text,
+                                _ => {
+                                    let of = types::Type::try_from(rows.schema.field(i))?;
+                                    sendable(&of).ok_or_else(|| refused(format!("postgres has no {of}")))?
+                                }
+                            };
+                            (format!("c{i}"), sent_as(&(&to).into()).map_err(refused)?, to)
                         }
                     };
+                    let values = to.fit(values).map_err(|error| ColumnError { column: name.clone(), error })?;
                     types.push(values.data_type().clone());
                     arrays.push_column(&pg_type, values.as_ref()).map_err(|e| e.of_column(&name))?;
                 }
@@ -281,7 +287,7 @@ impl<'a> Writer<'a> {
 
     /// The columns of what RETURNING answers.
     fn returning_schema(&self) -> SchemaRef {
-        let mut fields = arrow_schema(self.columns).fields().to_vec();
+        let mut fields = served(self.columns).arrow().fields().to_vec();
         if matches!(self.write.action, Action::Merge(_)) {
             fields.push(Arc::new(Field::new(MERGE_ACTION, DataType::Utf8, true)));
         }

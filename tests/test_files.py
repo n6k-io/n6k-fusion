@@ -93,6 +93,26 @@ def test_bad_path_fails_at_opening(tmp_path: Path, server: Server, path: str, me
         wait_until_open(server)
 
 
+def test_unsupported_column_fails_at_opening(tmp_path: Path, server: Server) -> None:
+    write(tmp_path / "a.parquet", id=[1], where=pa.array([[("x", 1)]], pa.map_(pa.string(), pa.int64())))
+    with pytest.raises(ValueError, match='main.events.*column "where": Map.* is not a type n6k-fusion supports'):
+        server.add("d", Files({"main.events": tmp_path / "a.parquet"}, grants=EVERYTHING))
+        wait_until_open(server)
+
+
+def test_value_that_does_not_fit_is_an_error_only_where_it_is_seen(tmp_path: Path, serve: Serve) -> None:
+    """Microseconds is what a client is served of a moment with a timezone."""
+    at = pa.array([1000, 1], pa.timestamp("ns", "America/New_York"))
+    name = pa.array(["a", "b"], pa.large_string()).dictionary_encode()
+    write(tmp_path / "a.parquet", id=[1, 2], tenant=[1, 2], moment=at, name=name)
+    ask = serve(tmp_path / "a.parquet", OWN)
+    assert ask("SELECT epoch_us(moment), name FROM d.main.events WHERE name = 'a'", 1) == [(1, "a")]
+    assert ask("SELECT id FROM d.main.events WHERE moment > TIMESTAMPTZ '1969-01-01 00:00:00+00'", 1) == [(1,)]
+    assert ask("SELECT name FROM d.main.events", 2) == [("b",)]
+    with pytest.raises(duckdb.Error, match='column "moment": a value does not fit exactly'):
+        ask("SELECT epoch_us(moment) FROM d.main.events", 2)
+
+
 def test_table_over_the_memory_limit_streams(tmp_path: Path, web: Any) -> None:
     small = Server(client_memory_limit=4 * MB)
     for n in range(16):

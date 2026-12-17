@@ -12,6 +12,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 use n6k_fusion_core::context::blocking;
 use n6k_fusion_core::database::{Deleter, Inserter, Merger, TableInfo, Updater};
 use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
+use n6k_fusion_core::types::{Columns, Type};
 use n6k_fusion_core::write::Rows;
 
 /// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
@@ -76,8 +77,7 @@ pub struct Writes {
 pub struct ScanTable {
     pub schema: String,
     pub name: String,
-    pub arrow_schema: SchemaRef,
-    pub schema_ipc: Vec<u8>,
+    pub columns: Columns,
     pub primary_keys: Vec<String>,
 }
 
@@ -115,11 +115,10 @@ impl Store for ScanDatabase {
             .map(|t| TableInfo {
                 schema: t.schema.clone(),
                 name: t.name.clone(),
-                arrow_schema: Arc::clone(&t.arrow_schema),
-                schema_ipc: t.schema_ipc.clone(),
+                columns: t.columns.clone(),
                 primary_keys: t.primary_keys.clone(),
                 unique_keys: Vec::new(),
-                row_ids: can_have_row_ids(&t.primary_keys, &t.arrow_schema),
+                row_ids: can_have_row_ids(&t.primary_keys, &t.columns),
                 verbs: [
                     ("select", true),
                     ("insert", self.writes.insert),
@@ -160,7 +159,7 @@ impl Store for ScanDatabase {
         self.writer(schema, table, self.writes.merge).map(|w| w as Arc<dyn Merger>)
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         n6k_fusion_core::functions::has_function(name, args)
     }
 }

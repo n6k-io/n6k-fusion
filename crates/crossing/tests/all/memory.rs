@@ -13,6 +13,7 @@ use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::functions;
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_core::transaction::Transaction;
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::FT_LINK_CLOSE;
 use n6k_fusion_crossing::served::Served;
@@ -73,7 +74,7 @@ impl Database for Large {
         Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, batches))))
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         functions::has_function(name, args)
     }
 }

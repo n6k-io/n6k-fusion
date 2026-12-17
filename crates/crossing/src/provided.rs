@@ -13,15 +13,16 @@ use crate::served::{Served, ServedDatabase};
 /// `(schema, name, SQL)`
 pub type View = (String, String, String);
 
-/// What is not served as a name, and why.
-pub type ProblemsByServedName = Vec<(String, Problems)>;
+/// What is not served as a name: `(schema.name, why, whether clients still see it, and are told so)`.
+pub type ProblemsByServedName = Vec<(String, Vec<(String, String, bool)>)>;
 
 const VERBS: [&str; 5] = ["select", "insert", "update", "delete", "call"];
 
 type Governing = (Arc<dyn Database>, Problems);
 
-fn governed(database: &Arc<dyn Database>, specs: Vec<GrantSpec>) -> Governing {
-    let (governed, problems) = Governed::of_those_that_fit(database, specs);
+/// `before`: what it replaces.
+fn governed(database: &Arc<dyn Database>, specs: Vec<GrantSpec>, before: Option<&Arc<dyn Database>>) -> Governing {
+    let (governed, problems) = Governed::of_those_that_fit(database, specs, before.map(|before| &**before));
     (Arc::new(governed), problems)
 }
 
@@ -52,7 +53,7 @@ impl Serving {
     fn govern(&self, database: &Arc<dyn Database>) -> Governing {
         match &self.grants {
             None => (Arc::clone(database), Problems::new()),
-            Some(grants) => governed(database, grants.clone()),
+            Some(grants) => governed(database, grants.clone(), Some(&self.governed)),
         }
     }
 }
@@ -67,6 +68,8 @@ struct Provision {
     passes: bool,
     /// While it is served.
     database: Option<Arc<dyn Database>>,
+    /// That, as `govern` last gave it.
+    governed: Option<Arc<dyn Database>>,
     servings: Vec<Serving>,
 }
 
@@ -78,7 +81,8 @@ impl Provision {
             return Ok((viewed, unfit));
         }
         let all = VERBS.iter().filter(|_| self.passes).map(|verb| GrantSpec::everything(verb, None));
-        let (governed, mut problems) = governed(&viewed, all.chain(self.grants.iter().cloned()).collect());
+        let specs = all.chain(self.grants.iter().cloned()).collect();
+        let (governed, mut problems) = governed(&viewed, specs, self.governed.as_ref());
         // That there is no such table to grant says less than why the view is not there.
         problems.retain(|(of, _)| !unfit.iter().any(|(view, _)| view == of));
         problems.extend(unfit);
@@ -97,7 +101,7 @@ impl Provision {
     fn prune_dead_servings(&mut self) {
         self.servings.retain(|serving| serving.server.strong_count() > 0);
         if self.servings.is_empty() {
-            self.database = None;
+            (self.database, self.governed) = (None, None);
         }
     }
 }
@@ -108,6 +112,8 @@ struct Change {
     server: Arc<Served>,
     name: String,
     database: Arc<dyn Database>,
+    /// Under the provider's grants, and then the server's too.
+    own: Arc<dyn Database>,
     governed: Arc<dyn Database>,
     problems: Problems,
 }
@@ -152,7 +158,8 @@ impl Family {
             problems.extend(misfits.iter().cloned());
             let again = self.provision_served_from(&serving.entry);
             let database = Arc::clone(database);
-            changes.push(Change { of, server, name, database, governed: Arc::clone(&governed), problems });
+            let (own, now) = (Arc::clone(&own), Arc::clone(&governed));
+            changes.push(Change { of, server, name, database, own, governed: now, problems });
             if let Some(again) = again {
                 self.changes(again, &governed, added, changes)?;
             }
@@ -162,9 +169,13 @@ impl Family {
 
     fn apply(&mut self, changes: Vec<Change>) -> ProblemsByServedName {
         let mut unserved = ProblemsByServedName::new();
-        for Change { of, server, name, database, governed, problems } in changes {
+        for Change { of, server, name, database, own, governed, problems } in changes {
             let provision = self.provision(of);
-            provision.database = Some(database);
+            (provision.database, provision.governed) = (Some(database), Some(own));
+            let broken = governed.unservable();
+            let is_broken = |of: &str| broken.iter().any(|b| format!("{}.{}", b.schema, b.name) == of);
+            let problems = problems.into_iter().map(|(of, why)| (is_broken(&of), of, why));
+            let problems = problems.map(|(is_broken, of, why)| (of, why, is_broken)).collect();
             if let Some(serving) = provision.servings.iter_mut().find(|serving| serving.is(&server, &name)) {
                 serving.governed = Arc::clone(&governed);
                 let _ = server.replace(&name, governed);
@@ -301,8 +312,12 @@ impl Provided {
             Some((of, why)) => Err(format!("{name}: {of}: {why}")),
             None => Ok(()),
         };
+        let refused = Governed::refused(&*provision.viewed(&database)?.0, &provision.grants);
         let (own, problems) = provision.govern(&database)?;
         of(problems)?;
+        of(refused)?;
+        of(Governed::refused(&*own, grants.as_deref().unwrap_or_default()))?;
+        let ungoverned = Arc::clone(&own);
         let (name, entry, governed) = (name.to_owned(), Arc::clone(entry), own);
         let mut serving = Serving { server: Arc::downgrade(server), name, entry, grants, governed };
         let (governed, problems) = serving.govern(&serving.governed);
@@ -312,7 +327,7 @@ impl Provided {
             return Ok(false);
         }
         provision.servings.push(serving);
-        provision.database = Some(database);
+        (provision.database, provision.governed) = (Some(database), Some(ungoverned));
         Ok(true)
     }
 
@@ -333,8 +348,21 @@ impl Provided {
     /// Serves `database` wherever this is served.
     pub fn replace(&self, database: &Arc<dyn Database>) -> Result<ProblemsByServedName, String> {
         let mut family = self.family();
-        let unserved = family.replace(self.id, database, None)?;
+        let before: Vec<_> = family.provisions[&self.id].servings.iter().map(|s| s.governed.tables()).collect();
+        let mut unserved = family.replace(self.id, database, None)?;
         family.failure = None;
+        for (serving, before) in family.provisions[&self.id].servings.iter().zip(before) {
+            let gone = before.iter().filter(|t| serving.governed.table(&t.schema, &t.name).is_none());
+            let gone = gone.map(|t| format!("{}.{}", t.schema, t.name));
+            let Some((_, problems)) = unserved.iter_mut().find(|(name, _)| *name == serving.name) else {
+                continue;
+            };
+            for of in gone {
+                if !problems.iter().any(|(named, ..)| *named == of) {
+                    problems.push((of, "it is gone".to_owned(), false));
+                }
+            }
+        }
         Ok(unserved)
     }
 
@@ -376,6 +404,12 @@ impl Provided {
             Some((of, why)) => Err(format!("{of}: {why}")),
             None => Ok(()),
         };
+        if let Some(database) = database {
+            let viewed = self.viewed(database)?.0;
+            if let Some((of, why)) = Governed::refused(&*viewed, &grants).into_iter().next() {
+                return Err(format!("{of}: {why}"));
+            }
+        }
         self.change_or_restore(
             |provision| (provision.grants, provision.passes) = (grants, false),
             database,
@@ -456,8 +490,10 @@ impl Provided {
         let (Some(at), Some(database)) = (at, &provision.database) else {
             return Err(DatabaseError::NotServed(name.to_owned()).to_string());
         };
-        let (governed, problems) = governed(&provision.govern(database)?.0, grants.clone());
-        if let Some((of, why)) = problems.into_iter().next() {
+        let own = provision.govern(database)?.0;
+        let refused = Governed::refused(&*own, &grants);
+        let (governed, problems) = governed(&own, grants.clone(), Some(&provision.servings[at].governed));
+        if let Some((of, why)) = problems.into_iter().chain(refused).next() {
             return Err(format!("{name}: {of}: {why}"));
         }
         let entry = Arc::clone(&provision.servings[at].entry);

@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
@@ -13,22 +14,20 @@ use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion::logical_expr::{
-    Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound, WindowFrameUnits,
     WindowFunctionDefinition, col, lit,
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_substrait_named_struct,
-    from_substrait_plan_with_consumer, from_substrait_rel, from_substrait_rex, from_substrait_rex_vec,
-    from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_substrait_rel, from_substrait_rex,
+    from_substrait_rex_vec, from_substrait_sorts, from_substrait_type,
 };
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
 use datafusion_substrait::substrait::proto::rel::RelType;
-use datafusion_substrait::substrait::proto::r#type::{I64, Kind, Nullability, Struct};
+use datafusion_substrait::substrait::proto::r#type::{I64, Kind, Nullability, UserDefined};
 use datafusion_substrait::substrait::proto::{
-    Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, PlanRel, ReadRel, Rel,
-    RelRoot, Type, plan_rel,
+    Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, ReadRel, Rel, RelRoot, Type,
 };
 
 use crate::error::LinkError;
@@ -36,8 +35,10 @@ use crate::extension;
 use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
+use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::types::{self, Column, Columns};
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
@@ -116,22 +117,22 @@ impl<'a> Reader<'a> {
 
     /// A relation, whole, and what it waits for the client to send.
     pub async fn relation(&self, root: &RelRoot) -> Result<(LogicalPlan, Vec<Arc<Seam>>), LinkError> {
-        let relations = vec![PlanRel { rel_type: Some(plan_rel::RelType::Root(root.clone())) }];
-        let logical = from_substrait_plan_with_consumer(self, &Plan { relations, ..Plan::default() }).await?;
+        let input = root.input.as_ref().ok_or_else(|| invalid("a plan without a relation"))?;
+        let logical = renamed(self.consume_rel(input).await?, &root.names)?;
         let (named, seams) = {
             let mut progress = self.progress();
             (progress.named.clone(), std::mem::take(&mut progress.seams))
         };
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
-        Ok((view::expanded(null_aware_in(logical)?)?, seams))
+        Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
 
     /// An expression over the columns of `schema`.
     pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
         let expr = self.consume_expression(expression, schema).await?;
         check_calls(&expr, schema, self.database)?;
-        Ok(expr.unalias())
+        Ok(aligned_expr(expr.unalias(), schema)?.data)
     }
 
     fn detail(&self, place: Option<&[u8]>) -> Result<&'a Detail> {
@@ -139,11 +140,13 @@ impl<'a> Reader<'a> {
     }
 
     fn seam(&self, seam: &extension::Seam<Type>) -> Result<LogicalPlan> {
-        let names: Vec<String> = (0..seam.types.len()).map(|i| format!("c{i}")).collect();
-        let types =
-            Struct { types: seam.types.clone(), nullability: Nullability::Required.into(), ..Struct::default() };
-        let schema = from_substrait_named_struct(self, &NamedStruct { names, r#struct: Some(types) })?;
-        let rows = Arc::new(Seam::new(seam.id, schema.as_arrow()));
+        let columns = seam.types.iter().enumerate().map(|(i, given)| {
+            let held = Field::new("", from_substrait_type(self, given, &[], &mut 0)?, true);
+            let data_type = types::Type::try_from(&held)
+                .map_err(|e| ProviderError::of(ErrorKind::NotImplemented, e.to_string()))?;
+            Ok(Column { name: format!("c{i}"), data_type, nullable: true })
+        });
+        let rows = Arc::new(Seam::new(seam.id, Columns::new(columns.collect::<Result<_>>()?)));
         self.progress().seams.push(Arc::clone(&rows));
         let name = TableReference::full(SEAMS.0, SEAMS.1, seam.id.to_string());
         LogicalPlanBuilder::scan(name, provider_as_source(rows), None)?.build()
@@ -227,6 +230,10 @@ impl<'a> Reader<'a> {
 #[async_trait]
 impl SubstraitConsumer for Reader<'_> {
     async fn resolve_table_ref(&self, name: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
+        let broken = self.session.and_then(|session| session.why_broken(name.catalog(), name.schema()?, name.table()));
+        if let Some(why) = broken {
+            return Err(invalid(why));
+        }
         let found = self.session.and_then(|session| session.find(name.catalog(), name.schema()?, name.table()));
         let Some((part, table)) = found else {
             let gone = self.session.and_then(|session| session.why_gone(name.catalog()?));
@@ -343,6 +350,11 @@ impl SubstraitConsumer for Reader<'_> {
         }
     }
 
+    fn consume_user_defined_type(&self, named: &UserDefined) -> Result<DataType> {
+        let of = crate::types::of_named(named).ok_or_else(|| invalid("a type of its own without a name"))?;
+        Ok(DataType::from(&of?))
+    }
+
     fn push_outer_schema(&self, schema: Arc<DFSchema>) {
         self.inner.push_outer_schema(schema);
     }
@@ -354,6 +366,26 @@ impl SubstraitConsumer for Reader<'_> {
     fn get_outer_schema(&self, steps_out: usize) -> Option<Arc<DFSchema>> {
         self.inner.get_outer_schema(steps_out)
     }
+}
+
+/// `plan` with its columns called `names`. DataFusion would have names for a struct's fields too, which its type says.
+fn renamed(plan: LogicalPlan, names: &[String]) -> Result<LogicalPlan> {
+    let columns = plan.schema().fields();
+    if names.is_empty() || columns.iter().map(|column| column.name()).eq(names) {
+        return Ok(plan);
+    }
+    if columns.len() != names.len() {
+        return Err(invalid(format!("a plan has {} names for {} columns", names.len(), columns.len())));
+    }
+    let (exprs, input) = match plan {
+        LogicalPlan::Projection(projection) => (projection.expr, projection.input),
+        other => (other.schema().columns().into_iter().map(Expr::Column).collect(), Arc::new(other)),
+    };
+    let exprs = exprs.into_iter().zip(names).map(|(expr, name)| match &expr {
+        Expr::Column(column) if column.name == *name => Ok(expr),
+        _ => expr.alias_if_changed(name.clone()),
+    });
+    Projection::try_new(exprs.collect::<Result<_>>()?, input).map(LogicalPlan::Projection)
 }
 
 /// The client sends `x IN (…)` as a mark join on `=`, whose mark is NULL where SQL's `IN` is, and

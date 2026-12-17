@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
@@ -17,15 +17,17 @@ use datafusion::logical_expr::{
 };
 use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::split;
+use n6k_fusion_core::types::{Column as ServedColumn, Columns, Int, Type};
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
+use n6k_fusion_crossing::types::said;
 use serde_json::{Value as Json, json};
 
 use crate::types::{self, is_text, nullable, substrait};
 
-/// The calls a remote has, as `(name, argument types)`, in DuckDB's spelling.
-pub type Calls = HashSet<(String, Vec<String>)>;
+/// The calls a remote has, as `(name, argument types)`. Names are in DuckDB's spelling.
+pub type Calls = HashSet<(String, Vec<Type>)>;
 
 /// The columns of a remote's tables, by `(schema, table)`.
 pub type Tables = HashMap<(String, String), Vec<types::Column>>;
@@ -37,9 +39,11 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(DataFusionError::NotImplemented(format!("{what} on a remote n6k server")))
 }
 
-pub fn schema_of(columns: &[types::Column]) -> SchemaRef {
-    let field = |c: &types::Column| Field::new(&c.name, c.data_type.clone(), true);
-    Arc::new(Schema::new(columns.iter().map(field).collect::<Vec<_>>()))
+/// As they are served.
+pub fn served(columns: &[types::Column]) -> Columns {
+    let column =
+        |c: &types::Column| ServedColumn { name: c.name.clone(), data_type: c.data_type.clone(), nullable: true };
+    Columns::new(columns.iter().map(column).collect())
 }
 
 #[derive(Debug)]
@@ -116,10 +120,10 @@ pub fn field(i: usize) -> Json {
 }
 
 /// The column at `i` as it is served: through its cast, if it has one.
-pub fn field_as(i: usize, column: Option<&types::Column>) -> Result<Json> {
+pub fn field_as(i: usize, column: Option<&types::Column>) -> Json {
     match column {
-        Some(column) if column.cast => Ok(cast(field(i), &type_of(&column.data_type)?)),
-        _ => Ok(field(i)),
+        Some(column) if column.cast => cast(field(i), &said(&column.data_type)),
+        _ => field(i),
     }
 }
 
@@ -325,7 +329,8 @@ impl<'a> Writer<'a> {
         names: &[String],
         visible: Option<&Expr>,
     ) -> Result<Relation> {
-        let visible = visible.map(|v| typed(v, &schema_of(table))).transpose()?;
+        let columns = served(table);
+        let visible = visible.map(|v| typed(v, columns.arrow())).transpose()?;
         let mut read: Vec<String> = names.to_vec();
         for column in visible.iter().flat_map(Expr::column_refs) {
             if !read.contains(&column.name) {
@@ -343,11 +348,7 @@ impl<'a> Writer<'a> {
                 Some(place) => {
                     places.push(json!({ "field": place }));
                     casts |= table[place].cast;
-                    items.push(if table[place].cast {
-                        cast(field(i), &type_of(&table[place].data_type)?)
-                    } else {
-                        field(i)
-                    });
+                    items.push(field_as(i, Some(&table[place])));
                 }
                 None if column == ROW_ID => {
                     places.push(json!({ "field": table.len() }));
@@ -368,7 +369,7 @@ impl<'a> Writer<'a> {
             relation = project(relation, items);
         }
         if let Some(visible) = visible {
-            let schema = DFSchema::try_from(schema_of(table).as_ref().clone())?;
+            let schema = DFSchema::try_from(columns.arrow().as_ref().clone())?;
             let place = |c: &Column| place_of(&read, &c.name);
             let condition = self.expression(&visible, &Scope { place: Some(&place), schema: &schema })?;
             relation = filter(relation, condition);
@@ -562,9 +563,9 @@ impl<'a> Writer<'a> {
     }
 
     fn require_functions(&self, expr: &Expr, scope: &Scope) -> Result<()> {
-        let has = |name: &str, args: &[String]| {
+        let has = |name: &str, args: &[Type]| {
             // Whatever it counts.
-            let args = if name == "count" { vec!["BIGINT".to_owned()] } else { args.to_vec() };
+            let args = if name == "count" { vec![Type::Int(Int::I64)] } else { args.to_vec() };
             self.calls.contains(&(name.to_owned(), args))
         };
         match undeclared(expr, scope.schema, has)? {
@@ -685,10 +686,7 @@ impl<'a> Writer<'a> {
 }
 
 fn type_of(data_type: &DataType) -> Result<Json> {
-    match substrait(data_type) {
-        Some(json) => Ok(json),
-        None => unsupported(format!("the type {data_type}")),
-    }
+    substrait(data_type).or_else(|_| unsupported(format!("the type {data_type}")))
 }
 
 fn place_of(names: &[String], name: &str) -> Result<Json> {
@@ -765,7 +763,15 @@ fn literal(value: &ScalarValue) -> Result<Json> {
             let escaped: String = v.iter().map(|byte| format!("\\x{byte:02X}")).collect();
             Ok(cast(text(escaped), &type_of(&data_type)?))
         }
-        ScalarValue::Decimal128(..) | ScalarValue::TimestampMicrosecond(_, None) => {
+        ScalarValue::Decimal128(..)
+        | ScalarValue::UInt8(_)
+        | ScalarValue::UInt16(_)
+        | ScalarValue::UInt32(_)
+        | ScalarValue::UInt64(_)
+        | ScalarValue::TimestampSecond(_, None)
+        | ScalarValue::TimestampMillisecond(_, None)
+        | ScalarValue::TimestampMicrosecond(_, None)
+        | ScalarValue::TimestampNanosecond(_, None) => {
             let written = array_value_to_string(&value.to_array()?, 0)?;
             Ok(cast(text(written.replace('T', " ")), &type_of(&data_type)?))
         }

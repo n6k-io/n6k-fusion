@@ -12,8 +12,9 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::future::{try_join, try_join_all};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
@@ -23,16 +24,17 @@ use crate::event::{Ending, Facts, Outcome, PendingEvent};
 use crate::idle::{Busy, ClientTransaction};
 use crate::plan::{self, ClientPlan};
 use crate::reader::{Name, Reader};
-use crate::session::{Seam, Session};
+use crate::session::{Seam, Session, why_broken};
 use crate::stream::{
     CONTROL_STREAM, CROSSING_DONE, Incoming, LinkOut, PlanFrame, Uncredited, frame_rows, link_end, slice_stream,
     split_payload, stream_credit, stream_data_frames, stream_end, stream_payload,
 };
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::error::unavailable;
 use n6k_fusion_core::memory::{self, RowReservation};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transactions;
-use n6k_fusion_core::write::{Action, Output, Plan, Rows, Source, Then, Write, fitted};
+use n6k_fusion_core::write::{Action, Output, Plan, Rows, Source, Then, Write};
 
 /// Crossing names result columns by position.
 fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
@@ -388,7 +390,7 @@ impl Statement {
             }
         }
         let invalid = |e: datafusion::arrow::error::ArrowError| LinkError::invalid_input(e.to_string());
-        let schema = Arc::clone(&seam.schema);
+        let schema = Arc::clone(seam.columns.arrow());
         let mut batches = Vec::new();
         let mut kept = Vec::new();
         for mut arrived in streams.iter().filter_map(|s| feed.arrow.remove(s)) {
@@ -399,9 +401,7 @@ impl Statement {
                     let (sent, said) = (batch.num_columns(), schema.fields().len());
                     return Err(LinkError::invalid_input(format!("{sent} columns arrived for {said}")));
                 }
-                let columns = batch.columns().iter().zip(schema.fields()).map(|(values, field)| fitted(values, field));
-                let columns = columns.collect::<Result<Vec<_>, _>>()?;
-                batches.push(RecordBatch::try_new(Arc::clone(&schema), columns).map_err(invalid)?);
+                batches.push(seam.columns.fit(&batch).map_err(|e| LinkError::invalid_input(e.to_string()))?);
             }
         }
         seam.fill(Rows { schema, batches, kept });
@@ -425,6 +425,9 @@ impl Statement {
             }
             Work::Write(write, source) => {
                 let (catalog, database) = self.written(&write)?;
+                if let Some(why) = why_broken(&catalog, &*database, &write.schema, &write.table) {
+                    return Err(LinkError::invalid_input(why));
+                }
                 let table = database
                     .table(&write.schema, &write.table)
                     .ok_or_else(|| LinkError::invalid_input(format!("no table {}.{}", write.schema, write.table)))?;
@@ -469,14 +472,20 @@ impl Statement {
             // Only now: the statement's own reads, on other links, have fed the rows.
             self.transactions.claim_write(catalog, database.commits())?;
         }
-        let transaction = self.transactions.get_or_begin(catalog, database).await?;
+        let named = |error| unavailable(catalog, error);
+        let transaction = self.transactions.get_or_begin(catalog, database).await.map_err(named)?;
         self.wrote.store(true, Ordering::SeqCst);
-        match database.execute(transaction, Plan::Write(Box::new(write))).await? {
+        match database.execute(transaction, Plan::Write(Box::new(write))).await.map_err(named)? {
             Output::Count(count) => {
                 self.facts.written.fetch_add(count as u64, Ordering::SeqCst);
                 self.send_count(slice, count).await
             }
-            Output::Rows(rows) => self.send_rows(slice, rows, &self.facts.written).await,
+            Output::Rows(rows) => {
+                let (schema, name) = (rows.schema(), catalog.to_owned());
+                let rows = rows.map_err(move |error| unavailable(&name, error));
+                let rows = Box::pin(RecordBatchStreamAdapter::new(schema, rows));
+                self.send_rows(slice, rows, &self.facts.written).await
+            }
         }
     }
 

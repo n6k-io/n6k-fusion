@@ -51,6 +51,8 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
     [
         ({"main.items": {"select": "cat = = 'x'"}}, "main.items"),
         ({"main.items": {"select": "nope = 1"}}, "nope"),
+        ({"main.items": {"select": "id = price"}}, "a BIGINT and a DOUBLE cannot be compared without a cast"),
+        ({"main.items": {"select": "name > 10"}}, "a VARCHAR and a BIGINT cannot be compared without a cast"),
         ({"main.missing": {"select": True}}, "main.missing"),
         ({"main.items": {"drop": True}}, "drop"),
         ({"main.items": {"select": 3}}, "select"),

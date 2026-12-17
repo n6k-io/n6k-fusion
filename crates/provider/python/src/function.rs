@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
@@ -13,6 +12,7 @@ use n6k_fusion_core::context::blocking;
 use n6k_fusion_core::database::{DatabaseError, Deleter, Inserter, Merger, Rpc, TableInfo, Updater};
 use n6k_fusion_core::functions;
 use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
+use n6k_fusion_core::types::{Columns, Type};
 
 /// Called for each scan of the table, so more than once by a query that joins it to itself; blocking.
 pub trait TableFunction: Send + Sync {
@@ -20,8 +20,7 @@ pub trait TableFunction: Send + Sync {
 }
 
 pub struct FunctionTable {
-    pub schema_ipc: Vec<u8>,
-    pub schema: SchemaRef,
+    pub columns: Columns,
     pub primary_keys: Vec<String>,
     pub function: Arc<dyn TableFunction>,
     pub inserter: Option<Arc<dyn Inserter>>,
@@ -109,11 +108,10 @@ impl Store for FunctionDatabase {
             .map(|((schema, name), table)| TableInfo {
                 schema: schema.clone(),
                 name: name.clone(),
-                arrow_schema: Arc::clone(&table.schema),
-                schema_ipc: table.schema_ipc.clone(),
+                columns: table.columns.clone(),
                 primary_keys: table.primary_keys.clone(),
                 unique_keys: Vec::new(),
-                row_ids: can_have_row_ids(&table.primary_keys, &table.schema),
+                row_ids: can_have_row_ids(&table.primary_keys, &table.columns),
                 verbs: table.verbs(),
             })
             .collect()
@@ -128,10 +126,11 @@ impl Store for FunctionDatabase {
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .map_err(DataFusionError::Execution)?;
+        let schema = table.columns.arrow();
         let batches = batches.iter().map(|batch| {
             // Checks the types a function returned against those it declared.
-            let batch = RecordBatch::try_new(Arc::clone(&table.schema), batch.columns().to_vec())?;
-            let wanted = columns.iter().map(|c| table.schema.index_of(c)).collect::<Result<Vec<_>, _>>()?;
+            let batch = RecordBatch::try_new(Arc::clone(schema), batch.columns().to_vec())?;
+            let wanted = columns.iter().map(|c| schema.index_of(c)).collect::<Result<Vec<_>, _>>()?;
             Ok(batch.project(&wanted)?)
         });
         Ok(ScannedRows { batches: batches.collect::<Result<_>>()?, shared })
@@ -162,7 +161,7 @@ impl Store for FunctionDatabase {
         self.function_table(schema, table)?.merger.clone()
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         functions::has_function(name, args)
     }
 }

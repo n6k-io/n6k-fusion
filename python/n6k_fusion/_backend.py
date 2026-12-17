@@ -14,13 +14,21 @@ from n6k_fusion.grants import Grants, specs_of
 log = logging.getLogger(__name__)
 
 Problems = list[tuple[str, str]]
-# What servers serve of what changed, by the name it is served as, and what of it they do not.
-ProblemsByServedName = list[tuple[str, Problems]]
+# What servers do not serve of what changed, by the name it is served as: (schema.name, why, whether clients still see it,
+# and are told so).
+ProblemsByServedName = list[tuple[str, list[tuple[str, str, bool]]]]
 
 
 def log_unserved(changed: ProblemsByServedName, gone: Problems) -> None:
     for name, problems in changed:
-        for of, why in {**dict(problems), **dict(gone)}.items():
+        why_gone = dict(gone)
+        for of, why, is_broken in problems:
+            gone_for = why_gone.pop(of, why)
+            if is_broken:
+                log.error("%s: %s cannot be served: %s", name, of, why)
+            else:
+                log.warning("%s: not serving %s: %s", name, of, gone_for)
+        for of, why in why_gone.items():
             log.warning("%s: not serving %s: %s", name, of, why)
 
 
