@@ -12,6 +12,16 @@ impl Type {
         self.definition().common(other).ok_or_else(|| TypeError::NoCommon(self.clone(), other.clone()))
     }
 
+    /// An error for one whose values Arrow would compare, sort or group wrongly.
+    pub fn comparable(&self) -> Result<(), TypeError> {
+        if self.definition().is_comparable() { Ok(()) } else { Err(TypeError::NotComparable(self.clone())) }
+    }
+
+    /// Whether `fit` may give only the nearest there is to a value of it.
+    pub fn rounds(&self) -> bool {
+        self.definition().rounds()
+    }
+
     /// Whether `wider` holds every value of this.
     pub fn widens_to(&self, wider: &Self) -> bool {
         self == wider || *self == Self::Null || self.definition().widens_to(wider)

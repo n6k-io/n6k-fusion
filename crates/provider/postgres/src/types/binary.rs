@@ -27,4 +27,10 @@ impl InPostgres for Binary {
         let of = (PgType::BYTEA_ARRAY, PgType::BYTEA);
         Ok(Items::new(of, values.as_binary::<i32>().iter(), |v| Ok(v.to_vec())))
     }
+
+    /// DataFusion's `X'…'` is a bit string.
+    fn constant(&self, value: &dyn Array) -> CodecResult<Option<String>> {
+        let hex: String = value.as_binary::<i32>().value(0).iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Some(format!("\\x{hex}")))
+    }
 }

@@ -1,13 +1,14 @@
 //! What a host declares the columns of its rows to be.
 
 use arrow::ffi::FFI_ArrowSchema;
-use datafusion::arrow::datatypes::{Schema, TimeUnit};
-use n6k_fusion_core::types::{Column, ColumnError, Columns, Decimal, Float, Int, Type};
+use datafusion::arrow::datatypes::Schema;
+use n6k_fusion_core::types::{Column, ColumnError, Columns, Type};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyString};
 
 use crate::convert::columns_of_rows;
+use crate::types::KINDS;
 
 /// A schema, as it is served.
 #[pyclass(name = "Schema", frozen)]
@@ -64,9 +65,10 @@ fn of_dict(columns: &Bound<'_, PyDict>) -> PyResult<Columns> {
         let data_type = of_type(&declared)?;
         let data_type = data_type.ok_or_else(|| {
             let shown = declared.repr().map(|r| r.to_string()).unwrap_or_default();
+            let classes = KINDS.iter().filter(|kind| kind.declared.is_some()).map(|kind| kind.name);
+            let classes = classes.collect::<Vec<_>>().join(", ");
             PyValueError::new_err(format!(
-                "{name}: {shown} is not a type: expected bool, int, float, str, bytes, date, time, datetime, Decimal, \
-                 a list of one, or the name of a SQL type"
+                "{name}: {shown} is not a type: expected {classes}, a list of one, or the name of a SQL type"
             ))
         })?;
         Ok(Column { name, data_type, nullable: true })
@@ -83,20 +85,9 @@ fn of_type(declared: &Bound<'_, PyAny>) -> PyResult<Option<Type>> {
     if let Ok(name) = declared.cast::<PyString>() {
         return Ok(name.to_cow()?.parse().ok());
     }
-    let datetime = py.import("datetime")?;
-    for (python, data_type) in [
-        (py.get_type::<PyBool>().into_any(), Type::Boolean),
-        (py.get_type::<PyInt>().into_any(), Type::Int(Int::I64)),
-        (py.get_type::<PyFloat>().into_any(), Type::Float(Float::F64)),
-        (py.get_type::<PyString>().into_any(), Type::Text),
-        (py.get_type::<PyBytes>().into_any(), Type::Binary),
-        (datetime.getattr("date")?, Type::Date),
-        (datetime.getattr("time")?, Type::Time),
-        (datetime.getattr("datetime")?, Type::Timestamp(TimeUnit::Microsecond)),
-        (py.import("decimal")?.getattr("Decimal")?, Type::Decimal(Decimal::DEFAULT)),
-    ] {
-        if declared.is(&python) {
-            return Ok(Some(data_type));
+    for (class, of) in KINDS.iter().filter_map(|kind| kind.declared.as_ref()) {
+        if declared.is(&class(py)?) {
+            return Ok(Some(of.clone()));
         }
     }
     let origin = declared.getattr_opt("__origin__")?;

@@ -1,6 +1,7 @@
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::DataType;
 
-use super::definition::Definition;
+use super::definition::{Definition, shown};
 use super::{Type, TypeError, numbers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,5 +78,9 @@ impl Definition for Int {
 
     fn common(&self, other: &Type) -> Option<Type> {
         numbers::common(&Type::Int(*self), other)
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        shown(value)
     }
 }

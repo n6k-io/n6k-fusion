@@ -35,10 +35,11 @@ use crate::extension;
 use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
+use crate::types::{readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::types::{self, Column, Columns};
+use n6k_fusion_core::types::{self, Column, Columns, TypeError};
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
@@ -210,6 +211,36 @@ impl<'a> Reader<'a> {
         LogicalPlanBuilder::from(input).window([number])?.filter(is_first)?.project(columns)?.build()
     }
 
+    /// `read` with the table's own type for each column the client has another name for; `None` if there are none.
+    fn with_own_types(&self, read: &ReadRel) -> Result<Option<ReadRel>> {
+        let (Some(ReadType::NamedTable(table)), Some(session)) = (&read.read_type, self.session) else {
+            return Ok(None);
+        };
+        let found = match &table.names[..] {
+            [schema, table] => session.find(None, schema, table),
+            [catalog, schema, table] => session.find(Some(catalog), schema, table),
+            _ => None,
+        };
+        let Some((_, table)) = found else {
+            return Ok(None);
+        };
+        let mut with = read.clone();
+        let Some(schema) = &mut with.base_schema else {
+            return Ok(None);
+        };
+        let mut changed = false;
+        for (name, given) in schema.names.iter().zip(schema.r#struct.iter_mut().flat_map(|of| &mut of.types)) {
+            let Some(own) = table.columns.get(name).map(|column| &column.data_type) else { continue };
+            let Some(called) = to_client(own) else { continue };
+            let held = Field::new("", from_substrait_type(self, given, &[], &mut 0)?, true);
+            if types::Type::try_from(&held).is_ok_and(|given| given == called) {
+                *given = serde_json::from_value(readable(own)).map_err(|e| invalid(e.to_string()))?;
+                changed = true;
+            }
+        }
+        Ok(changed.then_some(with))
+    }
+
     /// `read` with the table's `ROW_ID`, which its schema leaves out; `None` unless it projects the place after the last
     /// column, which is of that.
     fn with_row_id(read: &ReadRel) -> Option<ReadRel> {
@@ -298,7 +329,7 @@ impl SubstraitConsumer for Reader<'_> {
 
     async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {
         self.progress().size.parts += 1;
-        from_substrait_rex(self, expression, schema).await
+        constant(from_substrait_rex(self, expression, schema).await?)
     }
 
     async fn consume_read(&self, read: &ReadRel) -> Result<LogicalPlan> {
@@ -313,6 +344,8 @@ impl SubstraitConsumer for Reader<'_> {
             Some(ReadType::IcebergTable(_)) => return Err(refused("an icebergTable relation")),
             None => return Err(invalid("a read names no table")),
         }
+        let own = self.with_own_types(read)?;
+        let read = own.as_ref().unwrap_or(read);
         match Self::with_row_id(read) {
             Some(read) => from_read_rel(self, &read).await,
             None => from_read_rel(self, read).await,
@@ -362,6 +395,23 @@ impl SubstraitConsumer for Reader<'_> {
     fn get_outer_schema(&self, steps_out: usize) -> Option<Arc<DFSchema>> {
         self.inner.get_outer_schema(steps_out)
     }
+}
+
+/// The client says most constants as a cast of their text, which DataFusion reads otherwise than it writes them.
+fn constant(expr: Expr) -> Result<Expr> {
+    let Expr::Cast(cast) = &expr else {
+        return Ok(expr);
+    };
+    let (Expr::Literal(ScalarValue::Utf8(Some(text)), _), Ok(of)) =
+        (&*cast.expr, types::Type::try_from(cast.field.as_ref()))
+    else {
+        return Ok(expr);
+    };
+    let value = of.read_constant(text).map_err(|error| match error {
+        TypeError::NoConstant(_) => ProviderError::of(ErrorKind::NotImplemented, error.to_string()),
+        error => error.into(),
+    })?;
+    Ok(Expr::Literal(ScalarValue::try_from_array(&value, 0)?, None))
 }
 
 /// `plan` with its columns called `names`. DataFusion would have names for a struct's fields too, which its type says.

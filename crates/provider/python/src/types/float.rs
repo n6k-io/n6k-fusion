@@ -4,19 +4,30 @@ use datafusion::arrow::array::{ArrayRef, AsArray, Float64Array};
 use datafusion::arrow::datatypes::Float64Type;
 use n6k_fusion_core::types::{Float, Type};
 use pyo3::prelude::*;
+use pyo3::types::PyFloat;
 
 use super::InPython;
-use crate::column::{self, Cell, Kind, does_not_fit, fitted};
+use super::int::INT;
+use crate::column::{self, Cell, does_not_fit, fitted};
+use crate::kind::Kind;
 use crate::rows::{self, Values};
+
+pub static FLOAT: Kind = Kind {
+    name: "float",
+    is: |value| Ok(value.is_instance_of::<PyFloat>()),
+    declared: Some((|py| Ok(py.get_type::<PyFloat>().into_any()), Type::Float(Float::F64))),
+    told_by: |_| Ok(Type::Float(Float::F64)),
+    numpy: None,
+};
 
 impl InPython for Float {
     fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
         let to = Type::Float(*self);
-        let float = |kind, v: &Bound<'_, PyAny>| match v.extract::<f64>() {
-            Ok(float) if kind != Kind::Int || v.eq(float)? => Ok(float),
+        let float = |kind: &Kind, v: &Bound<'_, PyAny>| match v.extract::<f64>() {
+            Ok(float) if *kind != INT || v.eq(float)? => Ok(float),
             _ => does_not_fit(&to),
         };
-        Ok(Arc::new(Float64Array::from(column::each(cells, &to, &[Kind::Float, Kind::Int], float)?)))
+        Ok(Arc::new(Float64Array::from(column::each(cells, &to, &[&FLOAT, &INT], float)?)))
     }
 
     fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {

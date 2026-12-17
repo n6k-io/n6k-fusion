@@ -2,7 +2,7 @@ use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 
-use super::definition::{Definition, exact};
+use super::definition::{Definition, exact, shown};
 use super::{Type, TypeError, moments};
 
 impl Definition for TimeUnit {
@@ -68,5 +68,9 @@ impl Definition for TimeUnit {
     /// One may be out of a finer one's range.
     fn widens_to(&self, _wider: &Type) -> bool {
         false
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        Some(shown(value)?.replace('T', " "))
     }
 }

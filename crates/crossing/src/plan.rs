@@ -17,7 +17,6 @@ use crate::error::LinkError;
 use crate::extension::{self, CROSSING, ClauseThen, ClauseWhen, Seam, Verb};
 use crate::reader::Reader;
 use crate::types;
-use n6k_fusion_core::types::Type as Served;
 use n6k_fusion_core::write::{Action, Matched, SOURCE, TARGET, Then, When};
 
 /// A write, as it is read.
@@ -75,8 +74,7 @@ fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
 ///
 /// Substrait's takes a relation's `detail` only as bytes: its place in `details`, where it is put.
 ///
-/// A type that `types::unread` tells of. An untyped null: it has no such type. Bytes, sent as their text with `\xNN`
-/// escapes: it would keep the escapes. A list or struct sent as its text: it would make a list of that one text.
+/// A type that `types::unread` tells of. An untyped null: it has no such type.
 fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(), LinkError> {
     if let Some(unread) = types::unread(node) {
         *node = types::readable(&unread?);
@@ -90,21 +88,6 @@ fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(
     if map.get("null").and_then(|t| t.pointer("/userDefined/typeParameters/0/string")) == Some(&json!("\"NULL\"")) {
         map.insert("null".to_owned(), json!({ "string": { "nullability": "NULLABILITY_NULLABLE" } }));
     }
-    if let Some(cast) = map.get("cast")
-        && let Some(text) = cast.pointer("/input/literal/string").and_then(Json::as_str)
-    {
-        if cast.pointer("/type/list").is_some() {
-            return Err(LinkError::not_implemented("n6k-fusion does not serve list literals yet"));
-        }
-        if let Some(Ok(Served::Struct(_))) = cast.get("type").and_then(types::unread) {
-            return Err(LinkError::not_implemented("n6k-fusion does not serve struct literals yet"));
-        }
-        if cast.pointer("/type/binary").is_some() {
-            let bytes = base64::engine::general_purpose::STANDARD.encode(unescaped(text)?);
-            map.remove("cast");
-            map.insert("literal".to_owned(), json!({ "binary": bytes }));
-        }
-    }
     map.values_mut().try_for_each(|value| make_readable(value, details))?;
     if let Some(body) = map.get_mut("detail") {
         let body = body.take();
@@ -114,28 +97,6 @@ fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(
         map.insert("detail".to_owned(), json!({ "typeUrl": kind, "value": place }));
     }
     Ok(())
-}
-
-/// The bytes a text with `\xNN` escapes stands for.
-fn unescaped(text: &str) -> Result<Vec<u8>, LinkError> {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let [first, after @ ..] = rest {
-        if *first != b'\\' {
-            bytes.push(*first);
-            rest = after;
-            continue;
-        }
-        let byte = after
-            .strip_prefix(b"x")
-            .and_then(|hex| hex.get(..2))
-            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())
-            .ok_or_else(|| LinkError::invalid_input("a backslash in bytes is not followed by xNN"))?;
-        bytes.push(byte);
-        rest = &after[3..];
-    }
-    Ok(bytes)
 }
 
 pub struct ClientPlan {
@@ -360,14 +321,6 @@ mod tests {
 
     fn error(plan: &str) -> LinkError {
         ClientPlan::parse(plan).err().expect("refused")
-    }
-
-    #[test]
-    fn bytes_from_text() {
-        assert_eq!(unescaped("a\\x00\\xFf\\x5Cb").unwrap(), b"a\x00\xff\\b");
-        for bad in ["\\", "\\x", "\\x0", "\\n", "\\x+1", "\\x0é"] {
-            assert!(unescaped(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]

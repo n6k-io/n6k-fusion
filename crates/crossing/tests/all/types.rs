@@ -232,7 +232,7 @@ fn struct_literals_are_refused() {
         let constant = cast(literal("string", "{'a': 1}"), &named("STRUCT(a INTEGER)"));
         let select = plans::select(read(&nullable_type("i64")), 1, &[constant]);
         let error = client.alone(1, &plans::query(select, 1)).await.unwrap_err();
-        assert!(error.contains("does not serve struct literals yet"), "{error}");
+        assert!(error.contains("does not serve STRUCT(\"a\" INTEGER) constants yet"), "{error}");
     });
 }
 

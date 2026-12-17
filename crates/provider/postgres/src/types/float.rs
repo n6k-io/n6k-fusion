@@ -44,4 +44,13 @@ impl InPostgres for Float {
             }
         })
     }
+
+    /// DataFusion's `inf` is a name.
+    fn constant(&self, value: &dyn Array) -> CodecResult<Option<String>> {
+        let float = match self {
+            Self::F32 => value.as_primitive::<Float32Type>().value(0).into(),
+            Self::F64 => value.as_primitive::<Float64Type>().value(0),
+        };
+        Ok((!float.is_finite()).then(|| float.to_string()))
+    }
 }

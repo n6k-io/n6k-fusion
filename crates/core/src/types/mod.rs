@@ -8,6 +8,7 @@ mod boolean;
 mod cast;
 mod columns;
 mod common;
+mod constant;
 mod date;
 mod decimal;
 mod definition;
@@ -123,6 +124,10 @@ pub enum TypeError {
     DoesNotFit(Type),
     #[error("a {0} and a {1} cannot be compared without a cast")]
     NoCommon(Type, Type),
+    #[error("{0} values cannot be compared, sorted or grouped")]
+    NotComparable(Type),
+    #[error("n6k-fusion does not serve {0} constants yet")]
+    NoConstant(Type),
     #[error("a value is NULL, which it may not be")]
     Null,
     #[error("it is missing")]

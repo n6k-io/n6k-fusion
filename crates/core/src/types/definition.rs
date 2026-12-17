@@ -3,6 +3,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::util::display::array_value_to_string;
 
 use super::{Type, TypeError};
 
@@ -34,6 +35,26 @@ pub(super) trait Definition {
     /// How many types it is within.
     fn depth(&self) -> usize {
         0
+    }
+
+    /// Whether Arrow tells its values apart, and which comes first, as databases do.
+    fn is_comparable(&self) -> bool {
+        true
+    }
+
+    /// Whether what `fitted` makes of it may be only the nearest there is.
+    fn rounds(&self) -> bool {
+        false
+    }
+
+    /// A value as the text a client says it by; `None` if there is none that every database reads.
+    fn write_constant(&self, _value: &ArrayRef) -> Option<String> {
+        None
+    }
+
+    /// The value a client says by `text`, an array of one.
+    fn read_constant(&self, text: &ArrayRef) -> Option<ArrayRef> {
+        self.fitted(&Type::Text, text)
     }
 
     /// Whether there is a cast to it from another type.
@@ -68,6 +89,11 @@ pub(super) trait Definition {
     fn widens_to(&self, wider: &Type) -> bool {
         self.common(wider).as_ref() == Some(wider)
     }
+}
+
+/// As Arrow writes it.
+pub(super) fn shown(value: &ArrayRef) -> Option<String> {
+    array_value_to_string(value, 0).ok()
 }
 
 /// An error in place of a NULL.

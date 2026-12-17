@@ -6,6 +6,7 @@ mod column;
 mod contract;
 mod convert;
 mod function;
+mod kind;
 mod rows;
 mod rpc;
 mod scan;

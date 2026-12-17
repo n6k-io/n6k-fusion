@@ -1,7 +1,7 @@
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
 
-use super::definition::{Definition, exact, strict};
+use super::definition::{Definition, exact, shown, strict};
 use super::{Type, TypeError, numbers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +58,14 @@ impl Definition for Float {
 
     fn common(&self, other: &Type) -> Option<Type> {
         numbers::common(&Type::Float(*self), other)
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        shown(value)
+    }
+
+    fn rounds(&self) -> bool {
+        true
     }
 }
 

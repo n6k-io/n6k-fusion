@@ -14,6 +14,7 @@ mod time;
 mod timestamp;
 mod timestamp_tz;
 
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion_substrait::substrait::proto::r#type::{UserDefined, parameter::Parameter};
 use serde_json::{Value as Json, json};
@@ -27,6 +28,16 @@ trait InPlan {
     /// As DataFusion's reader takes it.
     fn readable(&self) -> Json {
         self.said()
+    }
+
+    /// What a client that has no such type calls it; `None` if every client has it.
+    fn to_client(&self) -> Option<Type> {
+        None
+    }
+
+    /// A value of it, in an array of one, as a literal Substrait has; `None` if it goes as its text.
+    fn literal(&self, _value: &ArrayRef) -> Option<Json> {
+        None
     }
 }
 
@@ -54,6 +65,24 @@ pub fn said(of: &Type) -> Json {
 
 pub fn readable(of: &Type) -> Json {
     in_plan(of).readable()
+}
+
+pub fn to_client(of: &Type) -> Option<Type> {
+    in_plan(of).to_client()
+}
+
+/// `value`, an array of one, as a client says it; `None` if it has no way to.
+pub fn constant(of: &Type, value: &ArrayRef) -> Option<Json> {
+    let value = of.fit(value).ok()?;
+    in_plan(of).literal(&value).or_else(|| Some(cast(literal("string", of.write_constant(&value)?.into()), &said(of))))
+}
+
+pub fn cast(input: Json, to: &Json) -> Json {
+    json!({ "cast": { "type": to, "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
+}
+
+fn literal(kind: &str, value: Json) -> Json {
+    json!({ "literal": { kind: value } })
 }
 
 /// What `node` is, if it is a type that DataFusion does not read as a client means it: one Substrait has none for, which

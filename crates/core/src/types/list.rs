@@ -81,4 +81,13 @@ impl Definition for Box<Type> {
     fn widens_to(&self, wider: &Type) -> bool {
         matches!(wider, Type::List(wider) if self.as_ref().widens_to(wider))
     }
+
+    /// Its items may.
+    fn rounds(&self) -> bool {
+        true
+    }
+
+    fn is_comparable(&self) -> bool {
+        self.definition().is_comparable()
+    }
 }

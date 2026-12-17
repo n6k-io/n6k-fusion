@@ -591,23 +591,7 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
             Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::ScalarSubquery(_) => {
                 unsupported("a subquery here")
             }
-            // The unparser writes these as `inf`, a name, and `X'…'`, a bit string.
-            Expr::Literal(ScalarValue::Float32(Some(f)), _) if !f.is_finite() => {
-                cast_from_text_literal(f, DataType::Float32)
-            }
-            Expr::Literal(ScalarValue::Float64(Some(f)), _) if !f.is_finite() => {
-                cast_from_text_literal(f, DataType::Float64)
-            }
-            Expr::Literal(ScalarValue::Binary(Some(bytes)), _) => {
-                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                cast_from_text_literal(format!("\\x{hex}"), DataType::Binary)
-            }
-            Expr::Literal(value, _) if !value.is_null() && !types::has(&value.data_type()) => {
-                match types::exactly(&value)? {
-                    Some(same) => Ok(Transformed::yes(Expr::Literal(same, None))),
-                    None => unsupported(format!("the value {value}")),
-                }
-            }
+            Expr::Literal(value, _) if !value.is_null() => literal(value),
             Expr::Cast(cast) if !types::has(cast.field.data_type()) => {
                 unsupported(format!("the type {}", cast.field.data_type()))
             }
@@ -618,9 +602,19 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
     Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?, columns)?))
 }
 
-fn cast_from_text_literal(value: impl std::fmt::Display, data_type: DataType) -> Result<Transformed<Expr>> {
-    let text = Expr::Literal(ScalarValue::Utf8(Some(value.to_string())), None);
-    Ok(Transformed::yes(Expr::Cast(Cast::new(Box::new(text), data_type))))
+fn literal(value: ScalarValue) -> Result<Transformed<Expr>> {
+    let literal = |value| Expr::Literal(value, None);
+    if let Some(text) = types::constant(&value)? {
+        let cast = Cast::new(Box::new(literal(ScalarValue::Utf8(Some(text)))), value.data_type());
+        return Ok(Transformed::yes(Expr::Cast(cast)));
+    }
+    if types::has(&value.data_type()) {
+        return Ok(Transformed::no(literal(value)));
+    }
+    match types::exactly(&value)? {
+        Some(same) => Ok(Transformed::yes(literal(same))),
+        None => unsupported(format!("the value {value}")),
+    }
 }
 
 fn quote_for_postgres(mut expr: SqlExpr, columns: &[Named]) -> Result<SqlExpr> {

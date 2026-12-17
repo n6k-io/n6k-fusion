@@ -1,7 +1,7 @@
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::DataType;
 
-use super::definition::{Definition, exact};
+use super::definition::{Definition, exact, shown};
 use super::{Type, TypeError, numbers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +73,10 @@ impl Definition for Decimal {
 
     fn common(&self, other: &Type) -> Option<Type> {
         numbers::common(&Type::Decimal(*self), other)
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        shown(value)
     }
 }
 

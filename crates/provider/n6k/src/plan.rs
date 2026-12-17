@@ -5,8 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
@@ -21,7 +20,7 @@ use n6k_fusion_core::types::{Column as ServedColumn, Columns, Int, Type};
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
-use n6k_fusion_crossing::types::said;
+use n6k_fusion_crossing::types::{cast, constant, said};
 use serde_json::{Value as Json, json};
 
 use crate::types::{self, is_text, nullable, substrait};
@@ -125,14 +124,6 @@ pub fn field_as(i: usize, column: Option<&types::Column>) -> Json {
         Some(column) if column.cast => cast(field(i), &said(&column.data_type)),
         _ => field(i),
     }
-}
-
-fn cast(input: Json, to: &Json) -> Json {
-    json!({ "cast": { "type": to, "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
-}
-
-fn text(value: impl Into<String>) -> Json {
-    json!({ "literal": { "string": value.into() } })
 }
 
 fn project(input: Relation, mut expressions: Vec<Json>) -> Relation {
@@ -746,36 +737,10 @@ fn literal(value: &ScalarValue) -> Result<Json> {
     if value.is_null() {
         return Ok(json!({ "literal": { "null": type_of(&data_type)? } }));
     }
-    let plain = |kind: &str, value: Json| Ok(json!({ "literal": { kind: value } }));
-    match value {
-        ScalarValue::Boolean(Some(v)) => plain("boolean", (*v).into()),
-        ScalarValue::Int8(Some(v)) => plain("i8", (*v).into()),
-        ScalarValue::Int16(Some(v)) => plain("i16", (*v).into()),
-        ScalarValue::Int32(Some(v)) => plain("i32", (*v).into()),
-        ScalarValue::Int64(Some(v)) => plain("i64", v.to_string().into()),
-        ScalarValue::Date32(Some(v)) => plain("date", (*v).into()),
-        ScalarValue::Float32(Some(v)) if v.is_finite() => plain("fp32", (*v).into()),
-        ScalarValue::Float64(Some(v)) if v.is_finite() => plain("fp64", (*v).into()),
-        ScalarValue::Utf8(Some(v)) | ScalarValue::LargeUtf8(Some(v)) | ScalarValue::Utf8View(Some(v)) => Ok(text(v)),
-        ScalarValue::Float32(Some(v)) => Ok(cast(text(v.to_string()), &type_of(&data_type)?)),
-        ScalarValue::Float64(Some(v)) => Ok(cast(text(v.to_string()), &type_of(&data_type)?)),
-        ScalarValue::Binary(Some(v)) | ScalarValue::LargeBinary(Some(v)) | ScalarValue::BinaryView(Some(v)) => {
-            let escaped: String = v.iter().map(|byte| format!("\\x{byte:02X}")).collect();
-            Ok(cast(text(escaped), &type_of(&data_type)?))
-        }
-        ScalarValue::Decimal128(..)
-        | ScalarValue::UInt8(_)
-        | ScalarValue::UInt16(_)
-        | ScalarValue::UInt32(_)
-        | ScalarValue::UInt64(_)
-        | ScalarValue::TimestampSecond(_, None)
-        | ScalarValue::TimestampMillisecond(_, None)
-        | ScalarValue::TimestampMicrosecond(_, None)
-        | ScalarValue::TimestampNanosecond(_, None) => {
-            let written = array_value_to_string(&value.to_array()?, 0)?;
-            Ok(cast(text(written.replace('T', " ")), &type_of(&data_type)?))
-        }
-        _ => unsupported(format!("a {data_type} literal")),
+    let of = Type::try_from(&Field::new("", data_type.clone(), true)).ok();
+    match of.map(|of| Ok::<_, DataFusionError>(constant(&of, &value.to_array()?))).transpose()?.flatten() {
+        Some(constant) => Ok(constant),
+        None => unsupported(format!("a {data_type} literal")),
     }
 }
 

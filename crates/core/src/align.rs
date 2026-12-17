@@ -9,7 +9,8 @@ use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{InList, InSubquery};
 use datafusion::logical_expr::{
-    Between, BinaryExpr, Case, Cast, Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, Subquery, Union,
+    Between, BinaryExpr, Case, Cast, Distinct, Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, Subquery,
+    Union,
 };
 
 use crate::types::{Type, TypeError};
@@ -58,7 +59,7 @@ fn same_value(value: &ScalarValue, of: &Type, to: &Type) -> Option<ScalarValue> 
     let held = value.to_array().ok().filter(|_| to.takes_constant(of))?;
     let made = to.fit(&held).ok()?;
     // `fit` gives the nearest float.
-    if matches!(of, Type::Float(_) | Type::List(_) | Type::Struct(_)) && of.fit(&made).ok()? != held {
+    if of.rounds() && of.fit(&made).ok()? != held {
         return None;
     }
     ScalarValue::try_from_array(&made, 0).ok()
@@ -147,6 +148,25 @@ fn together(exprs: &[&Expr], schema: &DFSchema) -> Result<Option<Vec<Expr>>> {
     made.collect::<Result<_>>().map(Some)
 }
 
+fn check_comparable<'a>(exprs: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -> Result<()> {
+    for expr in exprs {
+        if let Some(of) = expr.get_type(schema).ok().and_then(|held| type_of(&held)) {
+            of.comparable()?;
+        }
+    }
+    Ok(())
+}
+
+/// `together`, of those that are then compared.
+fn compared(exprs: &[&Expr], schema: &DFSchema) -> Result<Option<Vec<Expr>>> {
+    let made = together(exprs, schema)?;
+    match &made {
+        Some(made) => check_comparable(made, schema)?,
+        None => check_comparable(exprs.iter().copied(), schema)?,
+    }
+    Ok(made)
+}
+
 fn compares(op: Operator) -> bool {
     matches!(
         op,
@@ -168,14 +188,14 @@ const ALIKE: &[&str] = &["coalesce", "nullif", "greatest", "least"];
 pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| match e {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) if compares(op) => {
-            let Some(made) = together(&[&left, &right], schema)? else {
+            let Some(made) = compared(&[&left, &right], schema)? else {
                 return Ok(Transformed::no(Expr::BinaryExpr(BinaryExpr { left, op, right })));
             };
             let [left, right] = exactly(made);
             Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr { left: Box::new(left), op, right: Box::new(right) })))
         }
         Expr::Between(between) => {
-            let Some(made) = together(&[&between.expr, &between.low, &between.high], schema)? else {
+            let Some(made) = compared(&[&between.expr, &between.low, &between.high], schema)? else {
                 return Ok(Transformed::no(Expr::Between(between)));
             };
             let [expr, low, high] = exactly(made).map(Box::new);
@@ -183,7 +203,7 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         }
         Expr::InList(of) => {
             let all: Vec<&Expr> = std::iter::once(&*of.expr).chain(&of.list).collect();
-            let Some(mut made) = together(&all, schema)? else {
+            let Some(mut made) = compared(&all, schema)? else {
                 return Ok(Transformed::no(Expr::InList(of)));
             };
             let list = made.split_off(1);
@@ -193,6 +213,9 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         Expr::InSubquery(of) => in_subquery(of, schema),
         Expr::Case(case) => aligned_case(case, schema),
         Expr::ScalarFunction(mut call) if ALIKE.contains(&call.name()) => {
+            if call.name() != "coalesce" {
+                check_comparable(&call.args, schema)?;
+            }
             match together(&call.args.iter().collect::<Vec<_>>(), schema)? {
                 Some(made) => {
                     call.args = made;
@@ -201,8 +224,41 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
                 None => Ok(Transformed::no(Expr::ScalarFunction(call))),
             }
         }
+        Expr::AggregateFunction(call) => {
+            if call.params.distinct || matches!(call.func.name(), "min" | "max") {
+                check_comparable(&call.params.args, schema)?;
+            }
+            check_comparable(call.params.order_by.iter().map(|sort| &sort.expr), schema)?;
+            Ok(Transformed::no(Expr::AggregateFunction(call)))
+        }
+        Expr::WindowFunction(call) => {
+            if call.params.distinct || matches!(call.fun.name(), "min" | "max") {
+                check_comparable(&call.params.args, schema)?;
+            }
+            check_comparable(&call.params.partition_by, schema)?;
+            check_comparable(call.params.order_by.iter().map(|sort| &sort.expr), schema)?;
+            Ok(Transformed::no(Expr::WindowFunction(call)))
+        }
         other => Ok(Transformed::no(other)),
     })
+}
+
+/// What `node` sorts or groups its rows by is of types that can be.
+fn check_keys(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
+    match node {
+        LogicalPlan::Sort(sort) => check_comparable(sort.expr.iter().map(|sort| &sort.expr), schema),
+        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.iter().try_for_each(|expr| match expr {
+            Expr::GroupingSet(sets) => check_comparable(sets.distinct_expr(), schema),
+            expr => check_comparable([expr], schema),
+        }),
+        LogicalPlan::Distinct(Distinct::All(input)) => {
+            let columns: Vec<Expr> = input.schema().columns().into_iter().map(Expr::Column).collect();
+            check_comparable(&columns, schema)
+        }
+        LogicalPlan::Distinct(Distinct::On(distinct)) => check_comparable(&distinct.on_expr, schema),
+        LogicalPlan::Join(join) => check_comparable(join.on.iter().flat_map(|(left, right)| [left, right]), schema),
+        _ => Ok(()),
+    }
 }
 
 fn exactly<const N: usize>(exprs: Vec<Expr>) -> [Expr; N] {
@@ -213,7 +269,7 @@ fn aligned_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
     let mut changed = false;
     if let Some(value) = &case.expr {
         let all: Vec<&Expr> = std::iter::once(&**value).chain(case.when_then_expr.iter().map(|(w, _)| &**w)).collect();
-        if let Some(made) = together(&all, schema)? {
+        if let Some(made) = compared(&all, schema)? {
             let mut made = made.into_iter().map(Box::new);
             case.expr = made.next();
             case.when_then_expr.iter_mut().zip(made).for_each(|((when, _), made)| *when = made);
@@ -241,6 +297,7 @@ fn in_subquery(of: InSubquery, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Some(common) = common_type(&mut parts)? else {
         return Ok(Transformed::no(Expr::InSubquery(of)));
     };
+    common.comparable()?;
     let expr = match &parts[0] {
         Part::Of(own) if *own == common => of.expr,
         _ => Box::new(cast(*of.expr, &common)),
@@ -325,6 +382,7 @@ pub fn aligned(plan: LogicalPlan) -> Result<LogicalPlan> {
         if let LogicalPlan::TableScan(scan) = &node {
             schema.merge(&scan.projected_schema);
         }
+        check_keys(&node, &schema)?;
         let named = node.map_expressions(|e| {
             let name = e.schema_name().to_string();
             let aligned = aligned_expr(e, &schema)?;

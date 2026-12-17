@@ -71,6 +71,15 @@ impl Definition for Fields {
     fn widens_to(&self, wider: &Type) -> bool {
         paired(wider, self).is_some_and(|pairs| pairs.iter().all(|(wider, own)| own.widens_to(wider)))
     }
+
+    /// Its fields may.
+    fn rounds(&self) -> bool {
+        true
+    }
+
+    fn is_comparable(&self) -> bool {
+        self.iter().all(|(_, of)| of.definition().is_comparable())
+    }
 }
 
 /// `None` if it has no fields, or two of one name.

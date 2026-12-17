@@ -19,7 +19,7 @@ mod timestamp_tz;
 use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::ScalarValue;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
@@ -72,6 +72,11 @@ trait InPostgres {
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {
         not_written(values.data_type())
+    }
+
+    /// A value of it, in an array of one, as Postgres reads its text; `None` where DataFusion writes it as well.
+    fn constant(&self, _value: &dyn Array) -> CodecResult<Option<String>> {
+        Ok(None)
     }
 }
 
@@ -155,6 +160,15 @@ pub fn sendable(of: &Type) -> Option<Type> {
 /// Whether Postgres has the type, as far as that is known: it takes `TIMESTAMP_NS` for its own, and rounds.
 pub fn has(data_type: &DataType) -> bool {
     type_of(data_type).map_or(true, |of| sendable(&of) == Some(of))
+}
+
+/// The text Postgres is to cast for `value`; `None` where DataFusion writes it as well.
+pub fn constant(value: &ScalarValue) -> Result<Option<String>> {
+    let held = value.data_type();
+    match type_of(&held).ok().filter(|of| DataType::from(of) == held) {
+        Some(of) => in_postgres(&of).constant(value.to_array()?.as_ref()).map_err(DataFusionError::Plan),
+        None => Ok(None),
+    }
 }
 
 /// `value` as a type Postgres has, if one holds it.

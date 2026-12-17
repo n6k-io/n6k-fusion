@@ -8,13 +8,25 @@ use pyo3::prelude::*;
 use pyo3::types::PyInt;
 
 use super::InPython;
-use crate::column::{self, Cell, Kind, wrong};
+use super::int::INT;
+use crate::column::{self, Cell, wrong};
+use crate::kind::{Class, Kind};
 use crate::rows::{self, Values};
+
+static CLASS: Class = Class::new("decimal", "Decimal");
+
+pub static DECIMAL: Kind = Kind {
+    name: "Decimal",
+    is: |value| CLASS.holds(value),
+    declared: Some((|py| CLASS.get(py), Type::Decimal(Decimal::DEFAULT))),
+    told_by: |_| Ok(Type::Decimal(Decimal::DEFAULT)),
+    numpy: None,
+};
 
 impl InPython for Decimal {
     fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
         let to = Type::Decimal(*self);
-        let digits = column::each(cells, &to, &[Kind::Decimal, Kind::Int], |_, v| unscaled(v, *self))?;
+        let digits = column::each(cells, &to, &[&DECIMAL, &INT], |_, v| unscaled(v, *self))?;
         let sized = Decimal128Array::from(digits).with_precision_and_scale(self.precision(), self.scale() as i8);
         Ok(Arc::new(sized.map_err(|e| PyValueError::new_err(e.to_string()))?))
     }
