@@ -9,6 +9,7 @@ async-trait.workspace = true
 datafusion.workspace = true
 futures.workspace = true
 n6k-fusion-core.workspace = true
+n6k-fusion-workspace-hack.workspace = true
 
 [dev-dependencies]
 n6k-fusion-testing.workspace = true

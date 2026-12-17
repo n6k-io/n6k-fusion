@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use datafusion::arrow::array::Array;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -36,7 +36,7 @@ struct Queue {
 }
 
 /// A frame on its way to the client, counted in its memory until it is sent.
-pub struct Sent {
+pub struct QueuedFrame {
     pub bytes: Vec<u8>,
     _held: MemoryReservation,
     _queued: Queued,
@@ -59,13 +59,13 @@ pub struct Closed;
 
 #[derive(Clone)]
 pub struct Outbound {
-    sender: UnboundedSender<Sent>,
+    sender: UnboundedSender<QueuedFrame>,
     memory: Arc<dyn MemoryPool>,
     queue: Arc<Queue>,
 }
 
 impl Outbound {
-    pub fn new(sender: UnboundedSender<Sent>, memory: Arc<dyn MemoryPool>) -> Self {
+    pub fn new(sender: UnboundedSender<QueuedFrame>, memory: Arc<dyn MemoryPool>) -> Self {
         Self { sender, memory, queue: Arc::default() }
     }
 
@@ -76,7 +76,7 @@ impl Outbound {
     fn queue(&self, bytes: Vec<u8>, held: MemoryReservation) -> Result<(), Closed> {
         self.queue.bytes.fetch_add(bytes.len(), Ordering::SeqCst);
         let queued = Queued { queue: Arc::clone(&self.queue), bytes: bytes.len() };
-        self.sender.send(Sent { bytes, _held: held, _queued: queued }).map_err(|_| Closed)
+        self.sender.send(QueuedFrame { bytes, _held: held, _queued: queued }).map_err(|_| Closed)
     }
 
     /// For frames without rows, which may go past the limit: an error must reach the client.
@@ -88,7 +88,7 @@ impl Outbound {
 
     /// Waits while there is no memory for `frames` and the client has others to take.
     pub async fn send_rows(&self, frames: Vec<Vec<u8>>) -> Result<(), LinkError> {
-        let held = self.room(&frames).await?;
+        let held = self.reserve_room(&frames).await?;
         self.send_held(frames, &held)
     }
 
@@ -100,7 +100,7 @@ impl Outbound {
         Ok(())
     }
 
-    async fn room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
+    async fn reserve_room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
         let held = self.reservation();
         let bytes = frames.iter().map(Vec::len).sum();
         loop {
@@ -116,21 +116,51 @@ impl Outbound {
     }
 }
 
-/// A link's frames. Nothing follows its `LINK_END`, though what it ran may take a moment to stop.
+/// Where a link is. Its tasks move it on, as they say so to the client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    /// Waiting for the next control frame.
+    #[default]
+    Open,
+    /// A statement runs.
+    Running,
+    /// Its transaction ends, or has: there is nothing left to roll back.
+    Ending,
+    /// `LINK_END` has been sent, and nothing follows it, though what it ran may take a moment to stop.
+    Ended,
+}
+
+/// A link's frames, and its stage.
 #[derive(Clone)]
 pub struct LinkOut {
     outbound: Outbound,
-    ended: Arc<Mutex<bool>>,
+    stage: Arc<Mutex<Stage>>,
 }
 
 impl LinkOut {
     pub fn new(outbound: Outbound) -> Self {
-        Self { outbound, ended: Arc::default() }
+        Self { outbound, stage: Arc::default() }
+    }
+
+    fn locked(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().expect("stage lock poisoned")
+    }
+
+    pub fn stage(&self) -> Stage {
+        *self.locked()
+    }
+
+    /// Nothing, once it has ended.
+    pub fn enter(&self, stage: Stage) {
+        let mut now = self.locked();
+        if *now != Stage::Ended {
+            *now = stage;
+        }
     }
 
     fn unless_ended(&self, send: impl FnOnce(&Outbound) -> Result<(), LinkError>) -> Result<(), LinkError> {
-        let ended = self.ended.lock().expect("ended lock poisoned");
-        if *ended {
+        let stage = self.locked();
+        if *stage == Stage::Ended {
             return Err(LinkError::invalid_input("link ended"));
         }
         send(&self.outbound)
@@ -141,19 +171,52 @@ impl LinkOut {
     }
 
     /// Waits while there is no memory for `frames` and the client has others to take.
-    pub async fn room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
-        self.outbound.room(frames).await
+    pub async fn reserve_room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
+        self.outbound.reserve_room(frames).await
     }
 
-    /// `held` is their `room`.
+    /// `held` is from their `reserve_room`.
     pub fn send_rows(&self, frames: Vec<Vec<u8>>, held: &MemoryReservation) -> Result<(), LinkError> {
         self.unless_ended(|out| out.send_held(frames, held))
     }
 
+    /// Says that a statement is done, in `frames`: the client may send the next from then on.
+    pub fn done(&self, frames: Vec<Vec<u8>>) -> Result<(), LinkError> {
+        self.enter(Stage::Open);
+        frames.into_iter().try_for_each(|frame| self.send(frame))
+    }
+
+    /// From now on it can no longer be cancelled. An error if it has ended.
+    pub fn enter_ending(&self) -> Result<(), LinkError> {
+        let mut stage = self.locked();
+        if *stage == Stage::Ended {
+            return Err(LinkError::invalid_input("link ended"));
+        }
+        *stage = Stage::Ending;
+        Ok(())
+    }
+
+    /// `frame` is a `LINK_END`, sent once `before` has run. `false`, and neither, if it is ending or has ended.
+    pub fn end_unless_ending(&self, frame: Vec<u8>, before: impl FnOnce()) -> bool {
+        let mut stage = self.locked();
+        if matches!(*stage, Stage::Ending | Stage::Ended) {
+            return false;
+        }
+        before();
+        *stage = Stage::Ended;
+        let _ = self.outbound.send(frame);
+        true
+    }
+
+    /// Nothing more is sent. Gives the stage it was in.
+    pub fn silence(&self) -> Stage {
+        std::mem::replace(&mut *self.locked(), Stage::Ended)
+    }
+
     /// `LINK_END`, unless it has been sent.
     pub fn end(&self, frame: Vec<u8>) {
-        let mut ended = self.ended.lock().expect("ended lock poisoned");
-        if !std::mem::replace(&mut *ended, true) {
+        let mut stage = self.locked();
+        if std::mem::replace(&mut *stage, Stage::Ended) != Stage::Ended {
             let _ = self.outbound.send(frame);
         }
     }
@@ -173,6 +236,15 @@ pub struct PlanFrame {
     pub plan: String,
 }
 
+impl PlanFrame {
+    /// What `parse_plan_frame` reads.
+    pub fn text(&self) -> String {
+        let slices: Vec<String> = self.slices.iter().map(i64::to_string).collect();
+        let Self { ends_transaction, streams, plan, .. } = self;
+        format!("{PLAN_PREFIX}{}\n{streams}\n{}\n{plan}", i32::from(*ends_transaction), slices.join(","))
+    }
+}
+
 /// `PLAN\n<ends_transaction>\n<streams>\n<slice,...>\n<substrait json>` (crossing's `CrossingPlanFrame`).
 pub fn parse_plan_frame(header: &str) -> Result<Option<PlanFrame>, LinkError> {
     let Some(body) = header.strip_prefix(PLAN_PREFIX) else {
@@ -180,7 +252,11 @@ pub fn parse_plan_frame(header: &str) -> Result<Option<PlanFrame>, LinkError> {
     };
     let mut parts = body.splitn(4, '\n');
     let bad = || LinkError::invalid_input("malformed PLAN frame");
-    let ends_transaction = parts.next().ok_or_else(bad)? == "1";
+    let ends_transaction = match parts.next() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => return Err(bad()),
+    };
     let streams = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
     let slices: Vec<i64> =
         parts.next().ok_or_else(bad)?.split(',').map(|s| s.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
@@ -252,7 +328,7 @@ pub enum Incoming {
 }
 
 /// Whether a stream carries rows near → far (a seam), rather than far → near.
-pub fn into_far(stream: i64) -> bool {
+pub fn carries_rows_to_far(stream: i64) -> bool {
     stream > CONTROL_STREAM && ((stream - 1) >> 16) & 1 == 1
 }
 
@@ -290,6 +366,7 @@ mod tests {
     fn parses_plan_frame() {
         let frame = parse_plan_frame("PLAN\n1\n11\n0\n{\"a\":1}").unwrap().unwrap();
         assert!(frame.ends_transaction);
+        assert_eq!(frame.text(), "PLAN\n1\n11\n0\n{\"a\":1}");
         assert_eq!((frame.streams, frame.slices, frame.plan.as_str()), (11, vec![0], "{\"a\":1}"));
         assert!(parse_plan_frame("COMMIT").unwrap().is_none());
     }

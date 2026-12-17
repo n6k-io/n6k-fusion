@@ -1,4 +1,4 @@
-"""``Server.add`` opens a database on a thread: what clients and ``Server.finalize`` are told of it."""
+"""``Server.add`` opens a database on a thread: what clients and ``Server.wait_until_open`` are told of it."""
 
 import asyncio
 import threading
@@ -9,7 +9,7 @@ from typing import Any
 import duckdb
 import pytest
 import websockets
-from helpers import EVERYTHING, connect, finalize, hello, recv, run_within, warned
+from helpers import EVERYTHING, connect, hello, recv, run_within, wait_until_open, warned
 from n6k_fusion import CustomProvider, PythonDatabase, Server
 from n6k_protocol import pack_frame
 
@@ -22,11 +22,13 @@ class Slow(CustomProvider):
     def __init__(self, *, fails: str | None = None, grants: Any = EVERYTHING) -> None:
         super().__init__(grants=grants)
         self.fails = fails
+        self.opened = 0
         self.started, self.go = threading.Event(), threading.Event()
 
     def tables(self) -> dict[str, Any]:
         self.started.set()
         assert self.go.wait(20)
+        self.opened += 1
         if self.fails is not None:
             raise RuntimeError(self.fails)
         return {"main.items": {"id": int}}
@@ -73,7 +75,7 @@ async def test_client_is_told_why_not(
         slow.go.set()
         waited, late = (await recv(ws))[0], await asks(ws, 1, "d")
     with pytest.raises(ValueError, match="no luck"):
-        await server.finalize()
+        await server.wait_until_open()
     for header in (waited, late):
         assert (header["t"], header["exception_message"]) == (ERR, "d: RuntimeError: no luck")
     assert caplog.text.count("a database is not served: d: RuntimeError: no luck") == 1
@@ -95,17 +97,24 @@ def test_all_are_opened_at_once(server: Server, host: str) -> None:
     assert all(one.started.wait(5) for one in every)
     for one in every:
         one.go.set()
-    finalize(server)
+    wait_until_open(server)
     assert ids(connect(host, "ann/1")) == [1]
 
 
-async def test_finalize_waits_for_all_and_names_each_that_failed(server: Server, slow: Slow) -> None:
+async def test_wait_until_open_waits_for_all_and_names_each_that_failed(
+    server: Server, server_url: str, slow: Slow
+) -> None:
     fails = Slow(fails="no luck")
     server.add("one", fails)
     server.add("two", slow)
-    finalizing = asyncio.create_task(server.finalize())
+    finalizing = asyncio.create_task(server.wait_until_open())
     fails.go.set()
-    await asyncio.sleep(0.1)
+    async with websockets.connect(f"ws://{server_url}/ws") as ws:
+        await hello(ws)
+        told = await asks(ws, 1, "one")
+        while told["t"] == PENDING:
+            told = (await recv(ws))[0]
+    assert told["t"] == ERR
     assert not finalizing.done()
     slow.go.set()
     with pytest.raises(ValueError) as failed:
@@ -115,18 +124,18 @@ async def test_finalize_waits_for_all_and_names_each_that_failed(server: Server,
     misfit.go.set()
     server.add("three", misfit)
     with pytest.raises(ValueError, match=r"one: RuntimeError: no luck\nthree: main\.nope"):
-        await server.finalize()
+        await server.wait_until_open()
     server.remove("one")
     server.remove("three")
-    await server.finalize()
+    await server.wait_until_open()
 
 
-async def test_finalize_may_be_given_up(server: Server, slow: Slow) -> None:
+async def test_wait_until_open_may_be_given_up(server: Server, slow: Slow) -> None:
     server.add("d", slow)
     with pytest.raises(TimeoutError):
-        await asyncio.wait_for(server.finalize(), 0.05)
+        await asyncio.wait_for(server.wait_until_open(), 0.05)
     slow.go.set()
-    await server.finalize()
+    await server.wait_until_open()
 
 
 def test_what_add_can_see_is_refused_there(server: Server, slow: Slow) -> None:
@@ -144,13 +153,13 @@ def test_removed_before_it_is_open(server: Server, host: str, slow: Slow, caplog
     server.add("d", slow)
     assert slow.started.wait(5)
     server.remove("d")
-    finalize(server)
+    wait_until_open(server)
     server.add("d", items())
     slow.go.set()
     slow.set_grants(EVERYTHING)
-    finalize(server)
+    wait_until_open(server)
     assert ids(connect(host, "ann/1")) == [7]
-    assert slow._serving == [] and not warned(caplog)
+    assert slow._backend.provided.database() is None and not warned(caplog)
 
 
 def items() -> PythonDatabase:
@@ -164,7 +173,7 @@ def test_server_of_a_server_waits_for_it(server: Server, host: str, slow: Slow) 
     inner.add("a", slow)
     server.add("d", inner.provider("a"), grants=EVERYTHING)
     slow.go.set()
-    finalize(server)
+    wait_until_open(server)
     assert ids(connect(host, "ann/1")) == [1]
 
 
@@ -175,7 +184,7 @@ def test_server_of_a_server_that_failed(server: Server, slow: Slow) -> None:
     server.add("d", inner.provider("a"), grants=EVERYTHING)
     slow.go.set()
     with pytest.raises(ValueError, match="d: a: RuntimeError: no luck"):
-        finalize(server)
+        wait_until_open(server)
     with pytest.raises(ValueError, match="a: RuntimeError: no luck"):
         inner.set_grants("a", {})
 
@@ -186,8 +195,8 @@ def test_one_provider_of_two_servers(server: Server, host: str, slow: Slow) -> N
         of.add("d", slow)
     slow.go.set()
     for of in (other, server):
-        finalize(of)
-    assert other._databases["d"].database is server._databases["d"].database
+        wait_until_open(of)
+    assert slow.opened == 1
     assert ids(connect(host, "ann/1")) == [1]
 
 
@@ -215,7 +224,7 @@ def test_function_is_called_once_it_is_served(server: Server, host: str) -> None
     database.add_view("main.v", "SELECT id FROM main.twice", grants={"select": "id > 2"})
     assert calls == []
     server.add("d", database)
-    finalize(server)
+    wait_until_open(server)
     client = connect(host, "ann/1")
     assert (ids(client), ids(client, "d.main.twice"), ids(client, "d.main.v")) == ([1, 2], [2, 4], [4])
     assert len(calls) == 1 and calls[0] is not threading.current_thread()
@@ -244,7 +253,7 @@ def test_what_is_wrong_with_them_is_told_when_it_is_served(
     add(database)
     server.add("d", database)
     with pytest.raises(ValueError, match=f"(?s)^d: .*{why}"):
-        finalize(server)
+        wait_until_open(server)
 
 
 def test_what_needs_no_columns_is_refused_at_once() -> None:
@@ -264,9 +273,9 @@ def test_failed_function_is_called_again_for_another_server() -> None:
     first, second = Server(), Server()
     first.add("d", database)
     with pytest.raises(ValueError, match="main.t"):
-        finalize(first)
+        wait_until_open(first)
     second.add("d", database)
-    finalize(second)
+    wait_until_open(second)
 
 
 def test_function_that_adds_a_table(server: Server, host: str) -> None:
@@ -278,7 +287,7 @@ def test_function_that_adds_a_table(server: Server, host: str) -> None:
 
     database.table("items", rows)
     server.add("d", database)
-    finalize(server)
+    wait_until_open(server)
     assert ids(connect(host, "ann/1"), "d.main.more") == [3]
 
 

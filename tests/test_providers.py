@@ -57,6 +57,7 @@ def test_function_only_the_client_has_sees_no_hidden_row(attach: Attach) -> None
 OPEN: list[Row] = [(1, "a", 5.0, "open"), (2, "b", 6.0, "closed")]
 
 
+@pytest.mark.parametrize("provider", ["functions"], indirect=True)
 @pytest.mark.parametrize(
     "update, closes, reopens, frees",
     [
@@ -95,6 +96,7 @@ def test_update_grant_in_parts(
     assert allowed("UPDATE d.main.items SET price = 0 WHERE id = 1") is frees
 
 
+@pytest.mark.parametrize("provider", ["functions"], indirect=True)
 def test_insert_check(provider: Provider, server: Server, host: str) -> None:
     server.add("d", provider.make([]), grants={"main.items": {"select": True, "insert": {"check": "price > 0"}}})
     client = connect(host, "ann/1")

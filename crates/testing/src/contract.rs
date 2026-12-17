@@ -35,7 +35,8 @@ macro_rules! provider_contract {
             committed_insert_is_saved, committed_update_is_saved, committed_delete_is_saved,
             rolled_back_writes_are_not_saved, writes_of_a_lost_client_are_not_saved,
             select_filter_hides_rows, changes_reach_only_granted_rows, insert_policy, update_policy,
-            update_reaches_by_one_filter_and_checks_by_another, update_filter_and_check_read_the_context,
+            update_reaches_by_one_filter_and_checks_by_another, update_with_only_a_check_reaches_every_row,
+            update_filter_and_check_read_the_context,
             ungranted_verbs_are_refused, ungranted_table_is_unreachable,
             each_client_reaches_its_own_rows, missing_context_refuses_the_open, clients_at_the_same_time_stay_apart,
             errors_of_a_read_do_not_tell_of_hidden_rows, errors_of_an_update_do_not_tell_of_hidden_rows,
@@ -68,9 +69,9 @@ fn governing(provider: &impl Provider, grants: Vec<GrantSpec>) -> Arc<Served> {
     serving([("d", provider.governed(grants))])
 }
 
-/// `select` of every row, and `update` of those that meet `using`, to what meets `check`.
+/// `select` of every row, and `update` of those that meet `using`, to what meets `check`; `""` is every row.
 fn updating(provider: &impl Provider, using: &str, check: &str) -> Arc<Served> {
-    let mut update = GrantSpec::new("main", "items", "update", Some(using));
+    let mut update = GrantSpec::new("main", "items", "update", (!using.is_empty()).then_some(using));
     update.verbs[0].check = Some(check.to_owned());
     governing(provider, vec![GrantSpec::new("main", "items", "select", None), update])
 }
@@ -277,7 +278,7 @@ pub async fn select_filter_hides_rows<P: Provider>() {
     let plan = functions.declared_in(plans::query(filter(plans::table(ITEMS), in_y), WIDTH));
     assert_eq!(read(&mut client, &plan).await, []);
     let mut functions = Functions::default();
-    let total = plans::aggregate(plans::table(ITEMS), functions.anchor("sum"), "fp64", field(2));
+    let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "fp64", field(2));
     let found = client.alone(1, &functions.declared_in(plans::query(total, 1))).await.unwrap();
     use datafusion::arrow::{array::AsArray, datatypes::Float64Type};
     assert_eq!(found[0].column(0).as_primitive::<Float64Type>().value(0), 4.0);
@@ -307,7 +308,7 @@ pub async fn insert_policy<P: Provider>() {
 
 pub async fn update_policy<P: Provider>() {
     let (provider, mut client) = made::<P>(&four(), &[("select", ""), ("update", "cat = 'x'")]).await;
-    for new in [literal("string", "y"), json!({ "literal": { "null": plans::a("string") } })] {
+    for new in [literal("string", "y"), json!({ "literal": { "null": plans::nullable_type("string") } })] {
         let plan = setting("cat", new, &Functions::captured(), Json::Null);
         let error = committed(&mut client, &plan).await.unwrap_err();
         assert!(error.contains("update policy"), "{error}");
@@ -333,6 +334,20 @@ pub async fn update_reaches_by_one_filter_and_checks_by_another<P: Provider>() {
         assert!(error.contains("update policy"), "{how}: {error}");
         assert_eq!(provider.stored().await, four(), "{how}");
     }
+}
+
+pub async fn update_with_only_a_check_reaches_every_row<P: Provider>() {
+    let provider = P::make(&four()).await;
+    let mut client = Client::new(&updating(&provider, "", "price > 0"), &["d"]).await;
+    let free = setting("price", literal("fp64", -1.0), &Functions::captured(), Json::Null);
+    let error = committed(&mut client, &free).await.unwrap_err();
+    assert!(error.contains("update policy"), "{error}");
+    assert_eq!(provider.stored().await, four());
+    let close = setting("cat", literal("string", "closed"), &Functions::captured(), Json::Null);
+    assert_eq!(committed(&mut client, &close).await, Ok(4));
+    let closed: Vec<Row> =
+        four().into_iter().map(|(id, name, price, _)| (id, name, price, Some("closed".to_owned()))).collect();
+    assert_eq!(provider.stored().await, closed);
 }
 
 pub async fn update_filter_and_check_read_the_context<P: Provider>() {
@@ -525,6 +540,6 @@ pub async fn undeclared_function_in_a_new_value_is_refused<P: Provider>() {
 pub async fn undeclared_types_of_a_declared_function_are_refused<P: Provider>() {
     let (_provider, mut client) = made::<P>(&four(), ALL).await;
     let mut functions = Functions::default();
-    let total = plans::aggregate(plans::table(ITEMS), functions.anchor("sum"), "i64", field(0));
+    let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "i64", field(0));
     assert_refused(client.alone(1, &functions.declared_in(plans::query(total, 1))).await.map(drop), "sum");
 }

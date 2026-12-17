@@ -30,7 +30,7 @@ def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, *
 
 
 def test_join_runs_in_postgres(
-    pg_tables: None,
+    reset_postgres: None,
     server: Server,
     server_url: str,
     client: duckdb.DuckDBPyConnection,
@@ -43,7 +43,7 @@ def test_join_runs_in_postgres(
 
 
 def test_grant_filter_travels_with_the_join(
-    pg_tables: None,
+    reset_postgres: None,
     server: Server,
     server_url: str,
     client: duckdb.DuckDBPyConnection,
@@ -67,7 +67,7 @@ HOSTILE = [
 
 @pytest.mark.parametrize("value", AWKWARD)
 def test_literal_reaches_postgres_unchanged(
-    pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, value: str
+    reset_postgres: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, value: str
 ) -> None:
     """The one row holding exactly `value` is found, and no other. sqlparser alone leaves a quote
     undoubled after a backslash (which ends a Postgres literal early) or after another quote
@@ -83,7 +83,7 @@ def test_literal_reaches_postgres_unchanged(
 
 @pytest.mark.parametrize("value", AWKWARD)
 def test_joined_values_reach_postgres_unchanged(
-    pg_tables: None,
+    reset_postgres: None,
     server: Server,
     database: PythonDatabase,
     server_url: str,
@@ -107,11 +107,11 @@ def test_joined_values_reach_postgres_unchanged(
     ['c\\" , (SELECT name FROM public.secret LIMIT 1) AS "d', 'c\\"; DROP TABLE public.users; --', 'c"d', 'c""d'],
 )
 async def test_hostile_column_names_are_not_sql(
-    pg_tables: None, server: Server, server_url: str, name: str, statements: Callable[[], list[str]]
+    reset_postgres: None, server: Server, server_url: str, name: str, statements: Callable[[], list[str]]
 ) -> None:
     """A plan names its own output columns."""
     add_postgres(server, "pg", public__users={"select": True})
-    await server.finalize()
+    await server.wait_until_open()
     plan = copy.deepcopy(SCAN)
     read = read_rel(plan)
     read["namedTable"]["names"] = ["pg", "public", "users"]
@@ -131,15 +131,16 @@ async def test_hostile_column_names_are_not_sql(
 
 @pytest.mark.parametrize("value", HOSTILE)
 def test_hostile_literals_arrive_as_data(
-    pg_tables: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, value: str
+    reset_postgres: None, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, value: str
 ) -> None:
     attach(server, server_url, client, public__users={"select": True})
     literal = "'" + value.replace("'", "''") + "'"
-    try:
-        rows = run_within(client, f"SELECT id FROM pg.public.users WHERE name = {literal}")
-    except duckdb.Error:
-        rows = []
-    assert rows == []
+    sql = f"SELECT id FROM pg.public.users WHERE name = {literal}"
+    if "\0" in value:
+        with pytest.raises(duckdb.Error, match="string contains embedded null"):
+            run_within(client, sql)
+    else:
+        assert run_within(client, sql) == []
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"]) as conn:
         assert conn.execute("SELECT count(*) FROM public.users").fetchone() == (3,)
 

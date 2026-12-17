@@ -8,46 +8,47 @@ import pytest
 from helpers import A, B, C, add_postgres, run_within
 from n6k_fusion import Server
 
+FILTERS = [
+    (f"id = '{B}'", [2]),
+    (f"id = '{B.upper()}'", []),
+    (f"id <> '{B}'", [1, 3]),
+    (f"id IN ('{A}', '{C}')", [1, 3]),
+    (f"id NOT IN ('{A}', '{C}')", [2]),
+    (f"id > '{A}'", [2, 3]),
+    (f"id = '{A}' OR n = 3", [1, 3]),
+    (f"NOT (id = '{A}')", [2, 3]),
+    ("id = 'not a uuid'", []),
+    ("id LIKE 'bbbb%'", [2]),
+    ("upper(id) LIKE 'CCCC%'", [3]),
+    ("priority = 'high'", [3]),
+    ("priority = 'nope'", []),
+    ("priority > 'low'", [2]),
+    ("email = 'ann@x'", [2]),
+    ("email = 'Ann@x'", [1]),
+    ("due = TIMESTAMPTZ '2024-01-01 00:00:00+00'", [1]),
+    ("due > TIMESTAMPTZ '2024-01-01 00:00:00+00'", [2, 3]),
+    ("due = TIMESTAMPTZ '2024-12-31 19:00:00+00'", [3]),
+    ("seen < TIMESTAMP '1970-01-01'", [2]),
+    ("seen = TIMESTAMP '2024-01-01 00:00:00'", [1]),
+    ("day = DATE '1960-01-01'", [2]),
+    ("hour = TIME '01:00'", [1]),
+    ("hour > TIME '01:00'", [2]),
+    ("cost = 2.20", [2]),
+    ("cost > 1.1", [2, 3]),
+    ("day IS NULL", [3]),
+]
 
-@pytest.mark.parametrize(
-    ("where", "expected"),
-    [
-        (f"id = '{B}'", [2]),
-        (f"id = '{B.upper()}'", []),
-        (f"id <> '{B}'", [1, 3]),
-        (f"id IN ('{A}', '{C}')", [1, 3]),
-        (f"id NOT IN ('{A}', '{C}')", [2]),
-        (f"id > '{A}'", [2, 3]),
-        (f"id = '{A}' OR n = 3", [1, 3]),
-        (f"NOT (id = '{A}')", [2, 3]),
-        ("id = 'not a uuid'", []),
-        ("id LIKE 'bbbb%'", [2]),
-        ("upper(id) LIKE 'CCCC%'", [3]),
-        ("priority = 'high'", [3]),
-        ("priority = 'nope'", []),
-        ("priority > 'low'", [2]),
-        ("email = 'ann@x'", [2]),
-        ("email = 'Ann@x'", [1]),
-        ("due = TIMESTAMPTZ '2024-01-01 00:00:00+00'", [1]),
-        ("due > TIMESTAMPTZ '2024-01-01 00:00:00+00'", [2, 3]),
-        ("due = TIMESTAMPTZ '2024-12-31 19:00:00+00'", [3]),
-        ("seen < TIMESTAMP '1970-01-01'", [2]),
-        ("seen = TIMESTAMP '2024-01-01 00:00:00'", [1]),
-        ("day = DATE '1960-01-01'", [2]),
-        ("hour = TIME '01:00'", [1]),
-        ("hour > TIME '01:00'", [2]),
-        ("cost = 2.20", [2]),
-        ("cost > 1.1", [2, 3]),
-        ("day IS NULL", [3]),
-    ],
-)
-def test_filter(tasks: psycopg.Connection, client: duckdb.DuckDBPyConnection, where: str, expected: list[int]) -> None:
+
+def test_filter(tasks: psycopg.Connection, client: duckdb.DuckDBPyConnection, subtests: pytest.Subtests) -> None:
     """The rows DuckDB itself keeps, of the same values."""
     client.execute("CREATE TEMP TABLE copied AS SELECT * FROM pg.public.tasks")
-    assert run_within(client, f"SELECT n FROM copied WHERE {where} ORDER BY n") == [(n,) for n in expected]
-    assert run_within(client, f"SELECT n FROM pg.public.tasks WHERE {where} ORDER BY n") == [(n,) for n in expected]
-    star = run_within(client, f"SELECT * EXCLUDE (due) FROM pg.public.tasks WHERE {where} ORDER BY n")
-    assert star == run_within(client, f"SELECT * EXCLUDE (due) FROM copied WHERE {where} ORDER BY n")
+    for where, ns in FILTERS:
+        with subtests.test(where):
+            expected = [(n,) for n in ns]
+            assert run_within(client, f"SELECT n FROM copied WHERE {where} ORDER BY n") == expected
+            assert run_within(client, f"SELECT n FROM pg.public.tasks WHERE {where} ORDER BY n") == expected
+            star = run_within(client, f"SELECT * EXCLUDE (due) FROM pg.public.tasks WHERE {where} ORDER BY n")
+            assert star == run_within(client, f"SELECT * EXCLUDE (due) FROM copied WHERE {where} ORDER BY n")
 
 
 JOINS = [

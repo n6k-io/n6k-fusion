@@ -12,25 +12,25 @@ if TYPE_CHECKING:
     from n6k_fusion.python import PythonDatabase
 
 
-_catalogs: ContextVar[Mapping[str, Provider] | None] = ContextVar("n6k_fusion_catalogs", default=None)
+named_catalogs: ContextVar[Mapping[str, Provider] | None] = ContextVar("n6k_fusion_catalogs", default=None)
 
 
 @contextmanager
 def catalogs(names: Mapping[str, Provider]) -> Iterator[None]:
     """Within it, ``ref()`` and ``catalog`` know each provider by its name here: the one a client attaches it as."""
-    token = _catalogs.set(names)
+    token = named_catalogs.set(names)
     try:
         yield
     finally:
-        _catalogs.reset(token)
+        named_catalogs.reset(token)
 
 
-def _quoted(name: str) -> str:
+def quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-class _Member:
-    _is_called = True
+class Member:
+    _is_callable = True
 
     def __init__(self, provider: Provider, schema: str, name: str) -> None:
         self.provider = provider
@@ -40,9 +40,9 @@ class _Member:
     @property
     def catalog(self) -> str:
         """What ``catalogs`` names the provider. ``RuntimeError`` if it does not."""
-        names = _catalogs.get()
+        names = named_catalogs.get()
         if names is None:
-            instead = f" To get the data here, call {self.name}() instead." if self._is_called else ""
+            instead = f" To get the data here, call {self.name}() instead." if self._is_callable else ""
             raise RuntimeError(
                 f"{self.name}.ref() only works inside a page or an action: the name of its database is not known "
                 f"until then. Move the call into the function.{instead}"
@@ -54,18 +54,22 @@ class _Member:
         raise RuntimeError(f"{self.name}.ref(): this page does not serve its database (it serves: {served}).")
 
     def _select(self) -> str:
-        return "SELECT * FROM " + ".".join(map(_quoted, (self.catalog, self.schema, self.name)))
+        return "SELECT * FROM " + ".".join(map(quote_identifier, (self.catalog, self.schema, self.name)))
 
 
-class Table[R](_Member):
+class Table[R](Member):
     """A table of a ``PythonDatabase``. Called, it gives what its function returns: the same object each time while it is
     cached, which must not be changed."""
 
     provider: PythonDatabase
 
-    def __init__(self, provider: PythonDatabase, schema: str, name: str, source: Source) -> None:
+    def __init__(
+        self, provider: PythonDatabase, schema: str, name: str, source: Source, add_table: Callable[..., Table[Any]]
+    ) -> None:
         super().__init__(provider, schema, name)
+        # Of what last replaced it: those derived from it read it here.
         self._source = source
+        self._add_table = add_table
 
     def __call__(self) -> R:
         value: R = self._source.value()
@@ -87,48 +91,50 @@ class Table[R](_Member):
         returns: Any = None,
         primary_keys: Sequence[str] = (),
         grants: Verbs | None = None,
+        replace: bool = False,
     ) -> Callable[[Callable[[R], S]], Table[S]]:
         """A decorator of a function that makes another table of what this one's returns. It is cached if this one is, and
-        cleared with it. Clients only read it.
+        cleared with it. Clients only read it. ``replace`` is as ``PythonDatabase.table`` says.
 
         **The filters of this table's grants do not apply to it**: without ``grants``, every client reads all of it."""
 
         def add(fn: Callable[[R], S]) -> Table[S]:
-            return self.provider._table(
+            return self._add_table(
                 name,
                 lambda: fn(self()),
                 returns=returns,
                 primary_keys=primary_keys,
                 grants=grants,
                 cache=True,
-                parent=self._source,
+                parent=self,
+                replace=replace,
             )
 
         return add
 
 
-class Rpc[**P, R](_Member):
+class Rpc[**P, R](Member):
     """An RPC of a ``PythonDatabase``. Called, it calls its function."""
 
     def __init__(
-        self, provider: PythonDatabase, schema: str, name: str, fn: Callable[P, R], parameters: Parameters
+        self, provider: PythonDatabase, schema: str, name: str, function: Callable[P, R], parameters: Parameters
     ) -> None:
         super().__init__(provider, schema, name)
-        self._fn = fn
+        self.function = function
         self._parameters = parameters
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        return self._fn(*args, **kwargs)
+        return self.function(*args, **kwargs)
 
     def ref(self, **arguments: object) -> str:
         """SQL of a call, for a client. Only within ``catalogs``."""
         return f"{self._select()}({self._parameters.sql(arguments)})"
 
 
-class View(_Member):
+class View(Member):
     """A view of a provider, whose rows only a client's query gives."""
 
-    _is_called = False
+    _is_callable = False
 
     def ref(self) -> str:
         """SQL of all its rows, for a client. Only within ``catalogs``."""

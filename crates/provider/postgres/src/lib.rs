@@ -4,7 +4,6 @@ mod connector;
 mod sql;
 mod transaction;
 mod types;
-mod watch;
 mod write;
 
 use std::any::Any;
@@ -21,15 +20,15 @@ use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
 use crate::transaction::{Transaction, stream};
 use crate::types::{Described, Tables, arrow_schema, describe};
-pub use crate::watch::{CHANNEL, Changes, TRIGGER, WatchError};
 use crate::write::Writer;
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
+use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
-pub struct SqlDatabase {
+pub struct PostgresDatabase {
     /// `(schema, table)`; `None` for all the user may read.
     asked: Option<Vec<(String, String)>>,
     tables: Vec<TableInfo>,
@@ -37,20 +36,20 @@ pub struct SqlDatabase {
     described: Arc<Tables>,
 }
 
-impl SqlDatabase {
+impl PostgresDatabase {
     /// Connects, and opens `tables` (`(schema, table)`) or all the user may read; `params` are `Connector`'s.
-    pub async fn postgres(
+    pub async fn connect(
         params: HashMap<String, String>,
         tables: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
-        let connector = Arc::new(Connector::new(params).await.map_err(|e| e.to_string())?);
+        let connector = Arc::new(Connector::connect(params).await.map_err(|e| e.to_string())?);
         let (opened, missing) = Self::open(connector, tables).await?;
         missing.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
     }
 
     async fn open(connector: Arc<Connector>, asked: Option<Vec<(String, String)>>) -> Result<(Self, Problems), String> {
         let found = {
-            let connection = connector.pooled().await.map_err(|e| e.to_string())?;
+            let connection = connector.connect_pooled().await.map_err(|e| e.to_string())?;
             describe(&connection.conn, asked.as_deref()).await.map_err(|e| postgres_error(e).to_string())?
         };
         let mut described = Tables::new();
@@ -77,22 +76,10 @@ impl SqlDatabase {
         let missing = missing.collect();
         Ok((Self { asked, tables, connector, described: Arc::new(described) }, missing))
     }
-
-    /// It as it is now, as `reopened` gives it; `None` if it is as it was.
-    pub async fn refreshed(&self) -> Result<Option<(Self, Problems)>, String> {
-        let keys = |table: &TableInfo| (table.primary_keys.clone(), table.unique_keys.clone(), table.row_ids);
-        let (now, problems) = Self::open(Arc::clone(&self.connector), self.asked.clone()).await?;
-        let same = now.described == self.described && now.tables.iter().map(keys).eq(self.tables.iter().map(keys));
-        Ok((!same).then_some((now, problems)))
-    }
-
-    pub async fn changes(&self) -> Result<Changes, WatchError> {
-        Changes::of(Arc::clone(&self.connector)).await
-    }
 }
 
 #[async_trait]
-impl Database for SqlDatabase {
+impl Database for PostgresDatabase {
     fn tables(&self) -> Vec<TableInfo> {
         self.tables.clone()
     }
@@ -104,7 +91,7 @@ impl Database for SqlDatabase {
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
         // Why a scan cannot be written is for `execute` to say.
-        matches!(read, LogicalPlan::TableScan(_)) || to_sql(read, &self.described).is_ok()
+        split::scan(read).is_some() || to_sql(read, &self.described).is_ok()
     }
 
     fn commits(&self) -> Commits {

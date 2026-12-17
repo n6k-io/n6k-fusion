@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 
 import duckdb
+from helpers import assert_eventually_equals, free_port, run_within
 from helpers import client as plain_client
-from helpers import free_port, run_within, soon
 
 HOST = """
 import sys
@@ -66,7 +66,7 @@ def test_serve_query_and_write(tmp_path: Path) -> None:
                 return False
             return True
 
-        soon(attach, True)
+        assert_eventually_equals(attach, True)
         assert run_within(con, "SELECT sum(price), count(*) FROM db.sales") == [(1.5, 2)]
         assert run_within(con, "SELECT * FROM db.simulate(3)") == [(0,), (1,), (2,)]
         assert run_within(con, "INSERT INTO db.sales VALUES (3, 2.25)") == [(1,)]

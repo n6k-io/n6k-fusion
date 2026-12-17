@@ -12,11 +12,11 @@ use datafusion::logical_expr::Expr;
 use n6k_fusion_core::context::blocking;
 use n6k_fusion_core::database::{DatabaseError, Deleter, Inserter, Merger, Rpc, TableInfo, Updater};
 use n6k_fusion_core::functions;
-use n6k_fusion_core::held::{Scan, Store, numbers_rows};
+use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
 
 /// Called for each scan of the table, so more than once by a query that joins it to itself; blocking.
 pub trait TableFunction: Send + Sync {
-    fn batches(&self) -> Result<Scan, String>;
+    fn batches(&self) -> Result<ScannedRows, String>;
 }
 
 pub struct FunctionTable {
@@ -53,6 +53,15 @@ pub struct FunctionDatabase {
     rpcs: RwLock<BTreeMap<(String, String), Arc<Rpc>>>,
 }
 
+impl Clone for FunctionDatabase {
+    fn clone(&self) -> Self {
+        Self {
+            tables: RwLock::new(self.tables.read().expect("tables lock poisoned").clone()),
+            rpcs: RwLock::new(self.rpcs.read().expect("rpcs lock poisoned").clone()),
+        }
+    }
+}
+
 impl FunctionDatabase {
     pub fn add_table(&self, schema: &str, name: &str, table: FunctionTable) -> Result<(), DatabaseError> {
         insert_new(&self.tables, schema, name, Arc::new(table))
@@ -66,8 +75,8 @@ impl FunctionDatabase {
         self.tables.write().expect("tables lock poisoned").remove(&(schema.to_owned(), name.to_owned()));
     }
 
-    pub fn remove_rpc(&self, schema: &str, name: &str) {
-        self.rpcs.write().expect("rpcs lock poisoned").remove(&(schema.to_owned(), name.to_owned()));
+    pub fn has_rpc(&self, schema: &str, name: &str) -> bool {
+        self.rpcs.read().expect("rpcs lock poisoned").contains_key(&(schema.to_owned(), name.to_owned()))
     }
 
     fn function_table(&self, schema: &str, name: &str) -> Option<Arc<FunctionTable>> {
@@ -104,18 +113,18 @@ impl Store for FunctionDatabase {
                 schema_ipc: table.schema_ipc.clone(),
                 primary_keys: table.primary_keys.clone(),
                 unique_keys: Vec::new(),
-                row_ids: numbers_rows(&table.primary_keys, &table.schema),
+                row_ids: can_have_row_ids(&table.primary_keys, &table.schema),
                 verbs: table.verbs(),
             })
             .collect()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<Scan> {
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
         let table = self
             .function_table(schema, table)
             .ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{table}")))?;
         let function = Arc::clone(&table.function);
-        let Scan { batches, shared } = blocking(move || function.batches())
+        let ScannedRows { batches, shared } = blocking(move || function.batches())
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .map_err(DataFusionError::Execution)?;
@@ -125,7 +134,7 @@ impl Store for FunctionDatabase {
             let wanted = columns.iter().map(|c| table.schema.index_of(c)).collect::<Result<Vec<_>, _>>()?;
             Ok(batch.project(&wanted)?)
         });
-        Ok(Scan { batches: batches.collect::<Result<_>>()?, shared })
+        Ok(ScannedRows { batches: batches.collect::<Result<_>>()?, shared })
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {

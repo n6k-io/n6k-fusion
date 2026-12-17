@@ -12,34 +12,26 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::prelude::SessionContext;
-use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
-use datafusion_substrait::substrait::proto;
 use futures::future::{try_join, try_join_all};
 use futures::{FutureExt, StreamExt};
-use serde_json::Value as Json;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::error::LinkError;
-use crate::event::{Ending, Entry, Facts, Outcome};
+use crate::error::{LinkError, log_panic};
+use crate::event::{Ending, Facts, Outcome, PendingEvent};
 use crate::idle::{Busy, ClientTransaction};
-use crate::plan::{
-    Slice, WriteSpec, camel_cased, catalogs_read, expanded, named_row_ids, null_aware_in, readable, slices,
-    tables_read, unwrap_slices, write_of, writes,
-};
-use crate::security::{Reachable, check_functions, check_logical, check_plan};
-use crate::session::{SEAMS, session};
+use crate::plan::{self, ClientPlan};
+use crate::reader::{Name, Reader};
+use crate::session::{Seam, Session};
 use crate::stream::{
     CONTROL_STREAM, CROSSING_DONE, Incoming, LinkOut, PlanFrame, Uncredited, frame_rows, link_end, slice_stream,
     split_payload, stream_credit, stream_data_frames, stream_end, stream_payload,
 };
 use n6k_fusion_core::database::Database;
-use n6k_fusion_core::memory::{self, Kept};
+use n6k_fusion_core::memory::{self, RowReservation};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transactions;
-use n6k_fusion_core::view;
 use n6k_fusion_core::write::{Action, Output, Plan, Rows, Source, Then, Write, fitted};
 
 /// Crossing names result columns by position.
@@ -57,8 +49,14 @@ fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
 
 /// A transaction some link has rolled back cannot commit: what others did is gone.
 pub async fn commit(transactions: &Transactions) -> Result<(), LinkError> {
-    transactions.check()?;
-    Ok(transactions.commit().await?)
+    transactions.ensure_not_rolled_back()?;
+    match AssertUnwindSafe(transactions.commit()).catch_unwind().await {
+        Ok(done) => Ok(done?),
+        Err(panic) => {
+            log_panic("a COMMIT", &*panic);
+            Err(LinkError::invalid_input("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
+        }
+    }
 }
 
 /// What the client has sent on a statement's streams into here.
@@ -75,11 +73,11 @@ struct Arriving {
     /// Of frames that end within a batch.
     pending: Vec<MemoryReservation>,
     batches: Vec<RecordBatch>,
-    kept: Kept,
+    kept: RowReservation,
 }
 
 impl Arriving {
-    fn take(&mut self, payload: Vec<u8>, held: MemoryReservation) -> Result<(), LinkError> {
+    fn decode(&mut self, payload: Vec<u8>, held: MemoryReservation) -> Result<(), LinkError> {
         let header = payload.len() - split_payload(&payload)?.1.len();
         let mut arrow = Buffer::from_vec(payload);
         arrow.advance(header);
@@ -97,7 +95,7 @@ impl Arriving {
 const PLAN_BYTES: usize = 32;
 
 /// The write is of what its grants allow; which rows is for the database to apply.
-fn granted(write: &Write) -> Result<(), LinkError> {
+fn check_granted(write: &Write) -> Result<(), LinkError> {
     let refuse = |what: &str| Err(LinkError::permission(format!("{} does not take {what}", write.name())));
     let does =
         |test: fn(&Then) -> bool| matches!(&write.action, Action::Merge(whens) if whens.iter().any(|w| test(&w.then)));
@@ -122,6 +120,25 @@ fn granted(write: &Write) -> Result<(), LinkError> {
     Ok(())
 }
 
+/// One of a statement's slices: what runs here as a pipeline, its rows the client's.
+struct Slice {
+    id: i64,
+    /// Those whose rows the client sends.
+    seams: Vec<Arc<Seam>>,
+    work: Work,
+}
+
+enum Work {
+    Read(LogicalPlan),
+    Write(Box<plan::Write>, Option<LogicalPlan>),
+}
+
+impl Slice {
+    fn writes(&self) -> bool {
+        matches!(self.work, Work::Write(..))
+    }
+}
+
 pub struct Statement {
     pub ns: i64,
     pub link: i64,
@@ -130,6 +147,8 @@ pub struct Statement {
     pub database: Arc<dyn Database>,
     /// The other databases open on the socket, which a plan may also name (`catalog_plans`).
     pub others: Vec<(String, Arc<dyn Database>)>,
+    /// Those that are not there any more, and why.
+    pub gone: Vec<(String, String)>,
     /// One per slice, for its first result stream: the only one that carries rows.
     pub credits: Vec<Arc<Semaphore>>,
     pub incoming: UnboundedReceiver<Incoming>,
@@ -142,16 +161,12 @@ pub struct Statement {
     pub continues: bool,
     /// This statement has written.
     pub wrote: AtomicBool,
-    /// Set just before this statement sends the link's `LINK_END`.
-    pub link_ended: Arc<AtomicBool>,
-    /// Set just before it sends `DONE`: the client may then send the link's next control frame.
-    pub done: Arc<AtomicBool>,
     pub outbound: LinkOut,
 }
 
 /// What the host is told of a statement.
 pub struct Logged {
-    pub entry: Entry,
+    pub entry: PendingEvent,
     pub facts: Arc<Facts>,
     pub transaction: Arc<ClientTransaction>,
 }
@@ -183,21 +198,21 @@ impl Statement {
         let (ns, link) = (self.ns, self.link);
         let transaction = Arc::clone(&self.transaction);
         let outbound = self.outbound.clone();
-        let link_ended = Arc::clone(&self.link_ended);
-        let transactions = Arc::clone(&self.transactions);
         // A plan DataFusion panics on would otherwise leave the client waiting.
         let executed = AssertUnwindSafe(self.execute()).catch_unwind().await;
-        let executed = executed.unwrap_or_else(|_| Err(LinkError::invalid_input("n6k-fusion failed on this plan")));
+        let executed = executed.unwrap_or_else(|panic| {
+            log_panic("a statement", &*panic);
+            Err(LinkError::invalid_input("n6k-fusion failed on this plan"))
+        });
         match &executed {
             Ok(()) => logged.end(Outcome::Ok, None),
             Err(error) => {
-                transaction.log.end(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
+                let ending = Ending::rolled_back(Outcome::Error, Some(error.message.clone()));
+                transaction.roll_back_unless_committing(ending);
                 drop(logged);
             }
         }
         if let Err(error) = executed {
-            transactions.roll_back();
-            link_ended.store(true, Ordering::SeqCst);
             outbound.end(link_end(ns, link, Some(&error)));
         }
     }
@@ -206,21 +221,17 @@ impl Statement {
         self.outbound.send(frame)
     }
 
-    fn note(&self, plan: &Json) {
-        let written = writes(plan);
+    /// `written`: the name and the verb of each write.
+    fn note(&self, written: Vec<(String, &'static str)>, read: &[Name]) {
+        let mut verbs: Vec<&'static str> = written.iter().map(|(_, verb)| *verb).collect();
+        verbs.dedup();
         let mut tables: Vec<String> = Vec::new();
-        let named = |catalog: Option<&str>, schema: &str, table: &str| {
-            format!("{}.{schema}.{table}", catalog.unwrap_or(&self.catalog))
-        };
-        let written_tables = written.iter().map(|w| named(w.catalog, w.schema, w.table));
-        let read = tables_read(plan).into_iter().map(|(catalog, schema, table)| named(catalog, schema, table));
-        for table in written_tables.chain(read) {
+        let read = read.iter().map(|(catalog, schema, table)| format!("{catalog}.{schema}.{table}"));
+        for table in written.into_iter().map(|(table, _)| table).chain(read) {
             if !tables.contains(&table) {
                 tables.push(table);
             }
         }
-        let mut verbs: Vec<&'static str> = written.iter().map(|w| w.verb).collect();
-        verbs.dedup();
         let _ = self.facts.tables.set(tables);
         let _ = self.facts.verb.set(match verbs[..] {
             [] => "select",
@@ -229,12 +240,7 @@ impl Statement {
         });
     }
 
-    /// `None` for a statement that is all of its client's transaction.
-    fn transactions(&self) -> Option<&Arc<Transactions>> {
-        (!self.frame.ends_transaction || !self.transactions.is_empty()).then_some(&self.transactions)
-    }
-
-    /// Own database first: the session's default catalog.
+    /// Own database first.
     fn databases(&self) -> Vec<(String, Arc<dyn Database>)> {
         let mut all = vec![(self.catalog.clone(), Arc::clone(&self.database))];
         all.extend(self.others.iter().cloned());
@@ -242,43 +248,65 @@ impl Statement {
     }
 
     /// The database a write names, of those open on the socket.
-    fn written(&self, write: &WriteSpec) -> Result<(String, Arc<dyn Database>), LinkError> {
+    fn written(&self, write: &plan::Write) -> Result<(String, Arc<dyn Database>), LinkError> {
         let catalog = write.catalog.as_ref().unwrap_or(&self.catalog);
+        if let Some((_, why)) = self.gone.iter().find(|(name, _)| name == catalog) {
+            return Err(LinkError::invalid_input(why.clone()));
+        }
         self.databases()
             .into_iter()
             .find(|(name, _)| name == catalog)
-            .ok_or_else(|| LinkError::permission(format!("n6k-fusion refuses a write to the catalog {catalog:?}")))
+            .ok_or_else(|| LinkError::refused(format!("a write to the catalog {catalog:?}")))
     }
 
-    fn reachable(&self) -> Reachable<'_> {
-        Reachable {
-            catalog: &self.catalog,
-            tables: self
-                .databases()
-                .into_iter()
-                .flat_map(|(catalog, database)| {
-                    database.tables().into_iter().map(move |t| (catalog.clone(), t.schema, t.name))
-                })
-                .collect(),
+    /// The plan's slices, none of which has run.
+    async fn slices(&self, plan: &mut ClientPlan, session: &Session) -> Result<Vec<Slice>, LinkError> {
+        let written = plan.writes().map(|write| {
+            let catalog = write.catalog.as_ref().unwrap_or(&self.catalog);
+            (format!("{catalog}.{}.{}", write.schema, write.table), write.verb())
+        });
+        let written = written.collect();
+        let sliced = std::mem::take(&mut plan.slices);
+        let state = session.context.state();
+        let reader = Reader::new(plan, &state, Some(session), &*self.database);
+        let slices = async {
+            let mut slices = Vec::new();
+            for plan::Slice { id, work } in sliced {
+                let (work, seams) = match work {
+                    plan::Work::Read(read) => {
+                        let (read, seams) = reader.relation(&read).await?;
+                        (Work::Read(read), seams)
+                    }
+                    plan::Work::Write(write, None) => (Work::Write(write, None), Vec::new()),
+                    plan::Work::Write(write, Some(source)) => {
+                        let (source, seams) = reader.relation(&source).await?;
+                        (Work::Write(write, Some(source)), seams)
+                    }
+                };
+                slices.push(Slice { id, seams, work });
+            }
+            Ok::<_, LinkError>(slices)
+        };
+        let slices = slices.await;
+        let read = reader.named();
+        self.note(written, &read);
+        for (catalog, _, _) in &read {
+            self.transactions.may_read(catalog)?;
         }
+        slices
     }
 
     async fn execute(mut self) -> Result<(), LinkError> {
-        self.transactions.check()?;
+        self.transactions.ensure_not_rolled_back()?;
         let read_plan = memory::reservation("plan");
         read_plan.try_grow(self.frame.plan.len().saturating_mul(PLAN_BYTES))?;
-        let json =
-            serde_json::from_str(&self.frame.plan).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-        let mut json = camel_cased(json)?;
-        readable(&mut json)?;
-        check_plan(&json, &self.reachable())?;
-        self.note(&json);
-        for catalog in catalogs_read(&json, &self.catalog) {
-            self.transactions.may_read(catalog)?;
-        }
-        named_row_ids(&mut json);
-        expanded(&mut json)?;
-        let slices = slices(&json)?;
+        let mut plan = ClientPlan::parse(&self.frame.plan)?;
+        // One that is all of its client's transaction, and only reads, needs no part in it.
+        let alone = self.frame.ends_transaction && self.transactions.is_empty() && plan.writes().next().is_none();
+        let transactions = (!alone).then_some(&self.transactions);
+        let session = Session::new(self.databases(), self.gone.clone(), transactions)?;
+        let slices = self.slices(&mut plan, &session).await?;
+        let (plan, session) = (&plan, &session);
         let ids: Vec<i64> = slices.iter().map(|s| s.id).collect();
         if ids != self.frame.slices {
             return Err(LinkError::invalid_input("a plan's relations are not the slices it names"));
@@ -295,13 +323,8 @@ impl Statement {
             arrow: HashMap::new(),
             ended: HashSet::new(),
         };
-        let mut first = Vec::new();
-        let mut last = Vec::new();
-        for slice in free {
-            if write_of(&slice.plan)?.is_some() { last.push(slice) } else { first.push(slice) }
-        }
-        let none = HashMap::new();
-        let reads = try_join_all(first.into_iter().map(|slice| self.read(slice.id, slice.plan, &none)));
+        let (last, first): (Vec<_>, Vec<_>) = free.into_iter().partition(Slice::writes);
+        let reads = try_join_all(first.into_iter().map(|slice| self.run_slice(slice, plan, session, (false, false))));
         let (done, read) = oneshot::channel();
         let reads = async {
             reads.await?;
@@ -309,54 +332,52 @@ impl Statement {
             Ok::<_, LinkError>(())
         };
         let rest = async {
-            let _busy = self.transaction.work()?;
+            let _busy = self.transaction.begin_work()?;
             let mut read = Some(read);
-            let mut written: Option<WriteSpec> = None;
+            let mut written: Option<(Option<String>, String, String)> = None;
             let slices: Vec<Slice> = fed.into_iter().chain(last).collect();
-            let mut writes =
-                slices.iter().map(|s| write_of(&s.plan).map(|w| usize::from(w.is_some()))).sum::<Result<usize, _>>()?;
+            let mut writes = slices.iter().filter(|slice| slice.writes()).count();
             for slice in slices {
                 // The client may send a slice's rows only once the one before has been answered.
-                let rows = self.receive(&mut feed, &slice).await?;
+                self.receive(&mut feed, &slice).await?;
                 // A statement reads tables as they were before it.
                 if let Some(read) = read.take() {
-                    let _ = self.transaction.waiting(read).await;
+                    let _ = self.transaction.pause_work_for(read).await;
                 }
-                match write_of(&slice.plan)? {
-                    Some(write) => {
-                        if written.as_ref().is_some_and(|w| !w.same_table(&write)) {
-                            return Err(LinkError::not_implemented(
-                                "n6k-fusion serves writes of one table per statement",
-                            ));
-                        }
-                        writes -= 1;
-                        self.write(&slice, &write, (written.is_some(), writes > 0), rows).await?;
-                        written = Some(write);
+                let (id, fed) = (slice.id, !slice.seams.is_empty());
+                let mut part = (false, false);
+                if let Work::Write(write, _) = &slice.work {
+                    let table = write.named();
+                    if written.as_ref().is_some_and(|before| *before != table) {
+                        return Err(LinkError::not_implemented("n6k-fusion serves writes of one table per statement"));
                     }
-                    None => self.read(slice.id, slice.plan.clone(), &rows).await?,
+                    writes -= 1;
+                    part = (written.is_some(), writes > 0);
+                    written = Some(table);
                 }
-                for k in 0..if slice.seams.is_empty() { 0 } else { self.frame.streams } {
-                    self.send(stream_end(self.ns, self.link, slice_stream(slice.id, true, k)))?;
+                self.run_slice(slice, plan, session, part).await?;
+                for k in 0..if fed { self.frame.streams } else { 0 } {
+                    self.send(stream_end(self.ns, self.link, slice_stream(id, true, k)))?;
                 }
             }
             Ok(())
         };
-        self.transaction.waiting(try_join(reads, rest)).await?;
+        self.transaction.pause_work_for(try_join(reads, rest)).await?;
         self.end_statement().await
     }
 
-    /// The rows the client sends for a slice, by seam.
-    async fn receive(&self, feed: &mut Feed, slice: &Slice) -> Result<HashMap<i64, Rows>, LinkError> {
-        let (seam, schema) = match &slice.seams[..] {
-            [] => return Ok(HashMap::new()),
+    /// Waits for the rows the client sends for a slice.
+    async fn receive(&self, feed: &mut Feed, slice: &Slice) -> Result<(), LinkError> {
+        let seam = match &slice.seams[..] {
+            [] => return Ok(()),
             [seam] => seam,
             _ => return Err(LinkError::not_implemented("n6k-fusion serves one seam per slice")),
         };
         let streams: Vec<i64> = (0..self.frame.streams).map(|k| slice_stream(slice.id, true, k)).collect();
         while !streams.iter().all(|s| feed.ended.contains(s)) {
-            match self.transaction.waiting(feed.incoming.recv()).await {
+            match self.transaction.pause_work_for(feed.incoming.recv()).await {
                 Some(Incoming::Data { stream, payload, held }) => {
-                    feed.arrow.entry(stream).or_default().take(payload, held)?;
+                    feed.arrow.entry(stream).or_default().decode(payload, held)?;
                     if let Some(frames) = self.uncredited.lock().expect("uncredited lock poisoned").get_mut(&stream) {
                         *frames -= 1;
                     }
@@ -367,8 +388,7 @@ impl Statement {
             }
         }
         let invalid = |e: datafusion::arrow::error::ArrowError| LinkError::invalid_input(e.to_string());
-        let nullable = schema.fields().iter().map(|f| f.as_ref().clone().with_nullable(true));
-        let schema = Arc::new(Schema::new(nullable.collect::<Vec<_>>()));
+        let schema = Arc::clone(&seam.schema);
         let mut batches = Vec::new();
         let mut kept = Vec::new();
         for mut arrived in streams.iter().filter_map(|s| feed.arrow.remove(s)) {
@@ -384,78 +404,93 @@ impl Statement {
                 batches.push(RecordBatch::try_new(Arc::clone(&schema), columns).map_err(invalid)?);
             }
         }
-        Ok(HashMap::from([(*seam, Rows { schema, batches, kept })]))
+        seam.fill(Rows { schema, batches, kept });
+        Ok(())
     }
 
-    /// Hands a write to the database it names. Its rows go with it: as a plan, where that database can read them all
-    /// itself, and otherwise read here.
-    async fn write(
+    /// `part`: whether a write goes on from one before it, and whether more come after it.
+    async fn run_slice(
         &self,
-        slice: &Slice,
-        spec: &WriteSpec,
-        (continues, more): (bool, bool),
-        seams: HashMap<i64, Rows>,
+        slice: Slice,
+        plan: &ClientPlan,
+        session: &Session,
+        part: (bool, bool),
     ) -> Result<(), LinkError> {
-        let (catalog, database) = self.written(spec)?;
-        let table = database
-            .table(&spec.schema, &spec.table)
-            .ok_or_else(|| LinkError::invalid_input(format!("no table {}.{}", spec.schema, spec.table)))?;
-        let source = match &spec.source {
-            None => None,
-            Some(source) => Some(self.source(source.clone(), &catalog, seams).await?),
-        };
-        let columns = source.as_ref().map(|(_, schema)| schema);
-        let (action, condition) = spec.action(&slice.plan, &table.readable(), columns, &*self.database).await?;
-        let grant = |verb| database.grant(&spec.schema, &spec.table, verb);
-        let write = Write {
-            schema: spec.schema.clone(),
-            table: spec.table.clone(),
-            continues,
-            more,
-            action,
-            condition,
-            source: source.map(|(source, _)| source),
-            returning: spec.returning(),
-            select: grant("select"),
-            update: grant("update"),
-            delete: grant("delete"),
-            insert_check: database.check(&spec.schema, &spec.table, "insert"),
-            update_check: database.check(&spec.schema, &spec.table, "update"),
-        };
-        granted(&write)?;
-        if !continues {
-            // Only now: the statement's own reads, on other links, have fed the rows.
-            self.transactions.may_write(&catalog, database.commits())?;
+        let Slice { id, seams, work } = slice;
+        match work {
+            Work::Read(read) => {
+                let _busy = self.transaction.begin_work()?;
+                let rows = session.context.execute_logical_plan(read).await?.execute_stream().await?;
+                self.send_rows(id, rows, &self.facts.sent).await
+            }
+            Work::Write(write, source) => {
+                let (catalog, database) = self.written(&write)?;
+                let table = database
+                    .table(&write.schema, &write.table)
+                    .ok_or_else(|| LinkError::invalid_input(format!("no table {}.{}", write.schema, write.table)))?;
+                let source = match source {
+                    None => None,
+                    Some(source) => Some(match source_within(&catalog, &source, session)? {
+                        Some(pushed_down) => pushed_down,
+                        None => self.collect_source(source, &seams, session).await?,
+                    }),
+                };
+                let columns = source.as_ref().map(|(_, schema)| schema);
+                let state = session.context.state();
+                let reader = Reader::new(plan, &state, None, &*self.database);
+                let (action, condition) = write.action(&table.readable(), columns, &reader).await?;
+                let grant = |verb| database.grant(&write.schema, &write.table, verb);
+                let check = |verb| database.write_policy(&write.schema, &write.table, verb);
+                let write = Write {
+                    continues: part.0,
+                    more: part.1,
+                    action,
+                    condition,
+                    source: source.map(|(source, _)| source),
+                    returning: write.returning(),
+                    select: grant("select"),
+                    update: grant("update"),
+                    delete: grant("delete"),
+                    insert_check: check("insert"),
+                    update_check: check("update"),
+                    schema: write.schema,
+                    table: write.table,
+                };
+                self.write(id, write, &catalog, &*database).await
+            }
         }
-        let transaction = self.transactions.of(&catalog, &*database).await?;
+    }
+
+    /// Hands a write to the database it is of. Its rows go with it: as a plan, where that database can read them all
+    /// itself, and otherwise read here.
+    async fn write(&self, slice: i64, write: Write, catalog: &str, database: &dyn Database) -> Result<(), LinkError> {
+        check_granted(&write)?;
+        if !write.continues {
+            // Only now: the statement's own reads, on other links, have fed the rows.
+            self.transactions.claim_write(catalog, database.commits())?;
+        }
+        let transaction = self.transactions.get_or_begin(catalog, database).await?;
         self.wrote.store(true, Ordering::SeqCst);
         match database.execute(transaction, Plan::Write(Box::new(write))).await? {
             Output::Count(count) => {
                 self.facts.written.fetch_add(count as u64, Ordering::SeqCst);
-                self.send_count(slice.id, count).await
+                self.send_count(slice, count).await
             }
-            Output::Rows(rows) => self.send_rows(slice.id, rows, &self.facts.written).await,
+            Output::Rows(rows) => self.send_rows(slice, rows, &self.facts.written).await,
         }
     }
 
-    async fn source(
+    async fn collect_source(
         &self,
-        json: Json,
-        target: &str,
-        seams: HashMap<i64, Rows>,
+        logical: LogicalPlan,
+        seams: &[Arc<Seam>],
+        session: &Session,
     ) -> Result<(Source, SchemaRef), LinkError> {
-        let ctx = session(&self.databases(), Some(&self.transactions), &seams)?;
-        let logical = self.logical(&ctx, json, &seams).await?;
-        let optimised = ctx.state().optimize(&logical)?;
         let schema = Arc::new(logical.schema().as_arrow().clone());
-        if let Some((name, piece)) = split::piece(&optimised)?
-            && name == target
-        {
-            return Ok((Source::Plan(piece), schema));
-        }
-        let mut kept: Vec<Arc<Kept>> = seams.into_values().flat_map(|rows| rows.kept).collect();
-        let mut read = Kept::beside(&kept);
-        let mut rows = ctx.execute_logical_plan(logical).await?.execute_stream().await?;
+        let mut kept: Vec<Arc<RowReservation>> =
+            seams.iter().filter_map(|seam| seam.rows()).flat_map(|rows| rows.kept.clone()).collect();
+        let mut read = RowReservation::beside(&kept);
+        let mut rows = session.context.execute_logical_plan(logical).await?.execute_stream().await?;
         let mut batches = Vec::new();
         while let Some(batch) = rows.next().await {
             let batch = batch?;
@@ -467,36 +502,12 @@ impl Statement {
         Ok((Source::Rows(Rows { schema: Arc::clone(&schema), batches, kept }), schema))
     }
 
-    async fn logical(
-        &self,
-        ctx: &SessionContext,
-        json: Json,
-        seams: &HashMap<i64, Rows>,
-    ) -> Result<LogicalPlan, LinkError> {
-        let mut reachable = self.reachable();
-        let (catalog, schema) = SEAMS;
-        reachable.tables.extend(seams.keys().map(|s| (catalog.to_owned(), schema.to_owned(), s.to_string())));
-        let plan: proto::Plan =
-            serde_json::from_value(unwrap_slices(json)?).map_err(|e| LinkError::invalid_input(format!("plan: {e}")))?;
-        let logical = from_substrait_plan(&ctx.state(), &plan).await?;
-        check_logical(&logical, &reachable)?;
-        check_functions(&logical, &*self.database)?;
-        Ok(view::expanded(null_aware_in(logical)?)?)
-    }
-
     async fn send_count(&self, slice: i64, count: usize) -> Result<(), LinkError> {
         let count_schema = Arc::new(Schema::new(vec![Field::new("c0", DataType::Int64, true)]));
         let count_batch = RecordBatch::try_new(count_schema, vec![Arc::new(Int64Array::from(vec![count as i64]))])
             .map_err(|e| LinkError::invalid_input(e.to_string()))?;
         RowSender::new(self, slice).send(&count_batch).await?;
         self.send(stream_end(self.ns, self.link, slice_stream(slice, false, 0)))
-    }
-
-    async fn read(&self, slice: i64, json: Json, seams: &HashMap<i64, Rows>) -> Result<(), LinkError> {
-        let _busy = self.transaction.work()?;
-        let ctx = session(&self.databases(), self.transactions(), seams)?;
-        let logical = self.logical(&ctx, json, seams).await?;
-        self.send_rows(slice, ctx.execute_logical_plan(logical).await?.execute_stream().await?, &self.facts.sent).await
     }
 
     async fn send_rows(
@@ -514,27 +525,42 @@ impl Statement {
         self.send(stream_end(self.ns, self.link, slice_stream(slice, false, 0)))
     }
 
-    /// Inside a transaction, `DONE` on control; a statement that ends its transaction commits it here.
     async fn end_statement(self) -> Result<(), LinkError> {
-        if !self.frame.ends_transaction {
-            self.done.store(true, Ordering::SeqCst);
-            for frame in stream_data_frames(self.ns, self.link, CONTROL_STREAM, &stream_payload(CROSSING_DONE, &[])) {
-                self.send(frame)?;
-            }
-            return Ok(());
+        if self.frame.ends_transaction {
+            return self.commit_and_end_link().await;
         }
+        let done = stream_payload(CROSSING_DONE, &[]);
+        self.outbound.done(stream_data_frames(self.ns, self.link, CONTROL_STREAM, &done))
+    }
+
+    async fn commit_and_end_link(self) -> Result<(), LinkError> {
+        self.outbound.enter_ending()?;
         // Otherwise any transaction open is another link's, which commits it.
-        if self.continues || self.wrote.load(Ordering::SeqCst) {
+        let commits = self.continues || self.wrote.load(Ordering::SeqCst);
+        let committing = commits.then(|| self.transaction.begin_commit());
+        if commits {
             commit(&self.transactions).await?;
         }
         if self.transactions.is_empty() {
             self.transaction.log.end(Ending::committed());
         }
-        self.link_ended.store(true, Ordering::SeqCst);
-        self.send(stream_end(self.ns, self.link, CONTROL_STREAM))?;
+        drop(committing);
+        // The client may have closed the link meanwhile, which does not undo the commit.
+        let _ = self.send(stream_end(self.ns, self.link, CONTROL_STREAM));
         self.outbound.end(link_end(self.ns, self.link, None));
         Ok(())
     }
+}
+
+/// `source` as a plan for the database of `catalog`, if that can read all of it itself.
+fn source_within(
+    catalog: &str,
+    source: &LogicalPlan,
+    session: &Session,
+) -> Result<Option<(Source, SchemaRef)>, LinkError> {
+    let optimised = session.context.state().optimize(source)?;
+    let piece = split::piece(&optimised)?.filter(|(name, _)| name == catalog);
+    Ok(piece.map(|(_, piece)| (Source::Plan(piece), Arc::new(source.schema().as_arrow().clone()))))
 }
 
 /// Rows far → near on a slice's first result stream, in frames of `frame_rows`, each taking a credit.
@@ -566,7 +592,7 @@ impl<'a> RowSender<'a> {
             let credits = credits.ok_or_else(|| LinkError::invalid_input("a plan has no stream for its rows"))?;
             statement
                 .transaction
-                .waiting(credits.acquire())
+                .pause_work_for(credits.acquire())
                 .await
                 .map_err(|_| LinkError::invalid_input("link ended"))?
                 .forget();
@@ -584,7 +610,7 @@ impl<'a> RowSender<'a> {
             let header = format!("{sequence} {sequence} {sequence} {}", arrow.len());
             let payload = stream_payload(&header, &arrow);
             let frames = stream_data_frames(statement.ns, statement.link, self.stream, &payload);
-            let held = statement.transaction.waiting(statement.outbound.room(&frames)).await?;
+            let held = statement.transaction.pause_work_for(statement.outbound.reserve_room(&frames)).await?;
             statement.outbound.send_rows(frames, &held)?;
             self.sequence += 1;
         }

@@ -50,14 +50,17 @@ pub fn scope<F: Future>(scope: Scope, work: F) -> impl Future<Output = F::Output
     TASK.scope(scope, work)
 }
 
+/// The thread's scope once this is dropped.
+struct Before(Option<Scope>);
+
+impl Drop for Before {
+    fn drop(&mut self) {
+        THREAD.with(|t| *t.borrow_mut() = self.0.take());
+    }
+}
+
 /// Runs `work`, whose rows are for no one client, outside the limits of the one it runs for.
 pub fn outside_limits<T>(work: impl FnOnce() -> T) -> T {
-    struct Before(Option<Scope>);
-    impl Drop for Before {
-        fn drop(&mut self) {
-            THREAD.with(|t| *t.borrow_mut() = self.0.take());
-        }
-    }
     let memory = Scope::default().memory;
     let scope = Scope { memory, ..current().unwrap_or_default() };
     let _before = Before(THREAD.with(|t| t.borrow_mut().replace(scope)));
@@ -68,10 +71,24 @@ pub fn outside_limits<T>(work: impl FnOnce() -> T) -> T {
 pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, JoinError> {
     let scope = current();
     tokio::task::spawn_blocking(move || {
+        let _none = Before(None);
         THREAD.with(|t| *t.borrow_mut() = scope);
-        let out = work();
-        THREAD.with(|t| *t.borrow_mut() = None);
-        out
+        work()
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_in_blocking_work_leaves_no_scope() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().max_blocking_threads(1).build().unwrap();
+        runtime.block_on(async {
+            let of_client = Scope { kept: Some(Arc::new("a client")), ..Scope::default() };
+            scope(of_client, blocking(|| panic!("a bug"))).await.unwrap_err();
+            assert!(tokio::task::spawn_blocking(|| current().is_none()).await.unwrap());
+        });
+    }
 }

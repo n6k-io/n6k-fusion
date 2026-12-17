@@ -170,9 +170,9 @@ def test_wrong_value_is_refused(serve: Callable[..., Ask], annotation: object, d
     ids=str,
 )
 def test_default(serve: Callable[..., Ask], annotation: object, default: object, listed: str) -> None:
-    from n6k_fusion._arguments import literal
+    from n6k_fusion._arguments import sql_literal
 
-    assert literal(default) == listed
+    assert sql_literal(default) == listed
     duckdb.connect().execute(f"SELECT {listed}")
     assert serve(annotation, default)("") == default
 

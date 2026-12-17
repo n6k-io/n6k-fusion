@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cli", "crates/core", "crates/crossing", "crates/provider/files", "crates/provider/n6k", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/testing"]
+members = ["crates/core", "crates/crossing", "crates/provider/files", "crates/provider/n6k", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/testing", "crates/workspace-hack"]
 
 [workspace.package]
 version = "0.0.1"
@@ -15,6 +15,7 @@ n6k-fusion-provider-n6k = { path = "crates/provider/n6k" }
 n6k-fusion-provider-postgres = { path = "crates/provider/postgres" }
 n6k-fusion-provider-python = { path = "crates/provider/python" }
 n6k-fusion-testing = { path = "crates/testing" }
+n6k-fusion-workspace-hack = { path = "crates/workspace-hack" }
 
 async-trait = "0.1.92"
 datafusion = "56"

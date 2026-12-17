@@ -31,12 +31,11 @@ fn counted(rows: Vec<RecordBatch>) -> usize {
     rows.iter().map(RecordBatch::num_rows).sum()
 }
 
-async fn items(client: &mut Client, link: Link) -> Result<usize, String> {
+async fn count_items(client: &mut Client, link: Link) -> Result<usize, String> {
     client.run(link, &plans::all_of(&["pg", "main", "items"])).await.map(counted)
 }
 
-/// `items`, in a statement that ends the link's transaction.
-async fn items_last(client: &mut Client, link: Link) -> Result<usize, String> {
+async fn count_items_and_end_transaction(client: &mut Client, link: Link) -> Result<usize, String> {
     client.control(link, &format!("PLAN\n1\n1\n0\n{}", plans::all_of(&["pg", "main", "items"])));
     client.reply(link).await.map(counted)
 }
@@ -57,10 +56,10 @@ fn links_of_one_transaction_share_a_snapshot() {
     run(async {
         let (postgres, _, mut client) = start().await;
         let (on_pg, on_db) = (client.link(PG, Some("a")), client.link(DB, Some("a")));
-        assert_eq!(items(&mut client, on_pg).await, Ok(3));
+        assert_eq!(count_items(&mut client, on_pg).await, Ok(3));
         postgres.add_item().await;
-        assert_eq!(items(&mut client, on_db).await, Ok(3));
-        assert_eq!(postgres.in_transaction().await, 1);
+        assert_eq!(count_items(&mut client, on_db).await, Ok(3));
+        assert_eq!(postgres.count_open_transactions().await, 1);
         client.end(on_db, "COMMIT").await.unwrap();
         client.end(on_pg, "COMMIT").await.unwrap();
         postgres.settles().await;
@@ -72,14 +71,14 @@ fn other_transactions_on_the_socket_are_apart() {
     run(async {
         let (postgres, _, mut client) = start().await;
         let first = client.link(PG, Some("a"));
-        assert_eq!(items(&mut client, first).await, Ok(3));
+        assert_eq!(count_items(&mut client, first).await, Ok(3));
         postgres.add_item().await;
         for txn in [Some("b"), None] {
             let link = client.link(DB, txn);
-            assert_eq!(items(&mut client, link).await, Ok(4));
+            assert_eq!(count_items(&mut client, link).await, Ok(4));
         }
-        assert_eq!(items(&mut client, first).await, Ok(3));
-        assert_eq!(postgres.in_transaction().await, 3);
+        assert_eq!(count_items(&mut client, first).await, Ok(3));
+        assert_eq!(postgres.count_open_transactions().await, 3);
     });
 }
 
@@ -88,11 +87,11 @@ fn same_id_on_another_socket_is_apart() {
     run(async {
         let (postgres, served, mut client) = start().await;
         let link = client.link(PG, Some("a"));
-        assert_eq!(items(&mut client, link).await, Ok(3));
+        assert_eq!(count_items(&mut client, link).await, Ok(3));
         postgres.add_item().await;
         let mut other = Client::new(&served, &["db", "pg"]).await;
         let link = other.link(PG, Some("a"));
-        assert_eq!(items(&mut other, link).await, Ok(4));
+        assert_eq!(count_items(&mut other, link).await, Ok(4));
     });
 }
 
@@ -101,8 +100,8 @@ fn rollback_on_one_link_ends_it_for_all() {
     run(async {
         let (postgres, _, mut client) = start().await;
         let (on_pg, on_db) = (client.link(PG, Some("a")), client.link(DB, Some("a")));
-        items(&mut client, on_pg).await.unwrap();
-        items(&mut client, on_db).await.unwrap();
+        count_items(&mut client, on_pg).await.unwrap();
+        count_items(&mut client, on_db).await.unwrap();
         client.end(on_db, "ROLLBACK").await.unwrap();
         postgres.settles().await;
         assert!(client.end(on_pg, "COMMIT").await.unwrap_err().contains("rolled back"));
@@ -114,11 +113,11 @@ fn statement_after_the_rollback_is_refused() {
     run(async {
         let (postgres, _, mut client) = start().await;
         let (on_pg, on_db) = (client.link(PG, Some("a")), client.link(DB, Some("a")));
-        items(&mut client, on_pg).await.unwrap();
+        count_items(&mut client, on_pg).await.unwrap();
         client.on(FT_LINK_CANCEL, on_pg, Vec::new());
         assert_eq!(client.reply(on_pg).await.unwrap_err(), "cancelled");
         postgres.settles().await;
-        assert!(items(&mut client, on_db).await.unwrap_err().contains("rolled back"));
+        assert!(count_items(&mut client, on_db).await.unwrap_err().contains("rolled back"));
     });
 }
 
@@ -128,7 +127,7 @@ fn closing_one_link_unfinished_rolls_back() {
         let (postgres, _, mut client) = start().await;
         let (on_pg, on_db) = (client.link(PG, Some("a")), client.link(DB, Some("a")));
         insert(&mut client, on_pg).await.unwrap();
-        items(&mut client, on_db).await.unwrap();
+        count_items(&mut client, on_db).await.unwrap();
         client.on(FT_LINK_CLOSE, on_pg, Vec::new());
         postgres.settles().await;
         assert_eq!(postgres.stored().await, held());
@@ -141,11 +140,11 @@ fn single_statement_does_not_end_the_others() {
     run(async {
         let (postgres, _, mut client) = start().await;
         let (on_pg, on_db) = (client.link(PG, Some("a")), client.link(DB, Some("a")));
-        assert_eq!(items(&mut client, on_pg).await, Ok(3));
+        assert_eq!(count_items(&mut client, on_pg).await, Ok(3));
         postgres.add_item().await;
-        assert_eq!(items_last(&mut client, on_db).await, Ok(3));
-        assert_eq!(postgres.in_transaction().await, 1);
-        assert_eq!(items(&mut client, on_pg).await, Ok(3));
+        assert_eq!(count_items_and_end_transaction(&mut client, on_db).await, Ok(3));
+        assert_eq!(postgres.count_open_transactions().await, 1);
+        assert_eq!(count_items(&mut client, on_pg).await, Ok(3));
         client.end(on_pg, "COMMIT").await.unwrap();
         postgres.settles().await;
     });
@@ -157,7 +156,7 @@ fn last_statement_can_commit() {
         let (postgres, _, mut client) = start().await;
         let link = client.link(PG, Some("a"));
         insert(&mut client, link).await.unwrap();
-        assert_eq!(items_last(&mut client, link).await, Ok(4));
+        assert_eq!(count_items_and_end_transaction(&mut client, link).await, Ok(4));
         postgres.settles().await;
         assert_eq!(postgres.stored().await.len(), 4);
     });
@@ -169,9 +168,9 @@ fn insert_is_seen_by_the_other_link() {
         let (postgres, _, mut client) = start().await;
         let (on_pg, on_db) = (client.link(PG, Some("a")), client.link(DB, Some("a")));
         insert(&mut client, on_pg).await.unwrap();
-        assert_eq!(items(&mut client, on_db).await, Ok(4));
+        assert_eq!(count_items(&mut client, on_db).await, Ok(4));
         let apart = client.link(DB, Some("b"));
-        assert_eq!(items(&mut client, apart).await, Ok(3));
+        assert_eq!(count_items(&mut client, apart).await, Ok(3));
         assert_eq!(postgres.stored().await, held());
         client.end(on_pg, "COMMIT").await.unwrap();
         assert_eq!(postgres.stored().await.len(), 4);

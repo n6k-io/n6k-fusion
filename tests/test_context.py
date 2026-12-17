@@ -2,6 +2,7 @@
 `n6k_fusion.context()` inside Python callbacks."""
 
 from collections.abc import Callable
+from decimal import Decimal
 
 import duckdb
 import n6k_fusion
@@ -10,7 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from helpers import EVERYTHING, PG, PG_DATABASE, add_postgres, connect, run_within
-from n6k_fusion import CustomProvider, PythonDatabase, Server
+from n6k_fusion import CustomProvider, PythonDatabase, Server, _core
 from n6k_fusion.grants import Grants
 
 DOCS = pa.table(
@@ -69,7 +70,7 @@ def test_subclass_scan_sees_the_context(server: Server, host: str) -> None:
 
 
 def test_postgres_grant_reads_the_context(
-    pg_tables: None, server: Server, host: str, statements: Callable[[], list[str]]
+    reset_postgres: None, server: Server, host: str, statements: Callable[[], list[str]]
 ) -> None:
     add_postgres(server, "d", public__users={"select": "tenant = $tenant"})
     rows = run_within(connect(host, "ann/2"), "SELECT name FROM d.public.users")
@@ -78,7 +79,7 @@ def test_postgres_grant_reads_the_context(
 
 
 @pytest.mark.parametrize("sub", ["a'b", "a''b", "a\\'b", "zz\\' OR 1=1) --"])
-def test_postgres_grant_matches_only_the_exact_user(pg_tables: None, server: Server, host: str, sub: str) -> None:
+def test_postgres_grant_matches_only_the_exact_user(reset_postgres: None, server: Server, host: str, sub: str) -> None:
     others = ["a'b", "a''b", "a\\'b", "zz\\' OR 1=1) --", "ann"]
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
         conn.execute("DELETE FROM public.users")
@@ -91,3 +92,9 @@ def test_postgres_grant_matches_only_the_exact_user(pg_tables: None, server: Ser
 def test_context_outside_a_callback_is_an_error() -> None:
     with pytest.raises(LookupError):
         n6k_fusion.context()
+
+
+@pytest.mark.parametrize("value", [2**63, Decimal(1)], ids=["large", "decimal"])
+def test_context_value_that_does_not_fit(value: object) -> None:
+    with pytest.raises(ValueError, match='context value "id"'):
+        _core.Connection(_core.Server(1 << 20, 1 << 20, None, False), {"id": value}, [], {})

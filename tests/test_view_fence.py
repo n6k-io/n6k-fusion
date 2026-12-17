@@ -58,10 +58,12 @@ def test_hidden_rows_do_not_fail(client: duckdb.DuckDBPyConnection) -> None:
     assert run_within(client, "SELECT sum(name::INTEGER) FROM d.main.v") == [(3,)]
 
 
-@pytest.mark.parametrize("probe", PROBES)
-def test_an_error_tells_of_no_hidden_row(client: duckdb.DuckDBPyConnection, probe: str) -> None:
-    hit, miss = (outcome(client, PROBES[probe].format(v=v)) for v in ("TOPSECRET", "NOPE"))
-    assert hit == miss
+def test_an_error_tells_of_no_hidden_row(client: duckdb.DuckDBPyConnection, subtests: pytest.Subtests) -> None:
+    for probe, sql in PROBES.items():
+        with subtests.test(probe):
+            hit, miss = (outcome(client, sql.format(v=v)) for v in ("TOPSECRET", "NOPE"))
+            assert miss[0] == "ok", miss
+            assert hit == miss
 
 
 FAILING = {
@@ -84,7 +86,7 @@ def test_expression_of_the_view_does_not_run_on_a_hidden_row(
         assert run_within(client, f"SELECT id FROM d.main.v WHERE {where} ORDER BY id") == expected
 
 
-def test_column_postgres_cannot_give_whole(pg_tables: None, server: Server, host: str) -> None:
+def test_column_postgres_cannot_give_whole(reset_postgres: None, server: Server, host: str) -> None:
     held = InPostgres()
     made = held.make(ROWS)
     with held.connect() as conn:
@@ -98,7 +100,7 @@ def test_column_postgres_cannot_give_whole(pg_tables: None, server: Server, host
 
 
 def test_what_cannot_fail_still_reaches_postgres(
-    pg_tables: None, server: Server, host: str, statements: Callable[[], list[str]]
+    reset_postgres: None, server: Server, host: str, statements: Callable[[], list[str]]
 ) -> None:
     made = InPostgres().make(ROWS)
     made.view("main.v", grants={"select": "cat = 'x'"})(lambda: SQL)

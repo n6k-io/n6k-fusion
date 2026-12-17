@@ -1,0 +1,377 @@
+//! Reads the client's relations and expressions as DataFusion's. A relation that is not served is refused, and so is a
+//! table the client may not name: what is not listed here cannot be reached.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use datafusion::catalog::TableProvider;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
+use datafusion::datasource::provider_as_source;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::{FunctionRegistry, SessionState};
+use datafusion::functions_window::row_number::row_number_udwf;
+use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionParams};
+use datafusion::logical_expr::{
+    Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowFunctionDefinition, col, lit,
+};
+use datafusion_substrait::extensions::Extensions;
+use datafusion_substrait::logical_plan::consumer::{
+    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_substrait_named_struct,
+    from_substrait_plan_with_consumer, from_substrait_rel, from_substrait_rex, from_substrait_rex_vec,
+    from_substrait_sorts,
+};
+use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
+use datafusion_substrait::substrait::proto::read_rel::ReadType;
+use datafusion_substrait::substrait::proto::rel::RelType;
+use datafusion_substrait::substrait::proto::r#type::{I64, Kind, Nullability, Struct};
+use datafusion_substrait::substrait::proto::{
+    Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, PlanRel, ReadRel, Rel,
+    RelRoot, Type, plan_rel,
+};
+
+use crate::error::LinkError;
+use crate::extension;
+use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
+use crate::security::{check_calls, check_functions, check_logical};
+use crate::session::{SEAMS, Seam, Session};
+use n6k_fusion_core::database::Database;
+use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::view;
+use n6k_fusion_core::write::ROW_ID;
+
+/// How deep relations may be once a plan's CTEs stand where they are read: more could overflow the stack, which kills the
+/// process. Text holds no more: it may be 128 deep, and each takes two of those.
+const DEEPEST: usize = 64;
+/// How many relations and expressions the CTEs may then stand for: one that reads another twice, and so on, doubles with
+/// each.
+const MOST_OF_CTES: usize = 100_000;
+
+/// `(catalog, schema, table)`
+pub type Name = (String, String, String);
+
+fn invalid(message: impl Into<String>) -> DataFusionError {
+    ProviderError::of(ErrorKind::Other, message)
+}
+
+fn refused(what: impl std::fmt::Display) -> DataFusionError {
+    ProviderError::of(ErrorKind::Permission, format!("n6k-fusion refuses {what}"))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Size {
+    /// Of relations, where it reads now and at its most.
+    depth: usize,
+    deepest: usize,
+    parts: usize,
+}
+
+struct Cte {
+    number: u64,
+    plan: LogicalPlan,
+    size: Size,
+}
+
+#[derive(Default)]
+struct Progress {
+    size: Size,
+    /// Those that may be read where it reads now.
+    ctes: Vec<Cte>,
+    of_ctes: usize,
+    named: Vec<Name>,
+    seams: Vec<Arc<Seam>>,
+}
+
+pub struct Reader<'a> {
+    plan: &'a ClientPlan,
+    /// DataFusion's own, for what it keeps of the scopes it is in.
+    inner: DefaultSubstraitConsumer<'a>,
+    /// `None` reaches no table.
+    session: Option<&'a Session>,
+    /// The link's, which the client asks which functions there are.
+    database: &'a dyn Database,
+    progress: Mutex<Progress>,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(
+        plan: &'a ClientPlan,
+        state: &'a SessionState,
+        session: Option<&'a Session>,
+        database: &'a dyn Database,
+    ) -> Self {
+        let inner = DefaultSubstraitConsumer::new(&plan.extensions, state);
+        Self { plan, inner, session, database, progress: Mutex::default() }
+    }
+
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().expect("progress lock poisoned")
+    }
+
+    /// The tables it has read, in the order the plan names them.
+    pub fn named(&self) -> Vec<Name> {
+        self.progress().named.clone()
+    }
+
+    /// A relation, whole, and what it waits for the client to send.
+    pub async fn relation(&self, root: &RelRoot) -> Result<(LogicalPlan, Vec<Arc<Seam>>), LinkError> {
+        let relations = vec![PlanRel { rel_type: Some(plan_rel::RelType::Root(root.clone())) }];
+        let logical = from_substrait_plan_with_consumer(self, &Plan { relations, ..Plan::default() }).await?;
+        let (named, seams) = {
+            let mut progress = self.progress();
+            (progress.named.clone(), std::mem::take(&mut progress.seams))
+        };
+        check_logical(&logical, &named, &seams)?;
+        check_functions(&logical, self.database)?;
+        Ok((view::expanded(null_aware_in(logical)?)?, seams))
+    }
+
+    /// An expression over the columns of `schema`.
+    pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
+        let expr = self.consume_expression(expression, schema).await?;
+        check_calls(&expr, schema, self.database)?;
+        Ok(expr.unalias())
+    }
+
+    fn detail(&self, place: Option<&[u8]>) -> Result<&'a Detail> {
+        place.and_then(|place| self.plan.detail(place)).ok_or_else(|| invalid("an extension relation says nothing"))
+    }
+
+    fn seam(&self, seam: &extension::Seam<Type>) -> Result<LogicalPlan> {
+        let names: Vec<String> = (0..seam.types.len()).map(|i| format!("c{i}")).collect();
+        let types =
+            Struct { types: seam.types.clone(), nullability: Nullability::Required.into(), ..Struct::default() };
+        let schema = from_substrait_named_struct(self, &NamedStruct { names, r#struct: Some(types) })?;
+        let rows = Arc::new(Seam::new(seam.id, schema.as_arrow()));
+        self.progress().seams.push(Arc::clone(&rows));
+        let name = TableReference::full(SEAMS.0, SEAMS.1, seam.id.to_string());
+        LogicalPlanBuilder::scan(name, provider_as_source(rows), None)?.build()
+    }
+
+    async fn with_cte(&self, cte: &CteDetail, inputs: &[Rel]) -> Result<LogicalPlan> {
+        let [definition, body] = inputs else {
+            return Err(invalid("a CTE has a definition and a body"));
+        };
+        let before = std::mem::take(&mut self.progress().size);
+        let plan = self.consume_rel(definition).await;
+        let size = std::mem::replace(&mut self.progress().size, before);
+        self.progress().ctes.push(Cte { number: cte.cte, plan: plan?, size });
+        let read = self.consume_rel(body).await;
+        self.progress().ctes.pop();
+        read
+    }
+
+    fn cte(&self, reference: &CteDetail) -> Result<LogicalPlan> {
+        let mut progress = self.progress();
+        let cte = progress.ctes.iter().rev().find(|cte| cte.number == reference.cte);
+        let Cte { plan, size, .. } = cte.ok_or_else(|| invalid("a CTE is read outside its body"))?;
+        let (plan, size) = (plan.clone(), *size);
+        progress.of_ctes = progress.of_ctes.saturating_add(size.parts);
+        progress.size.parts = progress.size.parts.saturating_add(size.parts);
+        progress.size.deepest = progress.size.deepest.max(progress.size.depth + size.deepest);
+        if progress.of_ctes > MOST_OF_CTES {
+            return Err(invalid("the plan is too large"));
+        }
+        if progress.size.deepest > DEEPEST {
+            return Err(invalid("the plan is too deep"));
+        }
+        Ok(plan)
+    }
+
+    async fn first_of_each(&self, distinct: &DistinctDetail, input: &Rel) -> Result<LogicalPlan> {
+        let input = self.consume_rel(input).await?;
+        let schema = Arc::clone(input.schema());
+        let partition_by = from_substrait_rex_vec(self, &distinct.targets, &schema).await?;
+        let mut order_by = from_substrait_sorts(self, &distinct.sorts, &schema).await?;
+        let window_frame = WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::Preceding(ScalarValue::Null),
+            WindowFrameBound::CurrentRow,
+        );
+        window_frame.regularize_order_bys(&mut order_by)?;
+        let number = Expr::from(WindowFunction {
+            fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+            params: WindowFunctionParams {
+                args: Vec::new(),
+                partition_by,
+                order_by,
+                window_frame,
+                filter: None,
+                null_treatment: None,
+                distinct: false,
+            },
+        });
+        let is_first = col(datafusion::common::Column::from_name(number.schema_name().to_string())).eq(lit(1_u64));
+        let columns = schema.columns().into_iter().map(Expr::Column);
+        LogicalPlanBuilder::from(input).window([number])?.filter(is_first)?.project(columns)?.build()
+    }
+
+    /// `read` with the table's `ROW_ID`, which its schema leaves out; `None` unless it projects the place after the last
+    /// column, which is of that.
+    fn with_row_id(read: &ReadRel) -> Option<ReadRel> {
+        let schema = read.base_schema.as_ref()?;
+        let past = |item: &StructItem| usize::try_from(item.field) == Ok(schema.names.len());
+        if !read.projection.as_ref()?.select.as_ref()?.struct_items.iter().any(past) {
+            return None;
+        }
+        let mut read = read.clone();
+        let schema = read.base_schema.as_mut()?;
+        schema.names.push(ROW_ID.to_owned());
+        let row_id = I64 { nullability: Nullability::Nullable.into(), ..I64::default() };
+        schema.r#struct.as_mut()?.types.push(Type { kind: Some(Kind::I64(row_id)) });
+        Some(read)
+    }
+}
+
+#[async_trait]
+impl SubstraitConsumer for Reader<'_> {
+    async fn resolve_table_ref(&self, name: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
+        let found = self.session.and_then(|session| session.find(name.catalog(), name.schema()?, name.table()));
+        let Some((part, table)) = found else {
+            let gone = self.session.and_then(|session| session.why_gone(name.catalog()?));
+            if let Some(why) = gone {
+                return Err(invalid(why));
+            }
+            let names: Vec<&str> = name.catalog().into_iter().chain(name.schema()).chain([name.table()]).collect();
+            return Err(refused(format!("the table {names:?}")));
+        };
+        self.progress().named.push((part.name.clone(), table.schema.clone(), table.name.clone()));
+        Session::provider(part, &table)
+    }
+
+    fn get_extensions(&self) -> &Extensions {
+        self.inner.get_extensions()
+    }
+
+    fn get_function_registry(&self) -> &impl FunctionRegistry {
+        self.inner.get_function_registry()
+    }
+
+    async fn consume_rel(&self, relation: &Rel) -> Result<LogicalPlan> {
+        let kind = match &relation.rel_type {
+            Some(
+                RelType::Read(_)
+                | RelType::Filter(_)
+                | RelType::Fetch(_)
+                | RelType::Aggregate(_)
+                | RelType::Sort(_)
+                | RelType::Join(_)
+                | RelType::Project(_)
+                | RelType::Set(_)
+                | RelType::Cross(_)
+                | RelType::ExtensionSingle(_)
+                | RelType::ExtensionMulti(_)
+                | RelType::ExtensionLeaf(_),
+            )
+            | None => None,
+            Some(RelType::Reference(_)) => Some("reference"),
+            Some(RelType::Write(_)) => Some("write"),
+            Some(RelType::Ddl(_)) => Some("ddl"),
+            Some(RelType::Update(_)) => Some("update"),
+            Some(RelType::HashJoin(_)) => Some("hashJoin"),
+            Some(RelType::MergeJoin(_)) => Some("mergeJoin"),
+            Some(RelType::NestedLoopJoin(_)) => Some("nestedLoopJoin"),
+            Some(RelType::Window(_)) => Some("window"),
+            Some(RelType::Exchange(_)) => Some("exchange"),
+            Some(RelType::Expand(_)) => Some("expand"),
+        };
+        if let Some(kind) = kind {
+            return Err(refused(format!("a {kind} relation")));
+        }
+        {
+            let size = &mut self.progress().size;
+            size.parts += 1;
+            size.depth += 1;
+            size.deepest = size.deepest.max(size.depth);
+            if size.deepest > DEEPEST {
+                return Err(invalid("the plan is too deep"));
+            }
+        }
+        let read = from_substrait_rel(self, relation).await;
+        self.progress().size.depth -= 1;
+        read
+    }
+
+    async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {
+        self.progress().size.parts += 1;
+        from_substrait_rex(self, expression, schema).await
+    }
+
+    async fn consume_read(&self, read: &ReadRel) -> Result<LogicalPlan> {
+        match &read.read_type {
+            Some(ReadType::NamedTable(table)) if matches!(table.names.len(), 2 | 3) => {}
+            Some(ReadType::NamedTable(table)) => return Err(refused(format!("the table {:?}", table.names))),
+            Some(ReadType::VirtualTable(table)) => {
+                self.progress().size.parts += table.expressions.iter().map(|row| row.fields.len()).sum::<usize>();
+            }
+            Some(ReadType::LocalFiles(_)) => return Err(refused("a localFiles relation")),
+            Some(ReadType::ExtensionTable(_)) => return Err(refused("an extensionTable relation")),
+            Some(ReadType::IcebergTable(_)) => return Err(refused("an icebergTable relation")),
+            None => return Err(invalid("a read names no table")),
+        }
+        match Self::with_row_id(read) {
+            Some(read) => from_read_rel(self, &read).await,
+            None => from_read_rel(self, read).await,
+        }
+    }
+
+    async fn consume_extension_leaf(&self, leaf: &ExtensionLeafRel) -> Result<LogicalPlan> {
+        match self.detail(leaf.detail.as_ref().map(|d| d.value.as_ref()))? {
+            Detail::Seam(seam) => self.seam(seam),
+            Detail::CteRef(reference) => self.cte(reference),
+            _ => Err(invalid("an extension relation without its input")),
+        }
+    }
+
+    async fn consume_extension_single(&self, single: &ExtensionSingleRel) -> Result<LogicalPlan> {
+        let input = single.input.as_ref().ok_or_else(|| invalid("an extension relation without its input"))?;
+        match self.detail(single.detail.as_ref().map(|d| d.value.as_ref()))? {
+            Detail::Slice(_) => self.consume_rel(input).await,
+            Detail::DistinctOn(distinct) => self.first_of_each(distinct, input).await,
+            Detail::Write(_) => {
+                Err(ProviderError::of(ErrorKind::NotImplemented, "n6k-fusion does not serve a Write within a relation"))
+            }
+            _ => Err(invalid("an extension relation with one input")),
+        }
+    }
+
+    async fn consume_extension_multi(&self, multi: &ExtensionMultiRel) -> Result<LogicalPlan> {
+        match self.detail(multi.detail.as_ref().map(|d| d.value.as_ref()))? {
+            Detail::MaterializedCte(cte) => self.with_cte(cte, &multi.inputs).await,
+            _ => Err(invalid("an extension relation with several inputs")),
+        }
+    }
+
+    fn push_outer_schema(&self, schema: Arc<DFSchema>) {
+        self.inner.push_outer_schema(schema);
+    }
+
+    fn pop_outer_schema(&self) {
+        self.inner.pop_outer_schema();
+    }
+
+    fn get_outer_schema(&self, steps_out: usize) -> Option<Arc<DFSchema>> {
+        self.inner.get_outer_schema(steps_out)
+    }
+}
+
+/// The client sends `x IN (…)` as a mark join on `=`, whose mark is NULL where SQL's `IN` is, and
+/// `EXISTS` as one on `IS NOT DISTINCT FROM`. DataFusion's reader tells them apart only by how
+/// they compare nulls, and marks neither null-aware.
+fn null_aware_in(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| match node {
+        LogicalPlan::Join(join)
+            if join.join_type == JoinType::LeftMark
+                && join.null_equality == NullEquality::NullEqualsNothing
+                && !join.on.is_empty() =>
+        {
+            let null_aware_value_keys = join.on.len();
+            let aware = Join { null_aware: true, null_aware_value_keys, ..join };
+            Ok(Transformed::yes(LogicalPlan::Join(aware).recompute_schema()?))
+        }
+        other => Ok(Transformed::no(other)),
+    })?
+    .map_data(|plan| plan.transform_up(|node| node.recompute_schema().map(Transformed::yes)).map(|t| t.data))
+    .map(|t| t.data)
+}

@@ -1,5 +1,6 @@
 """A client's transaction is one Postgres transaction: one snapshot, and nothing left behind."""
 
+import threading
 import time
 from collections.abc import Callable
 
@@ -11,7 +12,8 @@ from helpers import (
     PG,
     PG_DATABASE,
     add_postgres,
-    in_transaction,
+    assert_eventually_equals,
+    count_open_transactions,
     run_within,
     settles,
 )
@@ -87,7 +89,7 @@ def test_large_read_in_a_transaction(pg: duckdb.DuckDBPyConnection, admin: psyco
 def test_ends_with_the_clients(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, end: str) -> None:
     pg.execute("BEGIN")
     run_within(pg, COUNT)
-    assert in_transaction(admin) == 1
+    assert count_open_transactions(admin) == 1
     run_within(pg, end)
     assert settles(admin)
 
@@ -112,7 +114,7 @@ def test_error_rolls_back(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connecti
 def test_disconnect_rolls_back(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
     pg.execute("BEGIN")
     run_within(pg, COUNT)
-    assert in_transaction(admin) == 1
+    assert count_open_transactions(admin) == 1
     pg.close()
     assert settles(admin)
 
@@ -123,17 +125,21 @@ def test_interrupt_stops_the_query(pg: duckdb.DuckDBPyConnection, admin: psycopg
         pg.execute("BEGIN")
         run_within(pg, "SELECT count(*) FROM pg.public.orders")
         locker.execute("LOCK TABLE public.users IN ACCESS EXCLUSIVE MODE")
-        import threading
 
-        timer = threading.Timer(1, pg.interrupt)
-        timer.start()
-        with pytest.raises(duckdb.Error):
+        def waiting() -> object:
+            sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'"
+            return admin.execute(sql, [PG_DATABASE]).fetchone()
+
+        def interrupt() -> None:
+            assert_eventually_equals(waiting, (1,))
+            pg.interrupt()
+
+        interrupting = threading.Thread(target=interrupt)
+        interrupting.start()
+        with pytest.raises(duckdb.InterruptException):
             run_within(pg, COUNT)
-        waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'"
-        deadline = time.monotonic() + 5
-        while admin.execute(waiting, [PG_DATABASE]).fetchone() != (0,):
-            assert time.monotonic() < deadline, "the cancelled read still waits in Postgres"
-            time.sleep(0.05)
+        interrupting.join()
+        assert_eventually_equals(waiting, (0,))
     assert settles(admin)
 
 
@@ -143,7 +149,7 @@ def test_open_transactions_do_not_hold_up_reads(pg: duckdb.DuckDBPyConnection, a
     for cursor in cursors:
         cursor.execute("BEGIN")
         run_within(cursor, COUNT)
-    assert in_transaction(admin) == 12
+    assert count_open_transactions(admin) == 12
     assert run_within(pg, COUNT) == [(3,)]
     for cursor in cursors:
         run_within(cursor, "ROLLBACK")
@@ -173,5 +179,5 @@ def test_python_only_transaction_opens_none(
     pg.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     pg.execute("BEGIN")
     assert run_within(pg, "SELECT * FROM db.main.t") == [(1,)]
-    assert in_transaction(admin) == 0
+    assert count_open_transactions(admin) == 0
     run_within(pg, "COMMIT")

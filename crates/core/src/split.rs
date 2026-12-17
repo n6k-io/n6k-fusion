@@ -7,10 +7,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::DFSchemaRef;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan, Subquery, TableScan, TableSource, TableType};
+use datafusion::logical_expr::{
+    Expr, Extension, LogicalPlan, Subquery, TableScan, TableSource, TableType, UserDefinedLogicalNodeCore,
+};
 use datafusion::optimizer::{Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -49,7 +52,7 @@ impl fmt::Debug for Part {
 impl Part {
     async fn read(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let transaction = match &self.transactions {
-            Some(transactions) => transactions.of(&self.name, &*self.database).await?,
+            Some(transactions) => transactions.get_or_begin(&self.name, &*self.database).await?,
             None => self.database.begin(true).await?,
         };
         match self.database.execute(transaction, Plan::Read(plan)).await? {
@@ -71,22 +74,89 @@ pub fn table(part: &Arc<Part>, schema: SchemaRef, visible: Option<Expr>) -> Arc<
     Arc::new(FederatedTableProviderAdaptor::new(Arc::new(Table { part: Arc::clone(part), schema, visible })))
 }
 
-/// The filter on the rows of a scan's table that its grants set. It is the database's to apply, and before
-/// anything of the client's runs on a row: an error can tell of a hidden one.
-pub fn visible(scan: &TableScan) -> Result<Option<Expr>> {
-    let source = get_table_source(&scan.source)?;
-    let table = source.as_ref().and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<Table>());
-    table
-        .map(|t| t.visible.clone())
-        .ok_or_else(|| DataFusionError::Plan(format!("{} is not a served table", scan.table_name)))
+/// A scan of a table a client sees only some rows of. A database that does not know this node cannot run it, so none
+/// can read the rest for want of asking. `rows` is to be applied before anything of the client's, the scan's own filters
+/// included, runs on a row: an error can tell of a hidden one.
+#[derive(Debug, PartialEq, Eq, Hash, PartialOrd)]
+pub struct Granted {
+    pub scan: TableScan,
+    /// Over the table's columns, unqualified.
+    pub rows: Expr,
+}
+
+impl Granted {
+    pub fn of(node: &Extension) -> Option<&Self> {
+        node.node.as_any().downcast_ref()
+    }
+}
+
+impl UserDefinedLogicalNodeCore for Granted {
+    fn name(&self) -> &str {
+        "Granted"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        Vec::new()
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.scan.projected_schema
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        self.scan.filters.clone()
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Granted: {} where {}", self.scan.table_name, self.rows)
+    }
+
+    fn with_exprs_and_inputs(&self, filters: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
+        if !inputs.is_empty() {
+            return Err(DataFusionError::Internal("a granted scan is a leaf".to_owned()));
+        }
+        Ok(Self { scan: TableScan { filters, ..self.scan.clone() }, rows: self.rows.clone() })
+    }
+}
+
+/// A scan, and which of its table's rows the client may see; without, all.
+pub fn scan(plan: &LogicalPlan) -> Option<(&TableScan, Option<&Expr>)> {
+    match plan {
+        LogicalPlan::TableScan(scan) => Some((scan, None)),
+        LogicalPlan::Extension(node) => Granted::of(node).map(|granted| (&granted.scan, Some(&granted.rows))),
+        _ => None,
+    }
+}
+
+fn table_of(scan: &TableScan) -> Result<Option<Arc<dyn FederatedTableSource>>> {
+    Ok(get_table_source(&scan.source)?.filter(|s| (s.as_ref() as &dyn Any).is::<Table>()))
+}
+
+/// `plan` with each scan whose table has rows to hide made a `Granted`.
+fn granted(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        let LogicalPlan::TableScan(scan) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let source = table_of(&scan)?;
+        let table = source.as_ref().and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<Table>());
+        let table = table.ok_or_else(|| DataFusionError::Plan(format!("{} is not a served table", scan.table_name)))?;
+        Ok(match table.visible.clone() {
+            None => Transformed::no(LogicalPlan::TableScan(scan)),
+            Some(rows) => {
+                Transformed::yes(LogicalPlan::Extension(Extension { node: Arc::new(Granted { scan, rows }) }))
+            }
+        })
+    })
+    .map(|t| t.data)
 }
 
 /// The one database all of `plan`'s tables are of; `None` if they are of several, or any is of none.
 fn sole(plan: &LogicalPlan) -> Result<Option<String>> {
     let mut names: Vec<Option<String>> = Vec::new();
     plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::TableScan(scan) = node {
-            let source = get_table_source(&scan.source)?;
+        if let Some((scan, _)) = scan(node) {
+            let source = table_of(scan)?;
             let table = source.as_ref().and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<Table>());
             names.push(table.map(|t| t.part.name.clone()));
         }
@@ -137,7 +207,7 @@ impl OptimizerRule for Split {
     }
 
     fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        self.split(plan).map(Transformed::yes)
+        self.split(granted(plan)?).map(Transformed::yes)
     }
 }
 
@@ -151,15 +221,15 @@ impl Split {
             let node = FederatedPlanNode::new(plan, Arc::new(Planner(Arc::clone(&self.0))));
             return Ok(LogicalPlan::Extension(Extension { node: Arc::new(node) }));
         }
-        if let LogicalPlan::TableScan(scan) = &plan {
+        if let Some((scan, _)) = scan(&plan) {
             return Err(DataFusionError::NotImplemented(format!("{} cannot scan {}", self.0.name, scan.table_name)));
         }
         let inputs = plan.inputs().into_iter().cloned().map(|i| self.split(i)).collect::<Result<_>>()?;
-        let exprs = plan.expressions().into_iter().map(|e| self.subqueries(e)).collect::<Result<_>>()?;
+        let exprs = plan.expressions().into_iter().map(|e| self.split_scalar_subqueries(e)).collect::<Result<_>>()?;
         plan.with_new_exprs(exprs, inputs)
     }
 
-    fn subqueries(&self, expr: Expr) -> Result<Expr> {
+    fn split_scalar_subqueries(&self, expr: Expr) -> Result<Expr> {
         expr.transform(|e| match e {
             Expr::ScalarSubquery(subquery) => {
                 let plan = Arc::new(self.split(subquery.subquery.as_ref().clone())?);

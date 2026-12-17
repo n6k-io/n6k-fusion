@@ -1,6 +1,5 @@
 import asyncio
 import inspect
-import itertools
 import logging
 import threading
 import weakref
@@ -11,81 +10,64 @@ from dataclasses import dataclass, field
 from starlette.websockets import WebSocket
 
 from n6k_fusion import _core
+from n6k_fusion._backend import Backend, ServingLoop, log_unserved, why_of
+from n6k_fusion._client import Authenticate, Client
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._text import TextHandler
-from n6k_fusion.client import Authenticate, Client
 from n6k_fusion.grants import Grants, Specs, specs_of
-from n6k_fusion.provider import Problems, Provider, apply, warn, why_of
+from n6k_fusion.provider import Provider
 
 _log = logging.getLogger(__name__)
-_ids = itertools.count(1)
+# By ``Server._id``.
+_servers: weakref.WeakValueDictionary[int, Server] = weakref.WeakValueDictionary()
 
 
 @dataclass
 class _Served:
     provider: Provider
-    # The server's own, over the provider's.
-    grants: Specs | None
+    backend: Backend
     includes: list[str]
-    # These two once it is open.
-    database: _core.Database = None
-    governed: _core.Database = None
-    is_open: bool = False
+    entry: _core.Entry
     # Done once it is open, or is not going to be: then it is why.
     opening: Future[str | None] = field(default_factory=Future)
-    # A weak reference, or nothing: what serves it again holds this server.
-    again: Callable[[], _Again | None] = lambda: None
-
-    def govern(self, database: _core.Database) -> tuple[_core.Database, Problems]:
-        return (database, []) if self.grants is None else database.governed(self.grants)
+    # What ``Server.provider`` gave of it. A weak reference, or nothing: that holds this server.
+    given: Callable[[], Provider | None] = lambda: None
 
 
-class _Again(Provider):
-    """What ``server`` serves as ``name``, under its grants."""
+class _ServedBackend(Backend):
+    """Of what ``server`` serves as ``name``, under its grants."""
 
     def __init__(self, server: Server, name: str, served: _Served) -> None:
-        super().__init__(None)
-        self._lock = served.provider._lock
-        self._server = server
-        self._name = name
-        self._of = served
+        super().__init__(None, served.backend.provided.served_from(served.entry))
+        self.lock = served.backend.lock
+        self.server = server
+        self.name = name
+        self.served = served
 
-    def _ready(self) -> None:
-        wait([self._of.opening])
+    def wait_until_ready(self) -> None:
+        wait([self.served.opening])
 
-    def _open(self) -> _core.Database:
-        if (why := self._of.opening.result()) is not None:
+    def open(self) -> _core.Database:
+        if (why := self.served.opening.result()) is not None:
             raise ValueError(why)
-        if self._server._databases.get(self._name) is not self._of:
-            raise ValueError(f"the server it is of no longer serves {self._name}")
-        return self._of.governed
+        if (database := self.provided.source()) is None:
+            raise ValueError(f"the server it is of no longer serves {self.name}")
+        return database
 
-    def raise_if_failed(self) -> None:
-        self._of.provider.raise_if_failed()
+    def context_conditions(self) -> list[str]:
+        return self.served.includes
 
-    def _includes(self) -> list[str]:
-        return self._of.includes
+    def add_loop(self, loop: weakref.ref[ServingLoop]) -> None:
+        super().add_loop(loop)
+        self.served.backend.add_loop(loop)
 
-    def _add_server(self, server: weakref.ref[Server]) -> None:
-        super()._add_server(server)
-        self._of.provider._add_server(server)
-
-    def _add_opening(self, opening: Future[str | None]) -> None:
-        super()._add_opening(opening)
-        self._of.provider._add_opening(opening)
-
-
-def _governed(name: str, provider: Provider, database: _core.Database, grants: Specs | None) -> _core.Database:
-    governed, problems = provider._govern(database)
-    if not problems and grants is not None:
-        governed, problems = governed.governed(grants)
-    for of, why in problems:
-        raise ValueError(f"{name}: {of}: {why}")
-    return governed
+    def add_opening(self, opening: Future[str | None]) -> None:
+        super().add_opening(opening)
+        self.served.backend.add_opening(opening)
 
 
 class Server:
-    """Serves databases over the n6k protocol, each under the name a client attaches: ``add`` each, await ``finalize``,
+    """Serves databases over the n6k protocol, each under the name a client attaches: ``add`` each, await ``wait_until_open``,
     and ``handle`` each client.
 
     ``memory_limit`` is what the server may hold for all its clients, in bytes, and ``client_memory_limit`` for each
@@ -113,14 +95,15 @@ class Server:
         if idle_timeout is not None and not 0 < idle_timeout < float("inf"):
             raise ValueError("idle_timeout is a positive number of seconds, or None")
         self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout, on_event is not None)
-        self._id = next(_ids)
+        self._id = self._core.id
+        _servers[self._id] = self
         weakref.finalize(self, _log.debug, "server %d: collected", self._id).atexit = False
         self._databases: dict[str, _Served] = {}
-        # Held while one of them is added, removed or found to be open, and never for long.
+        # Held while one of them is added or removed, and never for long.
         self._lock = threading.Lock()
         self._on_event = on_event
-        self._telling: asyncio.Task[None] | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._delivering: asyncio.Task[None] | None = None
+        self._serving = ServingLoop()
 
     def add(self, name: str, provider: Provider, *, grants: Grants | None = None, include: str | None = None) -> None:
         """``name`` is what a client's ``ATTACH … AS name`` (or its ``catalog`` option) names. Clients it is there for are
@@ -134,46 +117,42 @@ class Server:
 
         This returns at once, and ``provider`` is opened on a thread: it connects, if it has to, and what is granted is
         checked against its tables. A client that attaches meanwhile waits for it. If that fails it is logged,
-        ``finalize`` raises, and a client that attaches is told why, until ``remove``. It is not tried again."""
+        ``wait_until_open`` raises, and a client that attaches is told why, until ``remove``. It is not tried again."""
         specs = None if grants is None else specs_of(grants)
-        includes = [*provider._includes(), *([] if include is None else [include])]
-        served = _Served(provider, specs, includes)
+        backend = provider._backend
+        includes = [*backend.context_conditions(), *([] if include is None else [include])]
         with self._lock:
-            entry = self._core.add(name, includes)
+            served = _Served(provider, backend, includes, self._core.add(name, includes))
             self._databases[name] = served
-        # It cannot be cancelled, by way of ``finalize``.
+        # It cannot be cancelled, by way of ``wait_until_open``.
         served.opening.set_running_or_notify_cancel()
-        provider._add_opening(served.opening)
-        threading.Thread(target=self._open, args=(name, served, entry), daemon=True).start()
+        backend.add_opening(served.opening)
+        threading.Thread(target=self._open_and_serve, args=(name, served, specs), daemon=True).start()
 
-    def _open(self, name: str, served: _Served, entry: _core.Entry) -> None:
-        provider = served.provider
-        _log.debug("server %d: opening %s, a %s", self._id, name, type(provider).__name__)
+    def _open_and_serve(self, name: str, served: _Served, grants: Specs | None) -> None:
+        backend = served.backend
+        _log.debug("server %d: opening %s, a %s", self._id, name, type(served.provider).__name__)
         try:
-            provider._ready()
-            with provider._lock, provider._opened_here():
+            backend.wait_until_ready()
+            with backend.lock, backend.opened_by_this_thread():
                 try:
-                    database = provider._current() or provider._open()
+                    database = backend.database() or backend.open()
                 except Exception as exc:
                     raise ValueError(f"{name}: {why_of(exc)}") from exc
-                governed = _governed(name, provider, database, served.grants)
                 # Before a client can reach it: what is async asks for a server's loop.
-                provider._add_server(weakref.ref(self))
-                with self._lock:
-                    if self._core.opened(name, entry, governed):
-                        served.database, served.governed, served.is_open = database, governed, True
-                        provider.start_serving(self, name)
+                backend.add_loop(weakref.ref(self._serving))
+                is_open = backend.provided.serve(self._core, name, served.entry, database, grants)
         except BaseException as exc:
             why = why_of(exc)
             _log.debug("server %d: %s failed to open: %s", self._id, name, why)
-            if self._core.failed(name, entry, why):
+            if self._core.fail_opening(name, served.entry, why):
                 _log.error("a database is not served: %s", why, exc_info=exc)
             served.opening.set_result(why)
         else:
-            _log.debug("server %d: %s opened, and served: %s", self._id, name, served.is_open)
-            served.opening.set_result(None if served.is_open else f"{name} was removed before it was open")
+            _log.debug("server %d: %s opened, and served: %s", self._id, name, is_open)
+            served.opening.set_result(None if is_open else f"{name} was removed before it was open")
 
-    async def finalize(self) -> None:
+    async def wait_until_open(self) -> None:
         """Waits until every database added is open, and raises ``ValueError`` if any could not be, with the reason for
         each. Await it once all are added, so that a host does not go on without one. Clients may be served meanwhile."""
         while opening := [served.opening for served in self._databases.values() if not served.opening.done()]:
@@ -189,58 +168,34 @@ class Server:
         What changes here changes there: ``set_grants``, a ``sync``, a table added. ``remove`` removes it there."""
         with self._lock:
             served = self._entry(name)
-            if (again := served.again()) is None:
-                again = _Again(self, name, served)
-                served.again = weakref.ref(again)
-            return again
+            if (given := served.given()) is None:
+                given = Provider(_ServedBackend(self, name, served))
+                served.given = weakref.ref(given)
+            return given
 
     def set_grants(self, name: str, grants: Grants) -> None:
         """Replaces all the grants this server has of its own for the database served as ``name``, from each client's next
         statement on. Those of its provider still hold (``Provider.set_grants``). Attached clients are told. Where another server serves it too, a table its grants there no longer fit is logged and not
         served."""
         specs = specs_of(grants)
-        with self._entry(name).provider._settled():
+        with self._entry(name).backend.locked_after_opening():
             served = self._entry(name)
             if (why := served.opening.result()) is not None:
                 raise ValueError(why)
-            served.provider.raise_if_failed()
-            governed, problems = served.provider._govern(served.database)[0].governed(specs)
-            for of, why in problems:
-                raise ValueError(f"{name}: {of}: {why}")
-            again = served.again()
-            changes = [] if again is None else list(again._changes(governed))
-            self._core.replace(name, governed)
-            served.grants, served.governed = specs, governed
-            apply(changes)
-            warn(changes, [])
+            served.backend.raise_if_failed()
+            log_unserved(served.backend.provided.set_grants_of(self._core, name, specs), [])
 
     def remove(self, name: str) -> None:
         """Stops serving ``name``, and tells the clients it was there for. A statement that runs on it finishes, and a
         transaction that has used it may still commit. The next statement on it is refused. So too wherever it is served
         by way of ``provider``."""
         _log.debug("server %d: removing %s", self._id, name)
-        with self._lock:
-            served = self._entry(name)
-            if not served.is_open:
-                self._core.remove(name)
-                del self._databases[name]
-                return
-        provider = served.provider
-        with provider._lock:
-            again = self._entry(name).again()
-            for server, as_name in [] if again is None else again._served():
-                server.remove(as_name)
-            with self._lock:
-                self._core.remove(name)
-                del self._databases[name]
-            provider.stop_serving(self, name)
-
-    def fail(self, name: str, why: str) -> None:
-        """Refuses statements on ``name``, and on what serves it again, with ``why``. With its provider's lock."""
-        self._core.fail(name, f"{name}: {why}")
-        if (again := self._entry(name).again()) is not None:
-            for server, as_name in again._served():
-                server.fail(as_name, why)
+        for server, as_name in self._entry(name).backend.provided.remove(self._core, name):
+            if (of := _servers.get(server)) is not None:
+                with of._lock:
+                    # Another may have been added under the name since.
+                    if not of._core.lists(as_name):
+                        of._databases.pop(as_name, None)
 
     def _entry(self, name: str) -> _Served:
         if name not in self._databases:
@@ -276,9 +231,11 @@ class Server:
         handlers = list((text or {}).values())
         if any(handler != handlers[0] for handler in handlers):
             raise ValueError("text has one handler: a frame does not say whether it is for 'mcp' or 'jsonrpc'")
-        self._loop = asyncio.get_running_loop()
-        if self._on_event is not None and (self._telling is None or self._telling.get_loop() is not self._loop):
-            self._telling = self._loop.create_task(_tell(self._core, self._on_event))
+        loop = self._serving.loop = asyncio.get_running_loop()
+        if self._on_event is not None and (
+            self._delivering is None or self._delivering.done() or self._delivering.get_loop() is not loop
+        ):
+            self._delivering = loop.create_task(_deliver_events(self._core, self._on_event))
         address = "{}:{}".format(*(websocket.client or ("?", "?")))
         client = Client(
             self._core,
@@ -291,11 +248,11 @@ class Server:
         await client.run()
 
 
-async def _tell(core: _core.Server, on_event: OnEvent) -> None:
+async def _deliver_events(core: _core.Server, on_event: OnEvent) -> None:
     while True:
-        event = event_of(await core.next_event())
+        fields = await core.next_event()
         try:
-            told = on_event(event)
+            told = on_event(event_of(fields))
             if inspect.isawaitable(told):
                 await told
         except Exception:

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import Callable
 
@@ -10,7 +11,7 @@ import helpers
 import pytest
 import websockets
 from conftest import Web
-from helpers import hello_frame, recv, run_within
+from helpers import assert_eventually_equals, hello_frame, recv, run_within
 from n6k_fusion import Event, Server, _core
 from providers import PROVIDERS, Row
 
@@ -107,8 +108,8 @@ async def test_token_is_never_told(web: Web, caplog: pytest.LogCaptureFixture) -
     web.servers[number] = Quoting()  # type: ignore[assignment]
     said, _ = await refused(f"127.0.0.1:{web.port}/{number}", hello_frame(SECRET))
     assert said["exception_message"] == "bad token <token>"
-    await asyncio.sleep(0.1)
-    assert [(e.kind, e.outcome, e.error) for e in events] == [("connection", "error", "bad token <token>")]
+    told = [("connection", "error", "bad token <token>")]
+    await asyncio.to_thread(assert_eventually_equals, lambda: [(e.kind, e.outcome, e.error) for e in events], told)
     assert SECRET not in caplog.text
 
 
@@ -127,23 +128,27 @@ def test_slow_answer_does_not_time_a_client_out(hosting: Hosting) -> None:
 
 async def test_pending_is_told_until_the_answer(hosting: Hosting, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_core, "PENDING_INTERVAL_MS", 50)
+    go = threading.Event()
 
     async def slow(token: str) -> dict[str, object]:
-        await asyncio.sleep(0.3)
+        assert await asyncio.to_thread(go.wait, 20)
         return {}
 
     async with websockets.connect(f"ws://{hosting(authenticate=slow)}/ws") as ws:
         await ws.send(hello_frame("ann"))
-        types = [(await recv(ws))[0]["t"]]
-        while types[-1] == 19:
-            types.append((await recv(ws))[0]["t"])
-    assert types[-1] == 12 and 3 <= types.count(19) <= 6
+        assert [(await recv(ws))[0]["t"] for _ in range(3)] == [19] * 3
+        go.set()
+        while (answer := (await recv(ws))[0]["t"]) == 19:
+            pass
+    assert answer == 12
 
 
 async def test_authentication_stops_when_the_client_leaves(hosting: Hosting) -> None:
-    stopped = []
+    started = threading.Event()
+    stopped: list[str] = []
 
     async def endless(token: str) -> dict[str, object]:
+        started.set()
         try:
             await asyncio.sleep(60)
         finally:
@@ -152,13 +157,9 @@ async def test_authentication_stops_when_the_client_leaves(hosting: Hosting) -> 
 
     async with websockets.connect(f"ws://{hosting(authenticate=endless)}/ws") as ws:
         await ws.send(hello_frame("ann"))
-        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(started.wait, 5)
         assert stopped == []
-    for _ in range(100):
-        if stopped:
-            break
-        await asyncio.sleep(0.01)
-    assert stopped == ["ann"]
+    await asyncio.to_thread(assert_eventually_equals, lambda: stopped, ["ann"])
 
 
 @pytest.mark.parametrize("first", ["text", b"junk", b""], ids=repr)
@@ -185,3 +186,20 @@ async def test_client_that_says_nothing_is_closed(hosting: Hosting, monkeypatch:
 async def test_context_and_authenticate_are_not_given_together(server: Server) -> None:
     with pytest.raises(ValueError, match="not both"):
         await server.handle(None, {}, authenticate=by_name)  # type: ignore[arg-type]
+
+
+async def test_client_that_breaks_the_protocol_is_told_why(hosting: Hosting, caplog: pytest.LogCaptureFixture) -> None:
+    async with websockets.connect(f"ws://{hosting()}/ws") as ws:
+        await ws.send(hello_frame("ann"))
+        await recv(ws)
+        await ws.send(b"\x00")
+        with pytest.raises(websockets.ConnectionClosed) as closed:
+            await recv(ws)
+    assert closed.value.rcvd is not None and closed.value.rcvd.code == 1002
+    assert closed.value.rcvd.reason == "frame header is not a map"
+    assert "frame header is not a map" in caplog.text
+
+
+async def test_text_in_place_of_a_greeting(hosting: Hosting) -> None:
+    said, code = await refused(hosting(), "hello")
+    assert "text" in str(said["exception_message"]) and code == 1002

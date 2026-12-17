@@ -15,6 +15,7 @@ import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
+from conftest import Web
 from helpers import PG, PG_DATABASE, run_within
 from n6k_fusion import Postgres, PythonDatabase, Rows, Server
 from n6k_fusion.grants import Grants
@@ -149,7 +150,7 @@ def served(
     request: pytest.FixtureRequest, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> Iterator[Served]:
     if "PG" in request.param:
-        request.getfixturevalue("pg_tables")
+        request.getfixturevalue("reset_postgres")
     yield Served(server, client, server_url, *request.param.split())
 
 
@@ -304,7 +305,7 @@ def test_cte_read_twice(served: Served) -> None:
     assert served.start().run(sql) == [(1, 10.0), (2, 2.0)]
 
 
-def test_insert_default_values(served: Served) -> None:
+def test_insert_some_columns_fills_nulls(served: Served) -> None:
     served.start().run("INSERT INTO {stock} (id) VALUES (9)")
     assert served.stored() == [*STOCK, (9, None, None, None)]
 
@@ -355,12 +356,13 @@ def test_returning(served: Served, sql: str, returned: list[tuple[Any, ...]]) ->
 
 
 @pytest.mark.parametrize("end", ["COMMIT", "ROLLBACK", "disconnect"])
-def test_merge_is_saved_only_by_commit(served: Served, end: str) -> None:
+def test_merge_is_saved_only_by_commit(served: Served, end: str, web: Web) -> None:
     served.start().client.execute("BEGIN")
     served.run(MERGE)
     assert served.stored() == STOCK
     if end == "disconnect":
         served.client.close()
+        web.wait_until_clients_left(served.url)
     else:
         run_within(served.client, end)
     merged = [(1, "ann", 5, 10.0), (3, "cy", 2, 3.0), (4, "dee", 7, 4.0)]

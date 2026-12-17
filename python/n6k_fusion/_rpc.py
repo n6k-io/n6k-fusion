@@ -8,7 +8,7 @@ import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from typing import Any
 
-_log = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
 Outcome = tuple[object, BaseException | None]
 
@@ -17,14 +17,14 @@ def is_async(fn: Callable[..., object]) -> bool:
     return inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
 
 
-def _given(what: str, rows: object) -> object:
+def require_rows(what: str, rows: object) -> object:
     # `None` says there are no more.
     if rows is None:
         raise TypeError(f"{what} returned None, not a dict of columns or an Arrow table")
     return rows
 
 
-def _each(fn: Callable[..., Any], values: dict[str, object]) -> Iterator[object]:
+def results_of(fn: Callable[..., Any], values: dict[str, object]) -> Iterator[object]:
     result = fn(**values)
     if isinstance(result, Iterator):
         yield from result
@@ -32,7 +32,7 @@ def _each(fn: Callable[..., Any], values: dict[str, object]) -> Iterator[object]
         yield result
 
 
-async def _each_async(fn: Callable[..., Any], values: dict[str, object]) -> AsyncGenerator[object]:
+async def results_of_async(fn: Callable[..., Any], values: dict[str, object]) -> AsyncGenerator[object]:
     yield await fn(**values)
 
 
@@ -42,7 +42,7 @@ class Steps:
     is_async = False
 
     def __init__(self, fn: Callable[..., object], values: dict[str, object], what: str) -> None:
-        self._results = _each(fn, values)
+        self._results = results_of(fn, values)
         self._what = what
         # One for all steps, as a generator has in one thread.
         self._context = contextvars.copy_context()
@@ -60,7 +60,7 @@ class Steps:
 
     def _step(self) -> object:
         for rows in self._results:
-            return _given(self._what, rows)
+            return require_rows(self._what, rows)
         return None
 
     def stop(self) -> None:
@@ -74,7 +74,7 @@ class Steps:
         try:
             self._context.run(self._results.close)  # type: ignore[attr-defined]
         except Exception:
-            _log.exception("an RPC raised when it was stopped")
+            log.exception("an RPC raised when it was stopped")
         finally:
             self._running.release()
 
@@ -88,7 +88,7 @@ class AsyncSteps:
         self, loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], values: dict[str, object], what: str
     ) -> None:
         self._loop = loop
-        self._results = fn(**values) if inspect.isasyncgenfunction(fn) else _each_async(fn, values)
+        self._results = fn(**values) if inspect.isasyncgenfunction(fn) else results_of_async(fn, values)
         self._what = what
         self._context = contextvars.copy_context()
         self._asked: asyncio.Queue[Callable[[object, BaseException | None], None]] = asyncio.Queue()
@@ -135,11 +135,11 @@ class AsyncSteps:
             try:
                 await self._results.aclose()
             except Exception:
-                _log.exception("an RPC raised when it was stopped")
+                log.exception("an RPC raised when it was stopped")
 
     async def _step(self, step: Awaitable[object]) -> Outcome:
         try:
-            return _given(self._what, await step), None
+            return require_rows(self._what, await step), None
         except StopAsyncIteration:
             return None, None
         except asyncio.CancelledError as exc:

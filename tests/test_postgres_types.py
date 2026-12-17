@@ -3,7 +3,7 @@
 import duckdb
 import psycopg
 import pytest
-from helpers import TYPES, PgAttach, Verbs, add_postgres, quoted, rows, run_within
+from helpers import TYPES, PgAttach, Verbs, add_postgres, quote_identifier, rows, run_within
 from n6k_fusion import Server
 
 
@@ -11,13 +11,13 @@ def in_postgres(name: str) -> str:
     """What the column's served value is, read by Postgres."""
     pg_type, _, _, cast = TYPES[name]
     if pg_type == "timestamptz":
-        return f"{quoted(name)} AT TIME ZONE 'UTC'"
-    return quoted(name) + (f"::{cast}" if cast else "")
+        return f"{quote_identifier(name)} AT TIME ZONE 'UTC'"
+    return quote_identifier(name) + (f"::{cast}" if cast else "")
 
 
 def in_duckdb(name: str) -> str:
     """DuckDB's Python client needs pytz to return a TIMESTAMPTZ."""
-    return f"{quoted(name)} AT TIME ZONE 'UTC'" if TYPES[name][0] == "timestamptz" else quoted(name)
+    return f"{quote_identifier(name)} AT TIME ZONE 'UTC'" if TYPES[name][0] == "timestamptz" else quote_identifier(name)
 
 
 def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: Verbs) -> None:
@@ -47,14 +47,19 @@ def test_values_equal_what_postgres_has(
         assert [row[i + 1] for row in rows] == [row[i] for row in expected], name
 
 
-@pytest.mark.parametrize("name", TYPES)
 def test_one_column_alone(
-    typed: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, name: str
+    typed: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    subtests: pytest.Subtests,
 ) -> None:
     attach(server, server_url, client, public__types={"select": True})
-    expected = typed.execute(f"SELECT {in_postgres(name)} FROM public.types".encode()).fetchall()
-    rows = run_within(client, f"SELECT {in_duckdb(name)} FROM pg.public.types")
-    assert sorted(rows, key=str) == sorted(expected, key=str)
+    for name in TYPES:
+        with subtests.test(name):
+            expected = typed.execute(f"SELECT {in_postgres(name)} FROM public.types".encode()).fetchall()
+            rows = run_within(client, f"SELECT {in_duckdb(name)} FROM pg.public.types")
+            assert sorted(rows, key=str) == sorted(expected, key=str)
 
 
 MOMENTS = [
@@ -194,7 +199,7 @@ def test_every_digit_is_written(amounts: psycopg.Connection, pg_attach: PgAttach
 
 
 def test_numeric_that_does_not_fit_under_an_odd_name(amounts: psycopg.Connection, pg_attach: PgAttach) -> None:
-    name = quoted('odd "na\\me')
+    name = quote_identifier('odd "na\\me')
     amounts.execute(f"ALTER TABLE public.amounts RENAME amount TO {name}".encode())
     amounts.execute(f"INSERT INTO public.amounts VALUES (1, 1.25), (2, {TOO_LONG})")
     client = pg_attach(public__amounts={"select": True, "update": True})

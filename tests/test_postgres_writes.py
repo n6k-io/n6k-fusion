@@ -6,7 +6,7 @@ import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import TYPES, PgAttach, quoted, rows, run_within, settles
+from helpers import TYPES, PgAttach, quote_identifier, rows, run_within, settles
 from n6k_fusion import PythonDatabase
 
 USERS = {"select": True, "insert": True}
@@ -48,7 +48,7 @@ def test_every_type(typed: psycopg.Connection, pg_attach: PgAttach, admin: psyco
     client.execute("CREATE TEMP TABLE copied AS SELECT * FROM pg.public.types")
     assert run_within(client, "INSERT INTO pg.public.twin SELECT * FROM copied") == [(2,)]
     for name in TYPES:
-        column = f"{quoted(name)}::text"
+        column = f"{quote_identifier(name)}::text"
         assert rows(admin, f"SELECT {column} FROM public.twin ORDER BY n") == rows(
             admin, f"SELECT {column} FROM public.types ORDER BY n"
         ), name

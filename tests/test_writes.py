@@ -65,7 +65,7 @@ def test_insert_without_hook_is_refused(
 ) -> None:
     database.table("main.items", lambda: ITEMS.empty_table())
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
-    with pytest.raises(duckdb.Error):
+    with pytest.raises(duckdb.Error, match="does not have 'insert' permission"):
         run_within(client, "INSERT INTO db.main.items VALUES (9, 'z', 9.0, 'x')")
 
 

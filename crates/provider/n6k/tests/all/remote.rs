@@ -33,7 +33,7 @@ impl Dial for Here {
                     Some(sent) = later.recv() => vec![sent.bytes.clone()],
                 };
                 for frame in frames {
-                    let _ = replies.send(frame);
+                    let _ = replies.send(Ok(frame));
                 }
             }
         });

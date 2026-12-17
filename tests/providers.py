@@ -8,8 +8,8 @@ import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import EVERYTHING, ITEMS, PG, PG_DATABASE, free_port, hosted
-from n6k_fusion import ConnectN6k, CustomProvider, Postgres, PythonDatabase, Rows, Server
+from helpers import EVERYTHING, ITEMS, PG, PG_DATABASE, free_port, start_web_server
+from n6k_fusion import CustomProvider, N6kRemote, Postgres, PythonDatabase, Rows, Server
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
@@ -33,7 +33,7 @@ def table_of(rows: list[Row]) -> pa.Table:
     return pa.table([pa.array(c, f.type) for c, f in zip(columns, ITEMS, strict=True)], schema=ITEMS)
 
 
-class Held:
+class RowStore:
     """Rows that write hooks change, as a host's own store would."""
 
     def __init__(self, rows: list[Row]) -> None:
@@ -57,19 +57,19 @@ class Held:
 HIDDEN = table_of([(1, SECRET, 1.0, "x")])
 
 
-class OfHeld:
+class InMemoryCase:
     transactional = False
 
     def __init__(self) -> None:
-        self.held = Held([])
+        self.held = RowStore([])
 
     def stored(self) -> list[Row]:
         return sorted(tuple(row.values()) for row in self.held.rows.values())  # type: ignore[misc]
 
 
-class FunctionTables(OfHeld):
+class FunctionTables(InMemoryCase):
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
-        held = self.held = Held(rows)
+        held = self.held = RowStore(rows)
         database = PythonDatabase()
         database.table(
             "main.items",
@@ -84,7 +84,7 @@ class FunctionTables(OfHeld):
 
 
 class Computed(CustomProvider):
-    def __init__(self, held: Held) -> None:
+    def __init__(self, held: RowStore) -> None:
         super().__init__(grants=EVERYTHING)
         self.held = held
 
@@ -110,9 +110,9 @@ class Computed(CustomProvider):
         self.held.delete(keys)
 
 
-class Subclass(OfHeld):
+class Subclass(InMemoryCase):
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
-        self.held = Held(rows)
+        self.held = RowStore(rows)
         return Computed(self.held)
 
 
@@ -169,19 +169,19 @@ class OfN6k:
 
     @classmethod
     @cache
-    def port(cls) -> int:
+    def start_server_once(cls) -> int:
         async def serve(websocket: WebSocket) -> None:
             await cls.remotes[websocket.path_params["n"]].handle(websocket)
 
         port = free_port()
-        hosted([WebSocketRoute("/{n:int}/ws", serve)], port)
+        start_web_server([WebSocketRoute("/{n:int}/ws", serve)], port)
         return port
 
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         remote, n = Server(), len(self.remotes)
         remote.add("remote", self.held.make(rows), grants=EVERYTHING)
         self.remotes[n] = remote
-        return ConnectN6k(f"n6k://127.0.0.1:{self.port()}/{n}").provider("remote", grants=EVERYTHING)
+        return N6kRemote(f"n6k://127.0.0.1:{self.start_server_once()}/{n}").provider("remote", grants=EVERYTHING)
 
     def stored(self) -> list[Row]:
         return self.held.stored()

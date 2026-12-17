@@ -4,13 +4,13 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, Updater};
-use n6k_fusion_core::held::Scan;
+use n6k_fusion_core::store::ScannedRows;
 use n6k_fusion_core::write::Rows;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
 
-use crate::convert::{Expected, call, call_for_batches, call_for_scan};
+use crate::convert::{Expected, call, call_for_batches, call_for_scan, logged};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
 use crate::rows::PyRows;
 use crate::rpc::PyRpc;
@@ -23,8 +23,8 @@ struct PyTableFunction {
 }
 
 impl TableFunction for PyTableFunction {
-    fn batches(&self) -> Result<Scan, String> {
-        Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| e.to_string())
+    fn batches(&self) -> Result<ScannedRows, String> {
+        Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| logged(&e))
     }
 }
 
@@ -39,7 +39,7 @@ impl Inserter for PyInserter {
             call(py, &self.function, (rows_for_python(py, schema, batches)?,))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -54,7 +54,7 @@ impl Updater for PyWriteFunction {
             call(py, &self.function, (rows_for_python(py, rows, batches)?, columns))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -64,7 +64,7 @@ impl Deleter for PyWriteFunction {
             call(py, &self.function, (rows_for_python(py, keys, batches)?,))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -76,7 +76,7 @@ impl Merger for PyWriteFunction {
             call(py, &self.function, (given(inserts)?, given(updates)?, columns, given(deletes)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -123,7 +123,7 @@ impl Scanner for PyScanner {
                 .collect::<PyResult<Vec<_>>>()?;
             call_for_batches(py, &self.scan, (schema, table, columns, hints), &expected)
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
@@ -132,7 +132,7 @@ impl Scanner for PyScanner {
             call(py, insert, (schema, table, rows_for_python(py, rows, batches)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn update(
@@ -148,7 +148,7 @@ impl Scanner for PyScanner {
             call(py, update, (schema, table, rows_for_python(py, rows, batches)?, columns))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn delete(&self, schema: &str, table: &str, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
@@ -157,7 +157,7 @@ impl Scanner for PyScanner {
             call(py, delete, (schema, table, rows_for_python(py, keys, batches)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn merge(
@@ -175,7 +175,7 @@ impl Scanner for PyScanner {
             call(py, merge, (schema, table, given(inserts)?, given(updates)?, columns, given(deletes)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -247,8 +247,13 @@ impl PyFunctionDatabase {
         self.inner.remove_table(schema, name);
     }
 
-    fn remove_rpc(&self, schema: &str, name: &str) {
-        self.inner.remove_rpc(schema, name);
+    fn has_rpc(&self, schema: &str, name: &str) -> bool {
+        self.inner.has_rpc(schema, name)
+    }
+
+    /// What is then changed in either is not in the other.
+    fn copy(&self) -> Self {
+        Self { inner: Arc::new(self.inner.as_ref().clone()) }
     }
 
     /// `params`: `(name, DuckDB type, default SQL text or None)`.

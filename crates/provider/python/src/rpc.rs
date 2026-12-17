@@ -14,7 +14,7 @@ use rmpv::Value;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use crate::convert::{Expected, call, to_python};
+use crate::convert::{Expected, call, logged, to_python};
 
 /// `function(kwargs: dict)` gives the call's `Steps` or `AsyncSteps`.
 pub struct PyRpc {
@@ -38,7 +38,7 @@ impl RpcFunction for PyRpc {
                 Ok(Steps { steps: Arc::new(steps.unbind()), is_async, returns, over: false })
             })
         };
-        let steps = blocking(begin).await.map_err(|e| e.to_string())?.map_err(|e: PyErr| e.to_string())?;
+        let steps = blocking(begin).await.map_err(|e| e.to_string())?.map_err(|e: PyErr| logged(&e))?;
         let answer =
             stream::try_unfold(steps, |mut steps| async { Ok(steps.next().await?.map(|batches| (batches, steps))) });
         Ok((Arc::clone(&self.returns.schema), answer.boxed()))
@@ -54,25 +54,25 @@ struct Steps {
 
 impl Steps {
     async fn next(&mut self) -> Result<Option<Vec<RecordBatch>>, String> {
-        let batches = if self.is_async { self.asked().await? } else { self.stepped().await? };
+        let batches = if self.is_async { self.next_on_loop().await? } else { self.next_blocking().await? };
         self.over = batches.is_none();
         Ok(batches)
     }
 
-    async fn stepped(&self) -> Result<Option<Vec<RecordBatch>>, String> {
+    async fn next_blocking(&self) -> Result<Option<Vec<RecordBatch>>, String> {
         let steps = Arc::clone(&self.steps);
         let returns = Arc::clone(&self.returns);
         let step = move || Python::attach(|py| read(&returns, steps.bind(py).call_method0("next")?));
-        blocking(step).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        blocking(step).await.map_err(|e| e.to_string())?.map_err(|e| logged(&e))
     }
 
     /// Holds no thread while the step runs on the event loop.
-    async fn asked(&self) -> Result<Option<Vec<RecordBatch>>, String> {
+    async fn next_on_loop(&self) -> Result<Option<Vec<RecordBatch>>, String> {
         let (sender, receiver) = oneshot::channel();
         let answered = Answered(Mutex::new(Some(sender)));
         Python::attach(|py| self.steps.call_method1(py, "ask", (answered,))).map_err(|e| e.to_string())?;
         let rows = receiver.await.map_err(|_| "its event loop has stopped")?;
-        Python::attach(|py| read(&self.returns, rows?.into_bound(py))).map_err(|e| e.to_string())
+        Python::attach(|py| read(&self.returns, rows?.into_bound(py))).map_err(|e| logged(&e))
     }
 }
 

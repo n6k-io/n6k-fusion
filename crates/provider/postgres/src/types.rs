@@ -25,7 +25,7 @@ const MAX_DECIMAL_DIGITS: i32 = 38;
 const EPOCH_DAYS: i32 = 10_957;
 const EPOCH_MICROS: i64 = 946_684_800_000_000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Column {
     pub name: String,
     /// Its table's oid and its number there, as Postgres describes result columns.
@@ -157,7 +157,7 @@ pub async fn describe(
 }
 
 /// What Postgres calls the type `encode` gives values of `data_type`.
-pub fn sent_as(data_type: &DataType) -> Decoded<String> {
+pub fn sent_as(data_type: &DataType) -> CodecResult<String> {
     if let DataType::List(item) = data_type {
         return Ok(format!("{}[]", sent_as(item.data_type())?));
     }
@@ -299,22 +299,22 @@ pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<
     Ok(RecordBatch::try_new_with_options(Arc::clone(schema), columns, &options)?)
 }
 
-type Decoded<T> = Result<T, String>;
+type CodecResult<T> = Result<T, String>;
 
-fn fixed<const N: usize>(raw: &[u8]) -> Decoded<[u8; N]> {
+fn fixed<const N: usize>(raw: &[u8]) -> CodecResult<[u8; N]> {
     raw.try_into().map_err(|_| format!("{} bytes where {N} were expected", raw.len()))
 }
 
-fn each<T>(values: &[Option<&[u8]>], one: impl Fn(&[u8]) -> Decoded<T>) -> Decoded<Vec<Option<T>>> {
+fn each<T>(values: &[Option<&[u8]>], one: impl Fn(&[u8]) -> CodecResult<T>) -> CodecResult<Vec<Option<T>>> {
     values.iter().map(|v| v.map(&one).transpose()).collect()
 }
 
-fn text(raw: &[u8]) -> Decoded<&str> {
+fn text(raw: &[u8]) -> CodecResult<&str> {
     std::str::from_utf8(raw).map_err(|e| e.to_string())
 }
 
 /// `wanted` decides only how a numeric is held; every other type has one Arrow form.
-fn decode(sent: &Type, wanted: &DataType, values: &[Option<&[u8]>]) -> Decoded<ArrayRef> {
+fn decode(sent: &Type, wanted: &DataType, values: &[Option<&[u8]>]) -> CodecResult<ArrayRef> {
     if let Kind::Array(element) = sent.kind() {
         let wanted = match wanted {
             DataType::List(field) => field.data_type(),
@@ -331,7 +331,7 @@ fn decode(sent: &Type, wanted: &DataType, values: &[Option<&[u8]>]) -> Decoded<A
         Type::FLOAT8 => Arc::new(Float64Array::from(each(values, |v| Ok(f64::from_be_bytes(fixed(v)?)))?)),
         Type::NUMERIC => decode_numerics(wanted, values)?,
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-            let strings = values.iter().map(|v| v.map(text).transpose()).collect::<Decoded<Vec<_>>>()?;
+            let strings = values.iter().map(|v| v.map(text).transpose()).collect::<CodecResult<Vec<_>>>()?;
             Arc::new(StringArray::from(strings))
         }
         Type::UUID => Arc::new(StringArray::from(each(values, |v| Ok(uuid(fixed(v)?)))?)),
@@ -353,7 +353,7 @@ fn uuid(bytes: [u8; 16]) -> String {
 }
 
 /// DuckDB's infinities are the largest value and its negation.
-fn date(days: i32) -> Decoded<i32> {
+fn date(days: i32) -> CodecResult<i32> {
     match days {
         i32::MAX => Ok(i32::MAX),
         i32::MIN => Ok(-i32::MAX),
@@ -361,7 +361,7 @@ fn date(days: i32) -> Decoded<i32> {
     }
 }
 
-fn timestamp(micros: i64) -> Decoded<i64> {
+fn timestamp(micros: i64) -> CodecResult<i64> {
     match micros {
         i64::MAX => Ok(i64::MAX),
         i64::MIN => Ok(-i64::MAX),
@@ -369,7 +369,7 @@ fn timestamp(micros: i64) -> Decoded<i64> {
     }
 }
 
-fn decode_numerics(wanted: &DataType, values: &[Option<&[u8]>]) -> Decoded<ArrayRef> {
+fn decode_numerics(wanted: &DataType, values: &[Option<&[u8]>]) -> CodecResult<ArrayRef> {
     let (precision, scale) = match wanted {
         DataType::Decimal128(precision, scale) => (*precision, *scale),
         wanted if wanted.is_integer() => (38, 0),
@@ -390,8 +390,8 @@ struct Numeric {
     weight: i32,
 }
 
-fn numeric_parts(raw: &[u8]) -> Decoded<Numeric> {
-    let word = |i: usize| -> Decoded<[u8; 2]> { fixed(raw.get(2 * i..2 * i + 2).ok_or("a truncated numeric")?) };
+fn numeric_parts(raw: &[u8]) -> CodecResult<Numeric> {
+    let word = |i: usize| -> CodecResult<[u8; 2]> { fixed(raw.get(2 * i..2 * i + 2).ok_or("a truncated numeric")?) };
     let negative = match u16::from_be_bytes(word(2)?) {
         0x0000 => false,
         0x4000 => true,
@@ -401,12 +401,12 @@ fn numeric_parts(raw: &[u8]) -> Decoded<Numeric> {
     let count = u16::from_be_bytes(word(0)?) as usize;
     Ok(Numeric {
         negative,
-        digits: (0..count).map(|i| word(4 + i).map(i16::from_be_bytes)).collect::<Decoded<_>>()?,
+        digits: (0..count).map(|i| word(4 + i).map(i16::from_be_bytes)).collect::<CodecResult<_>>()?,
         weight: i32::from(i16::from_be_bytes(word(1)?)),
     })
 }
 
-fn numeric(raw: &[u8], scale: u32) -> Decoded<i128> {
+fn numeric(raw: &[u8], scale: u32) -> CodecResult<i128> {
     let too_big = || "a numeric of more than 38 digits".to_owned();
     let parts = numeric_parts(raw)?;
     let mut total: i128 = 0;
@@ -427,7 +427,7 @@ fn numeric(raw: &[u8], scale: u32) -> Decoded<i128> {
     Ok(if parts.negative { -total } else { total })
 }
 
-fn numeric_to_f64(raw: &[u8]) -> Decoded<f64> {
+fn numeric_to_f64(raw: &[u8]) -> CodecResult<f64> {
     let parts = numeric_parts(raw)?;
     let digits: String = parts.digits.iter().map(|d| format!("{d:04}")).collect();
     let exponent = 4 * (parts.weight + 1 - parts.digits.len() as i32);
@@ -437,9 +437,9 @@ fn numeric_to_f64(raw: &[u8]) -> Decoded<f64> {
 
 /// Binary arrays: dimensions, flags, element type; per dimension its length and lower bound; then each
 /// element's length (-1 for null) and bytes.
-fn decode_lists(element: &Type, wanted: &DataType, values: &[Option<&[u8]>]) -> Decoded<ArrayRef> {
+fn decode_lists(element: &Type, wanted: &DataType, values: &[Option<&[u8]>]) -> CodecResult<ArrayRef> {
     let truncated = || "a truncated array".to_owned();
-    let int = |raw: &[u8], at: usize| -> Decoded<i32> {
+    let int = |raw: &[u8], at: usize| -> CodecResult<i32> {
         Ok(i32::from_be_bytes(fixed(raw.get(at..at + 4).ok_or_else(truncated)?)?))
     };
     let mut elements: Vec<Option<&[u8]>> = Vec::new();
@@ -503,11 +503,11 @@ impl ToSql for Encoded {
 }
 
 /// `values` as one Postgres array of their type.
-pub fn encode(values: &dyn Array) -> Decoded<Encoded> {
+pub fn encode(values: &dyn Array) -> CodecResult<Encoded> {
     fn each<'a, T>(
         values: impl Iterator<Item = Option<T>> + 'a,
-        one: impl Fn(T) -> Decoded<Vec<u8>> + 'a,
-    ) -> Box<dyn Iterator<Item = Decoded<Option<Vec<u8>>>> + 'a> {
+        one: impl Fn(T) -> CodecResult<Vec<u8>> + 'a,
+    ) -> Box<dyn Iterator<Item = CodecResult<Option<Vec<u8>>>> + 'a> {
         Box::new(values.map(move |v| v.map(&one).transpose()))
     }
     macro_rules! big_endian {
@@ -573,7 +573,7 @@ pub fn encode(values: &dyn Array) -> Decoded<Encoded> {
     Ok(Encoded { data_type, bytes })
 }
 
-fn postgres_date(days: i32) -> Decoded<i32> {
+fn postgres_date(days: i32) -> CodecResult<i32> {
     match days {
         i32::MAX => Ok(i32::MAX),
         days if days == -i32::MAX => Ok(i32::MIN),
@@ -581,7 +581,7 @@ fn postgres_date(days: i32) -> Decoded<i32> {
     }
 }
 
-fn postgres_timestamp(micros: i64) -> Decoded<i64> {
+fn postgres_timestamp(micros: i64) -> CodecResult<i64> {
     match micros {
         i64::MAX => Ok(i64::MAX),
         micros if micros == -i64::MAX => Ok(i64::MIN),

@@ -322,14 +322,15 @@ fn corrupt_arrow_gets_an_answer() {
     run(async {
         let served = served();
         let mut client = Client::new(&served, &["db"]).await;
-        let mut refused = 0;
         for (what, arrow) in broken {
             println!("{what}");
             let link = client.link(1, None);
             client.insert_with(link, &plans::captured("insert", &[]), &arrow);
-            refused += usize::from(client.reply(link).await.is_err());
+            let reply = client.reply(link).await;
+            // A changed byte may be one of a value's.
+            assert!(reply.is_err() || what.starts_with("changed"), "{what} was taken");
+            client.on(FT_LINK_CLOSE, link, Vec::new());
         }
-        assert!(refused > 0);
         still_serves(&served).await;
     });
 }

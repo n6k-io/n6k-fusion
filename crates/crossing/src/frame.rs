@@ -85,8 +85,8 @@ pub const OPS: &[(&str, i64)] = &[
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
-    #[error("short frame: no complete msgpack header")]
-    Short,
+    #[error("frame header cannot be read: {0}")]
+    Unreadable(#[from] rmpv::decode::Error),
     #[error("frame header is not a map")]
     NotAMap,
     #[error("frame header has no integer `t`")]
@@ -131,7 +131,7 @@ impl Header {
 
 pub fn decode(raw: &[u8]) -> Result<(Header, &[u8]), FrameError> {
     let mut cursor = raw;
-    let value = rmpv::decode::read_value(&mut cursor).map_err(|_| FrameError::Short)?;
+    let value = rmpv::decode::read_value(&mut cursor)?;
     let Value::Map(entries) = value else {
         return Err(FrameError::NotAMap);
     };

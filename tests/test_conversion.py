@@ -306,3 +306,47 @@ def test_dict_rows_are_counted(database: PythonDatabase, web: Any, client: duckd
     with pytest.raises(duckdb.Error, match="memory"):
         run_within(client, "SELECT sum(v) FROM db.large")
     assert run_within(client, "SELECT count(*) FROM db.small") == [(1000,)]
+
+
+@pytest.mark.parametrize(
+    "given, returns",
+    [
+        (pa.array(["1.005"]), "DECIMAL(10,2)"),
+        (pa.array(["1.005"]).dictionary_encode(), "DECIMAL(10,2)"),
+        (pa.array([1.5]).dictionary_encode(), int),
+        (pa.array([2**53 + 1]), float),
+        ([2**53 + 1], float),
+        (np.array([2**53 + 1]), float),
+    ],
+    ids=["text", "dictionary of text", "dictionary of floats", "arrow int", "int", "numpy int"],
+)
+def test_value_that_would_be_rounded(
+    database: PythonDatabase, db: duckdb.DuckDBPyConnection, given: Any, returns: object
+) -> None:
+    rows = pa.table({"v": given}) if isinstance(given, pa.Array) else {"v": given}
+    database.table("t", lambda: rows, returns={"v": returns})
+    with pytest.raises(duckdb.Error, match="does not fit exactly"):
+        run_within(db, "SELECT v FROM db.t")
+
+
+def test_text_that_fits_a_decimal(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
+    database.table("t", lambda: pa.table({"v": ["1.50", "-2", "1.500"]}), returns={"v": "DECIMAL(10,2)"})
+    assert run_within(db, "SELECT v FROM db.t") == [(Decimal("1.50"),), (Decimal("-2.00"),), (Decimal("1.50"),)]
+
+
+def test_error_of_the_hosts_is_logged_with_its_traceback(
+    database: PythonDatabase, db: duckdb.DuckDBPyConnection, caplog: pytest.LogCaptureFixture
+) -> None:
+    def deep_in_the_host() -> None:
+        raise KeyError("id")
+
+    def hook(_: object) -> None:
+        deep_in_the_host()
+
+    def table() -> dict[str, list[int]]:
+        return {"v": []}
+
+    database.table("t", table, returns={"v": int}, on_insert=hook)
+    with pytest.raises(duckdb.Error, match="KeyError"):
+        run_within(db, "INSERT INTO db.t VALUES (1)")
+    assert "deep_in_the_host" in caplog.text

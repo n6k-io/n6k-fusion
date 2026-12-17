@@ -138,7 +138,7 @@ pub fn runtime() -> Result<Arc<RuntimeEnv>> {
 
 /// Counts rows for as long as it lives: each allocation once, however many batches share it.
 #[derive(Debug)]
-pub struct Kept {
+pub struct RowReservation {
     held: MemoryReservation,
     seen: HashSet<usize>,
     /// Rows that are not this client's to count. Held, so that no other allocation takes the place of one.
@@ -147,15 +147,15 @@ pub struct Kept {
     free: HashSet<usize>,
 }
 
-impl Default for Kept {
+impl Default for RowReservation {
     fn default() -> Self {
         Self { held: reservation("rows"), seen: HashSet::new(), shared: Vec::new(), free: HashSet::new() }
     }
 }
 
-impl Kept {
+impl RowReservation {
     /// Does not count again what `others` do: they must live as long.
-    pub fn beside<'a>(others: impl IntoIterator<Item = &'a Arc<Kept>>) -> Self {
+    pub fn beside<'a>(others: impl IntoIterator<Item = &'a Arc<RowReservation>>) -> Self {
         let mut beside = Self::default();
         for kept in others {
             beside.seen.extend(&kept.seen);
@@ -169,7 +169,7 @@ impl Kept {
     pub fn sharing(shared: Vec<RecordBatch>) -> Self {
         let mut kept = Self::default();
         for column in shared.iter().flat_map(RecordBatch::columns) {
-            kept.unseen(&column.to_data());
+            kept.mark_seen_returning_new_bytes(&column.to_data());
         }
         kept.free = std::mem::take(&mut kept.seen);
         Self { shared, ..kept }
@@ -182,19 +182,19 @@ impl Kept {
     }
 
     pub fn add(&mut self, batch: &RecordBatch) -> Result<()> {
-        let bytes = batch.columns().iter().map(|column| self.unseen(&column.to_data())).sum();
+        let bytes = batch.columns().iter().map(|column| self.mark_seen_returning_new_bytes(&column.to_data())).sum();
         self.held.try_grow(bytes)
     }
 
     /// Those of the rows counted so far that are not `batches` have gone.
-    pub fn only<'a>(&mut self, batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<()> {
+    pub fn recount<'a>(&mut self, batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<()> {
         self.seen.clear();
         let columns = batches.into_iter().flat_map(RecordBatch::columns);
-        let bytes = columns.map(|column| self.unseen(&column.to_data())).sum();
+        let bytes = columns.map(|column| self.mark_seen_returning_new_bytes(&column.to_data())).sum();
         self.held.try_resize(bytes)
     }
 
-    fn unseen(&mut self, data: &ArrayData) -> usize {
+    fn mark_seen_returning_new_bytes(&mut self, data: &ArrayData) -> usize {
         let nulls = data.nulls().map(|nulls| nulls.buffer());
         let own: usize = data
             .buffers()
@@ -205,7 +205,7 @@ impl Kept {
                 if !self.free.contains(&at) && self.seen.insert(at) { buffer.capacity() } else { 0 }
             })
             .sum();
-        own + data.child_data().iter().map(|child| self.unseen(child)).sum::<usize>()
+        own + data.child_data().iter().map(|child| self.mark_seen_returning_new_bytes(child)).sum::<usize>()
     }
 }
 
@@ -272,7 +272,7 @@ impl ExecutionPlan for Counted {
 
     fn execute(&self, partition: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let held = MemoryConsumer::new("window").register(task.memory_pool());
-        let mut kept = Kept { held, ..Kept::default() };
+        let mut kept = RowReservation { held, ..RowReservation::default() };
         let schema: SchemaRef = self.schema();
         let rows = self.0.execute(partition, task)?.map(move |batch| {
             let batch = batch?;
@@ -325,17 +325,17 @@ mod tests {
     #[test]
     fn shared_rows_are_not_counted() {
         let shared = numbers();
-        let mut kept = Kept::sharing(vec![shared.clone()]);
+        let mut kept = RowReservation::sharing(vec![shared.clone()]);
         kept.add(&shared.slice(10, 10)).unwrap();
         assert_eq!(kept.held.size(), 0);
-        kept.only([&shared]).unwrap();
+        kept.recount([&shared]).unwrap();
         assert_eq!(kept.held.size(), 0);
         let own = numbers();
-        kept.only([&shared, &own]).unwrap();
-        assert_eq!(kept.held.size(), Kept::of([&own]).unwrap().held.size());
-        let mut beside = Kept::beside([&Arc::new(kept)]);
+        kept.recount([&shared, &own]).unwrap();
+        assert_eq!(kept.held.size(), RowReservation::of([&own]).unwrap().held.size());
+        let mut beside = RowReservation::beside([&Arc::new(kept)]);
         beside.add(&shared).unwrap();
-        beside.only([&shared]).unwrap();
+        beside.recount([&shared]).unwrap();
         assert_eq!(beside.held.size(), 0);
     }
 
@@ -343,14 +343,14 @@ mod tests {
     fn rows_that_share_memory_are_counted_once() {
         let whole = numbers();
         let bytes = whole.column(0).to_data().buffers()[0].capacity();
-        let first = Arc::new(Kept::of([&whole, &whole.slice(0, 10), &whole.slice(500, 10)]).unwrap());
+        let first = Arc::new(RowReservation::of([&whole, &whole.slice(0, 10), &whole.slice(500, 10)]).unwrap());
         assert_eq!(first.held.size(), bytes);
-        let mut second = Kept::beside([&first]);
+        let mut second = RowReservation::beside([&first]);
         second.add(&whole).unwrap();
         assert_eq!(second.held.size(), 0);
-        second.only([&whole]).unwrap();
+        second.recount([&whole]).unwrap();
         assert_eq!(second.held.size(), bytes);
-        second.only([]).unwrap();
+        second.recount([]).unwrap();
         assert_eq!(second.held.size(), 0);
     }
 }

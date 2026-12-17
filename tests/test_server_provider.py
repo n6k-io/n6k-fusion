@@ -13,7 +13,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import EVERYTHING, ITEMS, add_postgres, connect, finalize, hello, recv, run_within
+from helpers import EVERYTHING, ITEMS, add_postgres, connect, hello, recv, run_within, wait_until_open
 from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
 from n6k_protocol import pack_frame
 from providers import PROVIDERS, Grants, Provider, Row, table_of
@@ -31,7 +31,7 @@ def tables(client: duckdb.DuckDBPyConnection) -> list[object]:
     return [row[0] for row in found]
 
 
-def soon(value: Callable[[], object], expected: object) -> None:
+def assert_eventually_equals(value: Callable[[], object], expected: object) -> None:
     """The client drops what it knew when the server's notice reaches it."""
     deadline = time.monotonic() + 5
     while value() != expected:
@@ -59,7 +59,7 @@ def test_table_the_inner_server_does_not_grant(server: Server) -> None:
     inner.add("a", items(), grants={})
     with pytest.raises(ValueError, match="main.items"):
         server.add("d", inner.provider("a"), grants=READ)
-        finalize(server)
+        wait_until_open(server)
 
 
 async def listed(host: str, path: str) -> list[str]:
@@ -134,7 +134,7 @@ def test_changes_reach_attached_clients(server: Server, host: str) -> None:
     client = connect(host, "ann/1")
     assert tables(client) == ["items"]
     functions.table("main.more", lambda: table_of(ROWS))
-    soon(lambda: tables(client), ["items", "more"])
+    assert_eventually_equals(lambda: tables(client), ["items", "more"])
     assert ids(client, "d.main.more") == [2, 3]
 
 
@@ -165,7 +165,7 @@ def test_inner_grants_change(server: Server, host: str, caplog: pytest.LogCaptur
     with pytest.raises(duckdb.Error):
         ids(client)
     inner.set_grants("a", READ)
-    soon(lambda: tables(client), ["items"])
+    assert_eventually_equals(lambda: tables(client), ["items"])
     assert ids(client) == [2, 3]
 
 
@@ -191,15 +191,15 @@ def test_inner_removal(server: Server, host: str) -> None:
     with pytest.raises(duckdb.Error, match="no database named d"):
         ids(client)
     for gone, name in ((server, "d"), (server, "e"), (second, "b")):
-        with pytest.raises(ValueError, match=name):
+        with pytest.raises(ValueError, match=f"no database named {name} is served"):
             gone.remove(name)
-    with pytest.raises(ValueError, match="a"):
+    with pytest.raises(ValueError, match="the server it is of no longer serves a"):
         server.add("d", provider, grants=READ)
-        finalize(server)
+        wait_until_open(server)
     server.remove("d")
     first.add("a", items(), grants=READ)
     server.add("d", first.provider("a"), grants=READ)
-    finalize(server)
+    wait_until_open(server)
     assert ids(client) == [1, 2, 3]
 
 
@@ -222,7 +222,7 @@ def test_sync_through_a_server_the_host_let_go_of(server: Server, host: str, adm
     assert ids(client, "d.public.users") == [1, 3]
     admin.execute("ALTER TABLE public.users ADD COLUMN age integer DEFAULT 30")
     postgres.sync()
-    soon(lambda: len(run_within(client, "SELECT * FROM d.public.users LIMIT 1")[0]), 4)
+    assert_eventually_equals(lambda: len(run_within(client, "SELECT * FROM d.public.users LIMIT 1")[0]), 4)
     assert ids(client, "d.public.users") == [1, 3]
 
 
@@ -234,7 +234,7 @@ def test_servers_are_collected() -> None:
     gc.disable()
     try:
         del inner, outer
-        soon(lambda: [ref() for ref in gone], [None, None])
+        assert_eventually_equals(lambda: [ref() for ref in gone], [None, None])
     finally:
         gc.enable()
 
@@ -245,7 +245,7 @@ def test_unknown_name() -> None:
 
 
 @pytest.mark.parametrize("kind", ["functions", "postgres"])
-def test_transaction(kind: str, server: Server, host: str, pg_tables: None) -> None:
+def test_transaction(kind: str, server: Server, host: str, reset_postgres: None) -> None:
     provider: Provider = PROVIDERS[kind]()
     inner = Server()
     inner.add("a", provider.make(ROWS), grants=EVERYTHING)

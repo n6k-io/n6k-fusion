@@ -1,6 +1,7 @@
 //! A link: one transaction on the remote, and the statements it runs, one at a time.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::ipc::reader::StreamDecoder;
@@ -10,14 +11,14 @@ use datafusion::error::{DataFusionError, Result};
 use n6k_fusion_core::write::Rows;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::stream::{
-    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, frame_rows, slice_stream, split_payload, stream_credit,
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, PlanFrame, frame_rows, slice_stream, split_payload, stream_credit,
     stream_data_frames, stream_end, stream_payload,
 };
 use rmpv::Value;
-use serde_json::Value as Json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::client::{Frame, Lent, Of, RemoteError};
+use crate::client::{AnswerTo, Frame, Lent, RemoteError};
+use crate::plan::Statement;
 
 /// What the remote says of a statement.
 enum Said {
@@ -46,13 +47,17 @@ pub struct Link {
     first: i64,
     next: i64,
     running: bool,
+    /// The statement that runs is all of its transaction: the link's end is its own.
+    alone: bool,
     over: bool,
+    /// Why a statement failed, which no one may have waited to hear.
+    failure: Option<Arc<DataFusionError>>,
 }
 
 impl Link {
     pub fn open(lent: Lent, ns: i64) -> Result<Self, RemoteError> {
-        let id = lent.number();
-        let frames = lent.answers(Of::Link(ns, id))?;
+        let id = lent.next_number();
+        let frames = lent.subscribe_answers(AnswerTo::Link(ns, id))?;
         let link = Self {
             lent,
             ns,
@@ -66,7 +71,9 @@ impl Link {
             first: 0,
             next: 0,
             running: false,
+            alone: false,
             over: false,
+            failure: None,
         };
         link.tell(FT_LINK_OPEN)?;
         Ok(link)
@@ -85,30 +92,57 @@ impl Link {
 
     /// Runs a statement whose slices are numbered from 0, as they are to what calls this. `alone`: it is all of its
     /// transaction.
-    pub fn run(&mut self, mut plan: Json, alone: bool) -> Result<(), RemoteError> {
+    pub fn start(&mut self, statement: &Statement, alone: bool) -> Result<()> {
+        self.ensure_idle()?;
         (self.running, self.arrow, self.stashed, self.ended) = (true, HashMap::new(), VecDeque::new(), HashSet::new());
-        let count = plan["relations"].as_array().map_or(0, Vec::len) as i64;
-        (self.first, self.next) = (self.next, self.next + count);
-        renumber(&mut plan, self.first);
-        let ids: Vec<String> = (self.first..self.next).map(|id| id.to_string()).collect();
-        self.control(&format!("PLAN\n{}\n1\n{}\n{plan}", i32::from(alone), ids.join(",")))
+        self.alone = alone;
+        (self.first, self.next) = (self.next, self.next + statement.slices() as i64);
+        let frame = PlanFrame {
+            ends_transaction: alone,
+            streams: 1,
+            slices: (self.first..self.next).collect(),
+            plan: statement.plan(self.first).to_string(),
+        };
+        Ok(self.control(&frame.text())?)
     }
 
-    async fn said(&mut self) -> Result<Said> {
+    /// The remote ignores what is sent on a link that has ended, so an answer would never come.
+    fn ensure_idle(&self) -> Result<()> {
+        if let Some(failure) = &self.failure {
+            return Err(DataFusionError::Shared(Arc::clone(failure)));
+        }
+        if self.over {
+            return Err(RemoteError::unexpected("the end of a transaction that goes on").into());
+        }
+        if self.running {
+            return Err(DataFusionError::Internal("a statement on a link that still runs one".to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Result<Said> {
         if let Some(said) = self.stashed.pop_front() {
             return Ok(said);
         }
-        self.heard().await
+        self.receive_event().await
     }
 
-    async fn heard(&mut self) -> Result<Said> {
+    async fn receive_event(&mut self) -> Result<Said> {
+        self.read_event().await.map_err(|error| {
+            let failure = Arc::new(error);
+            self.failure = Some(Arc::clone(&failure));
+            DataFusionError::Shared(failure)
+        })
+    }
+
+    async fn read_event(&mut self) -> Result<Said> {
         loop {
             let Some(Frame { header, body }) = self.frames.recv().await else {
                 self.over = true;
                 return Err(self.lent.lost().into());
             };
             let stream = header.int("stream").unwrap_or(CONTROL_STREAM);
-            let failed = header.str("exception_message").is_some();
+            let failed = ["exception_type", "exception_message"].iter().any(|key| header.str(key).is_some());
             match header.frame_type() {
                 FT_LINK_END => {
                     self.over = true;
@@ -125,7 +159,7 @@ impl Link {
                     }
                     let payload = self.partial.remove(&stream).expect("just added to");
                     if stream == CONTROL_STREAM {
-                        return self.answered(&payload);
+                        return self.parse_control(&payload);
                     }
                     return self.rows(stream, payload);
                 }
@@ -134,7 +168,7 @@ impl Link {
         }
     }
 
-    fn answered(&mut self, payload: &[u8]) -> Result<Said> {
+    fn parse_control(&mut self, payload: &[u8]) -> Result<Said> {
         let (said, _) = split_payload(payload).map_err(|e| RemoteError::unexpected(e.message))?;
         if said == CROSSING_DONE {
             return Ok(Said::Done);
@@ -167,7 +201,7 @@ impl Link {
             return Ok(None);
         }
         loop {
-            match self.said().await? {
+            match self.next_event().await? {
                 Said::Rows(of, batches) => {
                     self.lent.send(stream_credit(self.ns, self.id, of, 1))?;
                     if of == stream && !batches.is_empty() {
@@ -181,8 +215,7 @@ impl Link {
                     }
                 }
                 Said::Over => {
-                    self.running = false;
-                    return Ok(None);
+                    return Err(RemoteError::unexpected("the end of a statement before the end of its rows").into());
                 }
                 Said::Done => return Err(RemoteError::unexpected("the end of a statement before its rows").into()),
             }
@@ -190,12 +223,16 @@ impl Link {
     }
 
     /// Waits for the statement's end, and lets go of what else it sends.
-    pub async fn finish(&mut self) -> Result<()> {
+    pub async fn discard_rest(&mut self) -> Result<()> {
         while self.running {
-            match self.said().await? {
+            match self.next_event().await? {
                 Said::Rows(of, _) => self.lent.send(stream_credit(self.ns, self.id, of, 1))?,
                 Said::Ended(_) => {}
-                Said::Done | Said::Over => self.running = false,
+                Said::Done => self.running = false,
+                Said::Over if self.alone => self.running = false,
+                Said::Over => {
+                    return Err(RemoteError::unexpected("the end of a transaction before it was done").into());
+                }
             }
         }
         Ok(())
@@ -211,7 +248,7 @@ impl Link {
             let most = frame_rows(batch);
             for offset in (0..batch.num_rows()).step_by(most) {
                 while self.credits[&stream] == 0 {
-                    let said = self.heard().await?;
+                    let said = self.receive_event().await?;
                     if matches!(said, Said::Over) {
                         return Err(RemoteError::unexpected("the end of a transaction that still writes").into());
                     }
@@ -236,9 +273,10 @@ impl Link {
     }
 
     pub async fn commit(&mut self) -> Result<()> {
-        self.running = true;
+        self.ensure_idle()?;
+        (self.running, self.alone) = (true, false);
         self.control(CROSSING_COMMIT)?;
-        self.finish().await.map_err(|error| match self.lent.is_lost() {
+        self.discard_rest().await.map_err(|error| match self.lent.is_lost() {
             true => DataFusionError::from(RemoteError::Said {
                 kind: "Transaction".to_owned(),
                 message:
@@ -251,26 +289,10 @@ impl Link {
     }
 }
 
-/// Slices, and the seams whose rows come on their streams.
-fn renumber(node: &mut Json, first: i64) {
-    match node {
-        Json::Object(map) => {
-            let kind = map.get("@type").and_then(Json::as_str).unwrap_or_default();
-            if kind.ends_with("crossing.Slice") || kind.ends_with("crossing.Seam") {
-                let id = map.get("id").and_then(Json::as_i64).unwrap_or(0);
-                map.insert("id".to_owned(), (first + id).into());
-            }
-            map.values_mut().for_each(|v| renumber(v, first));
-        }
-        Json::Array(items) => items.iter_mut().for_each(|v| renumber(v, first)),
-        _ => {}
-    }
-}
-
 impl Drop for Link {
     /// What has not been committed is rolled back.
     fn drop(&mut self) {
-        self.lent.forget(Of::Link(self.ns, self.id));
+        self.lent.forget(AnswerTo::Link(self.ns, self.id));
         if !self.over {
             let _ = self.tell(FT_LINK_CANCEL);
         }

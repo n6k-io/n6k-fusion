@@ -1,4 +1,0 @@
-catalogs:
-  lake:
-    tables:
-      events: { select: "status = 'open'" }

@@ -6,8 +6,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchReader};
 use datafusion::common::ScalarValue;
 use n6k_fusion_core::context::{self, outside_limits};
-use n6k_fusion_core::held::Scan;
-use n6k_fusion_core::memory::Kept;
+use n6k_fusion_core::memory::RowReservation;
+use n6k_fusion_core::store::ScannedRows;
 use pyo3::BoundObject;
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -51,6 +51,23 @@ fn in_context<T>(py: Python<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult
     let done = work();
     host.call_method1("leave", (token,))?;
     done
+}
+
+/// What a client is told of an error in the host's code, which is logged with its traceback.
+pub fn logged(error: &PyErr) -> String {
+    let said = error.to_string();
+    Python::attach(|py| {
+        let log = || {
+            let exc_info = PyDict::new(py);
+            exc_info.set_item("exc_info", error.value(py))?;
+            let logger = py.import("logging")?.call_method1("getLogger", ("n6k_fusion",))?;
+            logger.call_method("error", ("a function of the host's raised",), Some(&exc_info))
+        };
+        if let Err(error) = log() {
+            error.write_unraisable(py, None);
+        }
+    });
+    said
 }
 
 /// `function(*args)`
@@ -103,13 +120,13 @@ impl PyLoaded {
 }
 
 /// The rows `function()` returns, which may be `Loaded`.
-pub fn call_for_scan(py: Python<'_>, function: &Py<PyAny>, expected: &Expected) -> PyResult<Scan> {
+pub fn call_for_scan(py: Python<'_>, function: &Py<PyAny>, expected: &Expected) -> PyResult<ScannedRows> {
     in_context(py, || {
         let rows = function.bind(py).call0()?;
         if let Ok(loaded) = rows.cast::<PyLoaded>() {
-            return Ok(Scan { batches: loaded.get().batches.clone(), shared: true });
+            return Ok(ScannedRows { batches: loaded.get().batches.clone(), shared: true });
         }
-        expected.batches_of(&rows).map(Scan::from)
+        expected.batches_of(&rows).map(ScannedRows::from)
     })
 }
 
@@ -124,7 +141,7 @@ impl Expected {
     /// Of a dict of columns, or anything with `__arrow_c_stream__`, as far as the client's memory goes. Columns are found
     /// by name, and others left out.
     pub fn batches_of(&self, rows: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
-        let mut kept = Kept::default();
+        let mut kept = RowReservation::default();
         let mut batches = Vec::new();
         let mut keep = |batch: RecordBatch| {
             kept.add(&batch).map_err(|e| PyMemoryError::new_err(e.to_string()))?;

@@ -85,8 +85,8 @@ impl Events {
         self.start(Kind::Connection, &Context::default()).end(Outcome::Error, Some(error));
     }
 
-    pub fn start(&self, kind: Kind, context: &Context) -> Entry {
-        Entry {
+    pub fn start(&self, kind: Kind, context: &Context) -> PendingEvent {
+        PendingEvent {
             events: self.clone(),
             since: Instant::now(),
             event: Some(Event {
@@ -107,13 +107,13 @@ impl Events {
 }
 
 /// Something under way. Dropped before `end`, it was cancelled.
-pub struct Entry {
+pub struct PendingEvent {
     events: Events,
     since: Instant,
     event: Option<Event>,
 }
 
-impl Entry {
+impl PendingEvent {
     /// Nothing, once it has ended.
     pub fn note(&mut self, fact: impl FnOnce(&mut Event)) {
         if let Some(event) = &mut self.event {
@@ -134,7 +134,7 @@ impl Entry {
     }
 }
 
-impl Drop for Entry {
+impl Drop for PendingEvent {
     fn drop(&mut self) {
         self.end(Outcome::Cancelled, None);
     }
@@ -160,12 +160,12 @@ impl Ending {
 
 /// A transaction's, from its first statement.
 #[derive(Default)]
-pub struct Transacting {
-    entry: Mutex<Option<Entry>>,
+pub struct TransactionLog {
+    entry: Mutex<Option<PendingEvent>>,
     ending: OnceLock<Ending>,
 }
 
-impl Transacting {
+impl TransactionLog {
     pub fn start(&self, events: &Events, context: &Context) {
         let mut entry = self.entry.lock().expect("entry lock poisoned");
         if entry.is_none() && self.ending.get().is_none() {

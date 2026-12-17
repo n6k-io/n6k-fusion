@@ -1,12 +1,13 @@
 """One server, several named databases: each ATTACH reaches only the one it names."""
 
 import asyncio
+import time
 
 import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import EVERYTHING, connect, finalize, hello, recv, run_within
+from helpers import EVERYTHING, connect, hello, recv, run_within, wait_until_open
 from n6k_fusion import Postgres, PythonDatabase, Server
 from n6k_protocol import pack_frame, unpack_frame
 from providers import PROVIDERS, Grants, Provider, Row
@@ -149,7 +150,7 @@ def test_removed_database_refuses_the_next_statement(provider: Provider, server:
         connect(host, "ann/1")
 
     server.add("d", provider.make(ROWS), grants=GRANTED)
-    finalize(server)
+    wait_until_open(server)
     assert ids(client) == [1, 2]
 
 
@@ -164,7 +165,7 @@ def test_database_put_back_for_others_is_gone(server: Server, host: str) -> None
         ids(client)
 
 
-def test_sync_keeps_who_a_database_is_for(server: Server, host: str, pg_tables: None) -> None:
+def test_sync_keeps_who_a_database_is_for(server: Server, host: str, reset_postgres: None) -> None:
     upstream = PROVIDERS["postgres"]().make(ROWS)
     assert isinstance(upstream, Postgres)
     server.add("d", upstream, grants=GRANTED, include="$sub = 'hr'")
@@ -199,3 +200,14 @@ async def test_include_conditions(server: Server, host: str, include: str, there
     server.add("d", PythonDatabase(), grants={}, include=include)
     names, _ = await listed(host, "ann/4/ws")
     assert names == (["d", "db"] if there else ["db"])
+
+
+@pytest.mark.parametrize("include, told", [("$missing = 1", False), ("$sub", True)], ids=["missing", "no condition"])
+def test_include_that_fails_is_logged(
+    server: Server, host: str, caplog: pytest.LogCaptureFixture, include: str, told: bool
+) -> None:
+    server.add("d", PythonDatabase(), grants={}, include=include)
+    with pytest.raises(duckdb.Error, match="no database named d"):
+        connect(host, "ann/1")
+    time.sleep(0.2)
+    assert ("not a condition" in caplog.text) is told

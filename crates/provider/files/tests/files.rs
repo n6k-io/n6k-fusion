@@ -145,12 +145,12 @@ fn added_table_is_there_beside_the_rest() {
         let files = Files::make(&[row(1, "ann", 1.0, "x")]).await;
         let path = files._directory.path().join("hidden.parquet").display().to_string();
         let add = |name: &str, path: &str| ("main".to_owned(), name.to_owned(), path.to_owned());
-        let more = files.database.added(add("more", &path)).await.unwrap();
+        let more = files.database.with_table(add("more", &path)).await.unwrap();
         assert_eq!(names(&more), ["items", "hidden", "more"]);
         let (again, _) = more.reopened().await.unwrap().unwrap();
         assert_eq!(names(&*again), ["items", "hidden", "more"]);
         for (bad, why) in [(add("more", &path), "already"), (add("none", "/none/*.parquet"), "no files")] {
-            let error = more.added(bad).await.err().expect(why);
+            let error = more.with_table(bad).await.err().expect(why);
             assert!(error.contains(why), "{error}");
         }
     });

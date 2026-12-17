@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{Database, TableInfo};
-use n6k_fusion_core::held::{Scan, Store};
+use n6k_fusion_core::store::{ScannedRows, Store};
 use n6k_fusion_core::write::Rows;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Memory, Row, SECRET, batch, row};
@@ -20,7 +20,7 @@ fn hidden() -> RecordBatch {
 struct Held(Arc<Memory>);
 
 impl TableFunction for Held {
-    fn batches(&self) -> Result<Scan, String> {
+    fn batches(&self) -> Result<ScannedRows, String> {
         Ok(vec![batch(&self.0.stored())].into())
     }
 }
@@ -28,7 +28,7 @@ impl TableFunction for Held {
 struct Hidden;
 
 impl TableFunction for Hidden {
-    fn batches(&self) -> Result<Scan, String> {
+    fn batches(&self) -> Result<ScannedRows, String> {
         Ok(vec![hidden()].into())
     }
 }

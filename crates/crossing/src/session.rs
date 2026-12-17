@@ -1,18 +1,21 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use datafusion::catalog::memory::{MemTable, MemoryCatalogProvider, MemorySchemaProvider};
-use datafusion::catalog::{CatalogProvider, SchemaProvider};
+use async_trait::async_trait;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::catalog::memory::MemTable;
+use datafusion::catalog::{Session as DataFusionSession, TableProvider};
+use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::logical_expr::{Expr, TableType};
 use datafusion::optimizer::Optimizer;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_federation::{FederationOptimizerRule, FederationOptions};
 
-use crate::error::LinkError;
 use crate::stream::MAX_FRAME_ROWS;
 use n6k_fusion_core::checked::Checked;
 use n6k_fusion_core::context;
-use n6k_fusion_core::database::Database;
+use n6k_fusion_core::database::{Database, TableInfo};
 use n6k_fusion_core::fence;
 use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::split::{self, Part};
@@ -20,78 +23,116 @@ use n6k_fusion_core::transaction::Transactions;
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::Rows;
 
-/// Where a session holds the rows a client sends for a statement: the catalog, then the schema, of tables named by
-/// their seam. `check_plan` has run before a plan names one, so a client cannot.
+/// The catalog, then the schema, of the rows a client sends, which are tables named by their seam.
 pub const SEAMS: (&str, &str) = ("n6k seams", "main");
 
-/// A DataFusion session holding `databases`, each under its name, with the rows their grants let a client see; the
-/// first is the default catalog.
-pub fn session(
-    databases: &[(String, Arc<dyn Database>)],
-    transactions: Option<&Arc<Transactions>>,
-    seams: &HashMap<i64, Rows>,
-) -> Result<SessionContext, LinkError> {
-    let default = &databases[0].0;
-    let config = SessionConfig::new()
-        .with_default_catalog_and_schema(default, "main")
-        .with_batch_size(MAX_FRAME_ROWS)
-        .with_option_extension(FederationOptions::default());
-    // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
-    // It runs after DataFusion's own, so upstreams are given plans already optimised.
-    let mut rules = Optimizer::new().rules;
-    rules.push(Arc::new(FederationOptimizerRule::new()));
-    rules.push(Arc::new(Checked));
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_optimizer_rules(rules)
-        .with_query_planner(Arc::new(fence::Planner))
-        .with_default_features()
-        .with_runtime_env(memory::runtime()?)
-        .with_physical_optimizer_rule(Arc::new(CountWindows))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
-    for (name, database) in databases {
-        let part = Arc::new(Part {
-            name: name.clone(),
-            database: Arc::clone(database),
-            transactions: transactions.cloned(),
-            scope: context::current().unwrap_or_default(),
-        });
-        let catalog = match ctx.catalog(name) {
-            Some(catalog) => catalog,
-            None => {
-                let catalog = Arc::new(MemoryCatalogProvider::new());
-                ctx.register_catalog(name, catalog.clone());
-                catalog
-            }
+/// What one statement reads: the databases open on its socket, its link's own first.
+pub struct Session {
+    pub context: SessionContext,
+    parts: Vec<Arc<Part>>,
+    /// The databases open on its socket that are not there any more, and why.
+    gone: Vec<(String, String)>,
+}
+
+impl Session {
+    pub fn new(
+        databases: Vec<(String, Arc<dyn Database>)>,
+        gone: Vec<(String, String)>,
+        transactions: Option<&Arc<Transactions>>,
+    ) -> Result<Self> {
+        let config =
+            SessionConfig::new().with_batch_size(MAX_FRAME_ROWS).with_option_extension(FederationOptions::default());
+        // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
+        // It runs after DataFusion's own, so upstreams are given plans already optimised.
+        let mut rules = Optimizer::new().rules;
+        rules.push(Arc::new(FederationOptimizerRule::new()));
+        rules.push(Arc::new(Checked));
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_optimizer_rules(rules)
+            .with_query_planner(Arc::new(fence::Planner))
+            .with_default_features()
+            .with_runtime_env(memory::runtime()?)
+            .with_physical_optimizer_rule(Arc::new(CountWindows))
+            .build();
+        let part = |(name, database)| {
+            let transactions = transactions.cloned();
+            Arc::new(Part { name, database, transactions, scope: context::current().unwrap_or_default() })
         };
-        for table in database.tables() {
-            let schema = match catalog.schema(&table.schema) {
-                Some(schema) => schema,
-                None => {
-                    let schema = Arc::new(MemorySchemaProvider::new());
-                    catalog.register_schema(&table.schema, schema.clone())?;
-                    schema
-                }
-            };
-            let grant = database.grant(&table.schema, &table.name, "select");
-            if grant.given() {
-                let visible = grant.filter().cloned();
-                let provider = match database.view(&table.schema, &table.name) {
-                    Some(plan) => view::table(&part, &table, plan?, visible)?,
-                    None => split::table(&part, table.readable(), visible),
-                };
-                schema.register_table(table.name, provider)?;
-            }
+        let parts = databases.into_iter().map(part).collect();
+        Ok(Self { context: SessionContext::new_with_state(state), parts, gone })
+    }
+
+    pub fn why_gone(&self, catalog: &str) -> Option<&str> {
+        self.gone.iter().find(|(name, _)| name == catalog).map(|(_, why)| why.as_str())
+    }
+
+    /// A table the client may name: without a catalog, one of the link's own database.
+    pub fn find(&self, catalog: Option<&str>, schema: &str, table: &str) -> Option<(&Arc<Part>, TableInfo)> {
+        let part = match catalog {
+            Some(catalog) => self.parts.iter().find(|part| part.name == catalog)?,
+            None => self.parts.first()?,
+        };
+        Some((part, part.database.table(schema, table)?))
+    }
+
+    /// The rows of `table` that its grants let a client see; `None` if it may read none.
+    pub fn provider(part: &Arc<Part>, table: &TableInfo) -> Result<Option<Arc<dyn TableProvider>>> {
+        let grant = part.database.grant(&table.schema, &table.name, "select");
+        if !grant.given() {
+            return Ok(None);
         }
+        let visible = grant.filter().cloned();
+        Ok(Some(match part.database.view(&table.schema, &table.name) {
+            Some(plan) => view::table(part, table, plan?, visible)?,
+            None => split::table(part, table.readable(), visible),
+        }))
     }
-    let schema = Arc::new(MemorySchemaProvider::new());
-    for (seam, rows) in seams {
-        let table = MemTable::try_new(Arc::clone(&rows.schema), vec![rows.batches.clone()])?;
-        schema.register_table(seam.to_string(), Arc::new(table))?;
+}
+
+/// Rows the client sends, which a plan may name before they have come.
+#[derive(Debug)]
+pub struct Seam {
+    pub id: i64,
+    pub schema: SchemaRef,
+    rows: OnceLock<Rows>,
+}
+
+impl Seam {
+    pub fn new(id: i64, schema: &Schema) -> Self {
+        let nullable = schema.fields().iter().map(|f| f.as_ref().clone().with_nullable(true));
+        Self { id, schema: Arc::new(Schema::new(nullable.collect::<Vec<_>>())), rows: OnceLock::new() }
     }
-    let catalog = Arc::new(MemoryCatalogProvider::new());
-    catalog.register_schema(SEAMS.1, schema)?;
-    ctx.register_catalog(SEAMS.0, catalog);
-    Ok(ctx)
+
+    pub fn fill(&self, rows: Rows) {
+        let _ = self.rows.set(rows);
+    }
+
+    pub fn rows(&self) -> Option<&Rows> {
+        self.rows.get()
+    }
+}
+
+#[async_trait]
+impl TableProvider for Seam {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        session: &dyn DataFusionSession,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let rows =
+            self.rows().ok_or_else(|| DataFusionError::Internal("rows were read before they came".to_owned()))?;
+        let rows = MemTable::try_new(Arc::clone(&rows.schema), vec![rows.batches.clone()])?;
+        rows.scan(session, projection, filters, limit).await
+    }
 }

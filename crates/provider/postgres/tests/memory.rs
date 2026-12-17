@@ -4,10 +4,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::memory::ServerMemory;
-use n6k_fusion_crossing::frame::{FT_LINK_END, FT_STREAM_CREDIT};
-use n6k_fusion_testing::client::{Client, ROWS, payload};
+use n6k_fusion_crossing::frame::{FT_LINK_CLOSE, FT_LINK_END, FT_STREAM_CREDIT, FT_STREAM_DATA};
+use n6k_fusion_testing::client::{CONTROL, Client, Link, ROWS, payload};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, batch, items};
 use n6k_fusion_testing::plans::{Functions, WIDTH, all_of, captured, field, inserting, literal, select, table};
@@ -122,9 +121,32 @@ async fn wide_rows_are_read_a_few_at_a_time() {
     let served = serving_within(ServerMemory::new(1024 * MB, 32 * MB), [("pg", postgres.database())]);
     let mut client = Client::new(&served, &["pg"]).await;
     let all = all_of(&["pg", "main", "items"]);
-    let count = |rows: Vec<RecordBatch>| rows.iter().map(RecordBatch::num_rows).sum::<usize>();
-    assert_eq!(count(client.with_patience(60).alone(1, &all).await.unwrap()), 2000);
-    let link = client.link(1, None);
-    assert_eq!(count(client.run(link, &all).await.unwrap()), 2000);
-    client.end(link, "COMMIT").await.unwrap();
+    client.with_patience(60);
+    for ends_transaction in [0, 1] {
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n{ends_transaction}\n1\n0\n{all}"));
+        let (sent, grew) = grew(read_and_let_go(&mut client, link)).await;
+        assert!(sent >= 2000 * 40_000, "{sent} bytes were sent");
+        assert!(grew < 64, "{grew} MB were held");
+        client.on(FT_LINK_CLOSE, link, Vec::new());
+    }
+}
+
+/// How many bytes of rows a statement sends. `Client::reply` would hold them all.
+async fn read_and_let_go(client: &mut Client, link: Link) -> usize {
+    let mut sent = 0;
+    loop {
+        let (header, body) = client.recv().await;
+        assert_eq!(header.str("exception_message"), None);
+        match (header.frame_type(), header.int("stream")) {
+            (FT_STREAM_DATA, Some(CONTROL)) | (FT_LINK_END, _) => return sent,
+            (FT_STREAM_DATA, Some(stream)) => {
+                sent += body.len();
+                if header.bool("fin") == Some(true) {
+                    client.on(FT_STREAM_CREDIT, link, vec![("stream", stream.into()), ("n", 1.into())]);
+                }
+            }
+            _ => {}
+        }
+    }
 }

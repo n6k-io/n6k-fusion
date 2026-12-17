@@ -6,7 +6,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import ITEMS, finalize, run_within
+from helpers import ITEMS, run_within, wait_until_open
 from n6k_fusion import PythonDatabase, Server
 from test_writes import Recorder
 
@@ -41,7 +41,7 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
     recorder = serve({"main.items": {"select": True}})
     verbs = client.execute("SELECT verbs FROM n6k_table_permissions('g') WHERE name = 'items'").fetchall()
     assert verbs == [(["select"],)]
-    with pytest.raises(duckdb.Error):
+    with pytest.raises(duckdb.Error, match="does not have 'insert' permission"):
         run_within(client, "INSERT INTO g.main.items VALUES (7, 'no', 1.0, 'x')")
     assert recorder.calls == []
 
@@ -61,6 +61,7 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
         ({"main.items": {"update": {}}}, "update"),
         ({"main.items": {"insert": {"using": "id = 1"}}}, "'check'"),
         ({"main.items": {"select": {"using": "id = 1"}}}, "select"),
+        ({"items": {"select": "id = 1"}, "main.items": {"select": True}}, "main.items: select is granted twice"),
     ],
 )
 def test_bad_grants_fail_at_opening(server: Server, grants: dict[str, dict[str, Any]], message: str) -> None:
@@ -68,4 +69,4 @@ def test_bad_grants_fail_at_opening(server: Server, grants: dict[str, dict[str, 
     database.table("main.items", lambda: ROWS)
     with pytest.raises(ValueError, match=message):
         server.add("g", database, grants=grants)
-        finalize(server)
+        wait_until_open(server)

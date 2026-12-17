@@ -14,7 +14,7 @@ import websockets
 from conftest import Web
 from helpers import client as plain_client
 from helpers import connect, hello, recv, run_within
-from n6k_fusion import ConnectN6k, Event, PythonDatabase, Server, context
+from n6k_fusion import Event, N6kRemote, PythonDatabase, Server, context
 from n6k_protocol import pack_frame
 
 N = pa.schema([pa.field("n", pa.int64())])
@@ -82,9 +82,10 @@ class Endless:
     def __init__(self) -> None:
         self.go = threading.Semaphore(0)
         self.given = 0
-        self.ended = threading.Event()
+        self.begun, self.ended = threading.Event(), threading.Event()
 
     def sync(self) -> Iterator[pa.Table]:
+        self.begun.set()
         try:
             while True:
                 while not self.go.acquire(timeout=0.02):
@@ -96,6 +97,7 @@ class Endless:
             self.ended.set()
 
     async def later(self) -> AsyncIterator[pa.Table]:
+        self.begun.set()
         try:
             while True:
                 while not self.go.acquire(blocking=False):
@@ -136,7 +138,7 @@ async def test_it_is_stopped(endless: Endless, host: str, how: str, started: boo
         endless.go.release()
         assert await call.take() == [0]
     else:
-        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(endless.begun.wait, 5)
     if how == "cancel":
         await call.cancel()
         assert await call.take() == END
@@ -151,7 +153,8 @@ async def test_slow_client_holds_it_back(endless: Endless, host: str) -> None:
     call = Call(await opened(host))
     await call.start("f")
     assert await call.take() == SCHEMA
-    await asyncio.sleep(0.3)
+    await asyncio.to_thread(until, lambda: endless.given >= 9)
+    await asyncio.sleep(0.1)
     # Eight are sent on credit, and one waits for it.
     assert endless.given == 9
     for n in range(8):
@@ -360,18 +363,18 @@ async def test_many_quiet_streams_hold_up_no_one(database: PythonDatabase, host:
 
 
 async def test_through_another_server(web: Web, endless: Endless, database: PythonDatabase) -> None:
-    def context_of(number: int) -> str:
+    def address_of(number: int) -> str:
         return f"127.0.0.1:{web.port}/{number}"
 
     remote, near = Server(), Server()
     remote.add("src", database)
     numbers = next(web.numbers), next(web.numbers)
     web.servers[numbers[0]] = remote
-    url = f"n6k://{context_of(numbers[0])}/ann/1"
-    near.add("db", ConnectN6k(url).provider("src", grants={"*": {"call": True}}))
+    url = f"n6k://{address_of(numbers[0])}/ann/1"
+    near.add("db", N6kRemote(url).provider("src", grants={"*": {"call": True}}))
     web.servers[numbers[1]] = near
-    await near.finalize()
-    call = Call(await opened(context_of(numbers[1])))
+    await near.wait_until_open()
+    call = Call(await opened(address_of(numbers[1])))
     await call.start("f")
     assert await call.take() == SCHEMA
     endless.go.release(1000)

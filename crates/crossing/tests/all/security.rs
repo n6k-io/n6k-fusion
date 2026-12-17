@@ -76,6 +76,7 @@ fn sql_requests_are_refused() {
             client.send([request, vec![("sql", "SELECT 1".into())]].concat(), &[]);
             let (answer, _) = client.recv().await;
             assert_eq!((answer.frame_type(), answer.int("id"), answer.int("ns")), (FT_ERR, Some(1), Some(1)));
+            assert_eq!(answer.str("exception_message"), Some(format!("op {op} is not served").as_str()));
         }
     });
 }
@@ -87,7 +88,8 @@ fn ddl_and_catalog_controls_are_refused() {
         for control in ["DDL\nCREATE TABLE t (i INT)", "VIEW\nmain\nv\n{}", "TABLES\nmain"] {
             let link = client.link(1, None);
             client.control(link, control);
-            client.reply(link).await.unwrap_err();
+            let error = client.reply(link).await.unwrap_err();
+            assert!(error.contains("n6k-fusion does not serve"), "{error}");
         }
     });
 }

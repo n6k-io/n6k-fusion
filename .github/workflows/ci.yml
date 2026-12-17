@@ -54,6 +54,12 @@ jobs:
       - uses: ./.github/actions/postgres
       # `extension-module` leaves Python's symbols undefined, which Linux will not link into a test binary.
       - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python
+      - uses: astral-sh/setup-uv@v10.4.2
+      # Apart from the workspace, whose `extension-module` it would be built with.
+      - run: |
+          export PYO3_PYTHON="$(uv python install >&2 && uv python find)"
+          export LD_LIBRARY_PATH="$("$PYO3_PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          cargo test --locked -p n6k-fusion-provider-python
 
   python-test:
     runs-on: ubuntu-latest

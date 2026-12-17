@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use n6k_fusion_core::database::Database;
-use n6k_fusion_provider_postgres::SqlDatabase;
+use n6k_fusion_provider_postgres::PostgresDatabase;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET};
 use tokio::sync::{Mutex, MutexGuard};
@@ -27,27 +27,27 @@ pub async fn connect(database: &str, port: u16) -> Result<Client, tokio_postgres
 
 pub struct InPostgres {
     pub admin: Client,
-    pub served: Arc<SqlDatabase>,
+    served: Arc<PostgresDatabase>,
     _alone: MutexGuard<'static, ()>,
 }
 
 /// `tables` of `main`, as the server opens them.
-pub async fn open(database: &str, port: u16, tables: &[&str]) -> Arc<SqlDatabase> {
+pub async fn open(database: &str, port: u16, tables: &[&str]) -> Arc<PostgresDatabase> {
     let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
     opened(&std::env::var("USER").unwrap(), database, port, Some(tables)).await
 }
 
 /// All that `user` may read.
-pub async fn open_all(user: &str) -> Arc<SqlDatabase> {
+pub async fn open_all(user: &str) -> Arc<PostgresDatabase> {
     opened(user, DATABASE, PORT, None).await
 }
 
-async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<SqlDatabase> {
+async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<PostgresDatabase> {
     let params = HashMap::from(
         [("host", "localhost"), ("port", &port.to_string()), ("user", user), ("db", database), ("sslmode", "disable")]
             .map(|(name, value)| (name.to_owned(), value.to_owned())),
     );
-    Arc::new(SqlDatabase::postgres(params, tables).await.unwrap())
+    Arc::new(PostgresDatabase::connect(params, tables).await.unwrap())
 }
 
 impl Provider for InPostgres {
@@ -93,7 +93,7 @@ impl InPostgres {
         self.admin.query_one(sql, &[]).await.unwrap().get(0)
     }
 
-    pub async fn in_transaction(&self) -> i64 {
+    pub async fn count_open_transactions(&self) -> i64 {
         // A failed transaction has no xact_start, though it is still open.
         self.count(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
@@ -105,7 +105,7 @@ impl InPostgres {
     /// Every transaction ends, soon.
     pub async fn settles(&self) {
         let since = Instant::now();
-        while self.in_transaction().await > 0 {
+        while self.count_open_transactions().await > 0 {
             assert!(since.elapsed() < Duration::from_secs(5), "a transaction is left open");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -10,7 +10,7 @@ use n6k_fusion_testing::client::{Client, Link, ROWS, ipc, payload};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, batch, row};
 use n6k_fusion_testing::plans::{all_of, captured};
-use n6k_fusion_testing::{given_back, run, serving_until_idle};
+use n6k_fusion_testing::{assert_memory_released, run, serving_until_idle};
 
 use crate::upstream::InPostgres;
 
@@ -28,13 +28,15 @@ async fn start(held: &[Row]) -> (InPostgres, Arc<Served>, Client) {
     (postgres, served, client)
 }
 
-/// Waits for `link` to be ended, and says how.
-async fn ended(client: &mut Client, link: Link) -> String {
+/// Waits for `link` to be ended for being idle.
+async fn ended(client: &mut Client, link: Link) {
     loop {
         let (header, _) = client.recv().await;
         if header.frame_type() == FT_LINK_END {
             assert_eq!(header.int("link"), Some(link.1));
-            return header.str("exception_message").expect("ended without an error").to_owned();
+            let error = header.str("exception_message").expect("ended without an error");
+            assert!(error.contains("for its client, so it was rolled back"), "{error}");
+            return;
         }
     }
 }
@@ -45,10 +47,9 @@ fn transaction_without_a_next_statement_lets_go_of_its_connection_and_locks() {
         let (postgres, served, mut client) = start(&[new(1)]).await;
         let link = client.link(1, None);
         client.run(link, &captured("update", &[("condition", serde_json::Value::Null)])).await.unwrap();
-        assert_eq!(postgres.in_transaction().await, 1);
+        assert_eq!(postgres.count_open_transactions().await, 1);
         let since = Instant::now();
-        let error = ended(&mut client, link).await;
-        assert!(error.contains("rolled back"), "{error}");
+        ended(&mut client, link).await;
         assert!(since.elapsed() > TIMEOUT / 2);
         postgres.settles().await;
         postgres.admin.batch_execute("UPDATE main.items SET price = 7").await.unwrap();
@@ -58,7 +59,7 @@ fn transaction_without_a_next_statement_lets_go_of_its_connection_and_locks() {
         client.still_answers().await;
         assert!(client.answered().is_none());
         assert_eq!(client.alone(1, &all_of(ITEMS)).await.unwrap()[0].num_rows(), 1);
-        given_back(&served).await;
+        assert_memory_released(&served).await;
     });
 }
 
@@ -75,7 +76,7 @@ fn insert_whose_rows_stop_coming_is_ended() {
         client.still_answers().await;
         postgres.settles().await;
         assert_eq!(postgres.stored().await, []);
-        given_back(&served).await;
+        assert_memory_released(&served).await;
     });
 }
 

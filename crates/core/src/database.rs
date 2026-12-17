@@ -1,7 +1,7 @@
 //! A database the server serves under a name: what a client `ATTACH`es.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -10,7 +10,7 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 pub use datafusion::logical_expr::Expr;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{LogicalPlan, lit};
 use futures::stream::BoxStream;
 
 use crate::context::Context;
@@ -22,7 +22,7 @@ pub enum DatabaseError {
     #[error("{schema}.{name} is already registered")]
     Duplicate { schema: String, name: String },
     #[error("a database named {0} is already added")]
-    Served(String),
+    AlreadyServed(String),
     #[error("no database named {0} is served")]
     NotServed(String),
 }
@@ -104,10 +104,13 @@ pub enum Grant {
 }
 
 impl Grant {
+    /// `None` for every row.
     pub fn filter(&self) -> Option<&Expr> {
+        static NO_ROW: LazyLock<Expr> = LazyLock::new(|| lit(false));
         match self {
             Grant::Where(filter) => Some(filter),
-            Grant::No | Grant::All => None,
+            Grant::All => None,
+            Grant::No => Some(&NO_ROW),
         }
     }
 
@@ -186,7 +189,7 @@ pub trait Database: Any + Send + Sync {
     }
 
     /// And what the rows `verb` writes must be.
-    fn check(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {
+    fn write_policy(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {
         Grant::All
     }
 
@@ -223,5 +226,16 @@ pub trait Database: Any + Send + Sync {
 
     fn rpc(&self, schema: &str, name: &str) -> Option<Arc<Rpc>> {
         self.rpcs().into_iter().find(|(s, n, _)| s == schema && n == name).map(|(_, _, r)| r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_of_nothing_granted_keeps_no_row() {
+        assert_eq!(Grant::All.filter(), None);
+        assert_eq!(Grant::No.filter(), Some(&lit(false)));
     }
 }

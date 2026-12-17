@@ -29,8 +29,8 @@ use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 
 use crate::types::{Column as Served, Tables, arrow_schema};
 use n6k_fusion_core::fence::{Fence, expression_can_fail, plan_can_fail};
-use n6k_fusion_core::split::visible;
-use n6k_fusion_core::visible::typed;
+use n6k_fusion_core::split;
+use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{ROW_ID, SOURCE, TARGET, coerced};
 
 /// Rows come back in the plan's column order, named `c0, c1, …`.
@@ -39,17 +39,18 @@ pub fn to_sql(plan: &LogicalPlan, tables: &Tables) -> Result<String> {
 }
 
 pub fn relation(plan: &LogicalPlan, tables: &Tables) -> Result<Relation> {
-    Writer { tables, relations: 0, fence: plan_can_fail(plan, &|scan| reading_can_fail(tables, scan))? }.relation(plan)
+    SqlRenderer { tables, relations: 0, fence: plan_can_fail(plan, &|scan| reading_can_fail(tables, scan))? }
+        .relation(plan)
 }
 
-pub fn table_of<'a>(tables: &'a Tables, name: &TableReference) -> Result<&'a Vec<Served>> {
+pub fn columns_of<'a>(tables: &'a Tables, name: &TableReference) -> Result<&'a Vec<Served>> {
     tables
         .get(&(name.schema().unwrap_or_default().to_owned(), name.table().to_owned()))
         .ok_or_else(|| DataFusionError::Plan(format!("{name} is not served")))
 }
 
 fn reading_can_fail(tables: &Tables, scan: &TableScan) -> Result<bool> {
-    Ok(table_of(tables, &scan.table_name)?.iter().any(|c| c.narrows))
+    Ok(columns_of(tables, &scan.table_name)?.iter().any(|c| c.narrows))
 }
 
 pub fn quoted(name: &str) -> String {
@@ -77,13 +78,13 @@ struct Named {
     uuid: bool,
 }
 
-struct From {
+struct FromClause {
     /// The relations, as they follow `FROM`.
     sql: String,
     columns: Vec<Named>,
 }
 
-impl From {
+impl FromClause {
     fn uuid(&self) -> Vec<bool> {
         self.columns.iter().map(|c| c.uuid).collect()
     }
@@ -99,7 +100,7 @@ fn select(items: &[String]) -> String {
     format!("SELECT {}", items.join(", "))
 }
 
-struct Writer<'a> {
+struct SqlRenderer<'a> {
     tables: &'a Tables,
     relations: usize,
     /// Rows a client may not see are dropped before anything else runs. Postgres otherwise orders the
@@ -108,15 +109,15 @@ struct Writer<'a> {
     fence: bool,
 }
 
-impl Writer<'_> {
-    fn name(&mut self) -> String {
+impl SqlRenderer<'_> {
+    fn next_alias(&mut self) -> String {
         self.relations += 1;
         format!("q{}", self.relations)
     }
 
-    fn from(&mut self, input: &LogicalPlan) -> Result<From> {
+    fn aliased_subquery(&mut self, input: &LogicalPlan) -> Result<FromClause> {
         let relation = self.relation(input)?;
-        let name = self.name();
+        let name = self.next_alias();
         let columns = input
             .schema()
             .columns()
@@ -131,28 +132,30 @@ impl Writer<'_> {
                 uuid,
             })
             .collect();
-        Ok(From { sql: format!("({}) AS \"{name}\"", relation.sql), columns })
+        Ok(FromClause { sql: format!("({}) AS \"{name}\"", relation.sql), columns })
     }
 
     fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+        if let Some((scan, visible)) = split::scan(plan) {
+            return self.scan(scan, visible);
+        }
         match plan {
-            LogicalPlan::TableScan(scan) => self.scan(scan),
             LogicalPlan::SubqueryAlias(alias) => self.relation(&alias.input),
             LogicalPlan::Repartition(repartition) => self.relation(&repartition.input),
             LogicalPlan::Projection(projection) => {
-                let mut from = self.from(&projection.input)?;
+                let mut from = self.aliased_subquery(&projection.input)?;
                 let uuid = projection.expr.iter().map(|e| is_bare_uuid(e, &from.columns)).collect();
                 let items = self.items(&projection.expr, &mut from)?;
                 Ok(Relation { sql: format!("{} FROM {}", select(&items), from.sql), uuid })
             }
             LogicalPlan::Filter(filter) => {
-                let mut from = self.from(&filter.input)?;
+                let mut from = self.aliased_subquery(&filter.input)?;
                 let predicate = self.expr(&filter.predicate, &mut from)?;
                 let sql = format!("{} FROM {} WHERE {predicate}", select(&from.all()), from.sql);
                 Ok(Relation { sql, uuid: from.uuid() })
             }
             LogicalPlan::Sort(sort) => {
-                let mut from = self.from(&sort.input)?;
+                let mut from = self.aliased_subquery(&sort.input)?;
                 let mut keys = Vec::new();
                 for key in &sort.expr {
                     let expr = self.item(&key.expr, &mut from)?;
@@ -167,7 +170,7 @@ impl Writer<'_> {
                 Ok(Relation { sql, uuid: from.uuid() })
             }
             LogicalPlan::Limit(limit) => {
-                let from = self.from(&limit.input)?;
+                let from = self.aliased_subquery(&limit.input)?;
                 let mut sql = format!("{} FROM {}", select(&from.all()), from.sql);
                 match limit.get_fetch_type()? {
                     FetchType::Literal(Some(fetch)) => sql += &format!(" LIMIT {fetch}"),
@@ -182,7 +185,7 @@ impl Writer<'_> {
                 Ok(Relation { sql, uuid: from.uuid() })
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
-                let from = self.from(input)?;
+                let from = self.aliased_subquery(input)?;
                 let items = select(&from.all()).replacen("SELECT", "SELECT DISTINCT", 1);
                 Ok(Relation { sql: format!("{items} FROM {}", from.sql), uuid: from.uuid() })
             }
@@ -191,7 +194,7 @@ impl Writer<'_> {
                 if groups.iter().any(|e| matches!(e, Expr::GroupingSet(_))) {
                     return unsupported("grouping sets");
                 }
-                let mut from = self.from(&aggregate.input)?;
+                let mut from = self.aliased_subquery(&aggregate.input)?;
                 let relations = from.sql.clone();
                 let mut uuid: Vec<bool> = groups.iter().map(|e| is_bare_uuid(e, &from.columns)).collect();
                 uuid.resize(groups.len() + aggregate.aggr_expr.len(), false);
@@ -208,7 +211,7 @@ impl Writer<'_> {
                 Ok(Relation { sql, uuid })
             }
             LogicalPlan::Window(window) => {
-                let mut from = self.from(&window.input)?;
+                let mut from = self.aliased_subquery(&window.input)?;
                 let mut items = from.all();
                 let mut uuid = from.uuid();
                 items.extend(self.items(&window.window_expr, &mut from)?);
@@ -218,7 +221,7 @@ impl Writer<'_> {
             LogicalPlan::Union(union) => {
                 let mut branches = Vec::new();
                 for input in &union.inputs {
-                    let from = self.from(input)?;
+                    let from = self.aliased_subquery(input)?;
                     let items: Vec<String> = from
                         .columns
                         .iter()
@@ -230,16 +233,16 @@ impl Writer<'_> {
             }
             LogicalPlan::Join(join) => self.join(join),
             LogicalPlan::Extension(node) if let Some(fence) = Fence::of(node) => {
-                let from = self.from(&fence.input)?;
+                let from = self.aliased_subquery(&fence.input)?;
                 Ok(Relation { sql: format!("{} FROM {} OFFSET 0", select(&from.all()), from.sql), uuid: from.uuid() })
             }
             other => unsupported(format!("a {} node", other.display())),
         }
     }
 
-    /// Its columns through their casts, then its filters over those.
-    fn scan(&mut self, scan: &TableScan) -> Result<Relation> {
-        let served = table_of(self.tables, &scan.table_name)?;
+    /// The columns of the rows that meet `visible`, through their casts, then its filters over those.
+    fn scan(&mut self, scan: &TableScan, visible: Option<&Expr>) -> Result<Relation> {
+        let served = columns_of(self.tables, &scan.table_name)?;
         let mut names: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
         let projected = names.len();
         for column in scan.filters.iter().flat_map(Expr::column_refs) {
@@ -247,10 +250,10 @@ impl Writer<'_> {
                 names.push(column.name.clone());
             }
         }
-        let table = self.name();
+        let table = self.next_alias();
         let mut items = Vec::new();
         let mut columns = Vec::new();
-        let name = self.name();
+        let name = self.next_alias();
         for (i, column) in names.into_iter().enumerate() {
             let plan = Column::new(Some(scan.table_name.clone()), column.clone());
             let sql = Column::new(Some(name.as_str()), format!("c{i}"));
@@ -272,8 +275,8 @@ impl Writer<'_> {
             quoted(scan.table_name.schema().unwrap_or_default()),
             quoted(scan.table_name.table()),
         );
-        if let Some(visible) = visible(scan)? {
-            let visible = row_expression(&typed(&visible, &arrow_schema(served))?, &table, served)?;
+        if let Some(visible) = visible {
+            let visible = row_expression(&typed(visible, &arrow_schema(served))?, &table, served)?;
             let fence = if self.fence { " OFFSET 0" } else { "" };
             read += &format!(" WHERE {visible}{fence}");
         }
@@ -281,7 +284,7 @@ impl Writer<'_> {
         if scan.filters.is_empty() && scan.fetch.is_none() && scan.skip.is_none() {
             return Ok(Relation { sql: read, uuid });
         }
-        let mut from = From { sql: format!("({read}) AS \"{name}\""), columns };
+        let mut from = FromClause { sql: format!("({read}) AS \"{name}\""), columns };
         let filters = scan.filters.iter().map(|f| self.expr(f, &mut from)).collect::<Result<Vec<_>>>()?.join(" AND ");
         let mut sql = format!("{} FROM {}", select(&from.all()[..projected]), from.sql);
         if !filters.is_empty() {
@@ -297,11 +300,11 @@ impl Writer<'_> {
     }
 
     fn join(&mut self, join: &Join) -> Result<Relation> {
-        let left = self.from(&join.left)?;
-        let right = self.from(&join.right)?;
+        let left = self.aliased_subquery(&join.left)?;
+        let right = self.aliased_subquery(&join.right)?;
         let (left_sql, right_sql) = (left.sql.clone(), right.sql.clone());
         let width = left.columns.len();
-        let mut both = From { sql: String::new(), columns: left.columns };
+        let mut both = FromClause { sql: String::new(), columns: left.columns };
         both.columns.extend(right.columns);
 
         let equal = match join.null_equality {
@@ -370,12 +373,12 @@ impl Writer<'_> {
         Ok(Relation { sql, uuid })
     }
 
-    fn items(&mut self, exprs: &[Expr], from: &mut From) -> Result<Vec<String>> {
+    fn items(&mut self, exprs: &[Expr], from: &mut FromClause) -> Result<Vec<String>> {
         exprs.iter().map(|e| self.item(e, from)).collect()
     }
 
     /// An expression whose value is passed on: a uuid column on its own stays one.
-    fn item(&mut self, expr: &Expr, from: &mut From) -> Result<String> {
+    fn item(&mut self, expr: &Expr, from: &mut FromClause) -> Result<String> {
         if is_bare_uuid(expr, &from.columns) {
             return render(expr.clone(), &from.columns);
         }
@@ -383,13 +386,13 @@ impl Writer<'_> {
     }
 
     /// A scalar subquery becomes a relation of one row, added to `from`.
-    fn expr(&mut self, expr: &Expr, from: &mut From) -> Result<String> {
+    fn expr(&mut self, expr: &Expr, from: &mut FromClause) -> Result<String> {
         let expr = expr.clone().transform_down(|e| {
             let Expr::ScalarSubquery(subquery) = &e else {
                 return Ok(Transformed::no(e));
             };
             let relation = self.relation(&subquery.subquery)?;
-            let name = self.name();
+            let name = self.next_alias();
             let cast = if relation.uuid.contains(&true) { "::text" } else { "" };
             let one = format!("(SELECT ({}){cast} AS \"c0\") AS \"{name}\"", relation.sql);
             from.sql = if from.sql.is_empty() { one } else { format!("{} CROSS JOIN {one}", from.sql) };
@@ -530,7 +533,7 @@ fn is_bare_uuid(expr: &Expr, columns: &[Named]) -> bool {
 }
 
 /// A text equals a uuid's text exactly when it is a uuid as Postgres writes one, and equal.
-fn is_canonical(expr: &Expr) -> bool {
+fn is_canonical_uuid_literal(expr: &Expr) -> bool {
     let Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)), _) =
         expr
     else {
@@ -552,8 +555,12 @@ fn cast_uuids(expr: Expr, columns: &[Named]) -> Result<Expr> {
             left,
             op: Operator::Eq | Operator::NotEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom,
             right,
-        }) if (uuid(left) && (uuid(right) || is_canonical(right))) || (is_canonical(left) && uuid(right)) => leave(e),
-        Expr::InList(InList { expr, list, .. }) if uuid(expr) && list.iter().all(is_canonical) => leave(e),
+        }) if (uuid(left) && (uuid(right) || is_canonical_uuid_literal(right)))
+            || (is_canonical_uuid_literal(left) && uuid(right)) =>
+        {
+            leave(e)
+        }
+        Expr::InList(InList { expr, list, .. }) if uuid(expr) && list.iter().all(is_canonical_uuid_literal) => leave(e),
         Expr::IsNull(inner) | Expr::IsNotNull(inner) if uuid(inner) => leave(e),
         Expr::Column(_) if uuid(&e) => {
             let text = Expr::Cast(Cast::new(Box::new(e), DataType::Utf8));
@@ -585,11 +592,15 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
                 unsupported("a subquery here")
             }
             // The unparser writes these as `inf`, a name, and `X'…'`, a bit string.
-            Expr::Literal(ScalarValue::Float32(Some(f)), _) if !f.is_finite() => as_text_of(f, DataType::Float32),
-            Expr::Literal(ScalarValue::Float64(Some(f)), _) if !f.is_finite() => as_text_of(f, DataType::Float64),
+            Expr::Literal(ScalarValue::Float32(Some(f)), _) if !f.is_finite() => {
+                cast_from_text_literal(f, DataType::Float32)
+            }
+            Expr::Literal(ScalarValue::Float64(Some(f)), _) if !f.is_finite() => {
+                cast_from_text_literal(f, DataType::Float64)
+            }
             Expr::Literal(ScalarValue::Binary(Some(bytes)), _) => {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                as_text_of(format!("\\x{hex}"), DataType::Binary)
+                cast_from_text_literal(format!("\\x{hex}"), DataType::Binary)
             }
             Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported(format!("the expression {e}")),
             _ => Ok(Transformed::no(e)),
@@ -598,7 +609,7 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
     Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?, columns)?))
 }
 
-fn as_text_of(value: impl std::fmt::Display, data_type: DataType) -> Result<Transformed<Expr>> {
+fn cast_from_text_literal(value: impl std::fmt::Display, data_type: DataType) -> Result<Transformed<Expr>> {
     let text = Expr::Literal(ScalarValue::Utf8(Some(value.to_string())), None);
     Ok(Transformed::yes(Expr::Cast(Cast::new(Box::new(text), data_type))))
 }

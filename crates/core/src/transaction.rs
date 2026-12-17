@@ -54,7 +54,7 @@ impl Transactions {
     }
 
     /// The part of the database served as `name`.
-    pub async fn of(&self, name: &str, database: &dyn Database) -> Result<Arc<dyn Transaction>> {
+    pub async fn get_or_begin(&self, name: &str, database: &dyn Database) -> Result<Arc<dyn Transaction>> {
         let part =
             Arc::clone(self.open.lock().expect("transactions lock poisoned").entry(name.to_owned()).or_default());
         part.get_or_try_init(|| database.begin(false)).await.cloned()
@@ -72,7 +72,7 @@ impl Transactions {
     }
 
     /// An error if a link has rolled back: what others did is gone, so none may go on or commit.
-    pub fn check(&self) -> Result<()> {
+    pub fn ensure_not_rolled_back(&self) -> Result<()> {
         if self.rolled_back.load(Ordering::SeqCst) {
             return Err(DataFusionError::Execution("the transaction was rolled back".to_owned()));
         }
@@ -91,7 +91,7 @@ impl Transactions {
 
     /// Before a write to `database`, which commits as `commits` says. Without transactions, it is written
     /// once, at COMMIT, and alone: should another write then fail, it could not be undone.
-    pub fn may_write(&self, database: &str, commits: Commits) -> Result<(), NotAllowed> {
+    pub fn claim_write(&self, database: &str, commits: Commits) -> Result<(), NotAllowed> {
         let mut written = self.written.lock().expect("written lock poisoned");
         let Some(before) = &*written else {
             *written = Some(Written { database: database.to_owned(), commits });
