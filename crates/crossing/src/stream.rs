@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use datafusion::arrow::array::Array;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -116,21 +116,51 @@ impl Outbound {
     }
 }
 
-/// A link's frames. Nothing follows its `LINK_END`, though what it ran may take a moment to stop.
+/// Where a link is. Its tasks move it on, as they say so to the client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    /// Waiting for the next control frame.
+    #[default]
+    Open,
+    /// A statement runs.
+    Running,
+    /// Its transaction ends, or has: there is nothing left to roll back.
+    Ending,
+    /// `LINK_END` has been sent, and nothing follows it, though what it ran may take a moment to stop.
+    Ended,
+}
+
+/// A link's frames, and its stage.
 #[derive(Clone)]
 pub struct LinkOut {
     outbound: Outbound,
-    ended: Arc<Mutex<bool>>,
+    stage: Arc<Mutex<Stage>>,
 }
 
 impl LinkOut {
     pub fn new(outbound: Outbound) -> Self {
-        Self { outbound, ended: Arc::default() }
+        Self { outbound, stage: Arc::default() }
+    }
+
+    fn locked(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().expect("stage lock poisoned")
+    }
+
+    pub fn stage(&self) -> Stage {
+        *self.locked()
+    }
+
+    /// Nothing, once it has ended.
+    pub fn enter(&self, stage: Stage) {
+        let mut now = self.locked();
+        if *now != Stage::Ended {
+            *now = stage;
+        }
     }
 
     fn unless_ended(&self, send: impl FnOnce(&Outbound) -> Result<(), LinkError>) -> Result<(), LinkError> {
-        let ended = self.ended.lock().expect("ended lock poisoned");
-        if *ended {
+        let stage = self.locked();
+        if *stage == Stage::Ended {
             return Err(LinkError::invalid_input("link ended"));
         }
         send(&self.outbound)
@@ -150,10 +180,16 @@ impl LinkOut {
         self.unless_ended(|out| out.send_held(frames, held))
     }
 
+    /// Says that a statement is done, in `frames`: the client may send the next from then on.
+    pub fn done(&self, frames: Vec<Vec<u8>>) -> Result<(), LinkError> {
+        self.enter(Stage::Open);
+        frames.into_iter().try_for_each(|frame| self.send(frame))
+    }
+
     /// `LINK_END`, unless it has been sent.
     pub fn end(&self, frame: Vec<u8>) {
-        let mut ended = self.ended.lock().expect("ended lock poisoned");
-        if !std::mem::replace(&mut *ended, true) {
+        let mut stage = self.locked();
+        if std::mem::replace(&mut *stage, Stage::Ended) != Stage::Ended {
             let _ = self.outbound.send(frame);
         }
     }
@@ -171,6 +207,15 @@ pub struct PlanFrame {
     pub streams: i64,
     pub slices: Vec<i64>,
     pub plan: String,
+}
+
+impl PlanFrame {
+    /// What `parse_plan_frame` reads.
+    pub fn text(&self) -> String {
+        let slices: Vec<String> = self.slices.iter().map(i64::to_string).collect();
+        let Self { ends_transaction, streams, plan, .. } = self;
+        format!("{PLAN_PREFIX}{}\n{streams}\n{}\n{plan}", i32::from(*ends_transaction), slices.join(","))
+    }
 }
 
 /// `PLAN\n<ends_transaction>\n<streams>\n<slice,...>\n<substrait json>` (crossing's `CrossingPlanFrame`).
@@ -290,6 +335,7 @@ mod tests {
     fn parses_plan_frame() {
         let frame = parse_plan_frame("PLAN\n1\n11\n0\n{\"a\":1}").unwrap().unwrap();
         assert!(frame.ends_transaction);
+        assert_eq!(frame.text(), "PLAN\n1\n11\n0\n{\"a\":1}");
         assert_eq!((frame.streams, frame.slices, frame.plan.as_str()), (11, vec![0], "{\"a\":1}"));
         assert!(parse_plan_frame("COMMIT").unwrap().is_none());
     }

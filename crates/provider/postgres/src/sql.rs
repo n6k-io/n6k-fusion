@@ -29,7 +29,7 @@ use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 
 use crate::types::{Column as Served, Tables, arrow_schema};
 use n6k_fusion_core::fence::{Fence, expression_can_fail, plan_can_fail};
-use n6k_fusion_core::split::visible;
+use n6k_fusion_core::split;
 use n6k_fusion_core::visible::typed;
 use n6k_fusion_core::write::{ROW_ID, SOURCE, TARGET, coerced};
 
@@ -135,8 +135,10 @@ impl Writer<'_> {
     }
 
     fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+        if let Some((scan, visible)) = split::scan(plan) {
+            return self.scan(scan, visible);
+        }
         match plan {
-            LogicalPlan::TableScan(scan) => self.scan(scan),
             LogicalPlan::SubqueryAlias(alias) => self.relation(&alias.input),
             LogicalPlan::Repartition(repartition) => self.relation(&repartition.input),
             LogicalPlan::Projection(projection) => {
@@ -237,8 +239,8 @@ impl Writer<'_> {
         }
     }
 
-    /// Its columns through their casts, then its filters over those.
-    fn scan(&mut self, scan: &TableScan) -> Result<Relation> {
+    /// The columns of the rows that meet `visible`, through their casts, then its filters over those.
+    fn scan(&mut self, scan: &TableScan, visible: Option<&Expr>) -> Result<Relation> {
         let served = table_of(self.tables, &scan.table_name)?;
         let mut names: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
         let projected = names.len();
@@ -272,8 +274,8 @@ impl Writer<'_> {
             quoted(scan.table_name.schema().unwrap_or_default()),
             quoted(scan.table_name.table()),
         );
-        if let Some(visible) = visible(scan)? {
-            let visible = row_expression(&typed(&visible, &arrow_schema(served))?, &table, served)?;
+        if let Some(visible) = visible {
+            let visible = row_expression(&typed(visible, &arrow_schema(served))?, &table, served)?;
             let fence = if self.fence { " OFFSET 0" } else { "" };
             read += &format!(" WHERE {visible}{fence}");
         }

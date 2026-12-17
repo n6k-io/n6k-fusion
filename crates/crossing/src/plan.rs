@@ -9,14 +9,17 @@ use datafusion::logical_expr::Expr;
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::substrait::proto::rel::RelType;
 use datafusion_substrait::substrait::proto::{self, Expression, PlanRel, Rel, RelRoot, SortField, Type, plan_rel};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value as Json, json};
 
 use crate::error::LinkError;
+use crate::extension::{self, CROSSING, ClauseThen, ClauseWhen, Seam, Verb};
 use crate::reader::Reader;
 use n6k_fusion_core::write::{Action, Matched, SOURCE, TARGET, Then, When};
 
-const CROSSING: &str = "type.googleapis.com/crossing.";
+/// A write, as it is read.
+pub type Write = extension::Write<Expression, IgnoredAny>;
 
 fn invalid(message: &str) -> LinkError {
     LinkError::invalid_input(message)
@@ -28,26 +31,12 @@ fn not_a_plan(error: impl std::fmt::Display) -> LinkError {
 
 /// What one of crossing's own relations says of itself.
 pub enum Detail {
-    Slice(SliceDetail),
-    Seam(SeamDetail),
+    Slice(extension::Slice),
+    Seam(Seam<Type>),
     Write(Box<Write>),
     MaterializedCte(CteDetail),
     CteRef(CteDetail),
     DistinctOn(DistinctDetail),
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub struct SliceDetail {
-    id: i64,
-}
-
-/// Rows the client sends.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub struct SeamDetail {
-    pub id: i64,
-    pub types: Vec<Type>,
 }
 
 #[derive(Default, Deserialize)]
@@ -62,114 +51,6 @@ pub struct CteDetail {
 pub struct DistinctDetail {
     pub targets: Vec<Expression>,
     pub sorts: Vec<SortField>,
-}
-
-/// A write, whose expressions are over the columns of its table, then its source's. A key of two words may be spelled
-/// either way, as in protobuf's JSON.
-#[derive(Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Write {
-    /// `None` for the link's own.
-    #[serde(deserialize_with = "unless_empty")]
-    pub catalog: Option<String>,
-    pub schema: String,
-    pub table: String,
-    verb: Verb,
-    merge: bool,
-    #[serde(alias = "on_conflict")]
-    on_conflict: i64,
-    #[serde(alias = "target_columns")]
-    target_columns: Vec<String>,
-    #[serde(alias = "source_width")]
-    source_width: usize,
-    condition: Option<Expression>,
-    #[serde(alias = "set_columns")]
-    set_columns: Vec<String>,
-    values: Vec<Expression>,
-    returning: Vec<String>,
-    actions: Vec<Clause>,
-}
-
-impl Default for Write {
-    fn default() -> Self {
-        Self {
-            catalog: None,
-            schema: "main".to_owned(),
-            table: String::new(),
-            verb: Verb::default(),
-            merge: false,
-            on_conflict: 0,
-            target_columns: Vec::new(),
-            source_width: 0,
-            condition: None,
-            set_columns: Vec::new(),
-            values: Vec::new(),
-            returning: Vec::new(),
-            actions: Vec::new(),
-        }
-    }
-}
-
-fn unless_empty<'de, D: Deserializer<'de>>(name: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(name).map(|name| (!name.is_empty()).then_some(name))
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(from = "i64")]
-enum Verb {
-    Insert,
-    Update,
-    Delete,
-    #[default]
-    Create,
-}
-
-impl From<i64> for Verb {
-    fn from(number: i64) -> Self {
-        match number {
-            1 => Self::Insert,
-            2 => Self::Update,
-            3 => Self::Delete,
-            _ => Self::Create,
-        }
-    }
-}
-
-/// Of a MERGE.
-#[derive(Deserialize)]
-struct Clause {
-    when: ClauseWhen,
-    #[serde(rename = "type")]
-    then: ClauseThen,
-    condition: Option<Expression>,
-    #[serde(default)]
-    columns: Vec<String>,
-    #[serde(default)]
-    values: Vec<Expression>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-enum ClauseWhen {
-    #[serde(rename = "WHEN_MATCHED")]
-    Matched,
-    #[serde(rename = "WHEN_NOT_MATCHED_BY_TARGET")]
-    NotMatchedByTarget,
-    #[serde(rename = "WHEN_NOT_MATCHED_BY_SOURCE")]
-    NotMatchedBySource,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-enum ClauseThen {
-    #[serde(rename = "MERGE_UPDATE")]
-    Update,
-    #[serde(rename = "MERGE_DELETE")]
-    Delete,
-    #[serde(rename = "MERGE_INSERT")]
-    Insert,
-    #[serde(rename = "MERGE_DO_NOTHING")]
-    Nothing,
-    #[serde(other)]
-    Other,
 }
 
 fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
@@ -309,7 +190,7 @@ impl ClientPlan {
         let RelType::ExtensionSingle(sliced) = sliced else {
             return Err(not_a_slice());
         };
-        let Some(Detail::Slice(SliceDetail { id })) = sliced.detail.and_then(|d| self.take(&d.value)) else {
+        let Some(Detail::Slice(extension::Slice { id, .. })) = sliced.detail.and_then(|d| self.take(&d.value)) else {
             return Err(not_a_slice());
         };
         let input = *sliced.input.ok_or_else(|| invalid("Slice has no input"))?;

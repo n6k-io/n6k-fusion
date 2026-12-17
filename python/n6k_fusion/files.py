@@ -36,13 +36,9 @@ class Files(Provider):
         own = [] if grants is None else specs_of({name: grants})
         with self._settled():
             of, path = self._new(name), os.fspath(path)
-            before, self._grants = self._grants, [*self._grants, *own]
-            try:
-                if (database := self._current()) is not None:
-                    self._replace(database.with_file((*of, path)), added=".".join(of))
-            except ValueError:
-                self._grants = before
-                raise
+            current = self._current()
+            database = None if current is None else current.with_file((*of, path))
+            self._provided.add_grants(own, database, ".".join(of))
             self._paths[of] = path
 
     def sync(self) -> None:

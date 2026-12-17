@@ -77,10 +77,6 @@ impl ClientTransaction {
         self.links.lock().expect("links lock poisoned")
     }
 
-    pub fn is_over(&self) -> bool {
-        self.activity().over
-    }
-
     /// An error once the transaction has been ended for being idle.
     pub fn work(self: &Arc<Self>) -> Result<Busy, LinkError> {
         let mut activity = self.activity();
@@ -119,8 +115,8 @@ impl ClientTransaction {
             if let Some(running) = &open.running {
                 running.abort();
             }
-            open.partial.lock().expect("partial lock poisoned").clear();
             open.outbound.end(link_end(*ns, *link, Some(&error)));
+            open.partial.lock().expect("partial lock poisoned").clear();
         }
     }
 }

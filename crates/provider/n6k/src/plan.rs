@@ -16,9 +16,10 @@ use datafusion::logical_expr::{
     WindowFrameBound, WindowFrameUnits,
 };
 use n6k_fusion_core::functions::undeclared;
-use n6k_fusion_core::split::visible;
+use n6k_fusion_core::split;
 use n6k_fusion_core::visible::typed;
 use n6k_fusion_core::write::ROW_ID;
+use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
 use serde_json::{Value as Json, json};
 
 use crate::types::{self, is_text, nullable, substrait};
@@ -46,6 +47,68 @@ pub struct Relation {
     pub json: Json,
     /// How many columns it has: those of its plan come first.
     pub width: usize,
+}
+
+/// A write, as it is written.
+pub type Write = extension::Write<Json, Json>;
+
+/// What one slice of a statement does, and how many columns it answers with.
+pub struct Root {
+    pub does: Does,
+    pub width: usize,
+}
+
+pub enum Does {
+    Read(Json),
+    Write(Box<Write>, Source),
+}
+
+/// Where a write has its rows from.
+pub enum Source {
+    Nowhere,
+    Relation(Json),
+    /// They are sent, and are of these types.
+    Sent(Vec<Json>),
+}
+
+/// Slices, and the functions they call.
+pub struct Statement {
+    functions: Vec<String>,
+    roots: Vec<Root>,
+}
+
+impl Root {
+    fn json(&self, id: i64) -> Json {
+        let input = match &self.does {
+            Does::Read(read) => read.clone(),
+            Does::Write(write, Source::Nowhere) => write.leaf(),
+            Does::Write(write, Source::Relation(source)) => write.over(source.clone()),
+            Does::Write(write, Source::Sent(types)) => {
+                write.over(Seam { id, ordered: true, types: types.clone() }.leaf())
+            }
+        };
+        let names: Vec<String> = (0..self.width).map(|i| format!("c{i}")).collect();
+        json!({ "root": { "input": Slice { id, ordered: true }.over(input), "names": names } })
+    }
+}
+
+impl Statement {
+    pub fn slices(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// Its plan, whose slices are numbered from `first`.
+    pub fn plan(&self, first: i64) -> Json {
+        let declared = self.functions.iter().zip(1..).map(|(name, anchor)| {
+            json!({ "extensionFunction": { "extensionUriReference": 1, "functionAnchor": anchor, "name": name } })
+        });
+        json!({
+            "version": { "minorNumber": 98, "producer": "n6k-fusion" },
+            "extensionUris": [{ "extensionUriAnchor": 1, "uri": "https://github.com/substrait-io/substrait" }],
+            "extensions": declared.collect::<Vec<_>>(),
+            "relations": self.roots.iter().zip(first..).map(|(root, id)| root.json(id)).collect::<Vec<_>>(),
+        })
+    }
 }
 
 pub fn field(i: usize) -> Json {
@@ -126,23 +189,9 @@ impl<'a> Writer<'a> {
         table.ok_or_else(|| DataFusionError::Plan(format!("the remote has no table {}", scan.table_name)))
     }
 
-    /// A statement whose slices are `roots`: the id of each, what it is, and how many columns it answers with.
-    pub fn statement(self, roots: Vec<(i64, Json, usize)>) -> Result<Json> {
-        let relations = roots.into_iter().map(|(id, input, width)| {
-            let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
-            let detail = json!({ "@type": "type.googleapis.com/crossing.Slice", "id": id, "ordered": true });
-            json!({ "root": { "input": { "extensionSingle": { "input": input, "detail": detail } }, "names": names } })
-        });
-        let declared = self.functions.iter().zip(1..).map(|(name, anchor)| {
-            json!({ "extensionFunction": { "extensionUriReference": 1, "functionAnchor": anchor, "name": name } })
-        });
-        let plan = json!({
-            "version": { "minorNumber": 98, "producer": "n6k-fusion" },
-            "extensionUris": [{ "extensionUriAnchor": 1, "uri": "https://github.com/substrait-io/substrait" }],
-            "extensions": declared.collect::<Vec<_>>(),
-            "relations": relations.collect::<Vec<_>>(),
-        });
-        if depth(&plan) > DEEPEST { unsupported("so deep a plan") } else { Ok(plan) }
+    pub fn statement(self, roots: Vec<Root>) -> Result<Statement> {
+        let statement = Statement { functions: self.functions, roots };
+        if depth(&statement.plan(0)) > DEEPEST { unsupported("so deep a plan") } else { Ok(statement) }
     }
 
     fn anchor(&mut self, name: &str) -> usize {
@@ -174,8 +223,10 @@ impl<'a> Writer<'a> {
     }
 
     pub fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+        if let Some((scan, visible)) = split::scan(plan) {
+            return self.scan(scan, visible);
+        }
         match plan {
-            LogicalPlan::TableScan(scan) => self.scan(scan),
             LogicalPlan::SubqueryAlias(alias) => self.relation(&alias.input),
             LogicalPlan::Repartition(repartition) => self.relation(&repartition.input),
             LogicalPlan::Projection(projection) => {
@@ -239,7 +290,7 @@ impl<'a> Writer<'a> {
     }
 
     /// The rows a client may see of a scan's table, then its filters, then its columns.
-    fn scan(&mut self, scan: &TableScan) -> Result<Relation> {
+    fn scan(&mut self, scan: &TableScan, visible: Option<&Expr>) -> Result<Relation> {
         let mut names: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
         let projected = names.len();
         for column in scan.filters.iter().flat_map(Expr::column_refs) {
@@ -248,7 +299,7 @@ impl<'a> Writer<'a> {
             }
         }
         let table = self.table(scan)?;
-        let mut read = self.read(&scan.table_name, table, &names, visible(scan)?.as_ref())?;
+        let mut read = self.read(&scan.table_name, table, &names, visible)?;
         if !scan.filters.is_empty() {
             let schema = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?;
             let place = |c: &Column| place_of(&names, &c.name);
@@ -732,9 +783,7 @@ pub fn tells_of_none(plan: &LogicalPlan, beside: &[&Expr]) -> Result<()> {
         fails |= can_fail(expr)?;
     }
     plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::TableScan(scan) = node {
-            hides |= visible(scan)?.is_some();
-        }
+        hides |= split::scan(node).is_some_and(|(_, visible)| visible.is_some());
         node.apply_expressions(|e| {
             fails |= can_fail(e)?;
             Ok(TreeNodeRecursion::Continue)
@@ -744,9 +793,9 @@ pub fn tells_of_none(plan: &LogicalPlan, beside: &[&Expr]) -> Result<()> {
 }
 
 /// A read, whole; an error if any part of it is not for the remote.
-pub fn read(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Json> {
+pub fn read(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Statement> {
     tells_of_none(plan, &[])?;
     let mut writer = Writer::new(tables, calls);
     let relation = writer.relation(plan)?;
-    writer.statement(vec![(0, relation.json, relation.width)])
+    writer.statement(vec![Root { does: Does::Read(relation.json), width: relation.width }])
 }

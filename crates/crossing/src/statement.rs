@@ -25,7 +25,7 @@ use crate::plan::{self, ClientPlan};
 use crate::reader::{Name, Reader};
 use crate::session::{Seam, Session};
 use crate::stream::{
-    CONTROL_STREAM, CROSSING_DONE, Incoming, LinkOut, PlanFrame, Uncredited, frame_rows, link_end, slice_stream,
+    CONTROL_STREAM, CROSSING_DONE, Incoming, LinkOut, PlanFrame, Stage, Uncredited, frame_rows, link_end, slice_stream,
     split_payload, stream_credit, stream_data_frames, stream_end, stream_payload,
 };
 use n6k_fusion_core::database::Database;
@@ -153,10 +153,6 @@ pub struct Statement {
     pub continues: bool,
     /// This statement has written.
     pub wrote: AtomicBool,
-    /// Set just before this statement sends the link's `LINK_END`.
-    pub link_ended: Arc<AtomicBool>,
-    /// Set just before it sends `DONE`: the client may then send the link's next control frame.
-    pub done: Arc<AtomicBool>,
     pub outbound: LinkOut,
 }
 
@@ -194,7 +190,6 @@ impl Statement {
         let (ns, link) = (self.ns, self.link);
         let transaction = Arc::clone(&self.transaction);
         let outbound = self.outbound.clone();
-        let link_ended = Arc::clone(&self.link_ended);
         let transactions = Arc::clone(&self.transactions);
         // A plan DataFusion panics on would otherwise leave the client waiting.
         let executed = AssertUnwindSafe(self.execute()).catch_unwind().await;
@@ -208,7 +203,6 @@ impl Statement {
         }
         if let Err(error) = executed {
             transactions.roll_back();
-            link_ended.store(true, Ordering::SeqCst);
             outbound.end(link_end(ns, link, Some(&error)));
         }
     }
@@ -524,11 +518,8 @@ impl Statement {
     /// Inside a transaction, `DONE` on control; a statement that ends its transaction commits it here.
     async fn end_statement(self) -> Result<(), LinkError> {
         if !self.frame.ends_transaction {
-            self.done.store(true, Ordering::SeqCst);
-            for frame in stream_data_frames(self.ns, self.link, CONTROL_STREAM, &stream_payload(CROSSING_DONE, &[])) {
-                self.send(frame)?;
-            }
-            return Ok(());
+            let done = stream_payload(CROSSING_DONE, &[]);
+            return self.outbound.done(stream_data_frames(self.ns, self.link, CONTROL_STREAM, &done));
         }
         // Otherwise any transaction open is another link's, which commits it.
         if self.continues || self.wrote.load(Ordering::SeqCst) {
@@ -537,7 +528,7 @@ impl Statement {
         if self.transactions.is_empty() {
             self.transaction.log.end(Ending::committed());
         }
-        self.link_ended.store(true, Ordering::SeqCst);
+        self.outbound.enter(Stage::Ending);
         self.send(stream_end(self.ns, self.link, CONTROL_STREAM))?;
         self.outbound.end(link_end(self.ns, self.link, None));
         Ok(())

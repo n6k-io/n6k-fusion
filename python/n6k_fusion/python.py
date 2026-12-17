@@ -48,12 +48,10 @@ class PythonDatabase(Provider):
         return None if self._untold else self._open()
 
     def _added(self, schema: str, name: str, verbs: Verbs, remove: Callable[[str, str], None]) -> None:
-        before = self._grants
+        of = f"{schema}.{name}"
         try:
-            self._grants = [*before, *specs_of({f"{schema}.{name}": verbs})]
-            self._replace(_core.open_functions(self._core), added=f"{schema}.{name}")
+            self._provided.add_grants(specs_of({of: verbs}), _core.open_functions(self._core), of)
         except ValueError:
-            self._grants = before
             remove(schema, name)
             raise
 
@@ -198,8 +196,9 @@ class PythonDatabase(Provider):
         with self._settled():
             if (schema, table) in self._tables:
                 raise ValueError(f"{schema}.{table} is already registered")
-            if returns is None and not self._served():
-                self._grants = [*self._grants, *specs_of({f"{schema}.{table}": verbs})]
+            if returns is None and self._provided.database() is None:
+                of = f"{schema}.{table}"
+                self._provided.add_grants(specs_of({of: verbs}), None, of)
                 self._untold.append(tell)
                 self._tables.add((schema, table))
             else:

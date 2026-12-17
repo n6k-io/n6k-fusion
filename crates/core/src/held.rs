@@ -30,7 +30,7 @@ use crate::context::blocking;
 use crate::database::{Commits, Database, Deleter, Inserter, Merger, Rpc, TableInfo, Updater};
 use crate::error::{ErrorKind, ProviderError};
 use crate::memory::{self, Kept};
-use crate::split::visible;
+use crate::split;
 use crate::transaction::Transaction;
 use crate::visible::typed;
 use crate::write::{
@@ -243,40 +243,46 @@ pub fn output(rows: Rows) -> Output {
     Output::Rows(Box::pin(RecordBatchStreamAdapter::new(rows.schema, batches)))
 }
 
+/// A scan, and what it is to keep: first the rows a client may see, then those it asks for.
+pub struct Scanned<'a> {
+    pub scan: &'a TableScan,
+    pub visible: Option<&'a Expr>,
+    /// Beside the scan's own filters.
+    pub predicate: Option<&'a Expr>,
+}
+
 /// A scan, or a filter on one.
-pub fn scan_of(plan: &LogicalPlan) -> Option<(&TableScan, Option<&Expr>)> {
-    match plan {
-        LogicalPlan::TableScan(scan) => Some((scan, None)),
-        LogicalPlan::Filter(filter) => {
-            let LogicalPlan::TableScan(scan) = &*filter.input else {
-                return None;
-            };
-            let subquery = |e: &Expr| {
-                Ok(matches!(
-                    e,
-                    Expr::ScalarSubquery(_)
-                        | Expr::InSubquery(_)
-                        | Expr::Exists(_)
-                        | Expr::SetComparison(_)
-                        | Expr::OuterReferenceColumn(..)
-                ))
-            };
-            let plain = !filter.predicate.exists(subquery).unwrap_or(true);
-            plain.then_some((scan, Some(&filter.predicate)))
-        }
-        _ => None,
+pub fn scan_of(plan: &LogicalPlan) -> Option<Scanned<'_>> {
+    if let Some((scan, visible)) = split::scan(plan) {
+        return Some(Scanned { scan, visible, predicate: None });
     }
+    let LogicalPlan::Filter(filter) = plan else {
+        return None;
+    };
+    let (scan, visible) = split::scan(&filter.input)?;
+    let subquery = |e: &Expr| {
+        Ok(matches!(
+            e,
+            Expr::ScalarSubquery(_)
+                | Expr::InSubquery(_)
+                | Expr::Exists(_)
+                | Expr::SetComparison(_)
+                | Expr::OuterReferenceColumn(..)
+        ))
+    };
+    let plain = !filter.predicate.exists(subquery).unwrap_or(true);
+    plain.then_some(Scanned { scan, visible, predicate: Some(&filter.predicate) })
 }
 
 async fn read<S: Store>(store: &S, held: &Held, plan: &LogicalPlan) -> Result<(Vec<RecordBatch>, Kept)> {
-    let (scan, predicate) =
+    let Scanned { scan, visible, predicate } =
         scan_of(plan).ok_or_else(|| DataFusionError::NotImplemented(format!("a {} node", plan.display())))?;
     let schema = scan.table_name.schema().unwrap_or_default();
     let table = info(store, schema, scan.table_name.table())?;
     let wanted: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
     let mut hints: Vec<Expr> = predicate.cloned().map(split_conjunction_owned).unwrap_or_default();
     hints.extend(scan.filters.iter().cloned());
-    let (batches, mut counted) = visible_rows(store, held, &table, &wanted, visible(scan)?.as_ref(), hints).await?;
+    let (batches, mut counted) = visible_rows(store, held, &table, &wanted, visible, hints).await?;
     let context = SessionContext::new();
     let checks = predicate.into_iter().chain(&scan.filters).cloned();
     let checks = checks.map(|e| checked(e, &scan.projected_schema).map(|e| e.data));

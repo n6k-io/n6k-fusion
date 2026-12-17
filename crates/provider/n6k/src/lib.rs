@@ -33,17 +33,16 @@ use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::checked::checked;
 use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo};
 use n6k_fusion_core::functions;
-use n6k_fusion_core::split::visible;
+use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::visible::typed;
 use n6k_fusion_core::write::{Output, Plan, fitted};
 use n6k_fusion_crossing::frame::*;
-use serde_json::Value as Json;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
 use crate::client::{Opened, Socket};
 pub use crate::listen::Listener;
-use crate::plan::{Calls, Tables, Writer};
+use crate::plan::{Calls, Does, Root, Statement, Tables, Writer};
 use crate::transaction::Transaction;
 use crate::types::Column;
 
@@ -77,9 +76,9 @@ impl N6kDatabase {
 
     async fn read(&self, transaction: Arc<Transaction>, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let schema = Arc::new(plan.schema().as_arrow().clone());
-        let rows = match (plan::read(&plan, &self.columns, &self.calls), &plan) {
+        let rows = match (plan::read(&plan, &self.columns, &self.calls), split::scan(&plan)) {
             (Ok(written), _) => answer(transaction.read(written).await?, Arc::clone(&schema)),
-            (Err(_), LogicalPlan::TableScan(scan)) => self.scan(transaction, scan).await?,
+            (Err(_), Some((scan, visible))) => self.scan(transaction, scan, visible).await?,
             (Err(error), _) => return Err(error),
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
@@ -101,14 +100,14 @@ impl N6kDatabase {
         name: &TableReference,
         mut names: Vec<String>,
         visible: Option<&Expr>,
-    ) -> Result<(Json, SchemaRef, Option<Expr>)> {
+    ) -> Result<(Statement, SchemaRef, Option<Expr>)> {
         let (table, columns) = self.of(name)?;
         let readable = table.readable();
         let visible = visible.map(|v| typed(v, &readable)).transpose()?;
         let sent = |names: &[String], visible: Option<&Expr>| {
             let mut writer = Writer::new(&self.columns, &self.calls);
             let relation = writer.read(name, columns, names, visible)?;
-            writer.statement(vec![(0, relation.json, relation.width)])
+            writer.statement(vec![Root { does: Does::Read(relation.json), width: relation.width }])
         };
         let (written, here) = match sent(&names, visible.as_ref()) {
             Ok(written) => (written, None),
@@ -127,11 +126,12 @@ impl N6kDatabase {
         &self,
         transaction: Arc<Transaction>,
         scan: &TableScan,
+        visible: Option<&Expr>,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let wanted: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
         let mut names = wanted.clone();
         add_columns(&mut names, &scan.filters);
-        let (written, schema, here) = self.rows_of(&scan.table_name, names, visible(scan)?.as_ref())?;
+        let (written, schema, here) = self.rows_of(&scan.table_name, names, visible)?;
         let checks =
             here.iter().map(|v| condition(v, &schema)).chain(scan.filters.iter().map(|f| condition(f, &schema)));
         let checks = checks.collect::<Result<Vec<_>>>()?;
@@ -288,7 +288,7 @@ impl Database for N6kDatabase {
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
-        matches!(read, LogicalPlan::TableScan(_)) || plan::read(read, &self.columns, &self.calls).is_ok()
+        split::scan(read).is_some() || plan::read(read, &self.columns, &self.calls).is_ok()
     }
 
     /// One that has none refuses what would need them itself: the protocol does not say which do.

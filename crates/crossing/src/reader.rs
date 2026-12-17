@@ -32,7 +32,8 @@ use datafusion_substrait::substrait::proto::{
 };
 
 use crate::error::LinkError;
-use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail, SeamDetail};
+use crate::extension;
+use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
 use n6k_fusion_core::database::Database;
@@ -137,7 +138,7 @@ impl<'a> Reader<'a> {
         place.and_then(|place| self.plan.detail(place)).ok_or_else(|| invalid("an extension relation says nothing"))
     }
 
-    fn seam(&self, seam: &SeamDetail) -> Result<LogicalPlan> {
+    fn seam(&self, seam: &extension::Seam<Type>) -> Result<LogicalPlan> {
         let names: Vec<String> = (0..seam.types.len()).map(|i| format!("c{i}")).collect();
         let types =
             Struct { types: seam.types.clone(), nullability: Nullability::Required.into(), ..Struct::default() };

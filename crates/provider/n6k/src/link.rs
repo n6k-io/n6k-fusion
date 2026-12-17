@@ -10,14 +10,14 @@ use datafusion::error::{DataFusionError, Result};
 use n6k_fusion_core::write::Rows;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::stream::{
-    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, frame_rows, slice_stream, split_payload, stream_credit,
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, PlanFrame, frame_rows, slice_stream, split_payload, stream_credit,
     stream_data_frames, stream_end, stream_payload,
 };
 use rmpv::Value;
-use serde_json::Value as Json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::client::{Frame, Lent, Of, RemoteError};
+use crate::plan::Statement;
 
 /// What the remote says of a statement.
 enum Said {
@@ -85,13 +85,16 @@ impl Link {
 
     /// Runs a statement whose slices are numbered from 0, as they are to what calls this. `alone`: it is all of its
     /// transaction.
-    pub fn run(&mut self, mut plan: Json, alone: bool) -> Result<(), RemoteError> {
+    pub fn run(&mut self, statement: &Statement, alone: bool) -> Result<(), RemoteError> {
         (self.running, self.arrow, self.stashed, self.ended) = (true, HashMap::new(), VecDeque::new(), HashSet::new());
-        let count = plan["relations"].as_array().map_or(0, Vec::len) as i64;
-        (self.first, self.next) = (self.next, self.next + count);
-        renumber(&mut plan, self.first);
-        let ids: Vec<String> = (self.first..self.next).map(|id| id.to_string()).collect();
-        self.control(&format!("PLAN\n{}\n1\n{}\n{plan}", i32::from(alone), ids.join(",")))
+        (self.first, self.next) = (self.next, self.next + statement.slices() as i64);
+        let frame = PlanFrame {
+            ends_transaction: alone,
+            streams: 1,
+            slices: (self.first..self.next).collect(),
+            plan: statement.plan(self.first).to_string(),
+        };
+        self.control(&frame.text())
     }
 
     async fn said(&mut self) -> Result<Said> {
@@ -248,22 +251,6 @@ impl Link {
             }),
             false => error,
         })
-    }
-}
-
-/// Slices, and the seams whose rows come on their streams.
-fn renumber(node: &mut Json, first: i64) {
-    match node {
-        Json::Object(map) => {
-            let kind = map.get("@type").and_then(Json::as_str).unwrap_or_default();
-            if kind.ends_with("crossing.Slice") || kind.ends_with("crossing.Seam") {
-                let id = map.get("id").and_then(Json::as_i64).unwrap_or(0);
-                map.insert("id".to_owned(), (first + id).into());
-            }
-            map.values_mut().for_each(|v| renumber(v, first));
-        }
-        Json::Array(items) => items.iter_mut().for_each(|v| renumber(v, first)),
-        _ => {}
     }
 }
 

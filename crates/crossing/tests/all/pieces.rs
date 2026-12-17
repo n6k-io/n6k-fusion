@@ -8,6 +8,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_core::transaction::Transaction;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_testing::client::Client;
@@ -82,6 +83,20 @@ fn server_does_what_the_database_cannot() {
         assert_eq!(rows(&client.alone(1, &plan).await.unwrap()), [row(2, "bob", 2.0, "y")]);
         let told = database.told.lock().unwrap().clone();
         assert!(told.len() == 1 && told[0].starts_with("TableScan"), "{told:?}");
+    });
+}
+
+/// It is told which rows a client may see in what it is to read, so that it cannot read them all for want of asking.
+#[test]
+fn database_that_knows_no_grants_gives_no_rows() {
+    run(async {
+        let database = Arc::new(OnlyScans::default());
+        let grants = vec![GrantSpec::new("main", "items", "select", Some("cat = 'x'"))];
+        let governed = Arc::new(Governed::new(database.clone(), grants).unwrap());
+        let mut client = Client::new(&serving([("db", governed as _)]), &["db"]).await;
+        let error = client.alone(1, &plans::all_of(&["db", "main", "items"])).await.unwrap_err();
+        assert!(error.contains("cannot scan"), "{error}");
+        assert!(database.told.lock().unwrap().is_empty());
     });
 }
 

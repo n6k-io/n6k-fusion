@@ -22,6 +22,7 @@ use crate::transaction::{Transaction, stream};
 use crate::types::{Described, Tables, arrow_schema, describe};
 use crate::write::Writer;
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
+use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 
@@ -90,7 +91,7 @@ impl Database for SqlDatabase {
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
         // Why a scan cannot be written is for `execute` to say.
-        matches!(read, LogicalPlan::TableScan(_)) || to_sql(read, &self.described).is_ok()
+        split::scan(read).is_some() || to_sql(read, &self.described).is_ok()
     }
 
     fn commits(&self) -> Commits {

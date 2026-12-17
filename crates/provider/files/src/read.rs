@@ -6,7 +6,7 @@ use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, SessionState};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
-use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableScan};
+use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 use datafusion::physical_expr::expressions::Column as Place;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
@@ -15,19 +15,15 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{PhysicalExpr, execute_stream};
 use n6k_fusion_core::checked::checked;
-use n6k_fusion_core::split::visible;
+use n6k_fusion_core::held::Scanned;
 use n6k_fusion_core::visible::typed;
 
 use crate::table::Table;
 
-pub async fn read(
-    state: &SessionState,
-    table: &Table,
-    scan: &TableScan,
-    predicate: Option<&Expr>,
-) -> Result<SendableRecordBatchStream> {
+pub async fn read(state: &SessionState, table: &Table, scanned: Scanned<'_>) -> Result<SendableRecordBatchStream> {
+    let Scanned { scan, visible, predicate } = scanned;
     let all = &table.info.arrow_schema;
-    let visible = visible(scan)?.map(|v| typed(&v, all)).transpose()?;
+    let visible = visible.map(|v| typed(v, all)).transpose()?;
     let asked: Vec<&Expr> = predicate.into_iter().chain(&scan.filters).flat_map(split_conjunction).collect();
     let wanted =
         scan.projected_schema.fields().iter().map(|f| all.index_of(f.name())).collect::<Result<Vec<_>, _>>()?;

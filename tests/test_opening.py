@@ -22,11 +22,13 @@ class Slow(CustomProvider):
     def __init__(self, *, fails: str | None = None, grants: Any = EVERYTHING) -> None:
         super().__init__(grants=grants)
         self.fails = fails
+        self.opened = 0
         self.started, self.go = threading.Event(), threading.Event()
 
     def tables(self) -> dict[str, Any]:
         self.started.set()
         assert self.go.wait(20)
+        self.opened += 1
         if self.fails is not None:
             raise RuntimeError(self.fails)
         return {"main.items": {"id": int}}
@@ -150,7 +152,7 @@ def test_removed_before_it_is_open(server: Server, host: str, slow: Slow, caplog
     slow.set_grants(EVERYTHING)
     finalize(server)
     assert ids(connect(host, "ann/1")) == [7]
-    assert slow._serving == [] and not warned(caplog)
+    assert slow._provided.database() is None and not warned(caplog)
 
 
 def items() -> PythonDatabase:
@@ -187,7 +189,7 @@ def test_one_provider_of_two_servers(server: Server, host: str, slow: Slow) -> N
     slow.go.set()
     for of in (other, server):
         finalize(of)
-    assert other._databases["d"].database is server._databases["d"].database
+    assert slow.opened == 1
     assert ids(connect(host, "ann/1")) == [1]
 
 

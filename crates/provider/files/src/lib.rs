@@ -100,12 +100,13 @@ impl Database for FilesDatabase {
                 return Err(ProviderError::of(ErrorKind::Permission, refusal));
             }
         };
-        let (scan, predicate) =
+        let scanned =
             scan_of(&plan).ok_or_else(|| DataFusionError::NotImplemented(format!("a {} node", plan.display())))?;
-        let (schema, name) = (scan.table_name.schema().unwrap_or_default(), scan.table_name.table());
+        let of = &scanned.scan.table_name;
+        let (schema, name) = (of.schema().unwrap_or_default(), of.table());
         let table = self.tables.iter().find(|t| t.info.schema == schema && t.info.name == name);
         let table = table.ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{name}")))?;
-        read::read(&session()?, table, scan, predicate).await.map(Output::Rows)
+        read::read(&session()?, table, scanned).await.map(Output::Rows)
     }
 
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {

@@ -20,6 +20,8 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Phy
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use datafusion_federation::FederatedPlanner;
 
+use crate::split;
+
 /// A node no filter is pushed below, as is the default for one that is not DataFusion's.
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd)]
 pub struct Fence {
@@ -155,13 +157,13 @@ impl QueryPlanner for Planner {
 pub fn plan_can_fail(plan: &LogicalPlan, scan_fails: &dyn Fn(&TableScan) -> Result<bool>) -> Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
-        let schema = match node {
-            LogicalPlan::TableScan(scan) => {
+        let schema = match split::scan(node) {
+            Some((scan, _)) => {
                 found |= scan_fails(scan)?;
                 DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?
             }
             // Without a schema every cast counts as one that can fail.
-            _ => node
+            None => node
                 .inputs()
                 .iter()
                 .try_fold(DFSchema::empty(), |all, input| all.join(input.schema()))

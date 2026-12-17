@@ -5,7 +5,7 @@ import weakref
 
 from n6k_fusion import _core
 from n6k_fusion.grants import Grants
-from n6k_fusion.provider import Provider, warn
+from n6k_fusion.provider import Provider
 
 _log = logging.getLogger(__name__)
 
@@ -112,7 +112,7 @@ class N6k(Provider):
             pass
         at("waits for another sync")
         with self._syncing:
-            if (before := self._last()) is None:
+            if (before := self._provided.database()) is None:
                 at("not served")
                 return
             at("asks the remote")
@@ -122,11 +122,9 @@ class N6k(Provider):
                 at("waits for the provider's lock")
                 with self._lock:
                     at("replaces what is served")
-                    changes = self._replace(database)
-                    self._failure = None
+                    self._replace(database, gone)
             except Exception as exc:
                 at("failed")
                 self.fail(exc)
                 raise
-            warn(changes, gone)
             at("done")

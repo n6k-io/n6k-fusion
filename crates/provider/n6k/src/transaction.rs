@@ -11,12 +11,12 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use n6k_fusion_core::memory::{self, Kept};
 use n6k_fusion_core::transaction;
-use serde_json::Value as Json;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::client::Remote;
 use crate::link::Link;
+use crate::plan::Statement;
 use crate::write::Slice;
 
 pub struct Transaction {
@@ -120,16 +120,16 @@ impl Transaction {
         self.link().await
     }
 
-    /// The rows of a plan of one slice. Those not yet taken are counted in the memory of the client this is called for.
-    pub async fn read(self: Arc<Self>, plan: Json) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    /// The rows of a statement of one slice. Those not yet taken are counted in the memory of the client this is called for.
+    pub async fn read(self: Arc<Self>, statement: Statement) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let held = memory::reservation("rows from a remote");
         if self.single {
             let mut link = self.opened().await?;
-            link.run(plan, true)?;
+            link.run(&statement, true)?;
             return Ok(alone(link, held).boxed());
         }
         let mut link = self.link().await?;
-        link.run(plan, false)?;
+        link.run(&statement, false)?;
         let (sender, receiver) = mpsc::channel(1);
         let pump = pumped(link, Arc::clone(&self.queue), sender.clone(), Kept::default());
         let pump = tokio::spawn(async move {

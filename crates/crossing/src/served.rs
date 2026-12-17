@@ -1,6 +1,7 @@
 //! What a server serves, and to whom.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -45,6 +46,8 @@ impl Entry {
 /// The server's databases by the name a client's `OPEN` names, and its connections.
 #[derive(Default)]
 pub struct Served {
+    /// No other in this process has it.
+    pub id: u64,
     pub memory: Arc<ServerMemory>,
     /// How long a transaction may wait for its client.
     pub idle_timeout: Option<Duration>,
@@ -57,7 +60,9 @@ pub struct Served {
 
 impl Served {
     pub fn within(memory: ServerMemory, idle_timeout: Option<Duration>, events: Events) -> Self {
-        Self { memory: Arc::new(memory), idle_timeout, events, ..Self::default() }
+        static SERVERS: AtomicU64 = AtomicU64::new(1);
+        let id = SERVERS.fetch_add(1, Ordering::Relaxed);
+        Self { id, memory: Arc::new(memory), idle_timeout, events, ..Self::default() }
     }
 
     /// Those that are there for a client.
