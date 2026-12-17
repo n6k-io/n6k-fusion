@@ -15,6 +15,7 @@ use n6k_fusion_core::database::{Answer, Deleter, Grant, Inserter, Rpc, RpcFuncti
 use n6k_fusion_core::functions;
 use n6k_fusion_core::memory::RowReservation;
 use n6k_fusion_core::store::{ScannedRows, Store};
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{self, Action, Plan, Source, Write};
 
 /// `(id, name, price, cat)`
@@ -169,7 +170,7 @@ impl Store for Memory {
         Some(self.writer(schema, table)?)
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         functions::has_function(name, args)
     }
 }

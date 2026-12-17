@@ -15,6 +15,7 @@ use futures::stream::BoxStream;
 
 use crate::context::Context;
 use crate::transaction::Transaction;
+use crate::types::Type;
 use crate::write::{Output, Plan, ROW_ID, Rows};
 
 #[derive(Debug, thiserror::Error)]
@@ -205,7 +206,7 @@ pub trait Database: Any + Send + Sync {
     }
 
     /// Whether a client may push `name(args)` to this database (`HAS_FUNCTION`).
-    fn has_function(&self, _name: &str, _args: &[String]) -> bool {
+    fn has_function(&self, _name: &str, _args: &[Type]) -> bool {
         false
     }
 

@@ -26,6 +26,7 @@ use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, schema
 use crate::fence::{Fence, plan_can_fail};
 use crate::split::{self, Part};
 use crate::transaction::Transaction;
+use crate::types::Type;
 use crate::write::{Output, Plan};
 
 const SELECT: &str = "select";
@@ -300,7 +301,7 @@ impl Database for Viewed {
         Ok(bound.map(|inner| Arc::new(Self { inner, views: Arc::clone(&self.views) }) as Arc<dyn Database>))
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         self.inner.has_function(name, args)
     }
 }

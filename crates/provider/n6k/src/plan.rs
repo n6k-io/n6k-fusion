@@ -17,6 +17,7 @@ use datafusion::logical_expr::{
 };
 use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::split;
+use n6k_fusion_core::types::{Int, Type};
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
@@ -24,8 +25,8 @@ use serde_json::{Value as Json, json};
 
 use crate::types::{self, is_text, nullable, substrait};
 
-/// The calls a remote has, as `(name, argument types)`, in DuckDB's spelling.
-pub type Calls = HashSet<(String, Vec<String>)>;
+/// The calls a remote has, as `(name, argument types)`. Names are in DuckDB's spelling.
+pub type Calls = HashSet<(String, Vec<Type>)>;
 
 /// The columns of a remote's tables, by `(schema, table)`.
 pub type Tables = HashMap<(String, String), Vec<types::Column>>;
@@ -562,9 +563,9 @@ impl<'a> Writer<'a> {
     }
 
     fn require_functions(&self, expr: &Expr, scope: &Scope) -> Result<()> {
-        let has = |name: &str, args: &[String]| {
+        let has = |name: &str, args: &[Type]| {
             // Whatever it counts.
-            let args = if name == "count" { vec!["BIGINT".to_owned()] } else { args.to_vec() };
+            let args = if name == "count" { vec![Type::Int(Int::I64)] } else { args.to_vec() };
             self.calls.contains(&(name.to_owned(), args))
         };
         match undeclared(expr, scope.schema, has)? {

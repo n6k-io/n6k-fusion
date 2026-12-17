@@ -16,6 +16,7 @@ use serde_json::{Value as Json, json};
 use crate::error::LinkError;
 use crate::extension::{self, CROSSING, ClauseThen, ClauseWhen, Seam, Verb};
 use crate::reader::Reader;
+use crate::types;
 use n6k_fusion_core::write::{Action, Matched, SOURCE, TARGET, Then, When};
 
 /// A write, as it is read.
@@ -73,28 +74,18 @@ fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
 ///
 /// Substrait's takes a relation's `detail` only as bytes: its place in `details`, where it is put.
 ///
-/// `time`, `timestamp` and `timestampTz`, deprecated and all in microseconds: DataFusion's refuses the first and last,
-/// and takes `timestamp` for seconds. An untyped null: it has no such type. Bytes, sent as their text with `\xNN`
+/// A type that `types::unread` tells of. An untyped null: it has no such type. Bytes, sent as their text with `\xNN`
 /// escapes: it would keep the escapes. A list sent as its text: it would make a list of that one text.
 fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(), LinkError> {
+    if let Some(unread) = types::unread(node) {
+        *node = types::readable(&unread?);
+        return Ok(());
+    }
     let map = match node {
         Json::Object(map) => map,
         Json::Array(items) => return items.iter_mut().try_for_each(|item| make_readable(item, details)),
         _ => return Ok(()),
     };
-    for (old, new, variation) in [
-        ("time", "precisionTime", 1),
-        ("timestamp", "precisionTimestamp", 0),
-        ("timestampTz", "precisionTimestampTz", 0),
-    ] {
-        if !map.get(old).is_some_and(|t| t.get("nullability").is_some()) {
-            continue;
-        }
-        let mut body = map.remove(old).expect("just found");
-        body["precision"] = 6.into();
-        body["typeVariationReference"] = variation.into();
-        map.insert(new.to_owned(), body);
-    }
     if map.get("null").and_then(|t| t.pointer("/userDefined/typeParameters/0/string")) == Some(&json!("\"NULL\"")) {
         map.insert("null".to_owned(), json!({ "string": { "nullability": "NULLABILITY_NULLABLE" } }));
     }

@@ -24,6 +24,7 @@ use crate::write::Writer;
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
@@ -126,7 +127,7 @@ impl Database for PostgresDatabase {
         Ok(Some((Arc::new(opened), problems)))
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         n6k_fusion_core::functions::has_function(name, args)
     }
 }

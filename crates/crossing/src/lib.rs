@@ -13,5 +13,6 @@ pub mod served;
 mod session;
 mod statement;
 pub mod stream;
+mod types;
 
 pub use stream::QueuedFrame;

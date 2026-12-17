@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::memory::MemTable;
 use datafusion::catalog::{Session as DataFusionSession, TableProvider};
 use datafusion::error::{DataFusionError, Result};
@@ -20,6 +20,7 @@ use n6k_fusion_core::fence;
 use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::split::{self, Part};
 use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_core::types::Columns;
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::Rows;
 
@@ -94,14 +95,13 @@ impl Session {
 #[derive(Debug)]
 pub struct Seam {
     pub id: i64,
-    pub schema: SchemaRef,
+    pub columns: Columns,
     rows: OnceLock<Rows>,
 }
 
 impl Seam {
-    pub fn new(id: i64, schema: &Schema) -> Self {
-        let nullable = schema.fields().iter().map(|f| f.as_ref().clone().with_nullable(true));
-        Self { id, schema: Arc::new(Schema::new(nullable.collect::<Vec<_>>())), rows: OnceLock::new() }
+    pub fn new(id: i64, columns: Columns) -> Self {
+        Self { id, columns, rows: OnceLock::new() }
     }
 
     pub fn fill(&self, rows: Rows) {
@@ -116,7 +116,7 @@ impl Seam {
 #[async_trait]
 impl TableProvider for Seam {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
+        Arc::clone(self.columns.arrow())
     }
 
     fn table_type(&self) -> TableType {

@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use datafusion::arrow::datatypes::Field;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
@@ -18,17 +19,16 @@ use datafusion::logical_expr::{
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_substrait_named_struct,
-    from_substrait_plan_with_consumer, from_substrait_rel, from_substrait_rex, from_substrait_rex_vec,
-    from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_substrait_plan_with_consumer, from_substrait_rel,
+    from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts, from_substrait_type,
 };
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
 use datafusion_substrait::substrait::proto::rel::RelType;
-use datafusion_substrait::substrait::proto::r#type::{I64, Kind, Nullability, Struct};
+use datafusion_substrait::substrait::proto::r#type::{I64, Kind, Nullability};
 use datafusion_substrait::substrait::proto::{
-    Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, PlanRel, ReadRel, Rel,
-    RelRoot, Type, plan_rel,
+    Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, Plan, PlanRel, ReadRel, Rel, RelRoot, Type,
+    plan_rel,
 };
 
 use crate::error::LinkError;
@@ -38,6 +38,7 @@ use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::types::{self, Column, Columns};
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
@@ -139,11 +140,13 @@ impl<'a> Reader<'a> {
     }
 
     fn seam(&self, seam: &extension::Seam<Type>) -> Result<LogicalPlan> {
-        let names: Vec<String> = (0..seam.types.len()).map(|i| format!("c{i}")).collect();
-        let types =
-            Struct { types: seam.types.clone(), nullability: Nullability::Required.into(), ..Struct::default() };
-        let schema = from_substrait_named_struct(self, &NamedStruct { names, r#struct: Some(types) })?;
-        let rows = Arc::new(Seam::new(seam.id, schema.as_arrow()));
+        let columns = seam.types.iter().enumerate().map(|(i, given)| {
+            let held = Field::new("", from_substrait_type(self, given, &[], &mut 0)?, true);
+            let data_type = types::Type::try_from(&held)
+                .map_err(|e| ProviderError::of(ErrorKind::NotImplemented, e.to_string()))?;
+            Ok(Column { name: format!("c{i}"), data_type, nullable: true })
+        });
+        let rows = Arc::new(Seam::new(seam.id, Columns::new(columns.collect::<Result<_>>()?)));
         self.progress().seams.push(Arc::clone(&rows));
         let name = TableReference::full(SEAMS.0, SEAMS.1, seam.id.to_string());
         LogicalPlanBuilder::scan(name, provider_as_source(rows), None)?.build()

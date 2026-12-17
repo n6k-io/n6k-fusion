@@ -32,7 +32,7 @@ use n6k_fusion_core::database::Database;
 use n6k_fusion_core::memory::{self, RowReservation};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transactions;
-use n6k_fusion_core::write::{Action, Output, Plan, Rows, Source, Then, Write, fitted};
+use n6k_fusion_core::write::{Action, Output, Plan, Rows, Source, Then, Write};
 
 /// Crossing names result columns by position.
 fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
@@ -388,7 +388,7 @@ impl Statement {
             }
         }
         let invalid = |e: datafusion::arrow::error::ArrowError| LinkError::invalid_input(e.to_string());
-        let schema = Arc::clone(&seam.schema);
+        let schema = Arc::clone(seam.columns.arrow());
         let mut batches = Vec::new();
         let mut kept = Vec::new();
         for mut arrived in streams.iter().filter_map(|s| feed.arrow.remove(s)) {
@@ -399,9 +399,7 @@ impl Statement {
                     let (sent, said) = (batch.num_columns(), schema.fields().len());
                     return Err(LinkError::invalid_input(format!("{sent} columns arrived for {said}")));
                 }
-                let columns = batch.columns().iter().zip(schema.fields()).map(|(values, field)| fitted(values, field));
-                let columns = columns.collect::<Result<Vec<_>, _>>()?;
-                batches.push(RecordBatch::try_new(Arc::clone(&schema), columns).map_err(invalid)?);
+                batches.push(seam.columns.fit(&batch).map_err(|e| LinkError::invalid_input(e.to_string()))?);
             }
         }
         seam.fill(Rows { schema, batches, kept });

@@ -16,6 +16,7 @@ use datafusion::prelude::SessionContext;
 use crate::context::Context;
 use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo};
 use crate::transaction::Transaction;
+use crate::types::Type;
 use crate::write::{Output, Plan};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
@@ -365,7 +366,7 @@ impl Database for Governed {
         rpcs
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         self.inner.has_function(name, args)
     }
 

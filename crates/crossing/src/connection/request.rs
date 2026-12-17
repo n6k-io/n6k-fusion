@@ -1,6 +1,7 @@
 //! Requests: what the catalog holds, and RPCs.
 
 use super::*;
+use n6k_fusion_core::types::Type;
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
 fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
@@ -298,12 +299,14 @@ impl Connection {
                             "the args of HAS_FUNCTION are not all types",
                         )];
                     }
+                    let types = args.iter().map(|name| name.parse()).collect::<Result<Vec<Type>, _>>();
+                    let exists = types.is_ok_and(|types| catalog.has_function(name, &types));
                     vec![encode(
                         vec![
                             ("t", FT_RESP_END.into()),
                             ("id", id.into()),
                             ("ns", ns.into()),
-                            ("exists", catalog.has_function(name, &args).into()),
+                            ("exists", exists.into()),
                         ],
                         &[],
                     )]

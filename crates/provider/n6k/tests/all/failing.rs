@@ -11,6 +11,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::transaction::Transaction;
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
@@ -64,7 +65,7 @@ impl Database for FailsLater {
         Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(items(), rows))))
     }
 
-    fn has_function(&self, _: &str, _: &[String]) -> bool {
+    fn has_function(&self, _: &str, _: &[Type]) -> bool {
         true
     }
 }
@@ -196,7 +197,7 @@ impl Database for WritesNothing {
         Ok(Output::Count(0))
     }
 
-    fn has_function(&self, _: &str, _: &[String]) -> bool {
+    fn has_function(&self, _: &str, _: &[Type]) -> bool {
         true
     }
 }

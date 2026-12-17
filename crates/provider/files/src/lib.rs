@@ -15,6 +15,7 @@ use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::memory;
 use n6k_fusion_core::store::scan_of;
 use n6k_fusion_core::transaction::Transaction;
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 
 use crate::table::Table;
@@ -114,7 +115,7 @@ impl Database for FilesDatabase {
         Ok(Some((Arc::new(opened), problems)))
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         n6k_fusion_core::functions::has_function(name, args)
     }
 }

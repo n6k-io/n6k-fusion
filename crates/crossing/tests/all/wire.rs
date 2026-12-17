@@ -98,7 +98,7 @@ fn offers_only_the_capabilities_it_has() {
 
 #[test]
 fn has_function_answers() {
-    let cases: [(&str, &[&str], bool); 11] = [
+    let cases: [(&str, &[&str], bool); 14] = [
         ("*", &["DOUBLE", "DOUBLE"], true),
         ("count_star", &[], true),
         ("sum", &["DOUBLE"], true),
@@ -112,6 +112,9 @@ fn has_function_answers() {
         // DuckDB sums integers into HUGEINT and never overflows; DataFusion sums into BIGINT.
         ("sum", &["BIGINT"], false),
         ("no_such_function", &[], false),
+        ("count", &["TIMESTAMP_NS"], true),
+        ("sum", &["UBIGINT"], false),
+        ("count", &["STRUCT(a INTEGER)"], false),
     ];
     run(async {
         let mut client = client().await;

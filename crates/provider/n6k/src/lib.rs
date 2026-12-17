@@ -35,6 +35,7 @@ use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableIn
 use n6k_fusion_core::functions;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
+use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{Output, Plan, fitted};
 use n6k_fusion_crossing::frame::*;
@@ -266,10 +267,11 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
     let mut calls = Calls::new();
     if opened.capabilities.iter().any(|c| c == "has_function") {
         for (name, args) in functions::calls() {
-            let ask = vec![("name", name.into()), ("args", strings(&args))];
+            let ask =
+                vec![("name", name.into()), ("args", strings(&args.iter().map(Type::to_string).collect::<Vec<_>>()))];
             let (answers, _) = socket.request(opened.ns, OP_HAS_FUNCTION, ask, free).await?;
             if answers.iter().any(|h| h.bool("exists") == Some(true)) {
-                calls.insert((name.to_owned(), args.into_iter().map(str::to_owned).collect()));
+                calls.insert((name.to_owned(), args));
             }
         }
     }
@@ -342,7 +344,7 @@ impl Database for N6kDatabase {
         self.rpcs.clone()
     }
 
-    fn has_function(&self, name: &str, args: &[String]) -> bool {
+    fn has_function(&self, name: &str, args: &[Type]) -> bool {
         functions::has_function(name, args)
     }
 }

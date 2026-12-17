@@ -2,55 +2,60 @@
 //! (docs/differences.md). The client pushes a call to the server only on a yes, so a no keeps it on the
 //! client and costs only pushdown.
 //!
-//! Names and argument types are DuckDB's spelling (`*`, `~~`, `count_star`; `DOUBLE`, `VARCHAR`).
+//! Names are DuckDB's spelling (`*`, `~~`, `count_star`).
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::WindowFunctionDefinition;
 use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator};
 
-const FLOATS: &[&str] = &["DOUBLE", "FLOAT"];
-const INTEGERS: &[&str] = &["BIGINT", "INTEGER", "SMALLINT", "TINYINT"];
-const ORDERED: &[&str] = &["DOUBLE", "FLOAT", "BIGINT", "INTEGER", "SMALLINT", "TINYINT", "VARCHAR", "DATE"];
+use crate::types::{Float, Int, Type};
 
-pub fn has_function(name: &str, args: &[String]) -> bool {
-    let name = name.to_ascii_lowercase();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let same_float = |a: &[&str]| matches!(a, [x, y] if x == y && FLOATS.contains(x));
-    match name.as_str() {
+const FLOATS: [Type; 2] = [Type::Float(Float::F64), Type::Float(Float::F32)];
+const INTEGERS: [Type; 4] = [Type::Int(Int::I64), Type::Int(Int::I32), Type::Int(Int::I16), Type::Int(Int::I8)];
+
+fn ordered() -> Vec<Type> {
+    [&FLOATS[..], &INTEGERS, &[Type::Text, Type::Date]].concat()
+}
+
+pub fn has_function(name: &str, args: &[Type]) -> bool {
+    let same = |of: &[Type]| matches!(args, [x, y] if x == y && of.contains(x));
+    match name.to_ascii_lowercase().as_str() {
         // Integers' `/` differs: DuckDB's is float division. The rest raise on overflow (`checked`).
-        "+" | "-" | "*" => same_float(&args) || matches!(args[..], [x, y] if x == y && INTEGERS.contains(&x)),
-        "/" => same_float(&args),
+        "+" | "-" | "*" => same(&FLOATS) || same(&INTEGERS),
+        "/" => same(&FLOATS),
         "count_star" => args.is_empty(),
         "count" => args.len() == 1,
         // DuckDB sums integers into HUGEINT; DataFusion into BIGINT.
-        "sum" | "avg" => matches!(args[..], [x] if FLOATS.contains(&x)),
-        "min" | "max" => matches!(args[..], [x] if ORDERED.contains(&x)),
+        "sum" | "avg" => matches!(args, [x] if FLOATS.contains(x)),
+        "min" | "max" => matches!(args, [x] if ordered().contains(x)),
         // Served with known differences, docs/differences.md.
-        "upper" | "lower" => args == ["VARCHAR"],
-        "~~" => args == ["VARCHAR", "VARCHAR"],
+        "upper" | "lower" => args == [Type::Text],
+        "~~" => args == [Type::Text, Type::Text],
         // `!~~` (NOT LIKE): DataFusion's Substrait consumer has no `not_like`.
         _ => false,
     }
 }
 
 /// Each call `has_function` knows, as `(name, argument types)`. `count`, which takes any type, is here once.
-pub fn calls() -> Vec<(&'static str, Vec<&'static str>)> {
-    let pairs = |names: &[&'static str], types: &[&'static str]| -> Vec<_> {
-        names.iter().flat_map(|name| types.iter().map(|t| (*name, vec![*t, *t]))).collect()
+pub fn calls() -> Vec<(&'static str, Vec<Type>)> {
+    let pairs = |names: &[&'static str], types: &[Type]| -> Vec<_> {
+        names.iter().flat_map(|name| types.iter().map(|t| (*name, vec![t.clone(), t.clone()]))).collect()
     };
-    let singles = |names: &[&'static str], types: &[&'static str]| -> Vec<_> {
-        names.iter().flat_map(|name| types.iter().map(|t| (*name, vec![*t]))).collect()
+    let singles = |names: &[&'static str], types: &[Type]| -> Vec<_> {
+        names.iter().flat_map(|name| types.iter().map(|t| (*name, vec![t.clone()]))).collect()
     };
     [
-        pairs(&["+", "-", "*", "/"], FLOATS),
-        pairs(&["+", "-", "*"], INTEGERS),
-        vec![("count_star", vec![]), ("count", vec!["BIGINT"]), ("~~", vec!["VARCHAR", "VARCHAR"])],
-        singles(&["sum", "avg"], FLOATS),
-        singles(&["min", "max"], ORDERED),
-        singles(&["upper", "lower"], &["VARCHAR"]),
+        pairs(&["+", "-", "*", "/"], &FLOATS),
+        pairs(&["+", "-", "*"], &INTEGERS),
+        pairs(&["~~"], &[Type::Text]),
+        vec![("count_star", vec![])],
+        singles(&["count"], &[Type::Int(Int::I64)]),
+        singles(&["sum", "avg"], &FLOATS),
+        singles(&["min", "max"], &ordered()),
+        singles(&["upper", "lower"], &[Type::Text]),
     ]
     .concat()
 }
@@ -70,44 +75,10 @@ const WINDOWS: &[&str] = &[
     "lag",
 ];
 
-/// DuckDB's name for what a type is served as.
-fn type_name(data_type: &DataType) -> String {
-    match data_type {
-        DataType::Boolean => "BOOLEAN",
-        DataType::Int8 => "TINYINT",
-        DataType::Int16 => "SMALLINT",
-        DataType::Int32 => "INTEGER",
-        DataType::Int64 => "BIGINT",
-        DataType::Float32 => "FLOAT",
-        DataType::Float64 => "DOUBLE",
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
-        DataType::Date32 => "DATE",
-        other => return other.to_string(),
-    }
-    .to_owned()
-}
-
-/// DuckDB's name for the type of a column a client is served.
+/// The name of a type, whether it is supported or not.
 pub fn sql_type(data_type: &DataType) -> String {
-    match data_type {
-        DataType::UInt8 => "UTINYINT".to_owned(),
-        DataType::UInt16 => "USMALLINT".to_owned(),
-        DataType::UInt32 => "UINTEGER".to_owned(),
-        DataType::UInt64 => "UBIGINT".to_owned(),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => {
-            "BLOB".to_owned()
-        }
-        DataType::Time32(_) | DataType::Time64(_) => "TIME".to_owned(),
-        DataType::Timestamp(_, Some(_)) => "TIMESTAMP WITH TIME ZONE".to_owned(),
-        DataType::Timestamp(TimeUnit::Second, None) => "TIMESTAMP_S".to_owned(),
-        DataType::Timestamp(TimeUnit::Millisecond, None) => "TIMESTAMP_MS".to_owned(),
-        DataType::Timestamp(TimeUnit::Microsecond, None) => "TIMESTAMP".to_owned(),
-        DataType::Timestamp(TimeUnit::Nanosecond, None) => "TIMESTAMP_NS".to_owned(),
-        DataType::Decimal128(precision, scale) => format!("DECIMAL({precision},{scale})"),
-        DataType::List(item) | DataType::LargeList(item) => format!("{}[]", sql_type(item.data_type())),
-        DataType::Dictionary(_, values) => sql_type(values),
-        other => type_name(other),
-    }
+    let of = Type::try_from(&Field::new("", data_type.clone(), true));
+    of.map_or_else(|_| data_type.to_string(), |of| of.to_string())
 }
 
 struct Undeclared<'a, F> {
@@ -116,7 +87,7 @@ struct Undeclared<'a, F> {
     found: Option<String>,
 }
 
-impl<F: Fn(&str, &[String]) -> bool> Undeclared<'_, F> {
+impl<F: Fn(&str, &[Type]) -> bool> Undeclared<'_, F> {
     /// The call `expr` is, if `has` does not know it.
     fn call(&self, expr: &Expr) -> Result<Option<String>> {
         let (name, args): (&str, Vec<&Expr>) = match expr {
@@ -174,12 +145,15 @@ impl<F: Fn(&str, &[String]) -> bool> Undeclared<'_, F> {
             },
             other => return Ok(Some(other.variant_name().to_owned())),
         };
-        let types = args.iter().map(|a| Ok(type_name(&a.get_type(self.schema)?))).collect::<Result<Vec<_>>>()?;
-        Ok((!(self.has)(name, &types)).then(|| format!("{name}({})", types.join(", "))))
+        let args = args.iter().map(|a| a.get_type(self.schema)).collect::<Result<Vec<_>>>()?;
+        let types =
+            args.iter().map(|a| Type::try_from(&Field::new("", a.clone(), true))).collect::<Result<Vec<_>, _>>();
+        let known = types.is_ok_and(|types| (self.has)(name, &types));
+        Ok((!known).then(|| format!("{name}({})", args.iter().map(sql_type).collect::<Vec<_>>().join(", "))))
     }
 }
 
-impl<'n, F: Fn(&str, &[String]) -> bool> TreeNodeVisitor<'n> for Undeclared<'_, F> {
+impl<'n, F: Fn(&str, &[Type]) -> bool> TreeNodeVisitor<'n> for Undeclared<'_, F> {
     type Node = Expr;
 
     fn f_up(&mut self, expr: &'n Expr) -> Result<TreeNodeRecursion, DataFusionError> {
@@ -190,7 +164,7 @@ impl<'n, F: Fn(&str, &[String]) -> bool> TreeNodeVisitor<'n> for Undeclared<'_, 
 
 /// The innermost call in `expr`, over `schema`, that is neither one the client sends without asking nor one `has`
 /// says yes to.
-pub fn undeclared(expr: &Expr, schema: &DFSchema, has: impl Fn(&str, &[String]) -> bool) -> Result<Option<String>> {
+pub fn undeclared(expr: &Expr, schema: &DFSchema, has: impl Fn(&str, &[Type]) -> bool) -> Result<Option<String>> {
     let mut visitor = Undeclared { schema, has, found: None };
     expr.visit(&mut visitor)?;
     Ok(visitor.found)
@@ -201,7 +175,7 @@ mod tests {
     use super::*;
 
     fn has(name: &str, args: &[&str]) -> bool {
-        has_function(name, &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        has_function(name, &args.iter().map(|s| s.parse().unwrap()).collect::<Vec<_>>())
     }
 
     #[test]
@@ -222,7 +196,7 @@ mod tests {
     #[test]
     fn knows_every_call_it_lists() {
         for (name, args) in calls() {
-            assert!(has(name, &args), "{name}({args:?})");
+            assert!(has_function(name, &args), "{name}({args:?})");
         }
     }
 }
