@@ -6,7 +6,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import EVERYTHING, run_within
+from helpers import EVERYTHING, run_within, wait_until_open
 from n6k_fusion import CustomProvider, Rows, Server
 
 PEOPLE = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
@@ -97,3 +97,32 @@ def test_wrong_scan_result_is_an_error(server: Server, server_url: str, client: 
     attach(server, server_url, client, Liar(grants=EVERYTHING))
     with pytest.raises(duckdb.Error, match="main.people"):
         run_within(client, "SELECT * FROM crm.main.people")
+
+
+class Odd(ReadOnly):
+    """``main.people``, and then a table with a column of a type that is not supported too."""
+
+    is_odd = True
+
+    def tables(self) -> dict[str, pa.Schema]:
+        odd = {"main.odd": pa.schema({"id": pa.int64(), "took": pa.duration("s")})}
+        return {"main.people": PEOPLE, **(odd if self.is_odd else {})}
+
+
+UNSUPPORTED = r"main\.odd: took: Duration\(s\) is not a type n6k-fusion supports"
+
+
+def test_unsupported_column_fails_at_opening(server: Server) -> None:
+    server.add("crm", Odd(grants=EVERYTHING))
+    with pytest.raises(ValueError, match=rf"^crm: {UNSUPPORTED}$"):
+        wait_until_open(server)
+
+
+def test_unsupported_column_fails_a_sync(server: Server) -> None:
+    odd = Odd(grants=EVERYTHING)
+    odd.is_odd = False
+    server.add("crm", odd)
+    wait_until_open(server)
+    odd.is_odd = True
+    with pytest.raises(ValueError, match=UNSUPPORTED):
+        odd.sync()
