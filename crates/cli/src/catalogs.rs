@@ -23,7 +23,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::config::connections::{Connection, Refresh};
-use crate::config::perms::Docs;
+use crate::config::perms::{Docs, split_name};
 use crate::config::{Catalog, Config};
 
 const OPENS: Duration = Duration::from_secs(60);
@@ -172,6 +172,26 @@ fn governed(base: &Base, grants: &[GrantSpec], knows_clients: bool) -> Result<Ar
     Ok(Arc::new(governed))
 }
 
+/// The columns that `docs` has and its tables do not. A table that is not there is for its grant to tell of.
+fn misdocumented(base: &Base, docs: &Docs) -> Vec<String> {
+    let database = base.database();
+    let mut wrong = Vec::new();
+    for (of, docs) in docs.tables.iter().filter(|(_, docs)| !docs.columns.is_empty()) {
+        let table = split_name(of).ok().and_then(|(schema, table)| database.table(&schema, &table));
+        let Some(table) = table else {
+            continue;
+        };
+        let unknown = docs.columns.keys().filter(|column| table.columns.get(column).is_none());
+        wrong.extend(unknown.map(|column| format!("{of} has no column {column:?} to document")));
+    }
+    wrong
+}
+
+fn documented(base: &Base, docs: &Docs) -> Result<(), String> {
+    let wrong = misdocumented(base, docs);
+    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}
+
 struct Opened {
     base: Base,
     source: Source,
@@ -182,6 +202,7 @@ struct Opened {
 async fn open_governed(name: &str, catalog: &Catalog, knows_clients: bool) -> Result<Opened, String> {
     let (base, source, outage) = open(name, &catalog.connection).await?;
     let database = governed(&base, &catalog.grants, knows_clients)?;
+    documented(&base, &catalog.docs)?;
     Ok(Opened { base, source, outage, database })
 }
 
@@ -206,6 +227,7 @@ pub async fn open_all(config: Config, knows_clients: bool) -> Result<AllOpened, 
 
 struct State {
     grants: Vec<GrantSpec>,
+    docs: Docs,
     base: Base,
     /// `base`, under its grants.
     database: Arc<dyn Database>,
@@ -234,6 +256,9 @@ impl One {
             let (governed, unfit) = Governed::of_those_that_fit(&base.database(), state.grants.clone(), Some(&*before));
             problems.extend(unfit);
             log_changes(&self.name, &*before, &governed, &problems);
+            for wrong in misdocumented(&base, &state.docs) {
+                warn!("{}: {wrong}", self.name);
+            }
             self.publish(&mut state, base, Arc::new(governed));
             info!("{}: its schema was read again", self.name);
         }
@@ -356,10 +381,11 @@ impl Catalogs {
         let Opened { base, source, outage, database } = opened;
         let entry = self.served.add(name, Vec::new()).map_err(|e| e.to_string())?;
         self.served.finish_opening(name, &entry, Arc::clone(&database));
+        let state = State { grants: catalog.grants, docs: catalog.docs, base, database };
         let one = Arc::new(One {
             name: name.to_owned(),
             served: Arc::clone(&self.served),
-            state: Arc::new(Mutex::new(State { grants: catalog.grants, base, database })),
+            state: Arc::new(Mutex::new(state)),
             max_downtime: RwLock::new(catalog.max_downtime),
             failures: self.failures.clone(),
         });
@@ -387,7 +413,7 @@ impl Catalogs {
         for (change, name, catalog) in changes {
             match change {
                 Change::Governed(mut state, base, database) => {
-                    state.grants = catalog.grants;
+                    (state.grants, state.docs) = (catalog.grants, catalog.docs);
                     running[&name].one.set_max_downtime(catalog.max_downtime);
                     running[&name].one.publish(&mut state, base, database);
                 }
@@ -395,7 +421,7 @@ impl Catalogs {
                     let now = match (running.remove(&name), state) {
                         (Some(before), Some(mut state)) => {
                             let one = Arc::clone(&before.one);
-                            state.grants = catalog.grants;
+                            (state.grants, state.docs) = (catalog.grants, catalog.docs);
                             one.set_max_downtime(catalog.max_downtime);
                             one.publish(&mut state, opened.base, opened.database);
                             drop(state);
@@ -412,7 +438,7 @@ impl Catalogs {
     }
 
     async fn change(&self, name: &str, running: Option<&Running>, catalog: &Catalog) -> Result<Change, String> {
-        let Catalog { connection, grants, .. } = catalog;
+        let Catalog { connection, grants, docs, .. } = catalog;
         match running {
             Some(running) if running.connection == *connection => {
                 let state = Arc::clone(&running.one.state).lock_owned().await;
@@ -427,6 +453,7 @@ impl Catalogs {
                     }
                 };
                 let database = governed(&base, grants, self.knows_clients)?;
+                documented(&base, docs)?;
                 Ok(Change::Governed(state, base, database))
             }
             running => {

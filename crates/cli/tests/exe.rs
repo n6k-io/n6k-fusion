@@ -30,6 +30,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const FILES: &str = "lake: { files: { items: items.parquet, hidden: items.parquet } }";
 const ALL: &str = "catalogs: { lake: { tables: { items: { select: true } } } }";
+const MISDOCUMENTED: &str =
+    "catalogs: { lake: { tables: { items: { select: true, columns: { id: key, nmae: who } } } } }";
 const SOON: Duration = Duration::from_secs(15);
 
 /// Where the exe finds what it serves: three rows, the first two of the category `x`.
@@ -219,6 +221,9 @@ fn does_not_start_unless_all_of_it_opens() {
     assert!(!fine && said.contains("up: ") && said.contains("bad: ") && said.contains("gone.parquet"), "{said}");
     assert!(!said.contains("listening on"), "{said}");
 
+    let (fine, said) = Folder::new(FILES, MISDOCUMENTED).ended(&["--no-auth"]);
+    assert!(!fine && said.contains("lake: items has no column \"nmae\" to document"), "{said}");
+
     let folder = Folder::new(FILES, ALL);
     let (fine, said) = folder.ended(&["--oidc-issuer-url", &format!("http://{free}"), "--oidc-audience", "us"]);
     assert!(!fine && said.contains("the issuer's keys could not be read"), "{said}");
@@ -282,6 +287,7 @@ fn reloads() {
     for (connections, perms, why) in [
         (FILES, "catalogs: { lake: { tables: { items: { selct: true } } } }", "\"selct\" is not one of"),
         (FILES, "catalogs: { lake: { tables: { gone: { select: true } } } }", "no such table to grant"),
+        (FILES, MISDOCUMENTED, "items has no column \"nmae\" to document"),
         ("lake: { files: { items: gone.parquet } }", ALL, "gone.parquet"),
     ] {
         folder.write("connections.yml", connections);
@@ -346,6 +352,11 @@ fn checks() {
         (FILES, ALL, &[][..], "give one of --api-key, --oidc-issuer-url or --no-auth"),
         (FILES, ALL, &["--no-auth", "--api-key", "k"], "give one of --api-key, --oidc-issuer-url or --no-auth"),
         (FILES, ALL, &["--oidc-issuer-url", "http://x"], "--oidc-issuer-url needs --oidc-audience"),
+        (FILES, ALL, &["--api-key", "k", "--oidc-audience", "us"], "--oidc-audience needs --oidc-issuer-url"),
+        (FILES, ALL, &["--no-auth", "--oidc-client-id", "c"], "--oidc-client-id needs --oidc-issuer-url"),
+        (FILES, ALL, &["--no-auth", "--allow-origin", ""], "--allow-origin is empty"),
+        (FILES, ALL, &["--no-auth", "--allow-origin", "http://x,"], "--allow-origin is empty"),
+        (FILES, MISDOCUMENTED, &["--no-auth"], "lake: items has no column \"nmae\" to document"),
         ("lake: { files: { items: '${N6K_GONE}' } }", ALL, &["--no-auth"], "N6K_GONE is not set"),
         ("lake: { files: { items: gone.parquet } }", ALL, &["--no-auth"], "gone.parquet"),
         (FILES, ALL, &["--oidc-issuer-url", "http://127.0.0.1:1", "--oidc-audience", "us"], "the issuer's keys"),
@@ -392,7 +403,7 @@ catalogs:
     run(async {
         let issuer = issuer().await;
         let folder = Folder::new(FILES, perms);
-        let exe = folder.start(&["--oidc-issuer-url", &issuer, "--oidc-audience", "us"]);
+        let mut exe = folder.start(&["--oidc-issuer-url", &issuer, "--oidc-audience", "us"]);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let token = |pem: &[u8], kid: &str, changes: Value| {
             let mut claims = json!({ "iss": issuer, "aud": "us", "exp": now + 600, "sub": "ann", "tenant": "x" });
@@ -418,8 +429,12 @@ catalogs:
         ] {
             assert_eq!(exe.open(&refused, "lake").await.err().as_deref(), Some("unauthorized"), "{what}");
         }
-        let without = exe.open(&token(ours, "one", json!({ "tenant": null })), "lake").await;
-        assert!(without.err().unwrap().contains("tenant"));
+        for tenant in [json!(null), json!(["x"])] {
+            let without = exe.open(&token(ours, "one", json!({ "tenant": tenant })), "lake").await;
+            let why = "no \"tenant\" that is text, a number or a boolean";
+            assert!(without.err().unwrap().contains(why));
+            assert!(exe.says("a client may not open lake").contains(why));
+        }
 
         mcp(&exe, &ann).await;
     });
