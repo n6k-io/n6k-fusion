@@ -1,18 +1,20 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use rmpv::Value;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
 
 use crate::error::LinkError;
 use crate::event::{self, Ending, Facts, Kind, Outcome};
 use crate::frame::*;
 use crate::idle::{ClientTransaction, OpenLink, Partial, Watched};
 use crate::rpc::{Call, bind_arguments};
-use crate::served::{Attached, Entry, Served};
+use crate::served::{Attached, Entry, Served, State};
 use crate::statement::{Logged, Statement, commit};
 use crate::stream::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, Sent, Uncredited,
@@ -33,6 +35,8 @@ const MAX_CONTROL_BYTES: usize = 16 << 20;
 const PARTIAL_BYTES: usize = 256;
 /// Links a socket may have and not close, those that have ended or were refused included.
 const MAX_KNOWN_LINKS: usize = 4096;
+/// Databases that are not open yet, which a socket may wait for at once.
+const MAX_OPENING: usize = 64;
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
 const SERVER_OPEN_CAPS: &[&str] = &["catalog_plans", "has_function", "rpc_signatures"];
@@ -149,6 +153,8 @@ pub struct Connection {
     /// What the host answers text frames as, of `mcp` and `jsonrpc`; once greeted, those the client offered.
     text: Vec<String>,
     sessions: BTreeMap<i64, Session>,
+    /// By the `ns` that waits for it.
+    opening: BTreeMap<i64, Opening>,
     links: HashMap<(i64, i64), LinkState>,
     /// By the `txn` its links were opened with.
     transactions: HashMap<String, Weak<ClientTransaction>>,
@@ -169,8 +175,95 @@ struct Session {
     source: Arc<Entry>,
     /// For this connection's context.
     database: Arc<dyn Database>,
-    /// It is no longer served.
-    gone: bool,
+    /// Why it is not there any more.
+    gone: Option<String>,
+}
+
+/// An `OPEN` that waits for its database.
+struct Opening {
+    task: JoinHandle<()>,
+    answer: Arc<Mutex<Answer>>,
+}
+
+enum Answer {
+    Waiting,
+    /// An `OPEN_ACK` or `OPEN_ERR` has been sent.
+    Sent(Option<Session>),
+    /// The client waits no longer.
+    Unwanted,
+}
+
+/// An `OPEN`, and what answers it.
+struct Asked {
+    ns: i64,
+    catalog: String,
+    capabilities: Vec<String>,
+    served: Arc<Served>,
+    context: Context,
+    attached: Attached,
+    outbound: Outbound,
+}
+
+impl Asked {
+    /// `None` while it is opening.
+    fn settled(&self) -> Option<Result<Session, String>> {
+        let name = &self.catalog;
+        let Some(source) = self.served.get(name, &self.context) else {
+            return Some(Err(not_served(name)));
+        };
+        let database = match &source.state {
+            State::Opening => return None,
+            State::Failed(why) => return Some(Err(why.clone())),
+            State::Open(database) => bound(database, &self.context),
+        };
+        Some(match database {
+            Ok(database) => Ok(Session { name: name.clone(), source, database, gone: None }),
+            Err(e) => Err(format!("{name}: {e}")),
+        })
+    }
+
+    /// The session, if there is one, and the frame that says so or why not.
+    fn answer(&self, settled: Result<Session, String>) -> (Option<Session>, Vec<u8>) {
+        let session = match settled {
+            Ok(session) => session,
+            Err(why) => return (None, open_err(self.ns, &why)),
+        };
+        let ack = vec![
+            ("t", FT_OPEN_ACK.into()),
+            ("ns", self.ns.into()),
+            ("max_concurrent_reqs", MAX_CONCURRENT_REQS.into()),
+            ("default_batch_credits", DEFAULT_BATCH_CREDITS.into()),
+            ("capabilities", strings(&self.capabilities)),
+        ];
+        (Some(session), encode(ack, &[]))
+    }
+
+    async fn wait(self, answer: Arc<Mutex<Answer>>) {
+        let mut changes = self.served.settled();
+        let interval = Duration::from_millis(PENDING_INTERVAL_MS);
+        let mut next = Instant::now() + interval;
+        loop {
+            if let Some(settled) = self.settled() {
+                let mut answer = answer.lock().expect("answer lock poisoned");
+                if matches!(*answer, Answer::Unwanted) {
+                    return;
+                }
+                let (session, frame) = self.answer(settled);
+                // Held until the frame is sent: no notice of the database may come before it.
+                let mut attached = self.attached.lock().expect("attached lock poisoned");
+                if session.is_some() {
+                    attached.insert(self.ns, self.catalog.clone());
+                }
+                *answer = Answer::Sent(session);
+                let _ = self.outbound.send(frame);
+                return;
+            }
+            if timeout_at(next, changes.changed()).await.is_err() {
+                let _ = self.outbound.send(open_pending(self.ns, &self.catalog));
+                next += interval;
+            }
+        }
+    }
 }
 
 impl Drop for Connection {
@@ -183,6 +276,9 @@ impl Drop for Connection {
         }
         for request in self.requests.values() {
             request.task.abort();
+        }
+        for opening in self.opening.values() {
+            opening.task.abort();
         }
     }
 }
@@ -228,6 +324,27 @@ pub fn hello_err(exception_type: &str, message: &str) -> Vec<u8> {
         ],
         &[],
     )
+}
+
+fn open_pending(ns: i64, catalog: &str) -> Vec<u8> {
+    let message = format!("{catalog} is not open yet");
+    encode(vec![("t", FT_OPEN_PENDING.into()), ("ns", ns.into()), ("message", message.into())], &[])
+}
+
+fn open_err(ns: i64, message: &str) -> Vec<u8> {
+    encode(
+        vec![
+            ("t", FT_OPEN_ERR.into()),
+            ("ns", ns.into()),
+            ("exception_type", "IOException".into()),
+            ("exception_message", message.into()),
+        ],
+        &[],
+    )
+}
+
+fn bound(source: &Arc<dyn Database>, context: &Context) -> Result<Arc<dyn Database>, String> {
+    Ok(source.bind(context)?.unwrap_or_else(|| Arc::clone(source)))
 }
 
 fn err(id: i64, ns: i64, exception_type: &str, message: &str) -> Vec<u8> {
@@ -342,6 +459,7 @@ impl Connection {
             greeted: false,
             text: Vec::new(),
             sessions: BTreeMap::new(),
+            opening: BTreeMap::new(),
             links: HashMap::new(),
             transactions: HashMap::new(),
             watched,
@@ -388,6 +506,10 @@ impl Connection {
 
     /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.
     fn close_session(&mut self, ns: i64) {
+        if let Some(opening) = self.opening.remove(&ns) {
+            *opening.answer.lock().expect("answer lock poisoned") = Answer::Unwanted;
+            opening.task.abort();
+        }
         self.sessions.remove(&ns);
         self.attached.lock().expect("attached lock poisoned").remove(&ns);
         self.requests.retain(|&(request_ns, _), request| {
@@ -422,13 +544,14 @@ impl Connection {
         if !self.greeted {
             return self.hello(&header);
         }
+        self.take_up_opened();
         // Rows keep to the limit: only frames without any, which the client has left unread, go this far past it.
         if self.memory.reserved() / 2 > self.memory.client_limit() {
             return Err((Vec::new(), ProtocolError::NotReading));
         }
         Ok(match header.frame_type() {
             FT_HELLO => vec![hello_err("IOException", "second FT_HELLO on this connection")],
-            FT_OPEN => vec![self.open(&header)],
+            FT_OPEN => self.open(&header).into_iter().collect(),
             FT_PING => {
                 let mut pong = vec![("t", FT_PONG.into())];
                 if let Some(id) = header.int("id") {
@@ -693,14 +816,13 @@ impl Connection {
         }
         let (ns, link) = key;
         let session = &self.sessions[&ns];
-        if session.gone {
-            let error = not_served(&session.name);
-            return self.end_link(key, LinkError::invalid_input(error));
+        if let Some(why) = session.gone.clone() {
+            return self.end_link(key, LinkError::invalid_input(why));
         }
         let (catalog, database) = (session.name.clone(), Arc::clone(&session.database));
         let mut others: Vec<(String, Arc<dyn Database>)> = Vec::new();
         for other in self.sessions.values() {
-            if !other.gone && other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
+            if other.gone.is_none() && other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
                 others.push((other.name.clone(), Arc::clone(&other.database)));
             }
         }
@@ -774,71 +896,83 @@ impl Connection {
         )])
     }
 
-    fn bound(&self, source: &Arc<dyn Database>) -> Result<Arc<dyn Database>, String> {
-        Ok(source.bind(&self.context)?.unwrap_or_else(|| Arc::clone(source)))
-    }
-
     /// Takes up what is served now in place of each session's database, where that has been replaced or removed.
     fn refresh_sessions(&mut self) -> Result<(), String> {
-        let mut replaced = Vec::new();
-        for (ns, session) in &mut self.sessions {
+        for session in self.sessions.values_mut() {
             let now = self.served.entry(&session.name);
             if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, &session.source)) {
                 continue;
             }
-            let now = self.served.get(&session.name, &self.context);
-            session.gone = now.is_none();
-            replaced.extend(now.map(|source| (*ns, session.name.clone(), source)));
-        }
-        for (ns, name, source) in replaced {
-            let database = self.bound(&source.database).map_err(|e| format!("{name}: {e}"))?;
-            self.sessions.insert(ns, Session { name, source, database, gone: false });
+            let name = &session.name;
+            let Some(source) = self.served.get(name, &self.context) else {
+                session.gone = Some(not_served(name));
+                continue;
+            };
+            session.gone = match &source.state {
+                State::Opening => Some(format!("{name} is not open yet")),
+                State::Failed(why) => Some(why.clone()),
+                State::Open(database) => {
+                    session.database = bound(database, &self.context).map_err(|e| format!("{name}: {e}"))?;
+                    session.source = source;
+                    None
+                }
+            };
         }
         Ok(())
     }
 
-    fn open(&mut self, header: &Header) -> Vec<u8> {
+    fn take_up_opened(&mut self) {
+        let sessions = &mut self.sessions;
+        self.opening.retain(|ns, opening| {
+            let mut answer = opening.answer.lock().expect("answer lock poisoned");
+            let Answer::Sent(session) = &mut *answer else {
+                return true;
+            };
+            sessions.extend(session.take().map(|session| (*ns, session)));
+            false
+        });
+    }
+
+    fn open(&mut self, header: &Header) -> Option<Vec<u8>> {
         let ns = header.int("ns").unwrap_or(0);
-        let open_err = |message: &str| {
-            encode(
-                vec![
-                    ("t", FT_OPEN_ERR.into()),
-                    ("ns", ns.into()),
-                    ("exception_type", "IOException".into()),
-                    ("exception_message", message.into()),
-                ],
-                &[],
-            )
-        };
         if ns == 0 {
-            return open_err("ns 0 is reserved");
+            return Some(open_err(ns, "ns 0 is reserved"));
         }
         let Some(catalog) = header.str("catalog") else {
-            return open_err("FT_OPEN has no catalog");
+            return Some(open_err(ns, "FT_OPEN has no catalog"));
         };
-        if self.sessions.contains_key(&ns) {
-            return open_err("ns is already open");
+        if self.sessions.contains_key(&ns) || self.opening.contains_key(&ns) {
+            return Some(open_err(ns, "ns is already open"));
         }
-        let Some(source) = self.served.get(catalog, &self.context) else {
-            return open_err(&not_served(catalog));
+        let asked = Asked {
+            ns,
+            catalog: catalog.to_owned(),
+            capabilities: intersect(&header.strings("capabilities"), SERVER_OPEN_CAPS),
+            served: Arc::clone(&self.served),
+            context: Arc::clone(&self.context),
+            attached: Arc::clone(&self.attached),
+            outbound: self.outbound.clone(),
         };
-        let database = match self.bound(&source.database) {
-            Ok(database) => database,
-            Err(e) => return open_err(&format!("{catalog}: {e}")),
-        };
-        self.attached.lock().expect("attached lock poisoned").insert(ns, catalog.to_owned());
-        self.sessions.insert(ns, Session { name: catalog.to_owned(), source, database, gone: false });
-        let caps = intersect(&header.strings("capabilities"), SERVER_OPEN_CAPS);
-        encode(
-            vec![
-                ("t", FT_OPEN_ACK.into()),
-                ("ns", ns.into()),
-                ("max_concurrent_reqs", MAX_CONCURRENT_REQS.into()),
-                ("default_batch_credits", DEFAULT_BATCH_CREDITS.into()),
-                ("capabilities", strings(&caps)),
-            ],
-            &[],
-        )
+        if let Some(settled) = asked.settled() {
+            let (session, frame) = asked.answer(settled);
+            if let Some(session) = session {
+                self.attached.lock().expect("attached lock poisoned").insert(ns, session.name.clone());
+                self.sessions.insert(ns, session);
+            }
+            return Some(frame);
+        }
+        if self.opening.len() >= MAX_OPENING {
+            return Some(open_err(
+                ns,
+                &format!("too many databases to wait for on this connection (limit {MAX_OPENING})"),
+            ));
+        }
+        // Sent here, so that nothing the task sends comes before it.
+        let _ = self.outbound.send(open_pending(ns, catalog));
+        let answer = Arc::new(Mutex::new(Answer::Waiting));
+        let task = self.runtime.spawn(asked.wait(Arc::clone(&answer)));
+        self.opening.insert(ns, Opening { task, answer });
+        None
     }
 
     fn call_rpc(&mut self, header: &Header, id: i64, ns: i64) -> Vec<Vec<u8>> {
@@ -941,8 +1075,8 @@ impl Connection {
         if let Err(error) = self.refresh_sessions() {
             return vec![err(id, ns, "PermissionException", &error)];
         }
-        if self.sessions[&ns].gone {
-            return vec![err(id, ns, "IOException", &not_served(&self.sessions[&ns].name))];
+        if let Some(why) = &self.sessions[&ns].gone {
+            return vec![err(id, ns, "IOException", why)];
         }
         if header.int("op") == Some(OP_RPC_SCALAR) {
             return self.call_rpc(header, id, ns);

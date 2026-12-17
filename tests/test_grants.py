@@ -6,7 +6,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import ITEMS, run_within
+from helpers import ITEMS, finalize, run_within
 from n6k_fusion import PythonDatabase, Server
 from test_writes import Recorder
 
@@ -63,8 +63,9 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
         ({"main.items": {"select": {"using": "id = 1"}}}, "select"),
     ],
 )
-def test_bad_grants_fail_at_add(server: Server, grants: dict[str, dict[str, Any]], message: str) -> None:
+def test_bad_grants_fail_at_opening(server: Server, grants: dict[str, dict[str, Any]], message: str) -> None:
     database = PythonDatabase()
     database.table("main.items", lambda: ROWS)
     with pytest.raises(ValueError, match=message):
         server.add("g", database, grants=grants)
+        finalize(server)

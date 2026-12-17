@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from conftest import Web
-from helpers import EVERYTHING, PG, connect, run_within, soon
+from helpers import EVERYTHING, PG, connect, finalize, run_within, soon
 from n6k_fusion import ConnectN6k, CustomProvider, Files, Postgres, PythonDatabase, Server
 from n6k_fusion.custom import Filter
 from providers import Provider, Row
@@ -88,11 +88,12 @@ def test_both_grants_hold(provider: Provider, server: Server, host: str, caplog:
     soon(lambda: tables(client), [])
 
 
-def test_misfit_of_the_provider_fails_at_add(provider: Provider, server: Server) -> None:
+def test_misfit_of_the_provider_fails_at_opening(provider: Provider, server: Server) -> None:
     made = provider.make(ROWS)
     made._grants = [(("main", "items"), [("select", "nope = 1", "nope = 1")])]
     with pytest.raises(ValueError, match="d: main.items.*nope"):
         server.add("d", made)
+        finalize(server)
 
 
 def test_grants_of_a_function(server: Server, host: str) -> None:
@@ -135,7 +136,7 @@ def test_bad_grant_of_a_function_adds_nothing(server: Server, host: str, is_serv
     served = pa.table({"id": [1]}, schema=IDS)
     for bad in ({"select": "nope = 1"}, {"insert": True}, {"call": True}, {"drop": True}, {"select": 3}):
         with pytest.raises(ValueError, match="main.items"):
-            functions.table("main.items", lambda: served, grants=bad)  # type: ignore[arg-type]
+            functions.table("main.items", lambda: served, returns=IDS, grants=bad)  # type: ignore[arg-type]
     for bad in ({"select": True}, {"call": "1 = 1"}):
         with pytest.raises(ValueError, match="main.items"):
             functions.rpc("main.items", lambda: served, returns=IDS, grants=bad)
@@ -185,6 +186,8 @@ def test_rpc_needs_a_grant(server: Server, host: str) -> None:
         functions.rpc(name, lambda: pa.table({"id": [1]}, schema=IDS), returns=IDS)
     with pytest.raises(ValueError, match="main.open.*call"):
         server.add("d", functions, grants={"main.open": {"call": "1 = 1"}})
+        finalize(server)
+    server.remove("d")
     server.add("d", functions, grants={"main.open": {"call": True}})
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT * FROM d.open()") == [(1,)]
@@ -364,6 +367,7 @@ def test_all_tables_are_opened_in_as_many_statements_as_one(
     def opened(**options: Any) -> int:
         before = len(postgres_log())
         server.add("d", Postgres(**PG, sslmode="disable", grants=READ, **options))
+        finalize(server)
         return len(postgres_log()) - before
 
     admin.execute("DROP SCHEMA IF EXISTS n6k_many CASCADE; CREATE SCHEMA n6k_many")

@@ -171,7 +171,7 @@ class OfN6k:
     @cache
     def port(cls) -> int:
         async def serve(websocket: WebSocket) -> None:
-            await cls.remotes[websocket.path_params["n"]].serve(websocket)
+            await cls.remotes[websocket.path_params["n"]].handle(websocket)
 
         port = free_port()
         hosted([WebSocketRoute("/{n:int}/ws", serve)], port)

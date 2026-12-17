@@ -15,7 +15,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 from conftest import Hosted, Web
-from helpers import EVERYTHING, ITEMS, add_postgres, connect, free_port, run_within
+from helpers import EVERYTHING, ITEMS, add_postgres, connect, finalize, free_port, run_within
 from n6k_fusion import ConnectN6k, Event, PythonDatabase, Rows, Server
 from n6k_fusion.grants import Grants
 from n6k_fusion.n6k import _listen
@@ -362,6 +362,7 @@ def test_table_of_a_type_not_served(
 ) -> None:
     of_duckdb.con.execute("CREATE TABLE src.odd (a BIGINT, b BIT)")
     server.add("d", ConnectN6k(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    finalize(server)
     assert "main.odd" in caplog.text
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
@@ -740,6 +741,7 @@ def test_token(hosts: Callable[[Server], str], server: Server, host: str, caplog
     assert run_within(connect(host, "ann/1"), "SELECT id FROM d.items") == [(1,)]
     with pytest.raises(ValueError, match="<token> is no one") as refused:
         server.add("e", ConnectN6k(url, token="wr0ng").provider("src", grants=EVERYTHING), grants=EVERYTHING)
+        finalize(server)
     assert "wr0ng" not in str(refused.value) + caplog.text
 
 
@@ -749,8 +751,11 @@ def test_what_cannot_be_connected_to(url: str, server: Server) -> None:
             ConnectN6k(bad)
     with pytest.raises(ValueError, match="cannot be reached"):
         server.add("d", ConnectN6k("n6k://127.0.0.1:1").provider("src", grants=EVERYTHING), grants=EVERYTHING)
+        finalize(server)
+    server.remove("d")
     with pytest.raises(ValueError, match="nope"):
         server.add("d", ConnectN6k(url).provider("nope", grants=EVERYTHING), grants=EVERYTHING)
+        finalize(server)
 
 
 def test_lost_connection(url: str, server: Server, host: str, through: Callable[[str], Cut]) -> None:
@@ -836,6 +841,7 @@ def test_sync_that_waits_holds_up_no_one(url: str, server: Server, host: str, th
     cut = through(url)
     provider = ConnectN6k(cut.url).provider("src", grants=EVERYTHING)
     server.add("d", provider, grants=EVERYTHING)
+    finalize(server)
     cut.flows.clear()
     syncing = threading.Thread(target=provider.sync, daemon=True)  # type: ignore[attr-defined]
     syncing.start()
@@ -861,6 +867,7 @@ def test_connections_end_with_it(server: Server, hosts: Callable[[Server], str])
     remote.add("src", functions(), grants=EVERYTHING)
     n6k = ConnectN6k(hosts(remote))
     server.add("d", n6k.provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    finalize(server)
     listening = [t for t in threading.enumerate() if getattr(t, "_target", None) is _listen]
     assert listening
     server.remove("d")

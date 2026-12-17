@@ -6,7 +6,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import EVERYTHING, connect, hello, recv, run_within
+from helpers import EVERYTHING, connect, finalize, hello, recv, run_within
 from n6k_fusion import Postgres, PythonDatabase, Server
 from n6k_protocol import pack_frame, unpack_frame
 from providers import PROVIDERS, Grants, Provider, Row
@@ -149,6 +149,7 @@ def test_removed_database_refuses_the_next_statement(provider: Provider, server:
         connect(host, "ann/1")
 
     server.add("d", provider.make(ROWS), grants=GRANTED)
+    finalize(server)
     assert ids(client) == [1, 2]
 
 

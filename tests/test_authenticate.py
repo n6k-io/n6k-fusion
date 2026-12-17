@@ -1,4 +1,4 @@
-"""`Server.serve(websocket, authenticate=...)`: who a client is, from the token it attached with."""
+"""`Server.handle(websocket, authenticate=...)`: who a client is, from the token it attached with."""
 
 import asyncio
 import logging
@@ -100,8 +100,8 @@ async def test_token_is_never_told(web: Web, caplog: pytest.LogCaptureFixture) -
         raise PermissionError(f"bad token {token}")
 
     class Quoting:
-        async def serve(self, websocket: object) -> None:
-            await server.serve(websocket, authenticate=quotes)  # type: ignore[arg-type]
+        async def handle(self, websocket: object) -> None:
+            await server.handle(websocket, authenticate=quotes)  # type: ignore[arg-type]
 
     number = next(web.numbers)
     web.servers[number] = Quoting()  # type: ignore[assignment]
@@ -184,4 +184,4 @@ async def test_client_that_says_nothing_is_closed(hosting: Hosting, monkeypatch:
 
 async def test_context_and_authenticate_are_not_given_together(server: Server) -> None:
     with pytest.raises(ValueError, match="not both"):
-        await server.serve(None, {}, authenticate=by_name)  # type: ignore[arg-type]
+        await server.handle(None, {}, authenticate=by_name)  # type: ignore[arg-type]

@@ -2,10 +2,12 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import threading
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from concurrent.futures import Future, wait
+from dataclasses import dataclass, field
 from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -25,11 +27,15 @@ Authenticate = Callable[[str], Awaitable[dict[str, object]] | dict[str, object]]
 @dataclass
 class _Served:
     provider: Provider
-    database: _core.Database
     # The server's own, over the provider's.
     grants: Specs | None
-    governed: _core.Database
     includes: list[str]
+    # These two once it is open.
+    database: _core.Database = None
+    governed: _core.Database = None
+    is_open: bool = False
+    # Done once it is open, or is not going to be: then it is why.
+    opening: Future[str | None] = field(default_factory=Future)
     # A weak reference, or nothing: what serves it again holds this server.
     again: Callable[[], _Again | None] = lambda: None
 
@@ -47,7 +53,12 @@ class _Again(Provider):
         self._name = name
         self._of = served
 
+    def _ready(self) -> None:
+        wait([self._of.opening])
+
     def _open(self) -> _core.Database:
+        if (why := self._of.opening.result()) is not None:
+            raise ValueError(why)
         if self._server._databases.get(self._name) is not self._of:
             raise ValueError(f"the server it is of no longer serves {self._name}")
         return self._of.governed
@@ -58,6 +69,14 @@ class _Again(Provider):
     def _add_server(self, server: weakref.ref[Server]) -> None:
         super()._add_server(server)
         self._of.provider._add_server(server)
+
+    def _add_opening(self, opening: Future[str | None]) -> None:
+        super()._add_opening(opening)
+        self._of.provider._add_opening(opening)
+
+
+def _why(exc: BaseException) -> str:
+    return str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
 
 
 def _governed(name: str, provider: Provider, database: _core.Database, grants: Specs | None) -> _core.Database:
@@ -70,7 +89,8 @@ def _governed(name: str, provider: Provider, database: _core.Database, grants: S
 
 
 class Server:
-    """Serves databases over the n6k protocol, each under the name a client attaches.
+    """Serves databases over the n6k protocol, each under the name a client attaches: ``add`` each, await ``finalize``,
+    and ``handle`` each client.
 
     ``memory_limit`` is what the server may hold for all its clients, in bytes, and ``client_memory_limit`` for each
     connection: a statement that needs more fails, and its transaction rolls back. An INSERT into Postgres holds its
@@ -98,6 +118,8 @@ class Server:
             raise ValueError("idle_timeout is a positive number of seconds, or None")
         self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout, on_event is not None)
         self._databases: dict[str, _Served] = {}
+        # Held while one of them is added, removed or found to be open, and never for long.
+        self._lock = threading.Lock()
         self._on_event = on_event
         self._telling: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -110,20 +132,54 @@ class Server:
         what the provider grants.
 
         ``include`` is a SQL condition on a client's context, such as ``"$sub = 'hr'"``. For a client it does not hold
-        for, or whose context lacks a name in it, the database is not there: it is not listed, and cannot be opened."""
+        for, or whose context lacks a name in it, the database is not there: it is not listed, and cannot be opened.
+
+        This returns at once, and ``provider`` is opened on a thread: it connects, if it has to, and what is granted is
+        checked against its tables. A client that attaches meanwhile waits for it. If that fails it is logged,
+        ``finalize`` raises, and a client that attaches is told why, until ``remove``. It is not tried again."""
         specs = None if grants is None else specs_of(grants)
-        with provider._lock:
-            try:
-                database = provider._current() or provider._open()
-            except ValueError as exc:
-                raise ValueError(f"{name}: {exc}") from exc
-            governed = _governed(name, provider, database, specs)
-            includes = [*provider._includes(), *([] if include is None else [include])]
-            self._core.add(name, governed, includes)
-            self._databases[name] = _Served(provider, database, specs, governed, includes)
-            here = weakref.ref(self)
-            provider._serving.append((here, name))
-            provider._add_server(here)
+        includes = [*provider._includes(), *([] if include is None else [include])]
+        served = _Served(provider, specs, includes)
+        with self._lock:
+            entry = self._core.add(name, includes)
+            self._databases[name] = served
+        # It cannot be cancelled, by way of ``finalize``.
+        served.opening.set_running_or_notify_cancel()
+        provider._add_opening(served.opening)
+        threading.Thread(target=self._open, args=(name, served, entry), daemon=True).start()
+
+    def _open(self, name: str, served: _Served, entry: _core.Entry) -> None:
+        provider = served.provider
+        try:
+            provider._ready()
+            with provider._lock, provider._opened_here():
+                try:
+                    database = provider._current() or provider._open()
+                except Exception as exc:
+                    raise ValueError(f"{name}: {_why(exc)}") from exc
+                governed = _governed(name, provider, database, served.grants)
+                here = weakref.ref(self)
+                # Before a client can reach it: what is async asks for a server's loop.
+                provider._add_server(here)
+                with self._lock:
+                    if self._core.opened(name, entry, governed):
+                        served.database, served.governed, served.is_open = database, governed, True
+                        provider._serving.append((here, name))
+        except BaseException as exc:
+            why = _why(exc)
+            if self._core.failed(name, entry, why):
+                _log.error("a database is not served: %s", why, exc_info=exc)
+            served.opening.set_result(why)
+        else:
+            served.opening.set_result(None if served.is_open else f"{name} was removed before it was open")
+
+    async def finalize(self) -> None:
+        """Waits until every database added is open, and raises ``ValueError`` if any could not be, with the reason for
+        each. Await it once all are added, so that a host does not go on without one. Clients may be served meanwhile."""
+        while opening := [served.opening for served in self._databases.values() if not served.opening.done()]:
+            await asyncio.wait([asyncio.wrap_future(one) for one in opening])
+        if failed := [why for served in self._databases.values() if (why := served.opening.result()) is not None]:
+            raise ValueError("\n".join(failed))
 
     def provider(self, name: str) -> Provider:
         """What this server serves as ``name``, for another server to ``add``. The grants and ``include`` here hold there
@@ -131,7 +187,7 @@ class Server:
         limits, ``idle_timeout`` and ``on_event`` apply, not this one's. This server need not serve any client itself.
 
         What changes here changes there: ``set_grants``, a ``sync``, a table added. ``remove`` removes it there."""
-        with self._entry(name).provider._lock:
+        with self._lock:
             served = self._entry(name)
             if (again := served.again()) is None:
                 again = _Again(self, name, served)
@@ -143,8 +199,10 @@ class Server:
         statement on. Those of its provider still hold (``Provider.set_grants``). Attached clients are told. Where another server serves it too, a table its grants there no longer fit is logged and not
         served."""
         specs = specs_of(grants)
-        with self._entry(name).provider._lock:
+        with self._entry(name).provider._settled():
             served = self._entry(name)
+            if (why := served.opening.result()) is not None:
+                raise ValueError(why)
             governed, problems = served.provider._govern(served.database)[0].governed(specs)
             for of, why in problems:
                 raise ValueError(f"{name}: {of}: {why}")
@@ -159,13 +217,20 @@ class Server:
         """Stops serving ``name``, and tells the clients it was there for. A statement that runs on it finishes, and a
         transaction that has used it may still commit. The next statement on it is refused. So too wherever it is served
         by way of ``provider``."""
-        provider = self._entry(name).provider
+        with self._lock:
+            served = self._entry(name)
+            if not served.is_open:
+                self._core.remove(name)
+                del self._databases[name]
+                return
+        provider = served.provider
         with provider._lock:
             again = self._entry(name).again()
             for server, as_name in [] if again is None else again._served():
                 server.remove(as_name)
-            self._core.remove(name)
-            del self._databases[name]
+            with self._lock:
+                self._core.remove(name)
+                del self._databases[name]
             provider._serving = [(ref, n) for ref, n in provider._serving if (ref(), n) != (self, name)]
 
     def _entry(self, name: str) -> _Served:
@@ -173,7 +238,7 @@ class Server:
             raise ValueError(f"no database named {name} is served")
         return self._databases[name]
 
-    async def serve(
+    async def handle(
         self,
         websocket: WebSocket,
         context: dict[str, object] | None = None,
@@ -181,7 +246,7 @@ class Server:
         authenticate: Authenticate | None = None,
         text: Mapping[str, TextHandler] | None = None,
     ) -> None:
-        """Serves one client. ``context`` is what the host knows of it after its own auth (e.g.
+        """Serves one client, until it leaves. ``context`` is what the host knows of it after its own auth (e.g.
         ``{"sub": ..., "tenant": ...}``): grant filters read it as ``$name``, callbacks as
         ``n6k_fusion.context()``. A grant naming a value the context lacks refuses the attach.
         Values are ``str``, ``int``, ``float``, ``bool`` or ``None``: any other raises ``ValueError``,
@@ -196,7 +261,7 @@ class Server:
         client leaves (``TextSession``). Both must be the same handler, which tells their messages apart by method: both
         are JSON-RPC, and a frame does not say which it is. An error in it is logged, and the client's SQL goes on."""
         if context is not None and authenticate is not None:
-            raise ValueError("serve takes a context or authenticate, not both")
+            raise ValueError("handle takes a context or authenticate, not both")
         if text is not None and not (text and text.keys() <= {"mcp", "jsonrpc"}):
             raise ValueError(f"text has a handler for 'mcp', 'jsonrpc' or both, not {sorted(text)}")
         names, handlers = list(text or {}), list((text or {}).values())

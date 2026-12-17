@@ -40,7 +40,7 @@ def _of_connection(name: str) -> Current:
 
 
 def context() -> dict[str, object]:
-    """The context the host gave this connection (``Server.serve(..., context=...)``); empty for
+    """The context the host gave this connection (``Server.handle(..., context=...)``); empty for
     none. Only inside a callback a client's statement runs: the function of a table that is not cached, ``scan``, a write
     hook or an rpc; and inside a text handler."""
     return dict(_of_connection("context").context)

@@ -226,6 +226,10 @@ def add_postgres(server: Server, name: str, **grants: Verbs) -> Postgres:
     return provider
 
 
+def finalize(server: Server) -> None:
+    asyncio.run(server.finalize())
+
+
 def in_transaction(admin: psycopg.Connection) -> int:
     [count] = admin.execute(
         # A failed transaction has no xact_start, though it is still open.

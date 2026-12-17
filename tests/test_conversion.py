@@ -147,6 +147,7 @@ def test_value_that_does_not_fit(
 def test_rows_whose_schema_cannot_be_told(database: PythonDatabase, rows: Any, why: str) -> None:
     with pytest.raises((TypeError, ValueError), match=why):
         database.table("t", lambda: rows)
+        database.describe()
 
 
 def test_int_with_float_is_float(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:

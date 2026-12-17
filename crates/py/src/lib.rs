@@ -13,7 +13,7 @@ use n6k_fusion_crossing::Sent;
 use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
-use n6k_fusion_crossing::served::Served;
+use n6k_fusion_crossing::served::{Entry, Served};
 use n6k_fusion_provider_files::FilesDatabase;
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::SqlDatabase;
@@ -221,6 +221,10 @@ fn open_functions(functions: &PyFunctionDatabase) -> PyDatabase {
     PyDatabase { inner: Arc::clone(&functions.inner) as _ }
 }
 
+/// What a `Server` lists under a name.
+#[pyclass(name = "Entry", frozen)]
+struct PyEntry(Arc<Entry>);
+
 #[pyclass(name = "Server")]
 struct PyServer {
     served: Arc<Served>,
@@ -246,12 +250,22 @@ impl PyServer {
         }
     }
 
-    /// `include`: conditions on a client's context, which must all hold for the database to be there.
-    fn add(&self, name: &str, database: &PyDatabase, include: Vec<String>) -> PyResult<()> {
+    /// Lists `name`, which is opening until what this gives is `opened`, or `failed`. `include`: conditions on a
+    /// client's context, which must all hold for the database to be there.
+    fn add(&self, name: &str, include: Vec<String>) -> PyResult<PyEntry> {
         let include = include.iter().map(|sql| Include::new(sql)).collect::<Result<_, _>>();
         let include = include.map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
-        let database = Arc::clone(&database.inner);
-        self.served.add(name, database, include).map_err(|e| PyValueError::new_err(e.to_string()))
+        self.served.add(name, include).map(PyEntry).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// `False` if `entry` has been removed.
+    fn opened(&self, name: &str, entry: &PyEntry, database: &PyDatabase) -> bool {
+        self.served.opened(name, &entry.0, Arc::clone(&database.inner))
+    }
+
+    /// `why` is for clients to read. `False` if `entry` has been removed.
+    fn failed(&self, name: &str, entry: &PyEntry, why: String) -> bool {
+        self.served.failed(name, &entry.0, why)
     }
 
     /// Serves `database` as `name` from now on, to whom it was served before.
@@ -363,6 +377,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime.enable_all().thread_stack_size(WORKER_STACK);
     pyo3_async_runtimes::tokio::init(runtime);
     m.add_class::<PyServer>()?;
+    m.add_class::<PyEntry>()?;
     m.add_class::<PyDatabase>()?;
     m.add_class::<PyRemote>()?;
     m.add_class::<PyFunctionDatabase>()?;

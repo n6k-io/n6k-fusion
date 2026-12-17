@@ -370,6 +370,7 @@ async def test_through_another_server(web: Web, endless: Endless, database: Pyth
     url = f"n6k://{context_of(numbers[0])}/ann/1"
     near.add("db", ConnectN6k(url).provider("src", grants={"*": {"call": True}}))
     web.servers[numbers[1]] = near
+    await near.finalize()
     call = Call(await opened(context_of(numbers[1])))
     await call.start("f")
     assert await call.take() == SCHEMA

@@ -34,18 +34,24 @@ class PythonDatabase(Provider):
     def __init__(self) -> None:
         super().__init__({})
         self._core = _core.FunctionDatabase()
+        self._tables: set[tuple[str, str]] = set()
+        # Adds each table whose function is yet to tell its columns.
+        self._untold: list[Callable[[], None]] = []
 
     def _open(self) -> _core.Database:
+        while self._untold:
+            self._untold[0]()
+            del self._untold[0]
         return _core.open_functions(self._core)
 
-    def _current(self) -> _core.Database:
-        return self._open()
+    def _current(self) -> _core.Database | None:
+        return None if self._untold else self._open()
 
     def _added(self, schema: str, name: str, verbs: Verbs, remove: Callable[[str, str], None]) -> None:
         before = self._grants
         try:
             self._grants = [*before, *specs_of({f"{schema}.{name}": verbs})]
-            self._replace(self._open(), added=f"{schema}.{name}")
+            self._replace(_core.open_functions(self._core), added=f"{schema}.{name}")
         except ValueError:
             self._grants = before
             remove(schema, name)
@@ -104,7 +110,8 @@ class PythonDatabase(Provider):
         With ``cache=False`` it is called for each scan of the table, so twice by a query that joins it to itself. So it is
         if it returns a reader, which is read only as far as the client's memory goes.
 
-        Without ``returns``, it is also called here, to learn the columns. Without ``fn``, a decorator.
+        Without ``returns``, ``fn`` tells the columns: it is first called when a server opens this, or here if one has.
+        What is wrong with them is then an error there (``Server.finalize``). Without ``fn``, a decorator.
         Text of any Arrow type, dictionaries too, is served as ``VARCHAR``, and hooks get it as ``str``.
 
         A transaction writes once to a database of Python tables. The write hook is called at
@@ -150,14 +157,12 @@ class PythonDatabase(Provider):
     ) -> Table[Any]:
         schema, table = split_name(name)
         source = Source(f"{schema}.{table}", fn, returns, keep=cache, parent=parent)
-        columns = source.schema()
-        if missing := [k for k in primary_keys if k not in columns.names]:
-            raise ValueError(f"{name}: primary keys {missing} are not columns of {columns.names}")
         hooks = {"insert": on_insert, "update": on_update, "delete": on_delete}
         there = {"select": True, **{verb: True for verb, hook in hooks.items() if hook is not None}}
         for verb, rows in (grants or {}).items():
-            if verb in hooks and verb not in there and rows is not False:
-                raise ValueError(f"{name}: {verb} is granted, but there is no on_{verb}")
+            if verb not in there and rows is not False:
+                why = f"there is no on_{verb}" if verb in hooks else "it is a table"
+                raise ValueError(f"{schema}.{table}: {verb} is granted, but {why}")
 
         def clearing(hook: Callable[..., object] | None) -> Callable[..., None] | None:
             if hook is None:
@@ -172,10 +177,35 @@ class PythonDatabase(Provider):
 
             return call
 
-        with self._lock:
+        verbs = there if grants is None else grants
+
+        def tell() -> None:
+            try:
+                columns = source.schema()
+            except Exception as exc:
+                why = str(exc) if isinstance(exc, (TypeError, ValueError)) else f"{type(exc).__name__}: {exc}"
+                what = f"{schema}.{table}: "
+                raise ValueError(why if why.startswith(what) else what + why) from exc
+            if missing := [k for k in primary_keys if k not in columns.names]:
+                raise ValueError(f"{name}: primary keys {missing} are not columns of {columns.names}")
             written = map(clearing, (on_insert, on_update, on_delete, on_merge))
             self._core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
-            self._added(schema, table, there if grants is None else grants, self._core.remove_table)
+
+        def remove(schema: str, table: str) -> None:
+            self._core.remove_table(schema, table)
+            self._tables.discard((schema, table))
+
+        with self._settled():
+            if (schema, table) in self._tables:
+                raise ValueError(f"{schema}.{table} is already registered")
+            if returns is None and not self._served():
+                self._grants = [*self._grants, *specs_of({f"{schema}.{table}": verbs})]
+                self._untold.append(tell)
+                self._tables.add((schema, table))
+            else:
+                tell()
+                self._tables.add((schema, table))
+                self._added(schema, table, verbs, remove)
             source.served()
         return Table(self, schema, table, source)
 
@@ -212,7 +242,7 @@ class PythonDatabase(Provider):
             values, what = params.values(sent), f"rpc {schema}.{function}"
             return AsyncSteps(self._loop(), fn, values, what) if is_async(fn) else Steps(fn, values, what)
 
-        with self._lock:
+        with self._settled():
             self._core.add_rpc(schema, function, params.listed, _core.Schema(returns), call)
             self._added(schema, function, {"call": True} if grants is None else grants, self._core.remove_rpc)
         return Rpc(self, schema, function, fn, params)

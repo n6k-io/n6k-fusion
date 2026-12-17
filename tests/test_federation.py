@@ -111,6 +111,7 @@ async def test_hostile_column_names_are_not_sql(
 ) -> None:
     """A plan names its own output columns."""
     add_postgres(server, "pg", public__users={"select": True})
+    await server.finalize()
     plan = copy.deepcopy(SCAN)
     read = read_rel(plan)
     read["namedTable"]["names"] = ["pg", "public", "users"]

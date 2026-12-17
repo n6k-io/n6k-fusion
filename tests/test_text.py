@@ -1,4 +1,4 @@
-"""`Server.serve(websocket, text=...)`: text frames on the socket SQL is on."""
+"""`Server.handle(websocket, text=...)`: text frames on the socket SQL is on."""
 
 import asyncio
 import json
@@ -165,4 +165,4 @@ async def other(session: TextSession) -> None:
 )
 async def test_handlers_that_are_refused(server: Server, text: dict[str, object], why: str) -> None:
     with pytest.raises(ValueError, match=why):
-        await server.serve(None, text=text)  # type: ignore[arg-type]
+        await server.handle(None, text=text)  # type: ignore[arg-type]

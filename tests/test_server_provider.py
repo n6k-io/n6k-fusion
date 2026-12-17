@@ -13,7 +13,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import EVERYTHING, ITEMS, add_postgres, connect, hello, recv, run_within
+from helpers import EVERYTHING, ITEMS, add_postgres, connect, finalize, hello, recv, run_within
 from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
 from n6k_protocol import pack_frame
 from providers import PROVIDERS, Grants, Provider, Row, table_of
@@ -59,6 +59,7 @@ def test_table_the_inner_server_does_not_grant(server: Server) -> None:
     inner.add("a", items(), grants={})
     with pytest.raises(ValueError, match="main.items"):
         server.add("d", inner.provider("a"), grants=READ)
+        finalize(server)
 
 
 async def listed(host: str, path: str) -> list[str]:
@@ -194,8 +195,11 @@ def test_inner_removal(server: Server, host: str) -> None:
             gone.remove(name)
     with pytest.raises(ValueError, match="a"):
         server.add("d", provider, grants=READ)
+        finalize(server)
+    server.remove("d")
     first.add("a", items(), grants=READ)
     server.add("d", first.provider("a"), grants=READ)
+    finalize(server)
     assert ids(client) == [1, 2, 3]
 
 

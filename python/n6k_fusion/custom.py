@@ -22,7 +22,7 @@ class CustomProvider(Provider):
         super().__init__(grants)
 
     def tables(self) -> Mapping[str, Any]:
-        """``{"schema.table": columns}``, each as ``returns`` of a ``PythonDatabase`` table is; read when it is added to a server, and at each ``sync``."""
+        """``{"schema.table": columns}``, each as ``returns`` of a ``PythonDatabase`` table is; read when a server opens it, on a thread, and at each ``sync``."""
         raise NotImplementedError
 
     def scan(self, table: str, columns: list[str], filters: list[Filter]) -> Any:

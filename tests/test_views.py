@@ -171,7 +171,7 @@ def test_what_is_not_a_view(database: PythonDatabase, server: Server, sql: str, 
     database.add_view("main.v", "SELECT id FROM main.items")
 
 
-def test_names_and_grants_that_do_not_fit(database: PythonDatabase) -> None:
+def test_names_and_grants_that_do_not_fit(database: PythonDatabase, server: Server) -> None:
     database.table("main.items", lambda: table_of(ROWS))
     database.add_view("main.v", "SELECT id FROM main.items")
     for name in ("main.items", "main.v"):

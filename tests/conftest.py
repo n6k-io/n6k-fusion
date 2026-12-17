@@ -62,28 +62,28 @@ class Web:
         self.port = helpers.free_port()
 
     async def plain(self, websocket: WebSocket) -> None:
-        await self.servers[websocket.path_params["n"]].serve(websocket)
+        await self.servers[websocket.path_params["n"]].handle(websocket)
 
     async def authenticated(self, websocket: WebSocket) -> None:
         params = websocket.path_params
         context = {"sub": params["sub"], "tenant": int(params["tenant"])}
-        await self.servers[params["n"]].serve(websocket, context=context)
+        await self.servers[params["n"]].handle(websocket, context=context)
 
 
 class Hosted:
-    """A server whose host calls ``serve`` with ``options``."""
+    """A server whose host calls ``handle`` with ``options``."""
 
     def __init__(self, server: Server, **options: Any) -> None:
         self.server = server
         self.options = options
 
-    async def serve(self, websocket: WebSocket, **given: Any) -> None:
-        await self.server.serve(websocket, **self.options, **given)
+    async def handle(self, websocket: WebSocket, **given: Any) -> None:
+        await self.server.handle(websocket, **self.options, **given)
 
 
 @pytest.fixture
 def hosting(web: Web, server: Server) -> Iterator[Callable[..., str]]:
-    """Serves ``server`` with options for ``serve``, and gives where."""
+    """Serves ``server`` with options for ``handle``, and gives where."""
     numbers: list[int] = []
 
     def hosting(**options: Any) -> str:

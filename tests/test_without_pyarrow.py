@@ -47,7 +47,7 @@ def simulate(sims: int):
 
 server = Server()
 server.add("db", db)
-app = Starlette(routes=[WebSocketRoute("/ws", server.serve)])
+app = Starlette(routes=[WebSocketRoute("/ws", server.handle)])
 uvicorn.run(app, port=int(sys.argv[1]), log_level="warning")
 """
 

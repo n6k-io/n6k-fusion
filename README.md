@@ -17,6 +17,9 @@ Windows (x86_64). Anywhere else pip builds it from source, which needs Rust and 
 `app.py` serves a Python function as a table, and each client reads only the rows of its tenant:
 
 ```python
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from n6k_fusion import PythonDatabase, Server
 from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
@@ -41,10 +44,16 @@ def authenticate(token: str) -> dict[str, object]:
 
 
 async def ws(websocket: WebSocket) -> None:
-    await server.serve(websocket, authenticate=authenticate)
+    await server.handle(websocket, authenticate=authenticate)
 
 
-app = Starlette(routes=[WebSocketRoute("/ws", ws)])
+@asynccontextmanager
+async def lifespan(app: Starlette) -> AsyncIterator[None]:
+    await server.finalize()
+    yield
+
+
+app = Starlette(routes=[WebSocketRoute("/ws", ws)], lifespan=lifespan)
 ```
 
 ```bash
@@ -58,6 +67,9 @@ From DuckDB, with the n6k extension loaded:
 ATTACH 'n6k://localhost:8000' AS db (TYPE n6k, TOKEN 'secret');
 SELECT * FROM db.main.events;
 ```
+
+`add` starts opening a database and returns. `finalize` waits until all are open, and raises if one could not be, so the
+app does not start without it. A client that attaches to one that is still opening waits for it.
 
 The function is called once, and its rows kept until a write hook runs or `events.clear()` is called. With `cache=False`
 it is called for each read. It may return numpy arrays, or a pyarrow or Polars table, but needs none of them.

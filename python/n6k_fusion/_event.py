@@ -10,7 +10,7 @@ class Event:
 
     kind: Literal["connection", "transaction", "statement", "request"]
     context: dict[str, object]
-    """What the host said of the client (``Server.serve``)."""
+    """What the host said of the client (``Server.handle``)."""
     catalog: str | None
     """The database the client asked, by the name it is served as."""
     verb: str | None

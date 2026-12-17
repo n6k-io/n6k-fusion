@@ -24,8 +24,7 @@ class ConnectN6k:
         weakref.finalize(self, self._core.close)
 
     def provider(self, catalog: str, *, grants: Grants) -> Provider:
-        """What the remote serves as ``catalog``. Connects when it is added to a server, and blocks: from async code, use
-        ``asyncio.to_thread``. A table or RPC that cannot be served is logged, and not served.
+        """What the remote serves as ``catalog``. Connects once it is added to a server, on a thread. A table or RPC that cannot be served is logged, and not served.
 
         Changes to it are taken up as the remote tells of them, and attached clients are told: a table that is gone, or
         that its grant no longer fits, is logged and not served until it is whole again. So are all of them while the
@@ -80,6 +79,8 @@ class N6k(Provider):
     def sync(self) -> None:
         """Takes up changes at once, wherever it is served, as happens by itself soon after. Blocks: from async code, use
         ``asyncio.to_thread``."""
+        with self._settled():
+            pass
         with self._syncing:
             if (before := self._current()) is None:
                 return

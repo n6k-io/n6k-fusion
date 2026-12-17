@@ -6,7 +6,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from helpers import EVERYTHING, connect, run_within
+from helpers import EVERYTHING, connect, finalize, run_within
 from n6k_fusion import Files, Server
 
 MB = 1 << 20
@@ -85,10 +85,11 @@ def test_write_is_refused(tmp_path: Path, serve: Serve, grants: dict[str, dict[s
 @pytest.mark.parametrize(
     "path, message", [("*.parquet", "no files"), ("*.orc", "orc"), ("s3://bucket/*.parquet", "s3")]
 )
-def test_bad_path_fails_at_add(tmp_path: Path, server: Server, path: str, message: str) -> None:
+def test_bad_path_fails_at_opening(tmp_path: Path, server: Server, path: str, message: str) -> None:
     path = path if "://" in path else f"{tmp_path}/{path}"
     with pytest.raises(ValueError, match=f"main.events.*{message}"):
         server.add("d", Files({"main.events": path}, grants=EVERYTHING))
+        finalize(server)
 
 
 def test_table_over_the_memory_limit_streams(tmp_path: Path, web: Any) -> None:

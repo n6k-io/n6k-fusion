@@ -13,7 +13,7 @@ class Files(Provider):
     the last two, files in ``name=value`` directories are found too, and each ``name`` is a ``VARCHAR`` column. A
     grant on such a column keeps files it hides from being opened.
 
-    The columns are read when it is added to a server, and at each ``sync``. The files are found for each read."""
+    The columns are read when a server opens it, and at each ``sync``. The files are found for each read."""
 
     def __init__(self, tables: Mapping[str, str | os.PathLike[str]], *, grants: Grants) -> None:
         super().__init__(grants)
@@ -34,7 +34,7 @@ class Files(Provider):
         ``set_grants`` names it. Where it is served, attached clients are told. If its grants do not fit it, it is not
         added."""
         own = [] if grants is None else specs_of({name: grants})
-        with self._lock:
+        with self._settled():
             of, path = self._new(name), os.fspath(path)
             before, self._grants = self._grants, [*self._grants, *own]
             try:
