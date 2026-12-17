@@ -1,5 +1,6 @@
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from n6k_fusion._arguments import Parameters
@@ -11,42 +12,68 @@ if TYPE_CHECKING:
     from n6k_fusion.python import PythonDatabase
 
 
+_catalogs: ContextVar[Mapping[str, Provider] | None] = ContextVar("n6k_fusion_catalogs", default=None)
+
+
+@contextmanager
+def catalogs(names: Mapping[str, Provider]) -> Iterator[None]:
+    """Within it, ``ref()`` and ``catalog`` know each provider by its name here: the one a client attaches it as."""
+    token = _catalogs.set(names)
+    try:
+        yield
+    finally:
+        _catalogs.reset(token)
+
+
 def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-@dataclass(frozen=True)
-class Ref:
-    """A query of all a table, a view or a call of an RPC gives. Under what name a client attaches ``provider`` is for
-    the client to say: ``sql(catalog)``."""
+class _Member:
+    _is_called = True
 
-    provider: Provider
-    schema: str
-    name: str
-    arguments: str | None = None
-    """Of a call, as SQL."""
-
-    def sql(self, catalog: str) -> str:
-        of = ".".join(map(_quoted, (catalog, self.schema, self.name)))
-        return f"SELECT * FROM {of}" + ("" if self.arguments is None else f"({self.arguments})")
-
-
-class Table[R]:
-    """A table of a ``PythonDatabase``. Called, it gives what its function returns: the same object each time while it is
-    cached, which must not be changed."""
-
-    def __init__(self, provider: PythonDatabase, schema: str, name: str, source: Source) -> None:
+    def __init__(self, provider: Provider, schema: str, name: str) -> None:
         self.provider = provider
         self.schema = schema
         self.name = name
+
+    @property
+    def catalog(self) -> str:
+        """What ``catalogs`` names the provider. ``RuntimeError`` if it does not."""
+        names = _catalogs.get()
+        if names is None:
+            instead = f" To get the data here, call {self.name}() instead." if self._is_called else ""
+            raise RuntimeError(
+                f"{self.name}.ref() only works inside a page or an action: the name of its database is not known "
+                f"until then. Move the call into the function.{instead}"
+            )
+        for name, provider in names.items():
+            if provider is self.provider:
+                return name
+        served = ", ".join(names) or "none"
+        raise RuntimeError(f"{self.name}.ref(): this page does not serve its database (it serves: {served}).")
+
+    def _select(self) -> str:
+        return "SELECT * FROM " + ".".join(map(_quoted, (self.catalog, self.schema, self.name)))
+
+
+class Table[R](_Member):
+    """A table of a ``PythonDatabase``. Called, it gives what its function returns: the same object each time while it is
+    cached, which must not be changed."""
+
+    provider: PythonDatabase
+
+    def __init__(self, provider: PythonDatabase, schema: str, name: str, source: Source) -> None:
+        super().__init__(provider, schema, name)
         self._source = source
 
     def __call__(self) -> R:
         value: R = self._source.value()
         return value
 
-    def ref(self) -> Ref:
-        return Ref(self.provider, self.schema, self.name)
+    def ref(self) -> str:
+        """SQL of all its rows, for a client. Only within ``catalogs``."""
+        return self._select()
 
     def clear(self) -> None:
         """Forgets the rows kept of it and of all derived from it: each function is called again when next needed. For
@@ -80,32 +107,29 @@ class Table[R]:
         return add
 
 
-class Rpc[**P, R]:
+class Rpc[**P, R](_Member):
     """An RPC of a ``PythonDatabase``. Called, it calls its function."""
 
     def __init__(
         self, provider: PythonDatabase, schema: str, name: str, fn: Callable[P, R], parameters: Parameters
     ) -> None:
-        self.provider = provider
-        self.schema = schema
-        self.name = name
+        super().__init__(provider, schema, name)
         self._fn = fn
         self._parameters = parameters
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         return self._fn(*args, **kwargs)
 
-    def ref(self, **arguments: object) -> Ref:
-        return Ref(self.provider, self.schema, self.name, self._parameters.sql(arguments))
+    def ref(self, **arguments: object) -> str:
+        """SQL of a call, for a client. Only within ``catalogs``."""
+        return f"{self._select()}({self._parameters.sql(arguments)})"
 
 
-class View:
+class View(_Member):
     """A view of a provider, whose rows only a client's query gives."""
 
-    def __init__(self, provider: Provider, schema: str, name: str) -> None:
-        self.provider = provider
-        self.schema = schema
-        self.name = name
+    _is_called = False
 
-    def ref(self) -> Ref:
-        return Ref(self.provider, self.schema, self.name)
+    def ref(self) -> str:
+        """SQL of all its rows, for a client. Only within ``catalogs``."""
+        return self._select()
