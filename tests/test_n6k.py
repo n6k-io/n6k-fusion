@@ -371,7 +371,7 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
 
 
 def test_table_of_a_type_not_served(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
-    of_duckdb.con.execute("CREATE TABLE src.odd (a BIGINT, b BIT)")
+    of_duckdb.con.execute("CREATE TABLE src.odd (a BIGINT, b MAP(INTEGER, INTEGER))")
     url = of_duckdb.serve()
     server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING))
     with pytest.raises(ValueError, match=r"d: main\.odd: .*to leave it out of"):
@@ -384,6 +384,15 @@ def test_table_of_a_type_not_served(of_duckdb: OfDuckDB, server: Server, host: s
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
     with pytest.raises(duckdb.Error, match="odd"):
         run_within(client, "SELECT * FROM d.odd")
+
+
+def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
+    of_duckdb.con.execute("CREATE TABLE src.bits AS SELECT 1 AS a, '101'::BIT AS b")
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    client = connect(host, "ann/1")
+    assert run_within(client, "SELECT a, b::VARCHAR FROM d.bits") == [(1, "101")]
+    with pytest.raises(duckdb.Error, match='column "b": BIT is not a type n6k-fusion supports'):
+        run_within(client, "SELECT b FROM d.bits")
 
 
 def read_many(url: str, server: Server, host: str, n: int) -> None:

@@ -17,6 +17,7 @@ use datafusion::error::Result;
 use datafusion::logical_expr::Expr;
 use n6k_fusion_core::database::{Inserter, TableInfo};
 use n6k_fusion_core::store::{ScannedRows, Store};
+use n6k_fusion_core::types::Columns;
 use n6k_fusion_testing::client::{Client, ipc};
 use n6k_fusion_testing::memory::info;
 use n6k_fusion_testing::plans::{self, Functions, captured, field, filter, literal, nullable_type};
@@ -143,7 +144,8 @@ impl Store for Holds {
 
     async fn scan(&self, _: &str, _: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
         let wanted: Vec<usize> = columns.iter().map(|c| self.held.schema().index_of(c).unwrap()).collect();
-        Ok(vec![self.held.project(&wanted)?].into())
+        let served = Columns::of_table(&self.held.schema()).fit(&self.held)?;
+        Ok(vec![served.project(&wanted)?].into())
     }
 
     fn inserter(&self, _: &str, _: &str) -> Option<Arc<dyn Inserter>> {

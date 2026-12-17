@@ -41,10 +41,18 @@ def test_read_filtered_and_inserted(
     assert inserted[0]["v"].combine_chunks().equals(held["v"].combine_chunks().slice(0, 1))
 
 
-def test_unsupported_column_is_refused_when_declared(database: PythonDatabase) -> None:
-    schema = pa.schema({"id": pa.int64(), "took": pa.float16()})
-    with pytest.raises(ValueError, match=r"took: Float16 is not a type n6k-fusion supports"):
-        database.table("t", dict, returns=schema)
+def test_unsupported_column_is_read_only_as_text(
+    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
+    held = pa.table({"id": [1, 2], "took": pa.array([1.5, None], pa.float16())})
+    database.table("t", lambda: held)
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert [row[:2] for row in client.execute("DESCRIBE db.t").fetchall()][1] == ("took", "n6k_unsupported")
+    assert run_within(client, "SELECT took::VARCHAR FROM db.t ORDER BY id") == [("1.5",), (None,)]
+    assert run_within(client, "SELECT id FROM db.t WHERE took::VARCHAR = '1.5'") == [(1,)]
+    for sql in ["SELECT took FROM db.t", "SELECT id FROM db.t ORDER BY took"]:
+        with pytest.raises(duckdb.Error, match='column "took": Float16 is not a type n6k-fusion supports'):
+            run_within(client, sql)
 
 
 WIDER = {
