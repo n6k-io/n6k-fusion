@@ -8,11 +8,14 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Arra
 use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::logical_plan::table_scan;
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use futures::StreamExt;
-use n6k_fusion_core::database::{Answer, Deleter, Inserter, Rpc, RpcFunction, TableInfo, Updater};
+use n6k_fusion_core::database::{Answer, Deleter, Grant, Inserter, Rpc, RpcFunction, TableInfo, Updater};
 use n6k_fusion_core::functions;
 use n6k_fusion_core::held::{Scan, Store};
+use n6k_fusion_core::memory::Kept;
+use n6k_fusion_core::write::{self, Action, Plan, Source, Write};
 
 /// `(id, name, price, cat)`
 pub type Row = (i64, Option<String>, Option<f64>, Option<String>);
@@ -67,6 +70,29 @@ pub fn rows(batches: &[RecordBatch]) -> Vec<Row> {
 /// What an `RpcFunction` gives, all at once.
 pub fn answer(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Answer), String> {
     Ok((items(), futures::stream::iter([Ok(batches)]).boxed()))
+}
+
+pub fn scan_of_items() -> LogicalPlan {
+    table_scan(Some("main.items"), &items(), None).unwrap().build().unwrap()
+}
+
+pub fn insert_into_items(rows: &[Row]) -> Plan {
+    let columns = items().fields().iter().map(|f| f.name().clone()).collect();
+    Plan::Write(Box::new(Write {
+        schema: "main".to_owned(),
+        table: "items".to_owned(),
+        continues: false,
+        more: false,
+        action: Action::Insert(columns),
+        condition: None,
+        source: Some(Source::Rows(write::Rows::new(items(), vec![batch(rows)], Kept::default()))),
+        returning: false,
+        select: Grant::All,
+        update: Grant::All,
+        delete: Grant::All,
+        insert_check: Grant::All,
+        update_check: Grant::All,
+    }))
 }
 
 type Rows = Arc<Mutex<BTreeMap<i64, Row>>>;

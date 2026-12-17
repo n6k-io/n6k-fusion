@@ -17,7 +17,7 @@ use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
-use n6k_fusion_testing::client::{Client, Link};
+use n6k_fusion_testing::client::{CONTROL, Client, Link, payload};
 use n6k_fusion_testing::memory::{info, items};
 use n6k_fusion_testing::plans::{all_of, captured};
 use n6k_fusion_testing::{run, serving_by};
@@ -113,7 +113,7 @@ impl Host {
 }
 
 #[test]
-fn link_closed_while_it_commits_does_not_roll_back_the_others() {
+fn commit_goes_on_when_every_link_of_its_transaction_is_closed() {
     run(async {
         let (mut host, mut client) = Host::start(None).await;
         let other = client.link(1, Some("a"));
@@ -121,31 +121,84 @@ fn link_closed_while_it_commits_does_not_roll_back_the_others() {
         client.on(FT_LINK_CLOSE, link, Vec::new());
         client.run(other, &all_of(ITEMS)).await.unwrap();
         client.on(FT_LINK_CLOSE, other, Vec::new());
-        assert_eq!(host.transaction().await, (Some("rollback"), Outcome::Cancelled));
+        host.commit.may_end.notify_one();
+        assert_eq!(host.transaction().await, (Some("commit"), Outcome::Ok));
+        client.still_answers().await;
+        assert!(client.answered().is_none());
     });
 }
 
 #[test]
-fn link_cancelled_while_it_commits_says_so_and_rolls_back() {
+fn commit_goes_on_when_its_link_is_cancelled() {
+    run(async {
+        let (mut host, mut client) = Host::start(None).await;
+        let link = host.committing(&mut client).await;
+        client.on(FT_LINK_CANCEL, link, Vec::new());
+        host.commit.may_end.notify_one();
+        client.reply(link).await.unwrap();
+        assert_eq!(host.transaction().await, (Some("commit"), Outcome::Ok));
+        assert_eq!(host.commit.ended.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn commit_goes_on_when_another_link_is_cancelled() {
     run(async {
         let (mut host, mut client) = Host::start(None).await;
         let other = client.link(1, Some("a"));
         let link = host.committing(&mut client).await;
-        client.on(FT_LINK_CANCEL, link, Vec::new());
-        assert_eq!(client.reply(link).await.unwrap_err(), "cancelled");
-        assert_eq!(host.transaction().await, (Some("rollback"), Outcome::Cancelled));
-        assert!(client.run(other, &all_of(ITEMS)).await.unwrap_err().contains("rolled back"));
-        assert_eq!(host.commit.ended.load(Ordering::SeqCst), 0);
+        client.on(FT_LINK_CANCEL, other, Vec::new());
+        assert_eq!(client.reply(other).await.unwrap_err(), "cancelled");
+        host.commit.may_end.notify_one();
+        client.reply(link).await.unwrap();
+        assert_eq!(host.transaction().await, (Some("commit"), Outcome::Ok));
     });
 }
 
 #[test]
-fn statement_sent_while_its_link_commits_is_refused() {
+fn commit_goes_on_when_its_client_leaves() {
     run(async {
-        let (host, mut client) = Host::start(None).await;
-        let link = host.committing(&mut client).await;
-        client.control(link, &format!("PLAN\n0\n1\n0\n{}", all_of(ITEMS)));
-        assert!(client.reply(link).await.unwrap_err().contains("while a statement runs"));
+        let (mut host, mut client) = Host::start(None).await;
+        host.committing(&mut client).await;
+        drop(client);
+        host.commit.may_end.notify_one();
+        assert_eq!(host.transaction().await, (Some("commit"), Outcome::Ok));
+        assert_eq!(host.commit.ended.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn commit_of_a_statement_alone_goes_on_when_its_link_is_cancelled() {
+    run(async {
+        let (mut host, mut client) = Host::start(None).await;
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n1\n1\n0\n{}", captured("update", &[])));
+        timeout(Duration::from_secs(5), host.commit.begun.notified()).await.expect("no commit");
+        client.on(FT_LINK_CANCEL, link, Vec::new());
+        host.commit.may_end.notify_one();
+        client.reply(link).await.unwrap();
+        assert_eq!(host.transaction().await, (Some("commit"), Outcome::Ok));
+    });
+}
+
+#[test]
+fn statement_sent_while_its_link_commits_closes_the_socket() {
+    run(async {
+        let (mut host, mut client) = Host::start(None).await;
+        let (ns, id) = host.committing(&mut client).await;
+        let header = vec![
+            ("t", FT_STREAM_DATA.into()),
+            ("ns", ns.into()),
+            ("link", id.into()),
+            ("stream", CONTROL.into()),
+            ("fin", true.into()),
+        ];
+        let plan = format!("PLAN\n0\n1\n0\n{}", all_of(ITEMS));
+        let error = client.raw(&encode(header, &payload(&plan, &[]))).unwrap_err();
+        assert!(error.to_string().contains("while its transaction ends"), "{error}");
+        drop(client);
+        host.commit.may_end.notify_one();
+        assert_eq!(host.transaction().await, (Some("commit"), Outcome::Ok));
     });
 }
 

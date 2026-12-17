@@ -61,6 +61,7 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
         ({"main.items": {"update": {}}}, "update"),
         ({"main.items": {"insert": {"using": "id = 1"}}}, "'check'"),
         ({"main.items": {"select": {"using": "id = 1"}}}, "select"),
+        ({"items": {"select": "id = 1"}, "main.items": {"select": True}}, "main.items: select is granted twice"),
     ],
 )
 def test_bad_grants_fail_at_opening(server: Server, grants: dict[str, dict[str, Any]], message: str) -> None:
