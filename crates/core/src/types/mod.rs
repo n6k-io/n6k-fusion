@@ -15,6 +15,7 @@ mod float;
 mod int;
 mod list;
 mod moments;
+mod null;
 mod numbers;
 mod structure;
 mod text;
@@ -38,6 +39,8 @@ use definition::Definition;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
+    /// Of no value but NULL, which is of every other type too.
+    Null,
     Boolean,
     Int(Int),
     Float(Float),
@@ -63,6 +66,7 @@ const DEEPEST: usize = 64;
 impl Type {
     fn definition(&self) -> &dyn Definition {
         match self {
+            Self::Null => &null::Null,
             Self::Boolean => &boolean::Boolean,
             Self::Int(int) => int,
             Self::Float(float) => float,
@@ -80,6 +84,7 @@ impl Type {
 }
 
 const KNOWN: &[Known] = &[
+    Known::of::<null::Null>(),
     Known::of::<boolean::Boolean>(),
     Known::of::<Int>(),
     Known::of::<Float>(),
@@ -199,6 +204,7 @@ mod tests {
         let units = [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond];
         let decimals = [(1, 0), (10, 2), (38, 38)].map(|(p, s)| Type::Decimal(Decimal::new(p, s).unwrap()));
         let others = [
+            Type::Null,
             Type::Boolean,
             Type::Float(Float::F32),
             Type::Float(Float::F64),
@@ -246,6 +252,7 @@ mod tests {
             ("timestamptz", Type::TimestampTz),
             ("DECIMAL", decimal(38, 9)),
             ("HUGEINT", decimal(38, 0)),
+            ("null", Type::Null),
             ("DECIMAL(5)", decimal(5, 0)),
             ("decimal (5, 2)[]", Type::List(Box::new(decimal(5, 2)))),
             (
@@ -330,7 +337,6 @@ mod tests {
     fn arrow_types_that_are_not_supported() {
         let field = |name: &str, of: DataType| Field::new(name, of, true);
         for data_type in [
-            DataType::Null,
             DataType::Float16,
             DataType::Decimal256(50, 2),
             DataType::Decimal128(10, -2),

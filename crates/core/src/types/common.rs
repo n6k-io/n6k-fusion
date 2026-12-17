@@ -3,15 +3,18 @@ use super::{Type, TypeError};
 impl Type {
     /// The smallest that holds every value of both. A moment may still be out of the range of a finer one.
     pub fn common(&self, other: &Self) -> Result<Self, TypeError> {
-        if self == other {
+        if self == other || *other == Self::Null {
             return Ok(self.clone());
+        }
+        if *self == Self::Null {
+            return Ok(other.clone());
         }
         self.definition().common(other).ok_or_else(|| TypeError::NoCommon(self.clone(), other.clone()))
     }
 
     /// Whether `wider` holds every value of this.
     pub fn widens_to(&self, wider: &Self) -> bool {
-        self == wider || self.definition().widens_to(wider)
+        self == wider || *self == Self::Null || self.definition().widens_to(wider)
     }
 }
 
@@ -48,6 +51,8 @@ mod tests {
             ("INTEGER[]", "BIGINT[]", "BIGINT[]"),
             ("STRUCT(a INTEGER, b DATE)", "STRUCT(a BIGINT, b DATE)", "STRUCT(a BIGINT, b DATE)"),
             ("VARCHAR", "VARCHAR", "VARCHAR"),
+            ("NULL", "DATE", "DATE"),
+            ("NULL[]", "BIGINT[]", "BIGINT[]"),
         ] {
             assert_eq!(of(one).common(&of(other)), Ok(of(expected)), "{one} {other}");
             assert_eq!(of(other).common(&of(one)), Ok(of(expected)), "{other} {one}");
@@ -113,6 +118,7 @@ mod tests {
     fn finer_moments_may_be_out_of_range() {
         assert!(!of("TIMESTAMP").widens_to(&of("TIMESTAMP_NS")));
         assert!(!of("BIGINT").widens_to(&of("INTEGER")));
+        assert!(of("NULL").widens_to(&of("BIGINT")) && !of("BIGINT").widens_to(&of("NULL")));
         assert!(!of("BIGINT").widens_to(&of("DOUBLE")));
         assert!(of("STRUCT(a INTEGER)").widens_to(&of("STRUCT(a BIGINT)")));
         assert!(!of("STRUCT(a TIMESTAMP)").widens_to(&of("STRUCT(a TIMESTAMP_NS)")));

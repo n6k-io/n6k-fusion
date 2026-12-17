@@ -36,9 +36,6 @@ impl Type {
 
     /// `fit`, of values whose field may say more than how they are held.
     pub(super) fn fit_of(&self, field: &Field, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
-        if holds_no_value(values.data_type()) {
-            return strict(values, &self.into()).ok_or_else(|| TypeError::DoesNotFit(self.clone()));
-        }
         Cast::new(&Type::try_from(field)?, self)?.apply(values)
     }
 
@@ -48,19 +45,8 @@ impl Type {
     }
 }
 
-/// Only NULLs, or lists of them: those are of any type.
-fn holds_no_value(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Null => true,
-        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
-            holds_no_value(item.data_type())
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn castable(from: &Type, to: &Type) -> bool {
-    from == to || to.definition().takes(from)
+    from == to || *from == Type::Null || to.definition().takes(from)
 }
 
 /// `None` if a value does not fit.
@@ -71,6 +57,9 @@ pub(super) fn converted(from: &Type, to: &Type, values: &ArrayRef) -> Option<Arr
     if let DataType::Dictionary(_, held) = values.data_type() {
         return converted(from, to, &strict(values, held)?);
     }
+    if *from == Type::Null {
+        return strict(values, &to.into());
+    }
     to.definition().fitted(from, &from.definition().plain(values)?)
 }
 
@@ -78,8 +67,9 @@ pub(super) fn converted(from: &Type, to: &Type, values: &ArrayRef) -> Option<Arr
 mod tests {
     use datafusion::arrow::array::{
         AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
-        Float32Array, Float64Array, Int8Array, Int32Array, Int64Array, LargeListArray, ListArray, StringArray,
-        StructArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        Float32Array, Float64Array, Int8Array, Int32Array, Int64Array, LargeListArray, ListArray, NullArray,
+        StringArray, StructArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
     };
     use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
     use datafusion::arrow::datatypes::{Float64Type, Int8Type, Int64Type};
@@ -224,8 +214,27 @@ mod tests {
     }
 
     #[test]
+    fn nulls_are_of_every_type() {
+        fits(NullArray::new(2), "INTEGER", Int32Array::from(vec![None, None]));
+        fits(NullArray::new(2), "\"NULL\"", NullArray::new(2));
+        let nulls: ArrayRef = Arc::new(NullArray::new(2));
+        let item = Arc::new(Field::new("item", DataType::Null, true));
+        let lists = ListArray::new(item, OffsetBuffer::from_lengths([2, 0]), Arc::clone(&nulls), None);
+        let expected = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![None, None]), Some(vec![])]);
+        fits(lists, "BIGINT[]", expected);
+        let there = NullBuffer::from(vec![true, false]);
+        let of = |values: ArrayRef| {
+            let fields = vec![Field::new("a", values.data_type().clone(), true)].into();
+            StructArray::new(fields, vec![values], Some(there.clone()))
+        };
+        fits(of(nulls), "STRUCT(a INTEGER)", of(Arc::new(Int32Array::from(vec![None, None]))));
+    }
+
+    #[test]
     fn types_that_do_not_cast() {
         for (from, to) in [
+            ("BIGINT", "\"NULL\""),
+            ("VARCHAR", "\"NULL\""),
             ("STRUCT(a BIGINT)", "STRUCT(b BIGINT)"),
             ("STRUCT(a BIGINT)", "STRUCT(a BIGINT, b BIGINT)"),
             ("STRUCT(a BIGINT)", "VARCHAR"),

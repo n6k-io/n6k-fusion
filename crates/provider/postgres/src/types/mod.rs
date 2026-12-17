@@ -10,6 +10,7 @@ mod float;
 mod int;
 mod list;
 mod moments;
+mod null;
 mod text;
 mod time;
 mod timestamp;
@@ -78,6 +79,7 @@ impl InPostgres for Fields {}
 
 fn in_postgres(of: &Type) -> &dyn InPostgres {
     match of {
+        Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
         Type::Float(float) => float,

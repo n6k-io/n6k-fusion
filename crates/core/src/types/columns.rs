@@ -56,7 +56,7 @@ impl Columns {
         let fitted = self.columns.iter().enumerate().map(|(at, column)| {
             let values = batch.columns().get(at).ok_or_else(|| column.wrong(TypeError::Missing))?;
             let fitted = column.data_type.fit_of(given.field(at), values).map_err(|e| column.wrong(e))?;
-            if !column.nullable && fitted.null_count() > 0 {
+            if !column.nullable && fitted.logical_null_count() > 0 {
                 return Err(column.wrong(TypeError::Null));
             }
             Ok(fitted)
@@ -140,6 +140,8 @@ mod tests {
         assert_eq!(wrong(values(Some(1 << 40))), of("a", TypeError::DoesNotFit("INTEGER".parse().unwrap())));
         assert_eq!(wrong(values(None)), of("a", TypeError::Null));
         assert_eq!(wrong(values(Some(1))[..1].to_vec()), of("b", TypeError::Missing));
+        let never = columns(&[("a", "NULL", false)]).fit(&batch(vec![Arc::new(NullArray::new(1))]));
+        assert_eq!(never.unwrap_err(), of("a", TypeError::Null));
     }
 
     #[test]

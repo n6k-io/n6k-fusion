@@ -8,6 +8,7 @@ mod float;
 mod int;
 mod list;
 mod moments;
+mod null;
 mod structure;
 mod text;
 mod time;
@@ -50,6 +51,7 @@ pub trait InPython {
 
 pub fn in_python(of: &Type) -> &dyn InPython {
     match of {
+        Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
         Type::Float(float) => float,

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, StringArray, StructArray, Time64MicrosecondArray,
+    Int16Array, Int32Array, Int64Array, ListArray, NullArray, StringArray, StructArray, Time64MicrosecondArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array,
 };
@@ -94,6 +94,7 @@ fn cases() -> Vec<Case> {
             "1970-01-01 00:00:00.000000001",
         ),
         case(nullable_type("timestampTz"), Arc::new(zoned), "1970-01-01 00:00:01.000001+00"),
+        Case { named: named("\"NULL\""), held: Arc::new(NullArray::new(2)), text: None },
         Case { named: list_of(named("UBIGINT")), held: Arc::new(unsigned), text: None },
         Case { named: structure.clone(), held: Arc::new(structs), text: None },
         Case { named: list_of(structure), held: Arc::new(of_structs), text: None },

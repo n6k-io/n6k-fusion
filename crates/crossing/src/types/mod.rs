@@ -7,6 +7,7 @@ mod decimal;
 mod float;
 mod int;
 mod list;
+mod null;
 mod structure;
 mod text;
 mod time;
@@ -31,6 +32,7 @@ trait InPlan {
 
 fn in_plan(of: &Type) -> &dyn InPlan {
     match of {
+        Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
         Type::Float(float) => float,
