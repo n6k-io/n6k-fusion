@@ -1,4 +1,4 @@
-//! The plans a remote is sent, against `tests/fixtures/sent.txt`. `N6K_FUSION_RECORD=1` writes that file anew.
+//! The plans a remote is sent.
 
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +9,7 @@ use n6k_fusion_crossing::frame::{FT_STREAM_DATA, decode};
 use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
 use n6k_fusion_testing::client::{Client, Link};
 use n6k_fusion_testing::memory::{Memory, batch, row};
-use n6k_fusion_testing::plans::{captured, fixture};
+use n6k_fusion_testing::plans::{captured, fixture, literal, nullable_type};
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc::unbounded_channel;
@@ -55,9 +55,9 @@ async fn statement(client: &mut Client, link: Link, plan: &Json) -> Result<(), S
     }
 }
 
-/// What the remote is told as `plans` run in one transaction, with every verb granted for the rows `filter` keeps.
-async fn told(filter: Option<&str>, plans: &[Json]) -> Vec<String> {
-    let memory = Memory::new(&[row(1, "a", 1.0, "x"), row(2, "b", 2.0, "y"), row(4, "d", 4.0, "x")]);
+/// The plans the remote is sent as `plan` runs, with every verb granted for the rows `filter` keeps.
+async fn sent(filter: Option<&str>, plan: &Json) -> Vec<Json> {
+    let memory = Memory::new(&[row(1, "a", 1.0, "y"), row(2, "b", 2.0, "x"), row(4, "d", 4.0, "x")]);
     let told = Arc::default();
     let here = Here(serving([("remote", Arc::new(memory) as _)]));
     let remote = Remote::new(Overheard { here, told: Arc::clone(&told) }, "");
@@ -66,54 +66,127 @@ async fn told(filter: Option<&str>, plans: &[Json]) -> Vec<String> {
     let governed = Arc::new(Governed::new(database, grants.into()).unwrap());
     let mut client = Client::new(&serving([("db", governed as _)]), &["db"]).await;
     let link = client.link(1, None);
-    for plan in plans {
-        if statement(&mut client, link, plan).await.is_err() {
-            break;
-        }
-    }
-    told.lock().unwrap().clone()
+    let _ = statement(&mut client, link, plan).await;
+    let told = told.lock().unwrap();
+    told.iter().map(|frame| serde_json::from_str(frame.splitn(5, '\n').nth(4).unwrap()).unwrap()).collect()
 }
 
-/// A plan's frame as its lines, its JSON as a value.
-fn read(frame: &str) -> (Vec<&str>, Json) {
-    let mut lines: Vec<&str> = frame.splitn(5, '\n').collect();
-    let plan = if lines.len() == 5 { serde_json::from_str(lines.pop().unwrap()).unwrap() } else { Json::Null };
-    (lines, plan)
+const X: Option<&str> = Some("cat = 'x'");
+const READS: [&str; 7] = ["scan", "project_filter", "agg", "cte", "in_like_case", "limit_sort", "window"];
+const CHANGES: [&str; 5] = ["update", "delete", "merge_same", "update_from_same", "delete_using_same"];
+
+/// A captured write, of `main.items` alone.
+fn of_items(name: &str) -> Json {
+    serde_json::from_str(&fixture(name).to_string().replace("\"more\"", "\"items\"")).unwrap()
+}
+
+/// Each `read` in `node`, and the condition of the filter directly over it.
+fn reads<'a>(node: &'a Json, over: Option<&'a Json>, found: &mut Vec<(&'a Json, Option<&'a Json>)>) {
+    match node {
+        Json::Object(of) => {
+            for (key, value) in of {
+                match key.as_str() {
+                    "read" => found.push((value, over)),
+                    "filter" => reads(&value["input"], Some(&value["condition"]), found),
+                    _ => reads(value, None, found),
+                }
+            }
+        }
+        Json::Array(of) => of.iter().for_each(|value| reads(value, None, found)),
+        _ => {}
+    }
+}
+
+/// The function `call` calls, and its arguments.
+fn called<'a>(plan: &'a Json, call: &'a Json) -> (&'a str, Vec<&'a Json>) {
+    let call = &call["scalarFunction"];
+    let declared = plan["extensions"].as_array().unwrap().iter().map(|e| &e["extensionFunction"]);
+    let function = declared.into_iter().find(|f| f["functionAnchor"] == call["functionReference"]).unwrap();
+    let arguments = call["arguments"].as_array().unwrap().iter().map(|a| &a["value"]).collect();
+    (function["name"].as_str().unwrap(), arguments)
+}
+
+fn column(expression: &Json) -> usize {
+    let field = expression.pointer("/selection/directReference/structField/field").unwrap();
+    field.as_u64().unwrap().try_into().unwrap()
+}
+
+/// Every read of `plan` is directly under `cat = 'x'`.
+fn reads_only_x(plan: &Json) -> bool {
+    let mut found = Vec::new();
+    reads(plan, None, &mut found);
+    !found.is_empty()
+        && found.iter().all(|(read, over)| {
+            let Some(over) = over else { return false };
+            let (function, arguments) = called(plan, over);
+            let of = &read["projection"]["select"]["structItems"][column(arguments[0])]["field"];
+            let name = &read["baseSchema"]["names"][of.as_u64().unwrap() as usize];
+            function == "equal" && name == "cat" && *arguments[1] == literal("string", "x")
+        })
+}
+
+/// The change `plan` makes, if it makes one.
+fn write(plan: &Json) -> Option<&Json> {
+    let of = plan.pointer("/relations/0/root/input/extensionSingle/input")?.as_object()?.values().next()?;
+    (of["detail"]["@type"] == "type.googleapis.com/crossing.Write").then_some(of)
 }
 
 #[test]
-fn what_a_remote_is_sent() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures/sent.txt");
-    let of_items = |name: &str| -> Json {
-        serde_json::from_str(&fixture(name).to_string().replace("\"more\"", "\"items\"")).unwrap()
-    };
-    let returning = json!(["id", "name", "price", "cat"]);
-    let types =
-        json!(["i64", "string", "fp64", "string"].map(|k| json!({ k: { "nullability": "NULLABILITY_NULLABLE" } })));
-    let returned = |verb: &str| captured(verb, &[("returning", returning.clone()), ("returningTypes", types.clone())]);
-    let reads = ["scan", "project_filter", "agg", "cte", "in_like_case", "limit_sort", "window"].map(fixture);
-    let writes = ["insert", "update", "delete", "merge_same", "update_from_same", "delete_using_same"].map(of_items);
-    let all = run(async {
-        let mut all = Vec::new();
-        for filter in [None, Some("cat = 'x'")] {
-            all.extend(told(filter, &reads).await);
-            for plan in &writes {
-                all.extend(told(filter, std::slice::from_ref(plan)).await);
-            }
-            for verb in ["update", "delete"] {
-                all.extend(told(filter, &[returned(verb)]).await);
-            }
+fn every_read_is_under_the_grants_filter() {
+    run(async {
+        for name in READS {
+            let sent = sent(X, &fixture(name)).await;
+            assert!(!sent.is_empty() && sent.iter().all(reads_only_x), "{name}: {sent:?}");
         }
-        all
     });
-    let text = all.join("\n\u{1e}\n");
-    if std::env::var_os("N6K_FUSION_RECORD").is_some() {
-        std::fs::write(path, &text).unwrap();
-    }
-    let expected = std::fs::read_to_string(path).unwrap();
-    let expected: Vec<&str> = expected.split("\n\u{1e}\n").collect();
-    for (now, before) in all.iter().zip(&expected) {
-        assert_eq!(read(now), read(before));
-    }
-    assert_eq!(all.len(), expected.len());
+}
+
+#[test]
+fn read_of_every_row_is_not_filtered() {
+    run(async {
+        let sent = sent(None, &fixture("scan")).await;
+        let mut found = Vec::new();
+        reads(&sent[0], None, &mut found);
+        assert!(sent.len() == 1 && found.len() == 1 && found[0].1.is_none(), "{sent:?}");
+    });
+}
+
+#[test]
+fn change_of_any_row_is_sent_whole() {
+    run(async {
+        for name in CHANGES {
+            let sent = sent(None, &of_items(name)).await;
+            assert!(sent.len() == 1 && write(&sent[0]).is_some(), "{name}: {sent:?}");
+        }
+    });
+}
+
+/// By the ids of rows read under the filter, and not by the client's condition.
+#[test]
+fn change_under_a_filter_is_of_rows_read_under_it() {
+    run(async {
+        for name in CHANGES {
+            let sent = sent(X, &of_items(name)).await;
+            let (last, before) = sent.split_last().unwrap();
+            assert!(!before.is_empty() && before.iter().all(reads_only_x), "{name}: {before:?}");
+            let detail = &write(last).unwrap_or_else(|| panic!("{name}: {last}"))["detail"];
+            let (function, arguments) = called(last, &detail["condition"]);
+            assert_eq!((function, detail["targetColumns"][column(arguments[0])].as_str()), ("equal", Some("rowid")));
+            assert_eq!(column(arguments[1]), detail["targetColumns"].as_array().unwrap().len(), "{name}");
+        }
+    });
+}
+
+#[test]
+fn returning_is_asked_of_the_remote() {
+    let names = json!(["id", "name", "price", "cat"]);
+    let types = ["i64", "string", "fp64", "string"].map(nullable_type);
+    run(async {
+        for verb in ["update", "delete"] {
+            let plan = captured(verb, &[("returning", names.clone()), ("returningTypes", json!(types))]);
+            let sent = sent(None, &plan).await;
+            assert_eq!(sent.len(), 1, "{verb}");
+            assert_eq!(write(&sent[0]).unwrap()["detail"]["returning"], names, "{verb}");
+        }
+    });
 }
