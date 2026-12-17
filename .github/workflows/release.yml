@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_RELEASE_STRIP: "true"
+  PROTOC_VERSION: "34.1"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Debian's glibc is older than the runner's, so the exe runs in more places.
+          - { name: linux-amd64, runner: ubuntu-latest, container: "rust:1.98.1-bookworm" }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm, container: "rust:1.98.1-bookworm" }
+          - { name: darwin-arm64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: n6k-fusion-${{ github.ref_name }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install protoc
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            apt-get update && apt-get install -y --no-install-recommends protobuf-compiler
+          else
+            curl -fsSL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-osx-aarch_64.zip"
+            unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+            echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          fi
+
+      - run: cargo build --release --locked -p n6k-fusion-cli
+
+      - name: Verify tag matches version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(target/release/n6k-fusion --version)"
+          if [ "$version" != "n6k-fusion ${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match $version"
+            exit 1
+          fi
+
+      - name: Test the exe
+        run: >
+          target/release/n6k-fusion --no-auth --check
+          --connections examples/quickstart/connections.yml --perms examples/quickstart/perms.yml
+
+      - name: Archive
+        run: |
+          name="${NAME//\//-}"
+          mkdir -p "dist/$name"
+          cp target/release/n6k-fusion LICENSE "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        run: sha256sum -- *.tar.gz > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
