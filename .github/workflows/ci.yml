@@ -66,7 +66,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: ./.github/actions/postgres
       - run: uv sync --locked
-      - run: uv run --no-sync pytest -m ""
+      # uvicorn closes the log file, which opens again only to append.
+      - run: >-
+          uv run --no-sync pytest -m "" -v
+          --log-file=debug.log --log-file-mode=a --log-file-level=DEBUG
+          --log-file-format='%(asctime)s.%(msecs)03d %(threadName)s %(name)s %(message)s'
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-test-debug-log
+          path: debug.log
 
   platforms:
     strategy:
