@@ -1,6 +1,8 @@
 """What is served of a provider, and how that changes while clients are connected."""
 
-from collections.abc import Callable, Iterator
+import asyncio
+import weakref
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +12,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from conftest import Web
-from helpers import EVERYTHING, PG, connect, finalize, run_within, soon
+from helpers import EVERYTHING, PG, connect, finalize, hello_frame, run_within, soon, warned
 from n6k_fusion import ConnectN6k, CustomProvider, Files, Postgres, PythonDatabase, Server
+from n6k_fusion.client import Authenticate
 from n6k_fusion.custom import Filter
 from providers import Provider, Row
+from starlette.websockets import WebSocket
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y")]
 IDS = pa.schema([("id", pa.int64())])
@@ -303,7 +307,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     files.sync()
     soon(lambda: [c[0] for c in run_within(client, "DESCRIBE d.main.items")], ["name", "tenant"])
     assert run_within(client, "SELECT * FROM d.main.items") == [("a", 1)]
-    assert not caplog.records
+    assert not warned(caplog)
 
     more.unlink()
     files.sync()
@@ -322,7 +326,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     caplog.clear()
     write(items, id=[1], tenant=[1])
     files.sync()
-    assert not caplog.records
+    assert not warned(caplog)
     soon(lambda: tables(client), ["items", "more"])
 
 
@@ -387,3 +391,63 @@ def test_all_tables_are_opened_in_as_many_statements_as_one(
 def test_everything_is_granted_to_everyone(provider: Provider, server: Server, host: str) -> None:
     server.add("d", provider.make(ROWS), grants=EVERYTHING)
     assert tables(connect(host, "ann/1")) == ["hidden", "items"]
+
+
+async def never(token: str) -> dict[str, object]:
+    await asyncio.Event().wait()
+    return {}
+
+
+@pytest.mark.parametrize("authenticate", [None, never], ids=["connected", "authenticating"])
+async def test_server_is_released_when_its_client_leaves(authenticate: Authenticate | None) -> None:
+    messages: list[dict[str, Any]] = [
+        {"type": "websocket.connect"},
+        {"type": "websocket.receive", "bytes": hello_frame()},
+        {"type": "websocket.disconnect", "code": 1000},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        return messages.pop(0)
+
+    async def send(message: object) -> None:
+        pass
+
+    server = Server()
+    released = weakref.ref(server)
+    await server.handle(WebSocket({"type": "websocket"}, receive, send), authenticate=authenticate)
+    del server
+    assert released() is None
+
+
+async def serve_until_a_send_raises(error: Exception) -> None:
+    messages: list[dict[str, Any]] = [
+        {"type": "websocket.connect"},
+        {"type": "websocket.receive", "bytes": hello_frame()},
+    ]
+    greeted = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        if not messages:
+            await asyncio.Event().wait()
+        return messages.pop(0)
+
+    async def send(message: Mapping[str, Any]) -> None:
+        if greeted.is_set():
+            raise error
+        if message["type"] == "websocket.send":
+            greeted.set()
+
+    server = Server()
+    handling = asyncio.create_task(server.handle(WebSocket({"type": "websocket"}, receive, send)))
+    await greeted.wait()
+    server.add("db", PythonDatabase(), grants=READ)
+    await asyncio.wait_for(handling, 5)
+
+
+async def test_crash_while_sending_ends_the_client() -> None:
+    with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="broken")):
+        await serve_until_a_send_raises(RuntimeError("broken"))
+
+
+async def test_client_that_leaves_while_it_is_sent_to_is_no_error() -> None:
+    await serve_until_a_send_raises(OSError("gone"))

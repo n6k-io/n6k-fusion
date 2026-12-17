@@ -175,6 +175,11 @@ impl PyRemote {
         Ok(Self { remote, listener })
     }
 
+    #[getter]
+    fn id(&self) -> u64 {
+        self.remote.id()
+    }
+
     /// And what of it cannot be served: `(schema.name, why)`s. From now on `next_change` tells of it.
     fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<(PyDatabase, Problems)> {
         let opened = opening(py, async {
@@ -271,6 +276,11 @@ impl PyServer {
     /// Serves `database` as `name` from now on, to whom it was served before.
     fn replace(&self, name: &str, database: &PyDatabase) -> PyResult<()> {
         self.served.replace(name, Arc::clone(&database.inner)).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Refuses statements on `name` with `why`, until it is replaced.
+    fn fail(&self, name: &str, why: String) -> PyResult<()> {
+        self.served.fail(name, why).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn remove(&self, name: &str) -> PyResult<()> {
@@ -373,6 +383,10 @@ const WORKER_STACK: usize = 64 * 1024 * 1024;
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Levels are not cached, so that they may be set at any time; what else logs in here is not for the host.
+    let logger = pyo3_log::Logger::new(m.py(), pyo3_log::Caching::Loggers)?;
+    let logger = logger.filter(log::LevelFilter::Off).filter_target("n6k_fusion".to_owned(), log::LevelFilter::Debug);
+    logger.install().map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all().thread_stack_size(WORKER_STACK);
     pyo3_async_runtimes::tokio::init(runtime);

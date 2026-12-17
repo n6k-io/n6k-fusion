@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::error::DataFusionError;
 use futures::{SinkExt, StreamExt};
+use log::debug;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_crossing::frame::*;
 use rmpv::Value;
@@ -23,6 +24,7 @@ const STALL: Duration = Duration::from_secs(10);
 /// How long a socket is quiet before it is asked whether it is there, and before it is taken for lost.
 const QUIET: Duration = Duration::from_secs(15);
 const SILENT: Duration = Duration::from_secs(45);
+pub const LOG: &str = "n6k_fusion::remote";
 const IDLE_SOCKETS: usize = 8;
 const MOST_MESSAGE: usize = 256 << 20;
 
@@ -169,13 +171,15 @@ pub struct Opened {
 }
 
 pub struct Socket {
+    /// In logs.
+    id: u64,
     send: UnboundedSender<Vec<u8>>,
     waiting: Arc<Mutex<Waiting>>,
     numbers: AtomicI64,
 }
 
 impl Socket {
-    async fn connect(dial: &dyn Dial, token: &str) -> Result<Self, RemoteError> {
+    async fn connect(dial: &dyn Dial, token: &str, id: u64) -> Result<Self, RemoteError> {
         let Wire { send, mut receive } = dial.dial().await.map_err(RemoteError::Lost)?;
         let hello = vec![
             ("t", FT_HELLO.into()),
@@ -204,8 +208,12 @@ impl Socket {
             }
         }
         let waiting = Arc::<Mutex<Waiting>>::default();
-        tokio::spawn(route(receive, send.downgrade(), Arc::clone(&waiting)));
-        Ok(Self { send, waiting, numbers: AtomicI64::new(0) })
+        tokio::spawn(route(id, receive, send.downgrade(), Arc::clone(&waiting)));
+        Ok(Self { id, send, waiting, numbers: AtomicI64::new(0) })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn is_lost(&self) -> bool {
@@ -256,6 +264,7 @@ impl Socket {
             return Ok(opened.clone());
         }
         let ns = self.number();
+        debug!(target: LOG, "socket {}: opening {catalog:?} as ns {ns}", self.id);
         let mut answers = self.answers(Of::Open(ns))?;
         self.send(encode(
             vec![
@@ -277,6 +286,7 @@ impl Socket {
             }
         };
         self.forget(Of::Open(ns));
+        debug!(target: LOG, "socket {}: ns {ns}: {}", self.id, outcome(&opened));
         let opened = opened?;
         self.waiting.lock().expect("waiting lock poisoned").opened.insert(catalog.to_owned(), opened.clone());
         Ok(opened)
@@ -291,12 +301,20 @@ impl Socket {
         mut room: impl FnMut(usize) -> Result<(), DataFusionError>,
     ) -> Result<(Vec<Header>, Vec<u8>), DataFusionError> {
         let mut reply = Reply::to(self, ns, op, fields)?;
+        let (socket, id, began) = (self.id, reply.id, Instant::now());
+        debug!(target: LOG, "socket {socket}: request {id}: op {op} of ns {ns}");
         let (mut headers, mut arrow) = (Vec::new(), Vec::new());
-        while let Some(Frame { header, body }) = reply.next().await? {
+        loop {
+            let next = reply.next().await;
+            if let Err(error) = &next {
+                debug!(target: LOG, "socket {socket}: request {id}: failed after {:?}: {error}", began.elapsed());
+            }
+            let Some(Frame { header, body }) = next? else { break };
             room(body.len())?;
             arrow.extend_from_slice(&body);
             headers.push(header);
         }
+        debug!(target: LOG, "socket {socket}: request {id}: answered after {:?}", began.elapsed());
         Ok((headers, arrow))
     }
 }
@@ -356,8 +374,13 @@ impl<S: Deref<Target = Socket>> Drop for Reply<S> {
     }
 }
 
+pub fn outcome<T>(result: &Result<T, RemoteError>) -> String {
+    result.as_ref().map_or_else(|error| format!("failed: {error}"), |_| "done".to_owned())
+}
+
 /// Gives each frame to what waits for it, until the socket is lost or let go of.
 async fn route(
+    id: u64,
     mut receive: UnboundedReceiver<Vec<u8>>,
     send: tokio::sync::mpsc::WeakUnboundedSender<Vec<u8>>,
     waiting: Arc<Mutex<Waiting>>,
@@ -419,12 +442,15 @@ async fn route(
             let _ = to.send(frame);
         }
     };
+    debug!(target: LOG, "socket {id}: over: {lost}");
     let mut waiting = waiting.lock().expect("waiting lock poisoned");
     *waiting = Waiting { lost: Some(lost), ..Waiting::default() };
 }
 
 /// A remote n6k server, and the sockets to it.
 pub struct Remote {
+    /// In logs.
+    id: u64,
     dial: Box<dyn Dial>,
     token: String,
     idle: Mutex<Vec<Socket>>,
@@ -432,12 +458,23 @@ pub struct Remote {
 
 impl Remote {
     pub fn new(dial: impl Dial, token: &str) -> Arc<Self> {
-        Arc::new(Self { dial: Box::new(dial), token: token.to_owned(), idle: Mutex::default() })
+        static IDS: AtomicU64 = AtomicU64::new(1);
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Self { id, dial: Box::new(dial), token: token.to_owned(), idle: Mutex::default() })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// A socket of its own, which is not shared.
     pub async fn connect(&self) -> Result<Socket, RemoteError> {
-        Socket::connect(&*self.dial, &self.token).await
+        static IDS: AtomicU64 = AtomicU64::new(1);
+        let (id, began) = (IDS.fetch_add(1, Ordering::Relaxed), Instant::now());
+        debug!(target: LOG, "remote {}: socket {id}: connecting", self.id);
+        let socket = Socket::connect(&*self.dial, &self.token, id).await;
+        debug!(target: LOG, "remote {}: socket {id}: connect {} after {:?}", self.id, outcome(&socket), began.elapsed());
+        socket
     }
 
     fn idle(&self) -> Option<Socket> {

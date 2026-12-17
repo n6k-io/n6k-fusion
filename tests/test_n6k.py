@@ -104,6 +104,13 @@ def duckdb_server() -> Iterator[OfDuckDB]:
     remote.stop()
 
 
+@pytest.fixture(autouse=True)
+def disconnected() -> Iterator[None]:
+    """A server keeps its connections to a remote until collected."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture
 def of_duckdb(duckdb_server: OfDuckDB) -> OfDuckDB:
     duckdb_server.reset()
@@ -835,6 +842,32 @@ def test_changes_while_the_remote_is_not_there(
     remote.remove("src")
     cut.open = True
     soon(lambda: tables(client), [], 15)
+
+
+def test_failed_sync_refuses_clients_until_one_succeeds(
+    server: Server, host: str, hosts: Callable[[Server], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote = Server()
+    remote.add("src", Kept().functions, grants=EVERYTHING)
+    provider = ConnectN6k(hosts(remote)).provider("src", grants=EVERYTHING)
+    server.add("d", provider, grants=EVERYTHING)
+    count = "SELECT count(*) FROM d.items"
+    client = connect(host, "ann/1")
+    assert run_within(client, count) == [(5,)]
+
+    def broken(*_: object) -> None:
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "_replace", broken)
+        with pytest.raises(RuntimeError, match="broken"):
+            provider.sync()  # type: ignore[attr-defined]
+    with pytest.raises(duckdb.Error, match="d: RuntimeError: broken"):
+        run_within(client, count)
+    with pytest.raises(ValueError, match="broken"):
+        server.set_grants("d", EVERYTHING)
+    provider.sync()  # type: ignore[attr-defined]
+    assert run_within(client, count) == [(5,)]
 
 
 def test_sync_that_waits_holds_up_no_one(url: str, server: Server, host: str, through: Callable[[str], Cut]) -> None:

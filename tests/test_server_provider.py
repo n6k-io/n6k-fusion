@@ -234,7 +234,7 @@ def test_servers_are_collected() -> None:
     gc.disable()
     try:
         del inner, outer
-        assert [ref() for ref in gone] == [None, None]
+        soon(lambda: [ref() for ref in gone], [None, None])
     finally:
         gc.enable()
 

@@ -55,6 +55,10 @@ def warn(changes: list[Change], gone: Problems) -> None:
             _log.warning("%s: not serving %s: %s", change.name, of, why)
 
 
+def why_of(exc: BaseException) -> str:
+    return str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
+
+
 class Provider:
     """What ``Server.add`` serves: ``Postgres``, ``Files``, ``PythonDatabase``, a ``CustomProvider`` of your own, or what
     another server serves (``Server.provider``). One may be added to several servers, or to one under several names.
@@ -83,6 +87,7 @@ class Provider:
         # Of each server it is being added to (``_Served.opening``).
         self._openings: list[Future[str | None]] = []
         self._opener: int | None = None
+        self._failure: str | None = None
 
     def _open(self) -> _core.Database:
         raise NotImplementedError
@@ -119,7 +124,30 @@ class Provider:
     def _served(self) -> list[tuple[Server, str]]:
         return [(server, name) for ref, name in self._serving if (server := ref()) is not None]
 
+    def start_serving(self, server: Server, name: str) -> None:
+        """With the lock."""
+        self._serving.append((weakref.ref(server), name))
+
+    def stop_serving(self, server: Server, name: str) -> None:
+        """With the lock."""
+        self._serving = [(ref, n) for ref, n in self._serving if (ref(), n) != (server, name)]
+
+    def fail(self, exc: BaseException) -> None:
+        """Refuses every client's statements on this with what went wrong, wherever it is served."""
+        with self._lock:
+            self._failure = why_of(exc)
+            for server, name in self._served():
+                server.fail(name, self._failure)
+
+    def raise_if_failed(self) -> None:
+        if self._failure is not None:
+            raise ValueError(self._failure)
+
     def _current(self) -> _core.Database | None:
+        self.raise_if_failed()
+        return self._last()
+
+    def _last(self) -> _core.Database | None:
         return next((server._databases[name].database for server, name in self._served()), None)
 
     def _includes(self) -> list[str]:

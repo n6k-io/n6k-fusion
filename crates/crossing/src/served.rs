@@ -161,6 +161,27 @@ impl Served {
         }
         schemas.sort_unstable();
         schemas.dedup();
+        self.tell_to_look_again(name, &schemas);
+        Ok(())
+    }
+
+    /// Refuses each client's next statement on `name` with `why`, until it is `replace`d.
+    pub fn fail(&self, name: &str, why: String) -> Result<(), DatabaseError> {
+        let schemas = {
+            let mut databases = self.databases.write().expect("databases lock poisoned");
+            let served = databases.get_mut(name).ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
+            let schemas = match &served.state {
+                State::Open(before) => before.schemas(),
+                State::Opening | State::Failed(_) => Vec::new(),
+            };
+            *served = Arc::new(Entry { state: State::Failed(why), include: Arc::clone(&served.include) });
+            schemas
+        };
+        self.tell_to_look_again(name, &schemas);
+        Ok(())
+    }
+
+    fn tell_to_look_again(&self, name: &str, schemas: &[String]) {
         self.each_client(|client, attached| {
             for (ns, _) in attached.iter().filter(|(_, open)| *open == name) {
                 let _ = client.outbound.send(encode(
@@ -168,13 +189,12 @@ impl Served {
                         ("t", FT_PUSH.into()),
                         ("op", OP_CATALOG_INVALIDATED.into()),
                         ("ns", (*ns).into()),
-                        ("schemas", strings(&schemas)),
+                        ("schemas", strings(schemas)),
                     ],
                     &[],
                 ));
             }
         });
-        Ok(())
     }
 
     /// Once it has been greeted: nothing may reach a client before that.

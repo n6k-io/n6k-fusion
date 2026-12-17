@@ -4,9 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -15,6 +16,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  PROTOC_VERSION: "34.1"
 
 jobs:
   rust-lint:
@@ -64,7 +66,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: ./.github/actions/postgres
       - run: uv sync --locked
-      - run: uv run --no-sync pytest -m ""
+      # uvicorn closes the log file, which opens again only to append.
+      - run: >-
+          uv run --no-sync pytest -m "" -v
+          --log-file=debug.log --log-file-mode=a --log-file-level=DEBUG
+          --log-file-format='%(asctime)s.%(msecs)03d %(threadName)s %(name)s %(message)s'
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-test-debug-log
+          path: debug.log
 
   platforms:
     strategy:
@@ -78,8 +89,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      PROTOC_VERSION: "34.1"
     steps:
       - uses: actions/checkout@v7.0.1
       - run: rustup toolchain install
@@ -98,3 +107,76 @@ jobs:
       - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python --exclude n6k-fusion-provider-postgres
       - run: uv sync --locked --no-default-groups
       - run: uv run --no-sync python scripts/smoke.py
+
+  wheels:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, protoc: linux-x86_64, args: -i python3.14 }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, protoc: linux-aarch_64, args: -i python3.14 }
+          - { name: macos-arm64, runner: macos-latest, target: aarch64-apple-darwin, protoc: osx-aarch_64 }
+          - { name: windows-x86_64, runner: windows-latest, target: x86_64-pc-windows-msvc, protoc: win64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Install protoc
+        if: runner.os != 'Linux'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-${{ matrix.protoc }}.zip"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x "$RUNNER_TEMP/protoc.zip" -o"$RUNNER_TEMP/protoc"
+          else
+            unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          fi
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      - uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.16.0
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --release --locked --compatibility pypi --out dist ${{ matrix.args }}
+          before-script-linux: |
+            yum install -y openssl-devel unzip
+            curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v${{ env.PROTOC_VERSION }}/protoc-${{ env.PROTOC_VERSION }}-${{ matrix.protoc }}.zip
+            unzip -q /tmp/protoc.zip -d /usr/local
+
+      - name: Test the wheel
+        run: |
+          uv venv --python 3.14 "$RUNNER_TEMP/venv"
+          export VIRTUAL_ENV="$RUNNER_TEMP/venv"
+          uv pip install dist/*.whl
+          cp scripts/smoke.py "$RUNNER_TEMP/smoke.py"
+          cd "$RUNNER_TEMP"
+          uv run --no-project --active smoke.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv build --sdist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
