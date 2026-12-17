@@ -58,7 +58,7 @@ impl Table {
         let info = TableInfo {
             schema: schema.to_owned(),
             name: name.to_owned(),
-            columns: Columns::try_from(held.as_ref()).map_err(|e| format!("{path}: {e}"))?,
+            columns: Columns::of_table(&held),
             primary_keys: Vec::new(),
             unique_keys: Vec::new(),
             row_ids: false,

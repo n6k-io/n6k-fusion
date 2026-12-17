@@ -2,7 +2,7 @@
 
 use arrow::ffi::FFI_ArrowSchema;
 use datafusion::arrow::datatypes::Schema;
-use n6k_fusion_core::types::{Column, ColumnError, Columns, Type};
+use n6k_fusion_core::types::{Column, Columns, Type};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyString};
@@ -24,8 +24,7 @@ impl PySchema {
         let columns = if let Ok(columns) = declared.cast::<PyDict>() {
             of_dict(columns)?
         } else if declared.hasattr("__arrow_c_schema__")? {
-            let supported = Columns::try_from(&of_arrow(declared)?);
-            supported.map_err(|ColumnError { column, error }| PyValueError::new_err(format!("{column}: {error}")))?
+            Columns::of_table(&of_arrow(declared)?)
         } else {
             let given = declared.get_type();
             return Err(PyTypeError::new_err(format!(
@@ -71,7 +70,7 @@ fn of_dict(columns: &Bound<'_, PyDict>) -> PyResult<Columns> {
                 "{name}: {shown} is not a type: expected {classes}, a list of one, or the name of a SQL type"
             ))
         })?;
-        Ok(Column { name, data_type, nullable: true })
+        Ok(Column::new(name, data_type, true))
     });
     Ok(Columns::new(columns.collect::<PyResult<_>>()?))
 }

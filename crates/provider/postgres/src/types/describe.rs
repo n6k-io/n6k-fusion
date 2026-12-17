@@ -22,6 +22,8 @@ pub struct Column {
     pub narrows: bool,
     /// Served as text but left a uuid in Postgres: `sql::cast_uuids` casts it where that matters.
     pub uuid: bool,
+    /// Whether its own type is; it is served as text if not, which a client has to ask for.
+    pub is_supported: bool,
     pub nullable: bool,
 }
 
@@ -37,8 +39,10 @@ pub type Tables = HashMap<(String, String), Vec<Column>>;
 
 /// As they are served.
 pub fn served(columns: &[Column]) -> Columns {
-    let column =
-        |c: &Column| types::Column { name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable };
+    let column = |c: &Column| match c.is_supported {
+        true => types::Column::new(&c.name, c.data_type.clone(), c.nullable),
+        false => types::Column::only_as_text(&c.name, &c.pg_type, c.nullable),
+    };
     Columns::new(columns.iter().map(column).collect())
 }
 
@@ -94,7 +98,13 @@ ORDER BY i.indexrelid";
 fn column(row: &Row) -> Column {
     let base: String = row.get(3);
     let uuid = base == "uuid";
-    let Base { of, cast, name } = if uuid { Base::plain(Type::Text, "uuid") } else { of_base(&base, row.get(4)) };
+    let known = of_base(&base, row.get(4));
+    let is_supported = known.is_some();
+    let Base { of, cast, name } = match known {
+        Some(known) => known,
+        None if uuid => Base::plain(Type::Text, "uuid"),
+        None => Base::AS_TEXT,
+    };
     Column {
         name: row.get(0),
         origin: (row.get(5), row.get(6)),
@@ -103,6 +113,7 @@ fn column(row: &Row) -> Column {
         pg_type: row.get(7),
         cast: cast.or_else(|| if row.get(2) { name } else { None }),
         uuid,
+        is_supported,
         nullable: !row.get::<_, bool>(1),
     }
 }

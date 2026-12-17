@@ -40,8 +40,10 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
 
 /// As they are served.
 pub fn served(columns: &[types::Column]) -> Columns {
-    let column =
-        |c: &types::Column| ServedColumn { name: c.name.clone(), data_type: c.data_type.clone(), nullable: true };
+    let column = |c: &types::Column| match &c.unsupported {
+        Some(named) => ServedColumn::only_as_text(&c.name, named, true),
+        None => ServedColumn::new(&c.name, c.data_type.clone(), true),
+    };
     Columns::new(columns.iter().map(column).collect())
 }
 

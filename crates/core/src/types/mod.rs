@@ -33,7 +33,7 @@ use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::error::DataFusionError;
 
 pub use cast::Cast;
-pub use columns::{Column, Columns};
+pub use columns::{Column, Columns, UNSUPPORTED};
 pub use decimal::Decimal;
 pub use duration::Duration;
 pub use float::Float;
@@ -138,6 +138,8 @@ pub enum TypeError {
     NotComparable(Type),
     #[error("n6k-fusion does not serve {0} constants yet")]
     NoConstant(Type),
+    #[error("{0} is not a type n6k-fusion supports yet: cast the column to VARCHAR to read it as text")]
+    OnlyAsText(String),
     #[error("a value is NULL, which it may not be")]
     Null,
     #[error("it is missing")]

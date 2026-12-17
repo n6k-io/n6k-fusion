@@ -2,7 +2,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, StringArray};
 use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchReader};
 use datafusion::common::ScalarValue;
@@ -141,7 +141,11 @@ impl Expected {
             self.find(&names)?;
             let arrays = self.columns.iter().map(|wanted| {
                 let given = columns.get_item(&wanted.name)?.expect("it was found");
-                column(&given, Some(&wanted.data_type)).map_err(|e| wrong(&self.what, &wanted.name, e.value(rows.py())))
+                let made = match wanted.unsupported {
+                    Some(_) => as_text(&given),
+                    None => column(&given, Some(&wanted.data_type)),
+                };
+                made.map_err(|e| wrong(&self.what, &wanted.name, e.value(rows.py())))
             });
             keep(self.batch(arrays.collect::<PyResult<_>>()?)?)?;
             return Ok(batches);
@@ -196,8 +200,16 @@ fn same_lengths(what: &str, schema: &Schema, columns: &[ArrayRef]) -> PyResult<(
 
 /// Those of rows that `Expected::batches_of` takes.
 pub fn columns_of_rows(what: &str, rows: &Bound<'_, PyAny>) -> PyResult<Columns> {
-    let supported = Columns::try_from(&schema_of_rows(what, rows)?);
-    supported.map_err(|ColumnError { column, error }| wrong(what, &column, error))
+    Ok(Columns::of_table(&schema_of_rows(what, rows)?))
+}
+
+/// `given` as Python writes it.
+fn as_text(given: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
+    let texts = given.try_iter()?.map(|value| {
+        let value = value?;
+        if value.is_none() { Ok(None) } else { Ok(Some(value.str()?.extract::<String>()?)) }
+    });
+    Ok(Arc::new(StringArray::from(texts.collect::<PyResult<Vec<_>>>()?)))
 }
 
 fn schema_of_rows(what: &str, rows: &Bound<'_, PyAny>) -> PyResult<Schema> {

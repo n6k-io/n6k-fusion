@@ -13,7 +13,7 @@ use super::{Base, Decoded, InPostgres, decode, of_base, sendable};
 impl InPostgres for Box<Type> {
     /// One of items that are read through a cast is not read as a list.
     fn from_base(base: &str, modifier: i32) -> Option<Base> {
-        let item = of_base(base.strip_prefix('_')?, modifier);
+        let item = of_base(base.strip_prefix('_')?, modifier)?;
         item.cast.is_none().then(|| Base { of: Type::List(Self::new(item.of)), cast: None, name: None })
     }
 

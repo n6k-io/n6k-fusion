@@ -12,7 +12,11 @@ pub(super) struct Text;
 
 impl InPostgres for Text {
     fn from_base(base: &str, _: i32) -> Option<Base> {
-        matches!(base, "text" | "varchar").then(|| Base::plain(Type::Text, "text"))
+        match base {
+            "text" | "varchar" => Some(Base::plain(Type::Text, "text")),
+            "bpchar" | "name" => Some(Base::AS_TEXT),
+            _ => None,
+        }
     }
 
     fn decode(sent: &PgType, _: &DataType, values: &[Option<&[u8]>]) -> Option<Decoded> {

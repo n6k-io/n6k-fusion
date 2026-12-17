@@ -4,7 +4,7 @@ use datafusion::error::DataFusionError;
 
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::transaction::NotAllowed;
-use n6k_fusion_core::types::TypeError;
+use n6k_fusion_core::types::{ColumnError, TypeError};
 
 /// An error that ends a link, spelled as DuckDB's `Exception::ExceptionTypeToString`.
 #[derive(Debug)]
@@ -77,6 +77,12 @@ impl From<TypeError> for LinkError {
             TypeError::Unsupported(_) => Self::not_implemented(e.to_string()),
             _ => Self::invalid_input(e.to_string()),
         }
+    }
+}
+
+impl From<ColumnError> for LinkError {
+    fn from(e: ColumnError) -> Self {
+        Self::not_implemented(e.to_string())
     }
 }
 

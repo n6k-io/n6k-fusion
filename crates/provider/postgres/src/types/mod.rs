@@ -41,6 +41,8 @@ struct Base {
 }
 
 impl Base {
+    const AS_TEXT: Self = Self { of: Type::Text, cast: Some("text"), name: None };
+
     fn plain(of: Type, name: &'static str) -> Self {
         Self { of, cast: None, name: Some(name) }
     }
@@ -132,10 +134,8 @@ impl Known {
     }
 }
 
-/// Text, for one that is none of those known.
-fn of_base(base: &str, modifier: i32) -> Base {
-    let found = KNOWN.iter().find_map(|known| (known.from_base)(base, modifier));
-    found.unwrap_or(Base { of: Type::Text, cast: Some("text"), name: None })
+fn of_base(base: &str, modifier: i32) -> Option<Base> {
+    KNOWN.iter().find_map(|known| (known.from_base)(base, modifier))
 }
 
 fn decode(sent: &PgType, wanted: &DataType, values: &[Option<&[u8]>]) -> CodecResult<ArrayRef> {

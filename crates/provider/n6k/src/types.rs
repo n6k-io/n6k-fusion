@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use datafusion::arrow::datatypes::{DataType, Field};
-use n6k_fusion_core::types::{Decimal, Type, TypeError};
+use n6k_fusion_core::types::{Decimal, Type, TypeError, UNSUPPORTED};
 use n6k_fusion_crossing::types::{named, said};
 use serde_json::{Value as Json, json};
 
@@ -13,6 +13,8 @@ pub struct Column {
     pub remote: Json,
     /// It is read through a cast to `data_type`.
     pub cast: bool,
+    /// What its own type is called, if that is not supported: it is then read as text.
+    pub unsupported: Option<String>,
 }
 
 pub fn nullable(kind: &str) -> Json {
@@ -60,26 +62,44 @@ fn enumeration(metadata: &str) -> Option<String> {
     (rest == [255, 255, 255, 255]).then(|| format!("ENUM({})", values.join(", ")))
 }
 
+/// What DuckDB calls a type that Arrow has none for.
+fn opaque(metadata: &str) -> Option<String> {
+    let metadata: Json = serde_json::from_str(metadata).ok()?;
+    let name = metadata.get("type_name")?.as_str().filter(|_| metadata["vendor_name"] == "DuckDB")?;
+    Some(if name == "time_tz" { "TIME WITH TIME ZONE".to_owned() } else { name.to_uppercase() })
+}
+
 impl Column {
     pub fn of(field: &Field) -> Result<Self, TypeError> {
         let metadata = field.extension_type_metadata().unwrap_or_default();
-        let through = match field.extension_type_name() {
-            Some("arrow.uuid") => Some((nullable("uuid"), Type::Text)),
+        let name = field.name().clone();
+        let as_text = |name, remote, called: &str| {
+            Ok(Self { name, data_type: Type::Text, remote, cast: true, unsupported: Some(called.to_owned()) })
+        };
+        match field.extension_type_name() {
+            Some("arrow.uuid") => return as_text(name, nullable("uuid"), "UUID"),
             // Too large a number is an error there, and not another number.
             Some("arrow.opaque") if metadata.contains("\"hugeint\"") => {
-                Some((named("HUGEINT"), Type::Decimal(Decimal::WHOLE)))
+                let (remote, data_type) = (named("HUGEINT"), Type::Decimal(Decimal::WHOLE));
+                return Ok(Self { name, data_type, remote, cast: true, unsupported: None });
             }
-            Some("n6k.duckdb_type") => enumeration(metadata).map(|of| (named(&of), Type::Text)),
-            _ => None,
-        };
-        let name = field.name().clone();
-        Ok(match through {
-            Some((remote, data_type)) => Self { name, data_type, remote, cast: true },
-            None => {
-                let data_type = Type::try_from(field)?;
-                Self { name, remote: said(&data_type), data_type, cast: false }
+            Some("arrow.opaque") => {
+                if let Some(called) = opaque(metadata) {
+                    return as_text(name, named(&called), &called);
+                }
             }
-        })
+            Some("n6k.duckdb_type") if metadata == UNSUPPORTED => {
+                return as_text(name, nullable("string"), "n6k_unsupported");
+            }
+            Some("n6k.duckdb_type") => {
+                if let Some(called) = enumeration(metadata) {
+                    return as_text(name, named(&called), &called);
+                }
+            }
+            _ => {}
+        }
+        let data_type = Type::try_from(field)?;
+        Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None })
     }
 }
 

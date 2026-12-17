@@ -1,9 +1,13 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use datafusion::arrow::array::{Array, ArrayRef, new_null_array};
+use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
+use super::definition::strict;
 use super::{ColumnError, Type, TypeError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,9 +15,33 @@ pub struct Column {
     pub name: String,
     pub data_type: Type,
     pub nullable: bool,
+    /// Why it may not be read as it is, where its own type is not supported: it is then held as text (`unsupported`).
+    pub unsupported: Option<TypeError>,
 }
 
+/// What the client is told a column is that is not supported: in DuckDB's own serialization, a `VARCHAR` by the name
+/// `n6k_unsupported`. The client does not drop a cast of that to a `VARCHAR`.
+pub const UNSUPPORTED: &str = "ZAAZZQABZAABZQAPbjZrX3Vuc3VwcG9ydGVk/////w==";
+
 impl Column {
+    pub fn new(name: impl Into<String>, data_type: Type, nullable: bool) -> Self {
+        Self { name: name.into(), data_type, nullable, unsupported: None }
+    }
+
+    /// One of the type its owner calls `named`, held as text.
+    pub fn only_as_text(name: impl Into<String>, named: impl Into<String>, nullable: bool) -> Self {
+        Self { unsupported: Some(TypeError::OnlyAsText(named.into())), ..Self::new(name, Type::Text, nullable) }
+    }
+
+    /// An error if its values cannot be made of the text it is held as.
+    pub fn writable(&self) -> Result<(), ColumnError> {
+        match self.unsupported.clone() {
+            Some(TypeError::OnlyAsText(named)) => Err(self.wrong(TypeError::Unsupported(named))),
+            Some(error) => Err(self.wrong(error)),
+            None => Ok(()),
+        }
+    }
+
     fn wrong(&self, error: TypeError) -> ColumnError {
         ColumnError { column: self.name.clone(), error }
     }
@@ -32,6 +60,40 @@ impl Columns {
         Self { columns: columns.into(), arrow }
     }
 
+    /// Those of a table, which is served though some of its columns may not be read as they are, or at all.
+    pub fn of_table(schema: &Schema) -> Self {
+        let columns = schema.fields().iter().map(|field| match Type::try_from(field.as_ref()) {
+            Ok(data_type) => Column::new(field.name(), data_type, field.is_nullable()),
+            // How an extension type is stored is not its text.
+            Err(error)
+                if field.extension_type_name().is_some() || !can_cast_types(field.data_type(), &DataType::Utf8) =>
+            {
+                let named = match error {
+                    TypeError::Unsupported(named) => named,
+                    error => error.to_string(),
+                };
+                Column {
+                    unsupported: Some(TypeError::Unsupported(named)),
+                    ..Column::new(field.name(), Type::Text, true)
+                }
+            }
+            Err(_) => Column::only_as_text(field.name(), field.data_type().to_string(), field.is_nullable()),
+        });
+        Self::new(columns.collect())
+    }
+
+    /// With why each may not be read as it is, by its place.
+    pub fn with_reasons(self, reasons: Vec<Option<TypeError>>) -> Self {
+        let columns = self.iter().zip(reasons).map(|(column, unsupported)| Column { unsupported, ..column.clone() });
+        Self::new(columns.collect())
+    }
+
+    /// An error for the first that may not be read as it is.
+    pub fn supported(self) -> Result<Self, ColumnError> {
+        self.columns.iter().try_for_each(Column::writable)?;
+        Ok(self)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Column> {
         self.columns.iter()
     }
@@ -46,7 +108,16 @@ impl Columns {
 
     /// The schema, as an Arrow stream begins.
     pub fn ipc(&self) -> Vec<u8> {
-        let mut writer = StreamWriter::try_new(Vec::new(), &self.arrow).expect("every type has an Arrow form");
+        let marked =
+            self.arrow.fields().iter().zip(self.columns.iter()).map(|(field, column)| match column.unsupported {
+                Some(_) => Arc::new(field.as_ref().clone().with_metadata(HashMap::from([
+                    ("ARROW:extension:name".to_owned(), "n6k.duckdb_type".to_owned()),
+                    ("ARROW:extension:metadata".to_owned(), UNSUPPORTED.to_owned()),
+                ]))),
+                None => Arc::clone(field),
+            });
+        let marked = Schema::new(marked.collect::<Vec<_>>());
+        let mut writer = StreamWriter::try_new(Vec::new(), &marked).expect("every type has an Arrow form");
         std::mem::take(writer.get_mut())
     }
 
@@ -55,7 +126,12 @@ impl Columns {
         let given = batch.schema_ref();
         let fitted = self.columns.iter().enumerate().map(|(at, column)| {
             let values = batch.columns().get(at).ok_or_else(|| column.wrong(TypeError::Missing))?;
-            let fitted = column.data_type.fit_of(given.field(at), values).map_err(|e| column.wrong(e))?;
+            let fitted = match &column.unsupported {
+                // It is never read.
+                Some(TypeError::Unsupported(_)) => new_null_array(&DataType::Utf8, values.len()),
+                Some(_) => as_text(values).ok_or_else(|| column.wrong(TypeError::DoesNotFit(Type::Text)))?,
+                None => column.data_type.fit_of(given.field(at), values).map_err(|e| column.wrong(e))?,
+            };
             if !column.nullable && fitted.logical_null_count() > 0 {
                 return Err(column.wrong(TypeError::Null));
             }
@@ -68,6 +144,10 @@ impl Columns {
     }
 }
 
+fn as_text(values: &ArrayRef) -> Option<ArrayRef> {
+    strict(values, &DataType::Utf8)
+}
+
 impl TryFrom<&Schema> for Columns {
     type Error = ColumnError;
 
@@ -75,7 +155,7 @@ impl TryFrom<&Schema> for Columns {
         let columns = schema.fields().iter().map(|field| {
             let data_type =
                 Type::try_from(field.as_ref()).map_err(|error| ColumnError { column: field.name().clone(), error })?;
-            Ok(Column { name: field.name().clone(), data_type, nullable: field.is_nullable() })
+            Ok(Column::new(field.name(), data_type, field.is_nullable()))
         });
         Ok(Self::new(columns.collect::<Result<_, _>>()?))
     }
@@ -83,15 +163,14 @@ impl TryFrom<&Schema> for Columns {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{Array, ArrayRef, Int32Array, Int64Array, NullArray};
+    use datafusion::arrow::array::{Int32Array, Int64Array, NullArray, StringArray};
+    use datafusion::arrow::compute::cast;
 
     use super::*;
 
     fn columns(of: &[(&str, &str, bool)]) -> Columns {
-        let column = |(name, data_type, nullable): &(&str, &str, bool)| Column {
-            name: (*name).to_owned(),
-            data_type: data_type.parse().unwrap(),
-            nullable: *nullable,
+        let column = |(name, data_type, nullable): &(&str, &str, bool)| {
+            Column::new(*name, data_type.parse().unwrap(), *nullable)
         };
         Columns::new(of.iter().map(column).collect())
     }
@@ -110,6 +189,23 @@ mod tests {
         let error = Columns::try_from(&schema).unwrap_err();
         assert_eq!(error.column, "took");
         assert!(matches!(error.error, TypeError::Unsupported(_)), "{error}");
+    }
+
+    #[test]
+    fn unsupported_columns_of_a_table_are_held_as_text() {
+        let marked = Field::new("u", DataType::FixedSizeBinary(1), false)
+            .with_metadata(HashMap::from([("ARROW:extension:name".to_owned(), "arrow.uuid".to_owned())]));
+        let schema = Schema::new(vec![Field::new("half", DataType::Float16, true), marked]);
+        let columns = Columns::of_table(&schema);
+        let reasons = [TypeError::OnlyAsText("Float16".to_owned()), TypeError::Unsupported("arrow.uuid".to_owned())];
+        assert_eq!(columns.iter().map(|c| c.unsupported.clone().unwrap()).collect::<Vec<_>>(), reasons);
+        let halves = cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16).unwrap();
+        let made = columns.fit(&batch(vec![halves, Arc::new(NullArray::new(2))])).unwrap();
+        assert_eq!(made.column(0).as_ref(), &StringArray::from(vec![Some("1.5"), None]) as &dyn Array);
+        assert_eq!(
+            columns.supported().unwrap_err().to_string(),
+            "column \"half\": Float16 is not a type n6k-fusion supports"
+        );
     }
 
     #[test]

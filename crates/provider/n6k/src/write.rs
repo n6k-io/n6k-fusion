@@ -93,7 +93,7 @@ impl Target<'_> {
     fn answer_columns(&self, merges: bool) -> Columns {
         let mut columns: Vec<_> = self.table.columns.iter().cloned().collect();
         if merges {
-            columns.push(types::Column { name: MERGE_ACTION.to_owned(), data_type: Type::Text, nullable: true });
+            columns.push(types::Column::new(MERGE_ACTION, Type::Text, true));
         }
         Columns::new(columns)
     }

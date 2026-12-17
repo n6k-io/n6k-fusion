@@ -17,6 +17,8 @@ use crate::error::LinkError;
 use crate::extension::{self, CROSSING, ClauseThen, ClauseWhen, Seam, Verb};
 use crate::reader::Reader;
 use crate::types;
+use n6k_fusion_core::database::TableInfo;
+use n6k_fusion_core::unsupported::{Reasons, reasons_of};
 use n6k_fusion_core::write::{Action, Matched, SOURCE, TARGET, Then, When};
 
 /// A write, as it is read.
@@ -211,16 +213,23 @@ impl Write {
         }
     }
 
-    /// What it does, and to which rows. `target` and `source` are the columns its expressions name. `reader` reaches no
-    /// table.
+    /// What it does, and to which rows. The columns of `table` and `source` are those its expressions name. `reader`
+    /// reaches no table.
     pub async fn action(
         &self,
-        target: &SchemaRef,
+        table: &TableInfo,
         source: Option<&SchemaRef>,
         reader: &Reader<'_>,
     ) -> Result<(Action, Option<Expr>), LinkError> {
         let refuse = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
-        let scope = Scope { reader, schema: self.scope(target, source)? };
+        let target = &table.readable();
+        if self.returning() {
+            table.columns.clone().supported()?;
+        }
+        let schema = self.scope(target, source)?;
+        let mut reasons = reasons_of(&table.columns, &schema);
+        reasons[self.target_columns.len()..].fill(None);
+        let scope = Scope { reader, schema, reasons };
         let condition = scope.maybe(self.condition.as_ref()).await?;
         if self.merge {
             let mut whens = Vec::new();
@@ -288,12 +297,13 @@ impl Write {
 struct Scope<'a> {
     reader: &'a Reader<'a>,
     schema: DFSchema,
+    reasons: Reasons,
 }
 
 impl Scope<'_> {
     async fn maybe(&self, expression: Option<&Expression>) -> Result<Option<Expr>, LinkError> {
         match expression {
-            Some(expression) => self.reader.expression(expression, &self.schema).await.map(Some),
+            Some(expression) => self.reader.expression(expression, &self.schema, &self.reasons).await.map(Some),
             None => Ok(None),
         }
     }
@@ -304,7 +314,7 @@ impl Scope<'_> {
         }
         let mut set = Vec::new();
         for (column, value) in columns.iter().zip(values) {
-            set.push((column.clone(), self.reader.expression(value, &self.schema).await?));
+            set.push((column.clone(), self.reader.expression(value, &self.schema, &self.reasons).await?));
         }
         Ok(set)
     }

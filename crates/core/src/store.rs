@@ -530,6 +530,9 @@ fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option
     let whole = |batch: RecordBatch| {
         let values = table.columns.iter().map(|column| match columns.iter().position(|c| *c == column.name) {
             Some(i) => {
+                if batch.column(i).logical_null_count() < batch.num_rows() {
+                    column.writable()?;
+                }
                 let fitted = column.data_type.fit(batch.column(i));
                 Ok(fitted.map_err(|error| ColumnError { column: column.name.clone(), error })?)
             }

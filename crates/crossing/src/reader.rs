@@ -40,6 +40,7 @@ use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::types::{self, Column, Columns, TypeError};
+use n6k_fusion_core::unsupported::{self, Reasons, given_by, refuse_any};
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
@@ -126,12 +127,25 @@ impl<'a> Reader<'a> {
         };
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
+        let reasons = given_by(&logical, &|scan| self.columns_of(&scan.table_name))?;
+        refuse_any(logical.schema(), &reasons)?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
 
-    /// An expression over the columns of `schema`.
-    pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
+    fn columns_of(&self, table: &TableReference) -> Option<Columns> {
+        let (_, found) = self.session?.find(table.catalog(), table.schema()?, table.table())?;
+        Some(found.columns)
+    }
+
+    /// An expression over the columns of `schema`, of which those with `reasons` may be read only as text.
+    pub async fn expression(
+        &self,
+        expression: &Expression,
+        schema: &DFSchema,
+        reasons: &Reasons,
+    ) -> Result<Expr, LinkError> {
         let expr = self.consume_expression(expression, schema).await?;
+        unsupported::check(&expr, schema, reasons)?;
         check_calls(&expr, schema, self.database)?;
         Ok(aligned_expr(expr.unalias(), schema)?.data)
     }
@@ -145,7 +159,7 @@ impl<'a> Reader<'a> {
             let held = Field::new("", from_substrait_type(self, given, &[], &mut 0)?, true);
             let data_type = types::Type::try_from(&held)
                 .map_err(|e| ProviderError::of(ErrorKind::NotImplemented, e.to_string()))?;
-            Ok(Column { name: format!("c{i}"), data_type, nullable: true })
+            Ok(Column::new(format!("c{i}"), data_type, true))
         });
         let rows = Arc::new(Seam::new(seam.id, Columns::new(columns.collect::<Result<_>>()?)));
         self.progress().seams.push(Arc::clone(&rows));

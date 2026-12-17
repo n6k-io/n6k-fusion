@@ -436,7 +436,7 @@ impl Statement {
                 let columns = source.as_ref().map(|(_, schema)| schema);
                 let state = session.context.state();
                 let reader = Reader::new(plan, &state, None, &*self.database);
-                let (action, condition) = write.action(&table.readable(), columns, &reader).await?;
+                let (action, condition) = write.action(&table, columns, &reader).await?;
                 let grant = |verb| database.grant(&write.schema, &write.table, verb);
                 let check = |verb| database.write_policy(&write.schema, &write.table, verb);
                 let write = Write {
