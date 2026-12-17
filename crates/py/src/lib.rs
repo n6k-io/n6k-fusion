@@ -339,8 +339,8 @@ fn open_scanning(
     update: Option<Py<PyAny>>,
     delete: Option<Py<PyAny>>,
     merge: Option<Py<PyAny>>,
-) -> PyResult<PyDatabase> {
-    scan_database(tables, scan, insert, update, delete, merge).map(PyDatabase::of)
+) -> PyDatabase {
+    PyDatabase::of(scan_database(tables, scan, insert, update, delete, merge))
 }
 
 /// The tables and RPCs there are in it, and those added to it later.
