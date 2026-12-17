@@ -364,6 +364,45 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
         assert run_within(client, sql) == [(1,)], column
 
 
+HIDING = {
+    "table": "main.big",
+    "view with a filter in its grant": "main.granted",
+    "view with a filter in its SQL": "main.narrowed",
+}
+
+
+@pytest.fixture(params=["cat = 'x'", "upper(cat) = 'X'"], ids=["cheap filter", "dear filter"])
+def big(
+    request: pytest.FixtureRequest, of_duckdb: OfDuckDB, server: Server, host: str
+) -> duckdb.DuckDBPyConnection:
+    """Row 2 is hidden, and its ``h`` is more than a DECIMAL(38,0) holds. DuckDB tries a cheap filter first."""
+    visible = request.param
+    of_duckdb.con.execute("CREATE TABLE src.big (id INTEGER, name VARCHAR, cat VARCHAR, h HUGEINT)")
+    of_duckdb.con.execute(f"INSERT INTO src.big VALUES (1, 'ann', 'x', 1), (2, 'TOPSECRET', 'y', {2**127 - 1})")
+    provider = N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING)
+    provider.add_view("granted", "SELECT * FROM big", grants={"select": visible})
+    provider.add_view("narrowed", f"SELECT * FROM big WHERE {visible}", grants={"select": True})
+    provider.add_view("shown", "SELECT * FROM big", grants={"select": True})
+    server.add("d", provider, grants={"*": {"select": True}, "main.big": {"select": visible}})
+    return connect(host, "ann/1")
+
+
+def test_hugeint_that_does_not_fit_is_an_error(big: duckdb.DuckDBPyConnection) -> None:
+    with pytest.raises(duckdb.Error, match="(?i)cast|convert|range|decimal"):
+        run_within(big, "SELECT h FROM d.shown WHERE id = 2")
+
+
+@pytest.mark.parametrize("hiding", HIDING)
+@pytest.mark.parametrize("condition", ["h > 0 AND name = '{}'", "name = '{}' AND h > 0"])
+def test_hidden_hugeint_that_does_not_fit_is_not_told_of(
+    big: duckdb.DuckDBPyConnection, hiding: str, condition: str
+) -> None:
+    table = HIDING[hiding]
+    assert run_within(big, f"SELECT id, h FROM d.{table} WHERE h > 0") == [(1, 1)]
+    for name in ("TOPSECRET", "NOPE"):
+        assert run_within(big, f"SELECT id FROM d.{table} WHERE {condition.format(name)}") == [], name
+
+
 def test_table_of_a_type_not_served(
     of_duckdb: OfDuckDB, server: Server, host: str, caplog: pytest.LogCaptureFixture
 ) -> None:

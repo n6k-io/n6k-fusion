@@ -49,7 +49,7 @@ async def ws(websocket: WebSocket) -> None:
 
 @asynccontextmanager
 async def lifespan(app: Starlette) -> AsyncIterator[None]:
-    await server.finalize()
+    await server.wait_until_open()
     yield
 
 
@@ -68,7 +68,7 @@ ATTACH 'n6k://localhost:8000' AS db (TYPE n6k, TOKEN 'secret');
 SELECT * FROM db.main.events;
 ```
 
-`add` starts opening a database and returns. `finalize` waits until all are open, and raises if one could not be, so the
+`add` starts opening a database and returns. `wait_until_open` waits until all are open, and raises if one could not be, so the
 app does not start without it. A client that attaches to one that is still opening waits for it.
 
 The function is called once, and its rows kept until a write hook runs or `events.clear()` is called. With `cache=False`
