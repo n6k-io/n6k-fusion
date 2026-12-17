@@ -7,7 +7,7 @@ from decimal import Decimal
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import connect, run_within, soon
+from helpers import assert_eventually_equals, connect, run_within
 from n6k_fusion import PythonDatabase, Server
 from providers import SECRET, InPostgres, Provider, Row, table_of
 
@@ -92,7 +92,9 @@ def test_who_sees_it(provider: Provider, server: Server, host: str) -> None:
         with pytest.raises(duckdb.Error):
             ids(client, f"d.main.{table}")
     made.set_grants({"*": {"select": True}, "main.open": {"select": "id = 1"}})
-    soon(lambda: tables(client), ["closed", "given", "hidden", "items", "open", "own", "secrets", "shut"])
+    assert_eventually_equals(
+        lambda: tables(client), ["closed", "given", "hidden", "items", "open", "own", "secrets", "shut"]
+    )
     assert (ids(client, "d.main.open"), ids(client, "d.main.own")) == ([1], [1, 2, 3, 4])
 
 
@@ -120,11 +122,11 @@ def test_over_what_another_server_grants(provider: Provider, server: Server, hos
     inner.set_grants("a", {"main.items": {"select": "name = 'bob'"}})
     assert ids(client, "d.main.v") == [2]
     inner.set_grants("a", {"main.hidden": {"select": True}})
-    soon(lambda: tables(client), ["hidden"])
+    assert_eventually_equals(lambda: tables(client), ["hidden"])
     with pytest.raises(duckdb.Error):
         ids(client, "d.main.v")
     inner.set_grants("a", READ)
-    soon(lambda: tables(client), ["items", "v"])
+    assert_eventually_equals(lambda: tables(client), ["items", "v"])
 
 
 def test_view_of_a_view_of_another_server(provider: Provider, server: Server, host: str) -> None:
@@ -199,11 +201,11 @@ def test_added_while_served(
     assert tables(client) == []
     database.table("main.items", lambda: table_of(ROWS))
     database.view("main.v")(lambda: "SELECT id FROM main.items")
-    soon(lambda: tables(client), ["items", "v"])
+    assert_eventually_equals(lambda: tables(client), ["items", "v"])
     assert ids(client, "d.main.v") == [1, 2, 3, 4]
 
 
-def test_sync(pg_tables: None, server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
+def test_sync(reset_postgres: None, server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
     held = InPostgres()
     made = held.make(ROWS)
     made.view("main.v")(lambda: "SELECT id, name FROM main.items")
@@ -215,17 +217,17 @@ def test_sync(pg_tables: None, server: Server, host: str, caplog: pytest.LogCapt
         conn.execute("ALTER TABLE main.items RENAME COLUMN name TO who")
         made.sync()  # type: ignore[attr-defined]
         assert "main.v" in caplog.text and "main.w" in caplog.text and "main.x" not in caplog.text
-        soon(lambda: tables(client), ["hidden", "items", "x"])
+        assert_eventually_equals(lambda: tables(client), ["hidden", "items", "x"])
         conn.execute("ALTER TABLE main.items RENAME COLUMN who TO name")
         conn.execute("ALTER TABLE main.items ALTER COLUMN id TYPE integer")
     made.sync()  # type: ignore[attr-defined]
-    soon(lambda: tables(client), ["hidden", "items", "v", "w", "x"])
+    assert_eventually_equals(lambda: tables(client), ["hidden", "items", "v", "w", "x"])
     described = run_within(client, "DESCRIBE d.main.w")
     assert described[0][:2] == ("id", "INTEGER")
 
 
 def test_postgres_runs_it_whole(
-    pg_tables: None, server: Server, host: str, statements: Callable[[], list[str]]
+    reset_postgres: None, server: Server, host: str, statements: Callable[[], list[str]]
 ) -> None:
     made = InPostgres().make(ROWS)
     made.view("main.v", grants={"select": "name <> $sub"})(
@@ -251,7 +253,7 @@ def test_integers_do_not_wrap(provider: Provider, server: Server, host: str, kin
     made = provider.make([(MOST, "a", 1.0, "x"), (MOST - 1, "b", 1.0, "x")])
     made.view("main.v")(lambda: OVERFLOWS[kind])
     server.add("d", made)
-    with pytest.raises(duckdb.Error):
+    with pytest.raises(duckdb.Error, match="(?i)overflow|out of range"):
         run_within(connect(host, "ann/1"), "SELECT s FROM d.main.v")
 
 
@@ -427,7 +429,7 @@ def test_of_no_table(database: PythonDatabase, server: Server, host: str) -> Non
     assert run_within(connect(host, "ann/1"), "SELECT sum(a) FROM d.main.one") == [(3,)]
 
 
-def test_grants_can_be_taken_back_while_a_view_does_not_fit(pg_tables: None, server: Server, host: str) -> None:
+def test_grants_can_be_taken_back_while_a_view_does_not_fit(reset_postgres: None, server: Server, host: str) -> None:
     held = InPostgres()
     made = held.make(ROWS)
     made.view("main.v")(lambda: "SELECT name FROM main.items")
@@ -437,8 +439,8 @@ def test_grants_can_be_taken_back_while_a_view_does_not_fit(pg_tables: None, ser
         conn.execute("ALTER TABLE main.items RENAME COLUMN name TO who")
     made.sync()  # type: ignore[attr-defined]
     server.set_grants("d", {"main.items": {"select": True}})
-    soon(lambda: tables(client), ["items"])
+    assert_eventually_equals(lambda: tables(client), ["items"])
     made.set_grants({"main.hidden": {"select": True}})
-    soon(lambda: tables(client), [])
+    assert_eventually_equals(lambda: tables(client), [])
     with pytest.raises(ValueError, match="main.v"):
         made.set_grants({"main.v": {"select": True}})

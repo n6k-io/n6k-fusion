@@ -47,9 +47,10 @@ def test_listed_with_signature(db: duckdb.DuckDBPyConnection) -> None:
     assert rows == [("scaled", ["n", "factor"], ["BIGINT", "ANY"])]
 
 
-def test_large_result_respects_credits(db: duckdb.DuckDBPyConnection) -> None:
+def test_large_result_arrives_whole(db: duckdb.DuckDBPyConnection) -> None:
     n = 100_000
-    assert run_within(db, f"SELECT count(*), sum(i) FROM db.scaled({n})", seconds=30) == [(n, n * (n - 1) // 2)]
+    rows = run_within(db, f"SELECT i FROM db.scaled({n})", seconds=30)
+    assert sorted(rows) == [(i,) for i in range(n)]
 
 
 def test_python_error_reaches_client(

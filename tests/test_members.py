@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from helpers import EVERYTHING, PG, run_within
 from n6k_fusion import CustomProvider, Postgres, PythonDatabase, Server, catalogs
-from n6k_fusion._arguments import literal
+from n6k_fusion._arguments import sql_literal
 
 
 class Level(enum.IntEnum):
@@ -116,20 +116,20 @@ def test_ref_to_a_provider_that_is_not_served() -> None:
     ids=repr,
 )
 def test_literal(given: Any, expected: object, client: duckdb.DuckDBPyConnection) -> None:
-    assert run_within(client, f"SELECT {literal(given)}") == [(expected,)]
+    assert run_within(client, f"SELECT {sql_literal(given)}") == [(expected,)]
 
 
 @pytest.mark.parametrize("given", [object(), Decimal("nan"), np.datetime64(1, "ns")], ids=repr)
 def test_no_literal(given: Any) -> None:
     with pytest.raises(ValueError, match="no SQL literal"):
-        literal(given)
+        sql_literal(given)
 
 
 def nothing() -> dict[str, list[int]]:
     return {}
 
 
-def described(database: PythonDatabase) -> None:
+def add_members(database: PythonDatabase) -> None:
     columns = {"id": int, "price": "DECIMAL(5,2)", "at": "TIMESTAMPTZ", "tags": list[str], "t": "TIME"}
     database.table("items", nothing, returns=columns)
     database.rpc("other.f", nothing, returns={"n": int})
@@ -137,7 +137,7 @@ def described(database: PythonDatabase) -> None:
 
 
 def test_describe(database: PythonDatabase, server: Server) -> None:
-    described(database)
+    add_members(database)
 
     @database.rpc("g", returns={"n": int})
     def g(a: int, b: str = "") -> dict[str, list[int]]:
@@ -159,12 +159,12 @@ def test_describe(database: PythonDatabase, server: Server) -> None:
 
 
 def test_described_types_are_those_the_client_sees(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
-    described(database)
+    add_members(database)
     seen = {row[0]: row[1] for row in db.execute("DESCRIBE db.items").fetchall()}
     assert database.describe().tables["main.items"] == seen
 
 
-def test_describe_before_it_is_served(pg_tables: None) -> None:
+def test_describe_before_it_is_served(reset_postgres: None) -> None:
     class Computed(CustomProvider):
         def tables(self) -> dict[str, Any]:
             return {"main.t": {"id": int}}
@@ -175,7 +175,7 @@ def test_describe_before_it_is_served(pg_tables: None) -> None:
 
 
 def test_describe_with_a_view_that_does_not_fit(database: PythonDatabase) -> None:
-    database.table("items", nothing, returns={"id": int})
+    database.table("items", lambda: {"id": [1]})
     database.add_view("v", "SELECT nope FROM items")
     with pytest.raises(ValueError, match="main.v.*nope"):
         database.describe()

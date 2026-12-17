@@ -14,7 +14,7 @@ import websockets
 from conftest import Web
 from helpers import client as plain_client
 from helpers import connect, hello, recv, run_within
-from n6k_fusion import ConnectN6k, Event, PythonDatabase, Server, context
+from n6k_fusion import Event, N6kRemote, PythonDatabase, Server, context
 from n6k_protocol import pack_frame
 
 N = pa.schema([pa.field("n", pa.int64())])
@@ -360,18 +360,18 @@ async def test_many_quiet_streams_hold_up_no_one(database: PythonDatabase, host:
 
 
 async def test_through_another_server(web: Web, endless: Endless, database: PythonDatabase) -> None:
-    def context_of(number: int) -> str:
+    def address_of(number: int) -> str:
         return f"127.0.0.1:{web.port}/{number}"
 
     remote, near = Server(), Server()
     remote.add("src", database)
     numbers = next(web.numbers), next(web.numbers)
     web.servers[numbers[0]] = remote
-    url = f"n6k://{context_of(numbers[0])}/ann/1"
-    near.add("db", ConnectN6k(url).provider("src", grants={"*": {"call": True}}))
+    url = f"n6k://{address_of(numbers[0])}/ann/1"
+    near.add("db", N6kRemote(url).provider("src", grants={"*": {"call": True}}))
     web.servers[numbers[1]] = near
-    await near.finalize()
-    call = Call(await opened(context_of(numbers[1])))
+    await near.wait_until_open()
+    call = Call(await opened(address_of(numbers[1])))
     await call.start("f")
     assert await call.take() == SCHEMA
     endless.go.release(1000)

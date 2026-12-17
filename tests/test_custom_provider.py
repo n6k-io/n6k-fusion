@@ -84,7 +84,7 @@ def test_insert(server: Server, server_url: str, client: duckdb.DuckDBPyConnecti
 
 def test_without_insert_is_read_only(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     attach(server, server_url, client, ReadOnly(grants=EVERYTHING))
-    with pytest.raises(duckdb.Error):
+    with pytest.raises(duckdb.Error, match="does not have 'insert' permission"):
         run_within(client, "INSERT INTO crm.main.people VALUES (9, 'zed')")
 
 

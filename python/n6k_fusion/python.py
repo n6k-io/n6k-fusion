@@ -3,6 +3,7 @@ from typing import Any, overload
 
 from n6k_fusion import _core
 from n6k_fusion._arguments import Parameters
+from n6k_fusion._backend import Backend
 from n6k_fusion._cache import Source
 from n6k_fusion._members import Rpc, Table
 from n6k_fusion._rows import Rows
@@ -14,6 +15,32 @@ InsertFn = Callable[[Rows], object]
 UpdateFn = Callable[[Rows, list[str]], object]
 DeleteFn = Callable[[Rows], object]
 MergeFn = Callable[[Rows, Rows, list[str], Rows], object]
+
+
+class _PythonBackend(Backend):
+    def __init__(self) -> None:
+        super().__init__({})
+        self.core = _core.FunctionDatabase()
+        self.tables: set[tuple[str, str]] = set()
+        # Adds each table whose function is yet to tell its columns.
+        self.pending: list[Callable[[], None]] = []
+
+    def open(self) -> _core.Database:
+        while self.pending:
+            self.pending[0]()
+            del self.pending[0]
+        return _core.open_functions(self.core)
+
+    def database(self) -> _core.Database | None:
+        return None if self.pending else self.open()
+
+    def grant_or_remove(self, schema: str, name: str, verbs: Verbs, remove: Callable[[str, str], None]) -> None:
+        of = f"{schema}.{name}"
+        try:
+            self.provided.add_grants(specs_of({of: verbs}), _core.open_functions(self.core), of)
+        except ValueError:
+            remove(schema, name)
+            raise
 
 
 class PythonDatabase(Provider):
@@ -31,29 +58,10 @@ class PythonDatabase(Provider):
 
     It has no transactions: a client's transaction may write to it once, and then write nothing else."""
 
+    _backend: _PythonBackend
+
     def __init__(self) -> None:
-        super().__init__({})
-        self._core = _core.FunctionDatabase()
-        self._tables: set[tuple[str, str]] = set()
-        # Adds each table whose function is yet to tell its columns.
-        self._untold: list[Callable[[], None]] = []
-
-    def _open(self) -> _core.Database:
-        while self._untold:
-            self._untold[0]()
-            del self._untold[0]
-        return _core.open_functions(self._core)
-
-    def _current(self) -> _core.Database | None:
-        return None if self._untold else self._open()
-
-    def _added(self, schema: str, name: str, verbs: Verbs, remove: Callable[[str, str], None]) -> None:
-        of = f"{schema}.{name}"
-        try:
-            self._provided.add_grants(specs_of({of: verbs}), _core.open_functions(self._core), of)
-        except ValueError:
-            remove(schema, name)
-            raise
+        super().__init__(_PythonBackend())
 
     @overload
     def table[R](
@@ -109,7 +117,7 @@ class PythonDatabase(Provider):
         if it returns a reader, which is read only as far as the client's memory goes.
 
         Without ``returns``, ``fn`` tells the columns: it is first called when a server opens this, or here if one has.
-        What is wrong with them is then an error there (``Server.finalize``). Without ``fn``, a decorator.
+        What is wrong with them is then an error there (``Server.wait_until_open``). Without ``fn``, a decorator.
         Text of any Arrow type, dictionaries too, is served as ``VARCHAR``, and hooks get it as ``str``.
 
         A transaction writes once to a database of Python tables. The write hook is called at
@@ -123,7 +131,7 @@ class PythonDatabase(Provider):
         that leaves a column out cannot have one, since a hook may fill the column in."""
 
         def add(fn: Callable[[], Any]) -> Table[Any]:
-            return self._table(
+            return self._add_table(
                 name,
                 fn,
                 returns=returns,
@@ -138,7 +146,7 @@ class PythonDatabase(Provider):
 
         return add if fn is None else add(fn)
 
-    def _table(
+    def _add_table(
         self,
         name: str,
         fn: Callable[[], Any],
@@ -153,6 +161,7 @@ class PythonDatabase(Provider):
         on_merge: MergeFn | None = None,
         parent: Source | None = None,
     ) -> Table[Any]:
+        backend = self._backend
         schema, table = split_name(name)
         source = Source(f"{schema}.{table}", fn, returns, keep=cache, parent=parent)
         hooks = {"insert": on_insert, "update": on_update, "delete": on_delete}
@@ -187,26 +196,26 @@ class PythonDatabase(Provider):
             if missing := [k for k in primary_keys if k not in columns.names]:
                 raise ValueError(f"{name}: primary keys {missing} are not columns of {columns.names}")
             written = map(clearing, (on_insert, on_update, on_delete, on_merge))
-            self._core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
+            backend.core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
 
         def remove(schema: str, table: str) -> None:
-            self._core.remove_table(schema, table)
-            self._tables.discard((schema, table))
+            backend.core.remove_table(schema, table)
+            backend.tables.discard((schema, table))
 
-        with self._settled():
-            if (schema, table) in self._tables:
+        with backend.locked_after_opening():
+            if (schema, table) in backend.tables:
                 raise ValueError(f"{schema}.{table} is already registered")
-            if returns is None and self._provided.database() is None:
+            if returns is None and backend.provided.database() is None:
                 of = f"{schema}.{table}"
-                self._provided.add_grants(specs_of({of: verbs}), None, of)
-                self._untold.append(tell)
-                self._tables.add((schema, table))
+                backend.provided.add_grants(specs_of({of: verbs}), None, of)
+                backend.pending.append(tell)
+                backend.tables.add((schema, table))
             else:
                 tell()
-                self._tables.add((schema, table))
-                self._added(schema, table, verbs, remove)
-            source.served()
-        return Table(self, schema, table, source)
+                backend.tables.add((schema, table))
+                backend.grant_or_remove(schema, table, verbs, remove)
+            source.attach_to_parent()
+        return Table(self, schema, table, source, self._add_table)
 
     @overload
     def rpc[**P, R](self, name: str, fn: Callable[P, R], *, returns: Any, grants: Verbs | None = None) -> Rpc[P, R]: ...
@@ -233,15 +242,18 @@ class PythonDatabase(Provider):
         if fn is None:
             return lambda f: self.rpc(name, f, returns=returns, grants=grants)
         if isinstance(fn, Rpc):
-            fn = fn._fn
+            fn = fn.function
+        backend = self._backend
         schema, function = split_name(name)
         params = Parameters(name, fn)
 
         def call(sent: dict[str, object]) -> Steps | AsyncSteps:
-            values, what = params.values(sent), f"rpc {schema}.{function}"
-            return AsyncSteps(self._loop(), fn, values, what) if is_async(fn) else Steps(fn, values, what)
+            values, what = params.convert(sent), f"rpc {schema}.{function}"
+            return AsyncSteps(backend.running_loop(), fn, values, what) if is_async(fn) else Steps(fn, values, what)
 
-        with self._settled():
-            self._core.add_rpc(schema, function, params.listed, _core.Schema(returns), call)
-            self._added(schema, function, {"call": True} if grants is None else grants, self._core.remove_rpc)
+        with backend.locked_after_opening():
+            backend.core.add_rpc(schema, function, params.listed, _core.Schema(returns), call)
+            backend.grant_or_remove(
+                schema, function, {"call": True} if grants is None else grants, backend.core.remove_rpc
+            )
         return Rpc(self, schema, function, fn, params)

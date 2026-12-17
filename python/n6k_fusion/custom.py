@@ -1,14 +1,76 @@
 import asyncio
 import inspect
+import weakref
 from collections.abc import Awaitable, Mapping
 from typing import Any
 
 from n6k_fusion import _context, _core
+from n6k_fusion._backend import Backend, Problems
 from n6k_fusion._rows import Rows
 from n6k_fusion.grants import Grants, split_name
-from n6k_fusion.provider import Problems, Provider
+from n6k_fusion.provider import Provider
 
 Filter = tuple[str, str, object]
+
+
+class _CustomBackend(Backend):
+    def __init__(self, grants: Grants, provider: CustomProvider) -> None:
+        super().__init__(grants)
+        # Whoever opens it holds the provider.
+        self.provider = weakref.ref(provider)
+
+    def reopen(self, database: _core.Database) -> tuple[_core.Database, Problems]:
+        return self.open(), []
+
+    def await_on_server_loop(self, value: Any) -> Any:
+        """``value``, awaited on the event loop of a server that serves if it is awaitable. Runs off that loop."""
+        if not inspect.isawaitable(value):
+            return value
+        current = _context.current.get()
+        return asyncio.run_coroutine_threadsafe(_await_in_context(value, current), self.running_loop()).result()
+
+    def open(self) -> _core.Database:
+        provider = self.provider()
+        assert provider is not None
+        schemas = {split_name(table): _core.Schema(schema) for table, schema in provider.tables().items()}
+        keys = {split_name(table): list(columns) for table, columns in provider.primary_keys().items()}
+        if unknown := sorted(f"{s}.{t}" for s, t in keys.keys() - schemas.keys()):
+            raise ValueError(f"primary_keys names tables that tables() does not: {unknown}")
+        tables = [(s, t, schema, keys.get((s, t), [])) for (s, t), schema in schemas.items()]
+        result = self.await_on_server_loop
+
+        def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> Any:
+            return result(provider.scan(f"{schema}.{table}", columns, filters))
+
+        def insert(schema: str, table: str, rows: Any) -> None:
+            result(provider.insert(f"{schema}.{table}", rows))
+
+        def update(schema: str, table: str, rows: Any, columns: list[str]) -> None:
+            result(provider.update(f"{schema}.{table}", rows, columns))
+
+        def delete(schema: str, table: str, keys: Any) -> None:
+            result(provider.delete(f"{schema}.{table}", keys))
+
+        def merge(schema: str, table: str, inserts: Any, updates: Any, columns: list[str], deletes: Any) -> None:
+            result(provider.merge(f"{schema}.{table}", inserts, updates, columns, deletes))
+
+        def overrides(method: str) -> bool:
+            return getattr(type(provider), method) is not getattr(CustomProvider, method)
+
+        return _core.open_scanning(
+            tables,
+            scan,
+            insert if overrides("insert") else None,
+            update if overrides("update") else None,
+            delete if overrides("delete") else None,
+            merge if overrides("merge") else None,
+        )
+
+
+async def _await_in_context(value: Any, current: _context.Current | str) -> Any:
+    """On the serving loop the caller's context is not current."""
+    with _context.current_set_to(current):
+        return await value
 
 
 class CustomProvider(Provider):
@@ -19,7 +81,7 @@ class CustomProvider(Provider):
     It has no transactions: a client's transaction may write to it once, and then write nothing else."""
 
     def __init__(self, *, grants: Grants) -> None:
-        super().__init__(grants)
+        super().__init__(_CustomBackend(grants, self))
 
     def tables(self) -> Mapping[str, Any]:
         """``{"schema.table": columns}``, each as ``returns`` of a ``PythonDatabase`` table is; read when a server opens it, on a thread, and at each ``sync``."""
@@ -61,57 +123,4 @@ class CustomProvider(Provider):
         """Calls ``tables`` and ``primary_keys`` again, wherever it is served. Attached clients are told, and need not attach
         again. A table that is gone, or that its grant no longer fits, is logged and not served until a sync finds it
         whole."""
-        self._sync()
-
-    def _reopen(self, database: _core.Database) -> tuple[_core.Database, Problems]:
-        return self._open(), []
-
-    def _overrides(self, method: str) -> bool:
-        return getattr(type(self), method) is not getattr(CustomProvider, method)
-
-    def _resolve(self, value: Any) -> Any:
-        """``value``, awaited on the event loop of a server that serves if it is awaitable. Runs off that loop."""
-        if not inspect.isawaitable(value):
-            return value
-        current = _context._current.get()
-        return asyncio.run_coroutine_threadsafe(_awaited(value, current), self._loop()).result()
-
-    def _open(self) -> _core.Database:
-        schemas = {split_name(table): _core.Schema(schema) for table, schema in self.tables().items()}
-        keys = {split_name(table): list(columns) for table, columns in self.primary_keys().items()}
-        if unknown := sorted(f"{s}.{t}" for s, t in keys.keys() - schemas.keys()):
-            raise ValueError(f"primary_keys names tables that tables() does not: {unknown}")
-        tables = [(s, t, schema, keys.get((s, t), [])) for (s, t), schema in schemas.items()]
-
-        def scan(schema: str, table: str, columns: list[str], filters: list[Filter]) -> Any:
-            return self._resolve(self.scan(f"{schema}.{table}", columns, filters))
-
-        def insert(schema: str, table: str, rows: Any) -> None:
-            self._resolve(self.insert(f"{schema}.{table}", rows))
-
-        def update(schema: str, table: str, rows: Any, columns: list[str]) -> None:
-            self._resolve(self.update(f"{schema}.{table}", rows, columns))
-
-        def delete(schema: str, table: str, keys: Any) -> None:
-            self._resolve(self.delete(f"{schema}.{table}", keys))
-
-        def merge(schema: str, table: str, inserts: Any, updates: Any, columns: list[str], deletes: Any) -> None:
-            self._resolve(self.merge(f"{schema}.{table}", inserts, updates, columns, deletes))
-
-        return _core.open_scanning(
-            tables,
-            scan,
-            insert if self._overrides("insert") else None,
-            update if self._overrides("update") else None,
-            delete if self._overrides("delete") else None,
-            merge if self._overrides("merge") else None,
-        )
-
-
-async def _awaited(value: Any, current: _context.Current | str) -> Any:
-    """Awaits on the serving loop, where the caller's context is not current: set it again."""
-    token = _context._current.set(current)
-    try:
-        return await value
-    finally:
-        _context._current.reset(token)
+        self._backend.sync()

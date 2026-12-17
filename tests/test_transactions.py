@@ -115,7 +115,7 @@ def test_failed_statement_discards_transaction(
 
 
 def test_disconnect_mid_transaction_applies_nothing(
-    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
+    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection, web: Web
 ) -> None:
     a = Recorder()
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
@@ -123,6 +123,7 @@ def test_disconnect_mid_transaction_applies_nothing(
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
     client.close()
+    web.wait_until_clients_left(server_url)
     assert a.calls == []
 
 

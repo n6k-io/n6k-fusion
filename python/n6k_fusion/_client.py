@@ -17,8 +17,10 @@ log = logging.getLogger(__name__)
 
 Authenticate = Callable[[str], Awaitable[dict[str, object]] | dict[str, object]]
 
+MAX_WAITING_MESSAGES = 256
 
-class Refused(Exception):
+
+class RefusedError(Exception):
     def __init__(self, exception_type: str, message: str, code: int) -> None:
         self.exception_type, self.message, self.code = exception_type, message, code
 
@@ -44,7 +46,9 @@ class Client:
         self.text = text
         self.kept: dict[str, Any] = {}
         self.connection: Connection | None = None
-        self.session: TextSession | None = None
+        self.messages: asyncio.Queue[str] = asyncio.Queue(MAX_WAITING_MESSAGES)
+        self.handler: asyncio.Task[None] | None = None
+        self.has_left = False
         self.tasks: list[asyncio.Task[Any]] = []
         self.sending = asyncio.Lock()
 
@@ -52,15 +56,15 @@ class Client:
         log.debug("%s: accepting", self.name)
         await self.websocket.accept()
         try:
-            if (hello := await self.greeting()) is None:
+            if (hello := await self.receive_hello()) is None:
                 return
             following = self.start(self.receive())
             self.connection = await self.connect(hello, following)
             if self.connection is None:
                 return
             await self.exchange(self.connection, hello, following)
-        except Refused as refused:
-            self.core.refused(refused.message)
+        except RefusedError as refused:
+            self.core.record_refused(refused.message)
             with contextlib.suppress(WebSocketDisconnect):
                 await self.send(_core.hello_err(refused.exception_type, refused.message))
                 await self.websocket.close(code=refused.code)
@@ -71,8 +75,7 @@ class Client:
 
     def close(self) -> None:
         log.debug("%s: over", self.name)
-        if self.session is not None:
-            self.session._over = True
+        self.has_left = True
         if self.connection is not None:
             self.connection.close()
         for task in self.tasks:
@@ -99,13 +102,13 @@ class Client:
         received: bytes | str = message["bytes"] if message.get("bytes") is not None else message["text"]
         return received
 
-    async def greeting(self) -> bytes | None:
+    async def receive_hello(self) -> bytes | None:
         try:
             first = await asyncio.wait_for(self.receive(), _core.HELLO_TIMEOUT_MS / 1000)
         except TimeoutError:
-            raise Refused("IOException", f"no FT_HELLO within {_core.HELLO_TIMEOUT_MS}ms", 1002) from None
+            raise RefusedError("IOException", f"no FT_HELLO within {_core.HELLO_TIMEOUT_MS}ms", 1002) from None
         if isinstance(first, str):
-            raise Refused("IOException", "the first frame must be FT_HELLO, not text", 1002)
+            raise RefusedError("IOException", "the first frame must be FT_HELLO, not text", 1002)
         return first
 
     async def connect(self, hello: bytes, following: asyncio.Task[bytes | str | None]) -> Connection | None:
@@ -117,14 +120,15 @@ class Client:
         try:
             return Connection(self.core, self.context, list(self.text), self.kept)
         except Exception as exc:
-            raise broken(exc, token) from None
+            log_authenticate_failure(exc, token)
+            raise internal_error() from None
 
     async def authenticated(
         self, authenticate: Authenticate, token: str, following: asyncio.Task[bytes | str | None]
     ) -> dict[str, object] | None:
         """What ``authenticate`` says, or ``None`` if the client leaves first. It sends nothing meanwhile, so ``following`` ends
         only if it leaves, or does not keep to the protocol: that is for later."""
-        asking = asyncio.create_task(asked(authenticate, token))
+        asking = asyncio.create_task(call_authenticate(authenticate, token))
         try:
             waiting: set[asyncio.Task[Any]] = {asking, following}
             while not asking.done():
@@ -140,9 +144,11 @@ class Client:
             try:
                 return asking.result()
             except PermissionError as refused:
-                raise Refused("PermissionException", without(token, str(refused)) or "unauthorized", 1008) from None
+                reason = redact_token(token, str(refused)) or "unauthorized"
+                raise RefusedError("PermissionException", reason, 1008) from None
             except Exception as exc:
-                raise broken(exc, token) from None
+                log_authenticate_failure(exc, token)
+                raise internal_error() from None
         finally:
             asking.cancel()
 
@@ -169,14 +175,10 @@ class Client:
                     reason = broken_by.encode()[:123].decode(errors="ignore")
                     await self.websocket.close(code=1002, reason=reason)
                     return
-                if self.session is None and (granted := connection.text()):
-                    self.session = TextSession(dict(self.context), frozenset(granted), self.send_text)
-                    self.start(self.converse(self.session))
-            elif self.session is not None and self.session._over:
-                if (answer := unanswered(message)) is not None:
-                    await self.send(answer)
-            elif self.session is not None and not self.session._take(message):
-                await self.websocket.close(code=1008)
+                if self.handler is None and (granted := connection.granted_text_capabilities()):
+                    session = TextSession(dict(self.context), frozenset(granted), self.messages, self.send_text)
+                    self.handler = self.start(self.run_text_handler(session))
+            elif self.handler is not None and not await self.take_text(message, self.handler):
                 return
             if (received := await following) is None:
                 return
@@ -184,32 +186,45 @@ class Client:
             self.tasks.remove(following)
             following = self.start(self.receive())
 
+    async def take_text(self, message: str, handler: asyncio.Task[None]) -> bool:
+        """``False`` if too many wait already, and the socket is closed."""
+        if handler.done():
+            if (answer := error_to_request(message)) is not None:
+                await self.send(answer)
+            return True
+        try:
+            self.messages.put_nowait(message)
+        except asyncio.QueueFull:
+            await self.websocket.close(code=1008)
+            return False
+        return True
+
     async def forward_link_frames(self, connection: Connection) -> None:
         while (frame := await connection.next_frame()) is not None:
             await self.send(frame)
 
     async def send_text(self, message: str) -> None:
+        if self.has_left:
+            raise ConnectionError("the client has left")
         try:
             await self.send(message)
         except (WebSocketDisconnect, RuntimeError) as exc:
             raise ConnectionError("the client has left") from exc
 
-    async def converse(self, session: TextSession) -> None:
+    async def run_text_handler(self, session: TextSession) -> None:
         # For its task, which is all this is.
         _context.enter(dict(session.context), self.kept)
         handler = next(iter(self.text.values()))
         try:
             await handler(session)
         except ConnectionError:
-            if not session._over:
+            if not self.has_left:
                 log.exception("a text handler raised")
         except Exception:
             log.exception("a text handler raised")
-        finally:
-            session._over = True
 
 
-async def asked(authenticate: Authenticate, token: str) -> dict[str, object]:
+async def call_authenticate(authenticate: Authenticate, token: str) -> dict[str, object]:
     said = authenticate(token)
     context = await said if inspect.isawaitable(said) else said
     if not isinstance(context, dict):
@@ -217,8 +232,8 @@ async def asked(authenticate: Authenticate, token: str) -> dict[str, object]:
     return context
 
 
-def unanswered(message: str) -> str | None:
-    """The error to a JSON-RPC request that has no handler any more; ``None`` if ``message`` waits for no answer."""
+def error_to_request(message: str) -> str | None:
+    """Of a JSON-RPC request that no handler will answer; ``None`` if ``message`` is not one."""
     try:
         request = json.loads(message)
     except ValueError:
@@ -229,14 +244,16 @@ def unanswered(message: str) -> str | None:
     return json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": error})
 
 
-def without(token: str, text: str) -> str:
-    """``text``, which is the host's and may quote the token."""
+def redact_token(token: str, text: str) -> str:
     for spelled in {token, repr(token)[1:-1]} - {""}:
         text = text.replace(spelled, "<token>")
     return text
 
 
-def broken(exc: BaseException, token: str) -> Refused:
-    said = without(token, "".join(traceback.format_exception(exc)))
+def log_authenticate_failure(exc: BaseException, token: str) -> None:
+    said = redact_token(token, "".join(traceback.format_exception(exc)))
     log.error("a client was refused, because authenticate failed\n%s", said)
-    return Refused("InvalidInputException", "internal error", 1011)
+
+
+def internal_error() -> RefusedError:
+    return RefusedError("InvalidInputException", "internal error", 1011)

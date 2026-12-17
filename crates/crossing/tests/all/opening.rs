@@ -178,6 +178,7 @@ fn table_of_another_database_that_failed_says_why() {
         let served = serving([("db", database()), ("other", database())]);
         let mut client = Client::new(&served, &["db", "other"]).await;
         served.fail("other", "other: the disk is gone".to_owned()).unwrap();
+        assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
         for plan in
             [plans::all_of(&["other", "main", "items"]), plans::captured("insert", &[("catalog", "other".into())])]
         {

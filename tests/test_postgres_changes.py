@@ -12,7 +12,7 @@ from helpers import (
     C,
     PgAttach,
     add_postgres,
-    quoted,
+    quote_identifier,
     rows,
     run_within,
     settles,
@@ -70,17 +70,21 @@ def test_change_a_primary_key(pg_attach: PgAttach, admin: psycopg.Connection) ->
 
 
 @pytest.mark.parametrize("name", [n for n in TYPES if "[]" not in TYPES[n][2]])
-def test_set_every_type(typed: psycopg.Connection, pg_attach: PgAttach, admin: psycopg.Connection, name: str) -> None:
+def test_set_every_type_but_lists(
+    typed: psycopg.Connection, pg_attach: PgAttach, admin: psycopg.Connection, name: str
+) -> None:
     """Row 2, all nulls, takes row 1's value as the client reads it; row 1 becomes null."""
     client = pg_attach(public__types=ALL)
-    expected = rows(admin, f"SELECT {quoted(name)}::text FROM public.types WHERE n = 1")
-    client.execute(f"CREATE TEMP TABLE copied AS SELECT {quoted(name)} AS v FROM pg.public.types WHERE n = 1")
+    expected = rows(admin, f"SELECT {quote_identifier(name)}::text FROM public.types WHERE n = 1")
+    client.execute(f"CREATE TEMP TABLE copied AS SELECT {quote_identifier(name)} AS v FROM pg.public.types WHERE n = 1")
     literal = run_within(client, "SELECT v::VARCHAR FROM copied")[0][0]
     sql_type = TYPES[name][2]
     client.execute("SET VARIABLE v = ?", [literal])
-    run_within(client, f"UPDATE pg.public.types SET {quoted(name)} = getvariable('v')::{sql_type} WHERE n = 2")
-    run_within(client, f"UPDATE pg.public.types SET {quoted(name)} = NULL WHERE n = 1")
-    assert rows(admin, f"SELECT {quoted(name)}::text FROM public.types ORDER BY n") == [(None,), expected[0]]
+    run_within(
+        client, f"UPDATE pg.public.types SET {quote_identifier(name)} = getvariable('v')::{sql_type} WHERE n = 2"
+    )
+    run_within(client, f"UPDATE pg.public.types SET {quote_identifier(name)} = NULL WHERE n = 1")
+    assert rows(admin, f"SELECT {quote_identifier(name)}::text FROM public.types ORDER BY n") == [(None,), expected[0]]
 
 
 CONDITIONS = [

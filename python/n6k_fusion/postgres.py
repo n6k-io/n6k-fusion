@@ -1,8 +1,19 @@
 from collections.abc import Sequence
 
 from n6k_fusion import _core
+from n6k_fusion._backend import Backend
 from n6k_fusion.grants import Grants, split_name
 from n6k_fusion.provider import Provider
+
+
+class _PostgresBackend(Backend):
+    def __init__(self, grants: Grants, params: dict[str, str], tables: list[tuple[str, str]] | None) -> None:
+        super().__init__(grants)
+        self.params = params
+        self.tables = tables
+
+    def open(self) -> _core.Database:
+        return _core.open_postgres(self.params, self.tables)
 
 
 class Postgres(Provider):
@@ -24,19 +35,16 @@ class Postgres(Provider):
         port: int = 5432,
         sslmode: str = "verify-full",
     ) -> None:
-        super().__init__(grants)
         if isinstance(tables, str):
             raise TypeError(f"tables is a list of names, not {tables!r}")
-        self._tables = None if tables is None else [split_name(table) for table in tables]
-        self._params = {"host": host, "port": str(port), "user": user, "db": database, "sslmode": sslmode}
+        names = None if tables is None else [split_name(table) for table in tables]
+        params = {"host": host, "port": str(port), "user": user, "db": database, "sslmode": sslmode}
         if password:
-            self._params["pass"] = password
-
-    def _open(self) -> _core.Database:
-        return _core.open_postgres(self._params, self._tables)
+            params["pass"] = password
+        super().__init__(_PostgresBackend(grants, params, names))
 
     def sync(self) -> None:
         """Takes up changes to its tables, such as an ``ALTER TABLE``, wherever it is served. Attached clients are told,
         and need not attach again; open transactions go on. A table that is gone, or that its grant no longer fits, is
         logged and not served until a sync finds it whole. Blocks: from async code, use ``asyncio.to_thread``."""
-        self._sync()
+        self._backend.sync()

@@ -91,11 +91,12 @@ def test_interrupted_query_leaves_connection_usable(
     assert run_within(client, "SELECT * FROM db.main.items") == [(1, "a"), (2, "b")]
 
 
-def test_large_result_respects_credits(
+def test_large_result_arrives_whole(
     database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     n = 200_000
     big = pa.table({"id": pa.array(range(n), pa.int64()), "name": [f"n{i}" for i in range(n)]})
     database.table("main.big", lambda: big)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
-    assert run_within(client, "SELECT count(*), sum(id) FROM db.main.big", seconds=30) == [(n, n * (n - 1) // 2)]
+    rows = run_within(client, "SELECT id, name FROM db.main.big", seconds=30)
+    assert sorted(rows) == [(i, f"n{i}") for i in range(n)]

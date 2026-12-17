@@ -13,7 +13,7 @@ JOIN = "SELECT u.name, t.label FROM pg.public.users u JOIN db.main.tenants t ON 
 
 @pytest.fixture
 def both(
-    pg_tables: None, server: Server, database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
+    reset_postgres: None, server: Server, database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> duckdb.DuckDBPyConnection:
     database.table("main.tenants", lambda: TENANTS)
     add_postgres(server, "pg", public__users={"select": "tenant <> 2"})

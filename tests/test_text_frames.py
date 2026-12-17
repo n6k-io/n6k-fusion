@@ -119,11 +119,11 @@ async def test_too_many_messages_close_the_socket(hosting: Hosting) -> None:
 
     async with websockets.connect(f"ws://{hosting(text={'mcp': deaf})}/ws") as ws:
         await greeted(ws, "mcp")
+        for n in range(256):
+            await ws.send(f"m{n}")
+        await ws.send(PING)
+        assert (await recv(ws))[0]["t"] == 10
         with pytest.raises(websockets.ConnectionClosed) as closed:
-            for n in range(256):
-                await ws.send(f"m{n}")
-            await ws.send(PING)
-            assert (await recv(ws))[0]["t"] == 10
             await ws.send("one more")
             await said(ws)
         assert closed.value.rcvd is not None and closed.value.rcvd.code == 1008

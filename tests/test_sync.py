@@ -7,7 +7,7 @@ import duckdb
 import psycopg
 import pytest
 import websockets
-from helpers import add_postgres, connect, hello, in_transaction, recv, run_within, settles
+from helpers import add_postgres, connect, count_open_transactions, hello, recv, run_within, settles
 from n6k_fusion import Postgres, Server
 from n6k_protocol import pack_frame
 
@@ -31,7 +31,7 @@ def columns(client: duckdb.DuckDBPyConnection, table: str = "pg.public.users") -
     return [(c[0], c[1]) for c in run_within(client, f"DESCRIBE {table}")]
 
 
-def heard(
+def wait_for_columns(
     client: duckdb.DuckDBPyConnection, expected: list[tuple[object, object]], table: str = "pg.public.users"
 ) -> None:
     """The client drops what it knew when the server's notice reaches it, just after `sync` returns."""
@@ -41,8 +41,8 @@ def heard(
         time.sleep(0.02)
 
 
-def lists(client: duckdb.DuckDBPyConnection, expected: list[tuple[object]]) -> None:
-    """As ``heard``, of which tables there are."""
+def wait_for_tables(client: duckdb.DuckDBPyConnection, expected: list[tuple[object]]) -> None:
+    """As ``wait_for_columns``, of which tables there are."""
     tables = "SELECT table_name FROM duckdb_tables() WHERE database_name = 'pg' ORDER BY 1"
     deadline = time.monotonic() + 5
     while (found := run_within(client, tables)) != expected:
@@ -60,7 +60,7 @@ def test_added_column(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, 
     assert run_within(pg, USERS)[0] == (1, "ann", 1)
     upstream.sync()
     assert run_within(pg, "SELECT name FROM pg.public.users WHERE id = 1") == [("ann",)]
-    heard(pg, [*USER_COLUMNS, ("age", "INTEGER")])
+    wait_for_columns(pg, [*USER_COLUMNS, ("age", "INTEGER")])
     assert run_within(pg, USERS)[0] == (1, "ann", 1, 30)
     run_within(pg, "INSERT INTO pg.public.users VALUES (4, 'dee', 1, 41)")
     run_within(pg, "UPDATE pg.public.users SET age = 31 WHERE id = 1")
@@ -76,7 +76,7 @@ def test_dropped_renamed_and_retyped_columns(
     with pytest.raises(duckdb.Error):
         run_within(pg, USERS)
     upstream.sync()
-    heard(pg, [("id", "BIGINT"), ("owner", "VARCHAR")])
+    wait_for_columns(pg, [("id", "BIGINT"), ("owner", "VARCHAR")])
     assert run_within(pg, USERS) == [(1, "1"), (2, "2"), (3, "1")]
 
 
@@ -95,11 +95,11 @@ def test_open_transaction_goes_on(pg: duckdb.DuckDBPyConnection, admin: psycopg.
     admin.execute("ALTER TABLE public.orders ADD COLUMN paid boolean")
     upstream.sync()
     assert len(run_within(pg, USERS)) == 4
-    assert in_transaction(admin) == 1
+    assert count_open_transactions(admin) == 1
     run_within(pg, "COMMIT")
     assert settles(admin)
     assert admin.execute("SELECT count(*) FROM public.users").fetchone() == (4,)
-    heard(pg, [*ORDER_COLUMNS, ("paid", "BOOLEAN")], "pg.public.orders")
+    wait_for_columns(pg, [*ORDER_COLUMNS, ("paid", "BOOLEAN")], "pg.public.orders")
 
 
 def test_filter_whose_column_is_gone(
@@ -117,7 +117,7 @@ def test_filter_whose_column_is_gone(
     caplog.clear()
     upstream.sync()
     assert not caplog.records
-    lists(pg, [("orders",), ("users",)])
+    wait_for_tables(pg, [("orders",), ("users",)])
     assert run_within(pg, "SELECT oid FROM pg.public.orders ORDER BY oid") == [(10,), (13,)]
 
 
@@ -127,11 +127,11 @@ def test_dropped_table(
     admin.execute("DROP TABLE public.orders")
     upstream.sync()
     assert "public.orders" in caplog.text
-    lists(pg, [("users",)])
+    wait_for_tables(pg, [("users",)])
 
 
 def test_filters_on_the_context_stay_bound(
-    pg_tables: None, admin: psycopg.Connection, server: Server, host: str
+    reset_postgres: None, admin: psycopg.Connection, server: Server, host: str
 ) -> None:
     upstream = add_postgres(server, "d", public__users={"select": "tenant = $tenant", "insert": "tenant = $tenant"})
     ann, bob = connect(host, "ann/1"), connect(host, "bob/2")
@@ -145,11 +145,13 @@ def test_filters_on_the_context_stay_bound(
         run_within(bob, "INSERT INTO d.public.users (id, tenant) VALUES (5, 1)")
 
 
-async def test_clients_are_told(pg_tables: None, admin: psycopg.Connection, server: Server, server_url: str) -> None:
+async def test_clients_are_told(
+    reset_postgres: None, admin: psycopg.Connection, server: Server, server_url: str
+) -> None:
     """Every session on the database, by its `ns`, of the schemas before and after; no other session."""
     admin.execute("DROP SCHEMA IF EXISTS n6k_gone CASCADE; CREATE SCHEMA n6k_gone; CREATE TABLE n6k_gone.t (x integer)")
     upstream = add_postgres(server, "pg", public__users=ALL, n6k_gone__t=ALL)
-    await server.finalize()
+    await server.wait_until_open()
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         for ns, catalog in ((1, "db"), (2, "pg"), (3, "pg")):

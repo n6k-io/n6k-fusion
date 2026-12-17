@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Annotated, Any, NamedTuple, Union
 from uuid import UUID
 
-_SQL_TYPES: dict[Any, str] = {
+SQL_TYPES: dict[Any, str] = {
     bool: "BOOLEAN",
     int: "BIGINT",
     float: "DOUBLE",
@@ -25,26 +25,26 @@ _SQL_TYPES: dict[Any, str] = {
     UUID: "UUID",
 }
 
-_DATE = r"\d{4}-\d\d-\d\d"
+DATE_FORM = r"\d{4}-\d\d-\d\d"
 # Python would drop digits past the sixth, and take 24:00:00 for midnight.
-_TIME = r"(?!24)\d\d:\d\d:\d\d(\.\d{1,6}0*)?"
-_FORMS = {date: _DATE, time: _TIME, datetime: rf"{_DATE}([ T]{_TIME})?"}
+TIME_FORM = r"(?!24)\d\d:\d\d:\d\d(\.\d{1,6}0*)?"
+FORMS = {date: DATE_FORM, time: TIME_FORM, datetime: rf"{DATE_FORM}([ T]{TIME_FORM})?"}
 
-_ITEM = re.compile(r"'((?:[^'\\]|\\.)*)'|([^',\[\]]+)", re.DOTALL)
+ITEM = re.compile(r"'((?:[^'\\]|\\.)*)'|([^',\[\]]+)", re.DOTALL)
 
 
 class Type(NamedTuple):
     of: object
-    """A key of `_SQL_TYPES`, `Any`, or the `Type` of a list's items."""
+    """A key of `SQL_TYPES`, `Any`, or the `Type` of a list's items."""
     optional: bool = False
 
     @property
     def sql(self) -> str:
         if self.of is Any:
             return "ANY"
-        return f"{self.of.sql}[]" if isinstance(self.of, Type) else _SQL_TYPES[self.of]
+        return f"{self.of.sql}[]" if isinstance(self.of, Type) else SQL_TYPES[self.of]
 
-    def value(self, sent: object) -> object:
+    def convert(self, sent: object) -> object:
         """Of what came for it; a ``ValueError`` if it is not one."""
         if sent is None:
             if self.optional or self.of is Any:
@@ -54,20 +54,22 @@ class Type(NamedTuple):
             return sent
         if isinstance(self.of, Type):
             return self._list(self.of, sent)
-        found = _scalar(self.of, sent)
+        found = scalar_or_none(self.of, sent)
         if found is None:
             raise ValueError(f"{sent!r} is not a {self.sql}")
         return found
 
     def _list(self, item: Type, sent: object) -> list[object]:
         if isinstance(sent, str):
-            return [item.value(None if text is None else _of_text(item.of, text)) for text in _items(sent)]
+            return [
+                item.convert(None if text is None else item_or_text(item.of, text)) for text in parse_printed_list(sent)
+            ]
         if isinstance(sent, list):
-            return [item.value(each) for each in sent]
+            return [item.convert(each) for each in sent]
         raise ValueError(f"{sent!r} is not a {self.sql}")
 
 
-def _scalar(of: object, sent: object) -> object:
+def scalar_or_none(of: object, sent: object) -> object:
     """``None`` if ``sent`` is not one."""
     if of in (bool, str):
         return sent if type(sent) is of else None
@@ -83,12 +85,12 @@ def _scalar(of: object, sent: object) -> object:
     try:
         if of is UUID:
             return UUID(sent)
-        return of.fromisoformat(sent) if re.fullmatch(_FORMS[of], sent) else None  # type: ignore[attr-defined, index]
+        return of.fromisoformat(sent) if re.fullmatch(FORMS[of], sent) else None  # type: ignore[attr-defined, index]
     except ValueError:
         return None
 
 
-def _of_text(of: object, text: str) -> object:
+def item_or_text(of: object, text: str) -> object:
     """An item of a printed list as it would have come on its own; the text, if it is none."""
     try:
         if of is bool:
@@ -98,7 +100,7 @@ def _of_text(of: object, text: str) -> object:
         return text
 
 
-def _items(printed: str) -> list[str | None]:
+def parse_printed_list(printed: str) -> list[str | None]:
     """Those of a list as DuckDB prints it, ``[a, 'b c', NULL]``: ``'`` and ``\\`` are escaped within quotes."""
     wrong = ValueError(f"{printed!r} is not a list")
     if not (printed.startswith("[") and printed.endswith("]")):
@@ -110,7 +112,7 @@ def _items(printed: str) -> list[str | None]:
             if not printed.startswith(", ", at):
                 raise wrong
             at += 2
-        found = _ITEM.match(printed, at, end)
+        found = ITEM.match(printed, at, end)
         if found is None:
             raise wrong
         quoted, bare = found.groups()
@@ -121,21 +123,21 @@ def _items(printed: str) -> list[str | None]:
     return items
 
 
-def _type(annotation: object) -> Type | None:
+def type_of_annotation(annotation: object) -> Type | None:
     origin, args = typing.get_origin(annotation), typing.get_args(annotation)
     if origin is Annotated:
-        return _type(args[0])
+        return type_of_annotation(args[0])
     if origin in (Union, types.UnionType):
         some = [arg for arg in args if arg is not types.NoneType]
-        inner = _type(some[0]) if len(some) == 1 else None
+        inner = type_of_annotation(some[0]) if len(some) == 1 else None
         return None if inner is None else inner._replace(optional=True)
     if origin is list:
-        item = _type(args[0])
-        return Type(item) if item is not None and item.of in _SQL_TYPES else None
-    return Type(annotation) if annotation is Any or annotation in _SQL_TYPES else None
+        item = type_of_annotation(args[0])
+        return Type(item) if item is not None and item.of in SQL_TYPES else None
+    return Type(annotation) if annotation is Any or annotation in SQL_TYPES else None
 
 
-def literal(value: Any) -> str:
+def sql_literal(value: Any) -> str:
     """As `duckdb_functions()` spells a parameter default."""
     if hasattr(value, "__array_interface__"):
         given, value = value, value.tolist()
@@ -166,7 +168,7 @@ def literal(value: Any) -> str:
     if isinstance(value, UUID):
         return f"'{value}'::UUID"
     if isinstance(value, (list, tuple)):
-        return f"[{', '.join(map(literal, value))}]"
+        return f"[{', '.join(map(sql_literal, value))}]"
     raise ValueError(f"{value!r} has no SQL literal")
 
 
@@ -181,16 +183,16 @@ class Parameters:
         for param in inspect.signature(fn, eval_str=True).parameters.values():
             if param.annotation is inspect.Parameter.empty:
                 raise ValueError(f"{name}: parameter {param.name!r} has no type annotation")
-            of = _type(param.annotation)
+            of = type_of_annotation(param.annotation)
             if of is None:
-                names = ", ".join(t.__name__ for t in _SQL_TYPES)
+                names = ", ".join(t.__name__ for t in SQL_TYPES)
                 raise ValueError(
                     f"{name}: parameter {param.name!r} is {param.annotation!r}; expected one of {names}, a list of one, "
                     "any of those or None, or Any"
                 )
             default = None
             if param.default is not inspect.Parameter.empty:
-                default = literal(param.default)
+                default = sql_literal(param.default)
                 of = of._replace(optional=of.optional or param.default is None)
             self._types[param.name] = of
             self.listed.append((param.name, of.sql, default))
@@ -203,16 +205,16 @@ class Parameters:
         for name, _, default in self.listed:
             if name in given:
                 quoted = name.replace('"', '""')
-                arguments.append(("" if default is None else f'"{quoted}" := ') + literal(given[name]))
+                arguments.append(("" if default is None else f'"{quoted}" := ') + sql_literal(given[name]))
             elif default is None:
                 raise TypeError(f"{self._name} needs an argument for {name!r}")
         return ", ".join(arguments)
 
-    def values(self, sent: dict[str, object]) -> dict[str, object]:
+    def convert(self, sent: dict[str, object]) -> dict[str, object]:
         values = {}
         for name, value in sent.items():
             try:
-                values[name] = self._types[name].value(value)
+                values[name] = self._types[name].convert(value)
             except ValueError as exc:
                 raise ValueError(f"{self._name}: {name}: {exc}") from None
         return values

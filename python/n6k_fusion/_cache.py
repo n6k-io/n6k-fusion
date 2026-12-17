@@ -27,19 +27,19 @@ class Source:
 
     def schema(self) -> _core.Schema:
         if self._returns is None:
-            value, _ = self._get()
+            value, _ = self._load()
             self._returns = self._returns or _core.Schema.of_rows(self._what, value)
         return self._returns
 
     def value(self) -> Any:
-        return self._get()[0]
+        return self._load()[0]
 
     def rows(self) -> Any:
         """For a scan."""
-        value, loaded = self._get()
+        value, loaded = self._load()
         return value if loaded is None else loaded
 
-    def served(self) -> None:
+    def attach_to_parent(self) -> None:
         if self._parent is not None:
             self._parent._children.append(self)
 
@@ -51,7 +51,7 @@ class Source:
         for child in self._children:
             child.clear()
 
-    def _get(self) -> tuple[Any, _core.Loaded | None]:
+    def _load(self) -> tuple[Any, _core.Loaded | None]:
         if not self.keeps:
             return self._fn(), None
         if (kept := self._kept) is not None:
@@ -61,7 +61,7 @@ class Source:
                 if self._kept is not None:
                     return self._kept
                 before = self._cleared
-            with _context.refused(
+            with _context.current_set_to(
                 f"{self._what}, whose rows are kept for all clients: use a filter in its grants, or cache=False"
             ):
                 value = self._fn()

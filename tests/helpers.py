@@ -69,7 +69,7 @@ def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
-def soon(what: Callable[[], object], expected: object) -> None:
+def assert_eventually_equals(what: Callable[[], object], expected: object) -> None:
     """The client hears of a change just after it is made. Until then it may ask for a table that has gone."""
     deadline = time.monotonic() + 5
     while True:
@@ -138,7 +138,7 @@ async def run_plan(server_url: str, plan: dict[str, Any] | str, catalog: str = "
                 return header, seen
 
 
-def hosted(routes: list[WebSocketRoute], port: int) -> Callable[[], None]:
+def start_web_server(routes: list[WebSocketRoute], port: int) -> Callable[[], None]:
     """Runs a web server on a thread of its own, and gives what stops it."""
     uv = uvicorn.Server(uvicorn.Config(Starlette(routes=routes), host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=uv.run, daemon=True)
@@ -231,11 +231,11 @@ def add_postgres(server: Server, name: str, **grants: Verbs) -> Postgres:
     return provider
 
 
-def finalize(server: Server) -> None:
-    asyncio.run(server.finalize())
+def wait_until_open(server: Server) -> None:
+    asyncio.run(server.wait_until_open())
 
 
-def in_transaction(admin: psycopg.Connection) -> int:
+def count_open_transactions(admin: psycopg.Connection) -> int:
     [count] = admin.execute(
         # A failed transaction has no xact_start, though it is still open.
         "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()"
@@ -250,7 +250,7 @@ def in_transaction(admin: psycopg.Connection) -> int:
 def settles(admin: psycopg.Connection, seconds: float = 5) -> bool:
     """Whether every transaction ends within `seconds`."""
     deadline = time.monotonic() + seconds
-    while in_transaction(admin):
+    while count_open_transactions(admin):
         if time.monotonic() > deadline:
             return False
         time.sleep(0.05)
@@ -261,7 +261,7 @@ def rows(admin: psycopg.Connection, sql: str) -> list[tuple[object, ...]]:
     return admin.execute(sql.encode()).fetchall()
 
 
-def quoted(name: str) -> str:
+def quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 

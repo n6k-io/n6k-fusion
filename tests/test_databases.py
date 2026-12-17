@@ -7,7 +7,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import EVERYTHING, connect, finalize, hello, recv, run_within
+from helpers import EVERYTHING, connect, hello, recv, run_within, wait_until_open
 from n6k_fusion import Postgres, PythonDatabase, Server
 from n6k_protocol import pack_frame, unpack_frame
 from providers import PROVIDERS, Grants, Provider, Row
@@ -150,7 +150,7 @@ def test_removed_database_refuses_the_next_statement(provider: Provider, server:
         connect(host, "ann/1")
 
     server.add("d", provider.make(ROWS), grants=GRANTED)
-    finalize(server)
+    wait_until_open(server)
     assert ids(client) == [1, 2]
 
 
@@ -165,7 +165,7 @@ def test_database_put_back_for_others_is_gone(server: Server, host: str) -> None
         ids(client)
 
 
-def test_sync_keeps_who_a_database_is_for(server: Server, host: str, pg_tables: None) -> None:
+def test_sync_keeps_who_a_database_is_for(server: Server, host: str, reset_postgres: None) -> None:
     upstream = PROVIDERS["postgres"]().make(ROWS)
     assert isinstance(upstream, Postgres)
     server.add("d", upstream, grants=GRANTED, include="$sub = 'hr'")
