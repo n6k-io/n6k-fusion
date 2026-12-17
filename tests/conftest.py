@@ -231,6 +231,6 @@ def tasks(
 
 @pytest.fixture(params=PROVIDERS)
 def provider(request: pytest.FixtureRequest) -> Provider:
-    if request.param == "postgres":
+    if "postgres" in request.param:
         request.getfixturevalue("pg_tables")
     return PROVIDERS[request.param]()

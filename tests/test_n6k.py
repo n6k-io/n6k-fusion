@@ -104,6 +104,13 @@ def duckdb_server() -> Iterator[OfDuckDB]:
     remote.stop()
 
 
+@pytest.fixture(autouse=True)
+def disconnected() -> Iterator[None]:
+    """A server keeps its connections to a remote until collected."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture
 def of_duckdb(duckdb_server: OfDuckDB) -> OfDuckDB:
     duckdb_server.reset()
