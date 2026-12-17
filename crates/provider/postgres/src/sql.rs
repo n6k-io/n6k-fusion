@@ -602,6 +602,15 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 cast_from_text_literal(format!("\\x{hex}"), DataType::Binary)
             }
+            Expr::Literal(value, _) if !value.is_null() && !types::has(&value.data_type()) => {
+                match types::exactly(&value)? {
+                    Some(same) => Ok(Transformed::yes(Expr::Literal(same, None))),
+                    None => unsupported(format!("the value {value}")),
+                }
+            }
+            Expr::Cast(cast) if !types::has(cast.field.data_type()) => {
+                unsupported(format!("the type {}", cast.field.data_type()))
+            }
             Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported(format!("the expression {e}")),
             _ => Ok(Transformed::no(e)),
         })?

@@ -2,6 +2,7 @@
 
 mod cast;
 mod columns;
+mod common;
 
 use std::fmt;
 use std::str::FromStr;
@@ -84,6 +85,8 @@ pub enum TypeError {
     NoCast { from: Type, to: Type },
     #[error("a value does not fit exactly in a {0}")]
     DoesNotFit(Type),
+    #[error("a {0} and a {1} cannot be compared without a cast")]
+    NoCommon(Type, Type),
     #[error("a value is NULL, which it may not be")]
     Null,
     #[error("it is missing")]

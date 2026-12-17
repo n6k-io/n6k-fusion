@@ -13,6 +13,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
 
+use crate::align::aligned_expr;
 use crate::context::Context;
 use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo};
 use crate::transaction::Transaction;
@@ -39,11 +40,11 @@ impl Rows {
         let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
         let schema = Arc::new(DFSchema::try_from(table.columns.arrow().as_ref().clone()).map_err(explain)?);
         let expr = ctx.parse_sql_expr(&sql, &schema).map_err(explain)?;
-        let bound = !has_placeholders(&expr);
-        if bound {
-            ctx.create_physical_expr(expr.clone(), &schema).map_err(explain)?;
+        if has_placeholders(&expr) {
+            return Ok(Self::Where { sql, expr, schema, bound: false });
         }
-        Ok(Self::Where { sql, expr, schema, bound })
+        let expr = checked(ctx, expr, &schema).map_err(explain)?;
+        Ok(Self::Where { sql, expr, schema, bound: true })
     }
 
     fn is_bound(&self) -> bool {
@@ -56,8 +57,7 @@ impl Rows {
             return Ok(self.clone());
         };
         let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
-        let expr = bind(expr, context).map_err(explain)?;
-        ctx.create_physical_expr(expr.clone(), schema).map_err(explain)?;
+        let expr = bind(expr, context).and_then(|expr| checked(ctx, expr, schema)).map_err(explain)?;
         Ok(Self::Where { sql: sql.clone(), expr, schema: Arc::clone(schema), bound: true })
     }
 
@@ -67,6 +67,13 @@ impl Rows {
             Self::Where { expr, .. } => Grant::Where(expr.clone()),
         }
     }
+}
+
+/// `expr` as it is to run, if it can.
+fn checked(ctx: &SessionContext, expr: Expr, schema: &DFSchema) -> Result<Expr, DataFusionError> {
+    let expr = aligned_expr(expr, schema)?.data;
+    ctx.create_physical_expr(expr.clone(), schema)?;
+    Ok(expr)
 }
 
 fn has_placeholders(expr: &Expr) -> bool {
@@ -86,7 +93,11 @@ fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
                 .get(name)
                 .ok_or_else(|| DataFusionError::Plan(format!("the connection's context has no {name:?}")))?;
             let value = match &placeholder.field {
-                Some(field) => value.cast_to(field.data_type())?,
+                Some(field) if !value.is_null() => {
+                    let fitted = Type::try_from(field.as_ref())?.fit(&value.to_array()?)?;
+                    ScalarValue::try_from_array(&fitted, 0)?
+                }
+                Some(field) => ScalarValue::try_new_null(field.data_type())?,
                 None => value.clone(),
             };
             Ok(Transformed::yes(Expr::Literal(value, None)))
@@ -135,7 +146,8 @@ impl Include {
 
     fn evaluate(&self, context: &Context) -> Result<bool, DataFusionError> {
         let nothing = DFSchema::empty();
-        let check = SessionContext::new().create_physical_expr(bind(&self.expr, context)?, &nothing)?;
+        let expr = aligned_expr(bind(&self.expr, context)?, &nothing)?.data;
+        let check = SessionContext::new().create_physical_expr(expr, &nothing)?;
         let one = RecordBatchOptions::new().with_row_count(Some(1));
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one)?;
         match ScalarValue::try_from_array(&check.evaluate(&row)?.into_array(1)?, 0)? {

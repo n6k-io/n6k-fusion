@@ -14,6 +14,7 @@ use datafusion::arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, SchemaRef,
     Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
 };
+use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use n6k_fusion_core::types::{self, Columns, Decimal, Float, Int};
 use tokio_postgres::types::private::BytesMut;
@@ -188,6 +189,20 @@ pub fn sendable(of: &types::Type) -> types::Type {
         | Type::Time
         | Type::TimestampTz => of.clone(),
     }
+}
+
+/// Whether Postgres has the type, as far as that is known: it takes `TIMESTAMP_NS` for its own, and rounds.
+pub fn has(data_type: &DataType) -> bool {
+    types::Type::try_from(&Field::new("", data_type.clone(), true)).map_or(true, |of| sendable(&of) == of)
+}
+
+/// `value` as a type Postgres has, if one holds it.
+pub fn exactly(value: &ScalarValue) -> Result<Option<ScalarValue>> {
+    let held = value.to_array()?;
+    let nearest = sendable(&types::Type::try_from(&Field::new("", held.data_type().clone(), true))?);
+    let fitted = types::Type::Int(Int::I64).fit(&held).ok().filter(|_| held.data_type().is_integer());
+    let fitted = fitted.or_else(|| nearest.fit(&held).ok());
+    fitted.map(|fitted| ScalarValue::try_from_array(&fitted, 0)).transpose()
 }
 
 /// What a Postgres type is served as, and the cast that gets it there.

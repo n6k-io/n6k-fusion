@@ -21,6 +21,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
+use crate::align::aligned;
 use crate::context::Context;
 use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo};
 use crate::fence::{Fence, plan_can_fail};
@@ -342,6 +343,7 @@ impl Planner {
         let state = self.context.state();
         let plan = futures::executor::block_on(state.create_logical_plan(sql))?;
         ensure_plain_select(&plan)?;
+        let plan = aligned(plan)?;
         // Typed now, so that its columns are what they will be when it runs.
         let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
         let plan = served(checked_sums(plan)?)?;

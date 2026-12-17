@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, ScalarValue};
@@ -21,6 +21,7 @@ use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, Phy
 use datafusion_federation::FederatedPlanner;
 
 use crate::split;
+use crate::types::{Float, Type};
 
 /// A node no filter is pushed below, as is the default for one that is not DataFusion's.
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd)]
@@ -223,10 +224,11 @@ pub fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
         Expr::Cast(cast) => match cast.expr.get_type(schema) {
             Ok(from) => {
                 let to = cast.field.data_type();
-                let widens = match (&from, to) {
-                    (from, DataType::Float64) => from.is_integer() || *from == DataType::Float32,
-                    (DataType::Int16, DataType::Int32) => true,
-                    (from, DataType::Int64) => matches!(from, DataType::Int16 | DataType::Int32),
+                let of = |held: &DataType| Type::try_from(&Field::new("", held.clone(), true));
+                let widens = match (of(&from), of(to)) {
+                    // The nearest there is.
+                    (Ok(Type::Int(_)), Ok(Type::Float(Float::F64))) => true,
+                    (Ok(from), Ok(to)) => from.widens_to(&to),
                     _ => false,
                 };
                 from == *to || is_text(to) || widens

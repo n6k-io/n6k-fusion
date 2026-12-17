@@ -36,6 +36,7 @@ use crate::extension;
 use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
+use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::types::{self, Column, Columns};
@@ -125,14 +126,14 @@ impl<'a> Reader<'a> {
         };
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
-        Ok((view::expanded(null_aware_in(logical)?)?, seams))
+        Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
 
     /// An expression over the columns of `schema`.
     pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
         let expr = self.consume_expression(expression, schema).await?;
         check_calls(&expr, schema, self.database)?;
-        Ok(expr.unalias())
+        Ok(aligned_expr(expr.unalias(), schema)?.data)
     }
 
     fn detail(&self, place: Option<&[u8]>) -> Result<&'a Detail> {
