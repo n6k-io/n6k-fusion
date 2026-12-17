@@ -1,198 +1,160 @@
-//! Columns of a type that is not supported. Each is held as its text, and may be read only where it is cast to that: what
-//! compares, sorts or shows it as it is would take it for a text.
+//! Columns of a type that is not supported. Each is held as its text, and labelled so (`Columns::new`); a query may read
+//! one only where it casts it to that text, tests it for NULL or counts it. Compared, sorted or shown as it is, it would
+//! be taken for a text. DataFusion keeps a column's label wherever it is passed on as it is.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, DFSchemaRef};
+use datafusion::arrow::datatypes::Field;
+use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
-use datafusion::logical_expr::{Cast, Distinct, Expr, JoinType, LogicalPlan, TableScan, TryCast};
+use datafusion::logical_expr::expr::{InSubquery, SetComparison};
+use datafusion::logical_expr::{Cast, Distinct, Expr, LogicalPlan, TryCast};
 
-use crate::types::{ColumnError, Columns, Type, TypeError};
+use crate::types::{ColumnError, Type, TypeError};
 
-/// Why each column may not be read as it is, by its place; `None` for one that may. They name the table's column.
-pub type Reasons = Vec<Option<ColumnError>>;
+/// The Arrow extension type of a column held as text. A cast drops it, as of any extension type.
+pub const LABEL: &str = "n6k.unsupported";
 
-pub fn reasons_of(columns: &Columns, schema: &DFSchema) -> Reasons {
-    let reason = |name: &String| {
-        let error = columns.get(name)?.unsupported.clone()?;
-        Some(ColumnError { column: name.clone(), error })
+/// The label of the column `column` held as text, as `reason` reads it.
+pub(crate) fn label(column: &str, reason: &TypeError) -> HashMap<String, String> {
+    let (named, as_text) = match reason {
+        TypeError::OnlyAsText(named) => (named.clone(), true),
+        TypeError::Unsupported(named) => (named.clone(), false),
+        other => (other.to_string(), false),
     };
-    schema.fields().iter().map(|field| reason(field.name())).collect()
+    let said = format!("{}\t{named}\t{column}", if as_text { "text" } else { "none" });
+    HashMap::from([
+        ("ARROW:extension:name".to_owned(), LABEL.to_owned()),
+        ("ARROW:extension:metadata".to_owned(), said),
+    ])
 }
 
-/// The first of `reasons`, as an error.
-pub fn refuse_any(reasons: &Reasons) -> Result<()> {
-    reasons.iter().flatten().next().map_or(Ok(()), |reason| Err(reason.clone().into()))
-}
-
-/// An error if `expr`, over the columns of `schema`, reads one of them as it is.
-pub fn check(expr: &Expr, schema: &DFSchema, reasons: &Reasons) -> Result<()> {
-    let scope = Scope { schema, reasons };
-    Walk { tables: &|_| None, outer: Vec::new() }.check(expr, &scope)
-}
-
-/// Those of the columns `plan` gives, or an error if it reads one otherwise. `tables` are the columns of what it scans.
-pub fn given_by(plan: &LogicalPlan, tables: &dyn Fn(&TableScan) -> Option<Columns>) -> Result<Reasons> {
-    Walk { tables, outer: Vec::new() }.plan(plan)
-}
-
-struct Scope<'a> {
-    schema: &'a DFSchema,
-    reasons: &'a Reasons,
-}
-
-impl<'a> Scope<'a> {
-    fn reason(&self, column: &Column) -> Option<&'a ColumnError> {
-        self.reasons.get(self.schema.maybe_index_of_column(column)?)?.as_ref()
+/// Why `field` may not be read as it is, naming the table's column it is of.
+pub fn reason(field: &Field) -> Option<ColumnError> {
+    if field.extension_type_name() != Some(LABEL) {
+        return None;
     }
+    // The column's name may hold anything, so it comes last.
+    let mut said = field.extension_type_metadata()?.splitn(3, '\t');
+    let (as_text, named, column) = (said.next()?, said.next()?.to_owned(), said.next()?.to_owned());
+    let error = if as_text == "text" { TypeError::OnlyAsText(named) } else { TypeError::Unsupported(named) };
+    Some(ColumnError { column, error })
 }
 
-struct Walk<'a> {
-    tables: &'a dyn Fn(&TableScan) -> Option<Columns>,
-    /// Those a subquery is within, the innermost last.
-    outer: Vec<(DFSchemaRef, Reasons)>,
+/// An error for the first of `schema`'s columns that is held as text: a query gives those only as text.
+pub fn refuse_any(schema: &DFSchema) -> Result<()> {
+    schema.fields().iter().find_map(|field| reason(field)).map_or(Ok(()), |reason| Err(reason.into()))
 }
 
-impl Walk<'_> {
-    fn outer_reason(&self, column: &Column) -> Option<&ColumnError> {
-        self.outer.iter().rev().find_map(|(schema, reasons)| Scope { schema, reasons }.reason(column))
-    }
-
-    fn reason<'r>(&'r self, expr: &Expr, scope: &'r Scope<'_>) -> Option<&'r ColumnError> {
-        match expr {
-            Expr::Column(column) => scope.reason(column),
-            Expr::OuterReferenceColumn(_, column) => self.outer_reason(column),
-            Expr::Alias(alias) => self.reason(&alias.expr, scope),
-            _ => None,
-        }
-    }
-
-    fn plan(&self, plan: &LogicalPlan) -> Result<Reasons> {
-        if let LogicalPlan::TableScan(scan) = plan {
-            let Some(columns) = (self.tables)(scan) else {
-                return Ok(vec![None; scan.projected_schema.fields().len()]);
-            };
-            let all = DFSchema::try_from(scan.source.schema().as_ref().clone())?;
-            let reasons = reasons_of(&columns, &all);
-            scan.filters.iter().try_for_each(|filter| {
-                let unqualified = filter.clone().transform(|e| {
-                    Ok(match e {
-                        Expr::Column(c) => Transformed::yes(Expr::Column(Column::from_name(c.name))),
-                        e => Transformed::no(e),
-                    })
-                })?;
-                self.check(&unqualified.data, &Scope { schema: &all, reasons: &reasons })
-            })?;
-            return Ok(reasons_of(&columns, &scan.projected_schema));
-        }
+/// An error if `plan` reads a column held as text otherwise than as text.
+pub fn check(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
         let mut schema = DFSchema::empty();
-        let mut reasons = Reasons::new();
-        let inputs = plan.inputs();
-        let given = inputs.iter().map(|input| self.plan(input)).collect::<Result<Vec<_>>>()?;
-        if let LogicalPlan::Union(_) = plan {
-            let width = plan.schema().fields().len();
-            return Ok((0..width).map(|at| given.iter().find_map(|reasons| reasons[at].clone())).collect());
+        for input in node.inputs() {
+            schema.merge(input.schema());
         }
-        for (input, given) in inputs.iter().zip(&given) {
-            schema = if schema.fields().is_empty() {
-                input.schema().as_ref().clone()
-            } else {
-                schema.join(input.schema())?
-            };
-            reasons.extend(given.iter().cloned());
-        }
-        let scope = Scope { schema: &schema, reasons: &reasons };
-        if let LogicalPlan::Projection(projection) = plan {
-            return projection
-                .expr
-                .iter()
-                .map(|expr| match self.reason(expr, &scope) {
-                    Some(reason) => Ok(Some(reason.clone())),
-                    None => self.check(expr, &scope).map(|()| None),
-                })
-                .collect();
-        }
-        plan.apply_expressions(|expr| self.check(expr, &scope).map(|()| TreeNodeRecursion::Continue))?;
-        let width = plan.schema().fields().len();
-        Ok(match plan {
+        match node {
+            LogicalPlan::TableScan(scan) => {
+                let all = DFSchema::try_from(scan.source.schema().as_ref().clone())?;
+                for filter in &scan.filters {
+                    check_expr(&strip(filter.clone())?, &all)?;
+                }
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            LogicalPlan::Projection(projection) => {
+                for expr in &projection.expr {
+                    if bare(expr, &schema).is_none() {
+                        check_expr(expr, &schema)?;
+                    }
+                }
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            LogicalPlan::Distinct(Distinct::All(input)) => refuse_any(input.schema())?,
             LogicalPlan::Filter(_)
             | LogicalPlan::Sort(_)
             | LogicalPlan::Limit(_)
             | LogicalPlan::Repartition(_)
             | LogicalPlan::Subquery(_)
-            | LogicalPlan::SubqueryAlias(_) => reasons,
-            LogicalPlan::Window(_) => {
-                reasons.resize(width, None);
-                reasons
-            }
-            LogicalPlan::Join(join) => match join.join_type {
-                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => reasons,
-                JoinType::LeftSemi | JoinType::LeftAnti => given[0].clone(),
-                JoinType::RightSemi | JoinType::RightAnti => given[1].clone(),
-                JoinType::LeftMark => [&given[0][..], &[None]].concat(),
-                JoinType::RightMark => [&given[1][..], &[None]].concat(),
-            },
-            LogicalPlan::Distinct(Distinct::On(_)) | LogicalPlan::Aggregate(_) => vec![None; width],
-            _ => {
-                refuse_any(&reasons)?;
-                vec![None; width]
-            }
-        })
-    }
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Union(_)
+            | LogicalPlan::Join(_)
+            | LogicalPlan::Window(_)
+            | LogicalPlan::Aggregate(_)
+            | LogicalPlan::Distinct(Distinct::On(_))
+            | LogicalPlan::Values(_)
+            | LogicalPlan::EmptyRelation(_) => {}
+            _ => refuse_any(&schema)?,
+        }
+        node.apply_expressions(|expr| check_expr(expr, &schema).map(|()| TreeNodeRecursion::Continue))
+    })
+    .map(|_| ())
+}
 
-    fn check(&self, expr: &Expr, scope: &Scope<'_>) -> Result<()> {
-        expr.apply(|e| {
-            let allowed = match e {
-                Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
-                    let is_text = Type::try_from(field.as_ref()) == Ok(Type::Text);
-                    is_text
-                        && matches!(self.reason(expr, scope), Some(ColumnError { error: TypeError::OnlyAsText(_), .. }))
-                }
-                Expr::IsNull(expr) | Expr::IsNotNull(expr) => self.reason(expr, scope).is_some(),
-                Expr::AggregateFunction(call) if call.func.name() == "count" && !call.params.distinct => {
-                    call.params.filter.is_none() && call.params.args.iter().all(|arg| self.reason(arg, scope).is_some())
-                }
-                _ => false,
-            };
-            if allowed {
-                return Ok(TreeNodeRecursion::Jump);
-            }
-            let subquery = match e {
-                Expr::ScalarSubquery(subquery)
-                | Expr::Exists(Exists { subquery, .. })
-                | Expr::InSubquery(InSubquery { subquery, .. })
-                | Expr::SetComparison(SetComparison { subquery, .. }) => Some(subquery),
-                _ => None,
-            };
-            if let Some(subquery) = subquery {
-                let mut outer = self.outer.clone();
-                outer.push((Arc::new(scope.schema.clone()), scope.reasons.clone()));
-                let given = Walk { tables: self.tables, outer }.plan(&subquery.subquery)?;
-                if !matches!(e, Expr::Exists(_)) {
-                    refuse_any(&given)?;
-                }
-            }
-            match e {
-                Expr::Column(_) | Expr::OuterReferenceColumn(..) => match self.reason(e, scope) {
-                    Some(reason) => Err(reason.clone().into()),
-                    None => Ok(TreeNodeRecursion::Continue),
-                },
-                _ => Ok(TreeNodeRecursion::Continue),
-            }
-        })
-        .map(|_| ())
+/// `expr` with each column named by its name alone, as a scan's filters are of its own columns.
+fn strip(expr: Expr) -> Result<Expr> {
+    use datafusion::common::tree_node::Transformed;
+    expr.transform(|e| match e {
+        Expr::Column(c) => Ok(Transformed::yes(Expr::Column(datafusion::common::Column::from_name(c.name)))),
+        e => Ok(Transformed::no(e)),
+    })
+    .map(|t| t.data)
+}
+
+/// Why the column `expr` is may not be read as it is, if it is one.
+fn bare(expr: &Expr, schema: &DFSchema) -> Option<ColumnError> {
+    match expr {
+        Expr::Column(column) => reason(schema.qualified_field_from_column(column).ok()?.1),
+        Expr::OuterReferenceColumn(field, _) => reason(field),
+        Expr::Alias(alias) => bare(&alias.expr, schema),
+        _ => None,
     }
+}
+
+/// An error if `expr`, over the columns of `schema`, reads one held as text otherwise than as text.
+pub fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
+    expr.apply(|e| {
+        let allowed = match e {
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                let is_text = Type::try_from(field.as_ref()) == Ok(Type::Text);
+                is_text && matches!(bare(expr, schema), Some(ColumnError { error: TypeError::OnlyAsText(_), .. }))
+            }
+            Expr::IsNull(expr) | Expr::IsNotNull(expr) => bare(expr, schema).is_some(),
+            Expr::AggregateFunction(call) if call.func.name() == "count" && !call.params.distinct => {
+                call.params.filter.is_none() && call.params.args.iter().all(|arg| bare(arg, schema).is_some())
+            }
+            _ => false,
+        };
+        if allowed {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        match e {
+            Expr::InSubquery(InSubquery { subquery, .. }) | Expr::SetComparison(SetComparison { subquery, .. }) => {
+                refuse_any(subquery.subquery.schema())?;
+            }
+            Expr::ScalarSubquery(subquery) => refuse_any(subquery.subquery.schema())?,
+            Expr::Column(_) | Expr::OuterReferenceColumn(..) => {
+                if let Some(reason) = bare(e, schema) {
+                    return Err(reason.into());
+                }
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Schema};
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::prelude::SessionContext;
 
     use super::*;
+    use crate::types::Columns;
 
     /// `t (id, m)` and `u (id, m)`, whose `m` is only read as text.
     fn given(sql: &str) -> Result<Vec<bool>> {
@@ -207,9 +169,8 @@ mod tests {
             context.register_table(name, Arc::new(EmptyTable::new(Arc::clone(columns.arrow())))).unwrap();
         }
         let plan = futures::executor::block_on(context.state().create_logical_plan(sql)).unwrap();
-        let reasons = given_by(&plan, &|_| Some(columns.clone()))?;
-        assert_eq!(reasons.len(), plan.schema().fields().len(), "{sql}");
-        Ok(reasons.iter().map(Option::is_some).collect())
+        check(&plan)?;
+        Ok(plan.schema().fields().iter().map(|field| reason(field).is_some()).collect())
     }
 
     #[test]

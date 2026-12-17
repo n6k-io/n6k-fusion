@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
@@ -28,7 +28,7 @@ use crate::fence::{Fence, plan_can_fail};
 use crate::split::{self, Part};
 use crate::transaction::Transaction;
 use crate::types::{ColumnError, Columns, Type};
-use crate::unsupported::given_by;
+use crate::unsupported;
 use crate::write::{Output, Plan};
 
 const SELECT: &str = "select";
@@ -334,7 +334,6 @@ impl Database for Viewed {
 struct Planner {
     context: SessionContext,
     catalog: Arc<MemoryCatalogProvider>,
-    columns: Mutex<BTreeMap<Name, Columns>>,
 }
 
 impl Planner {
@@ -346,7 +345,7 @@ impl Planner {
         let catalog = Arc::new(MemoryCatalogProvider::new());
         context.register_catalog("view", Arc::clone(&catalog) as _);
         catalog.register_schema("main", Arc::new(MemorySchemaProvider::new()))?;
-        Ok(Self { context, catalog, columns: Mutex::default() })
+        Ok(Self { context, catalog })
     }
 
     fn has(&self, schema: &str, name: &str) -> bool {
@@ -359,21 +358,15 @@ impl Planner {
         }
         let name = (table.schema.clone(), table.name.clone());
         let provider = placeholder_table(&name, table.columns.arrow(), StandsFor::Table { visible: None });
-        self.columns.lock().expect("columns lock poisoned").insert(name, table.columns.clone());
         let schema = self.catalog.schema(&table.schema).expect("registered above");
         schema.register_table(table.name.clone(), provider).map(drop)
-    }
-
-    fn columns_of(&self, scan: &TableScan) -> Option<Columns> {
-        let name = (scan.table_name.schema().unwrap_or("main").to_owned(), scan.table_name.table().to_owned());
-        self.columns.lock().expect("columns lock poisoned").get(&name).cloned()
     }
 
     fn view(&self, schema: &str, name: &str, sql: &str) -> Result<View> {
         let state = self.context.state();
         let plan = futures::executor::block_on(state.create_logical_plan(sql))?;
         ensure_plain_select(&plan)?;
-        let reasons = given_by(&plan, &|scan| self.columns_of(scan))?;
+        unsupported::check(&plan)?;
         let plan = aligned(plan)?;
         // Typed now, so that its columns are what they will be when it runs.
         let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
@@ -381,7 +374,7 @@ impl Planner {
         let info = TableInfo {
             schema: schema.to_owned(),
             name: name.to_owned(),
-            columns: Columns::try_from(plan.schema().as_arrow())?.with_reasons(reasons),
+            columns: Columns::try_from(plan.schema().as_arrow())?,
             primary_keys: Vec::new(),
             unique_keys: Vec::new(),
             row_ids: false,

@@ -18,7 +18,6 @@ use crate::extension::{self, CROSSING, ClauseThen, ClauseWhen, Seam, Verb};
 use crate::reader::Reader;
 use crate::types;
 use n6k_fusion_core::database::TableInfo;
-use n6k_fusion_core::unsupported::{Reasons, reasons_of};
 use n6k_fusion_core::write::{Action, Matched, SOURCE, TARGET, Then, When};
 
 /// A write, as it is read.
@@ -227,9 +226,7 @@ impl Write {
             table.columns.clone().supported()?;
         }
         let schema = self.scope(target, source)?;
-        let mut reasons = reasons_of(&table.columns, &schema);
-        reasons[self.target_columns.len()..].fill(None);
-        let scope = Scope { reader, schema, reasons };
+        let scope = Scope { reader, schema };
         let condition = scope.maybe(self.condition.as_ref()).await?;
         if self.merge {
             let mut whens = Vec::new();
@@ -297,13 +294,12 @@ impl Write {
 struct Scope<'a> {
     reader: &'a Reader<'a>,
     schema: DFSchema,
-    reasons: Reasons,
 }
 
 impl Scope<'_> {
     async fn maybe(&self, expression: Option<&Expression>) -> Result<Option<Expr>, LinkError> {
         match expression {
-            Some(expression) => self.reader.expression(expression, &self.schema, &self.reasons).await.map(Some),
+            Some(expression) => self.reader.expression(expression, &self.schema).await.map(Some),
             None => Ok(None),
         }
     }
@@ -314,7 +310,7 @@ impl Scope<'_> {
         }
         let mut set = Vec::new();
         for (column, value) in columns.iter().zip(values) {
-            set.push((column.clone(), self.reader.expression(value, &self.schema, &self.reasons).await?));
+            set.push((column.clone(), self.reader.expression(value, &self.schema).await?));
         }
         Ok(set)
     }

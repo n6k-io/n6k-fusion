@@ -9,6 +9,7 @@ use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use super::definition::strict;
 use super::{ColumnError, Type, TypeError};
+use crate::unsupported::{label, reason};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
@@ -58,7 +59,13 @@ pub struct Columns {
 
 impl Columns {
     pub fn new(columns: Vec<Column>) -> Self {
-        let field = |c: &Column| Field::new(&c.name, DataType::from(&c.data_type), c.nullable);
+        let field = |c: &Column| {
+            let field = Field::new(&c.name, DataType::from(&c.data_type), c.nullable);
+            match &c.unsupported {
+                Some(reason) => field.with_metadata(label(&c.name, reason)),
+                None => field,
+            }
+        };
         let arrow = Arc::new(Schema::new(columns.iter().map(field).collect::<Vec<_>>()));
         Self { columns: columns.into(), arrow }
     }
@@ -82,15 +89,6 @@ impl Columns {
             }
             Err(_) => Column::only_as_text(field.name(), field.data_type().to_string(), field.is_nullable()),
         });
-        Self::new(columns.collect())
-    }
-
-    /// With why each may not be read as it is, by its place.
-    pub fn with_reasons(self, reasons: Vec<Option<ColumnError>>) -> Self {
-        let columns = self
-            .iter()
-            .zip(reasons)
-            .map(|(column, reason)| Column { unsupported: reason.map(|reason| reason.error), ..column.clone() });
         Self::new(columns.collect())
     }
 
@@ -162,6 +160,12 @@ impl TryFrom<&Schema> for Columns {
 
     fn try_from(schema: &Schema) -> Result<Self, ColumnError> {
         let columns = schema.fields().iter().map(|field| {
+            if let Some(ColumnError { error, .. }) = reason(field) {
+                return Ok(Column {
+                    unsupported: Some(error),
+                    ..Column::new(field.name(), Type::Text, field.is_nullable())
+                });
+            }
             let data_type =
                 Type::try_from(field.as_ref()).map_err(|error| ColumnError { column: field.name().clone(), error })?;
             Ok(Column::new(field.name(), data_type, field.is_nullable()))

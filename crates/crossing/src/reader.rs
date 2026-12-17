@@ -40,7 +40,7 @@ use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::types::{self, Column, Columns, TypeError};
-use n6k_fusion_core::unsupported::{self, Reasons, given_by, refuse_any};
+use n6k_fusion_core::unsupported;
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
@@ -127,25 +127,15 @@ impl<'a> Reader<'a> {
         };
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
-        let reasons = given_by(&logical, &|scan| self.columns_of(&scan.table_name))?;
-        refuse_any(&reasons)?;
+        unsupported::check(&logical)?;
+        unsupported::refuse_any(logical.schema())?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
 
-    fn columns_of(&self, table: &TableReference) -> Option<Columns> {
-        let (_, found) = self.session?.find(table.catalog(), table.schema()?, table.table())?;
-        Some(found.columns)
-    }
-
-    /// An expression over the columns of `schema`, of which those with `reasons` may be read only as text.
-    pub async fn expression(
-        &self,
-        expression: &Expression,
-        schema: &DFSchema,
-        reasons: &Reasons,
-    ) -> Result<Expr, LinkError> {
+    /// An expression over the columns of `schema`.
+    pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
         let expr = self.consume_expression(expression, schema).await?;
-        unsupported::check(&expr, schema, reasons)?;
+        unsupported::check_expr(&expr, schema)?;
         check_calls(&expr, schema, self.database)?;
         Ok(aligned_expr(expr.unalias(), schema)?.data)
     }
