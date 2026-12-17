@@ -35,6 +35,11 @@ pub struct Session {
     gone: Vec<(String, String)>,
 }
 
+pub fn why_broken(catalog: &str, database: &dyn Database, schema: &str, table: &str) -> Option<String> {
+    let broken = database.unservable();
+    broken.iter().find(|of| !of.is_rpc && of.is(schema, table)).map(|of| of.message(catalog))
+}
+
 impl Session {
     pub fn new(
         databases: Vec<(String, Arc<dyn Database>)>,
@@ -75,6 +80,15 @@ impl Session {
             None => self.parts.first()?,
         };
         Some((part, part.database.table(schema, table)?))
+    }
+
+    /// Why a table the client may name cannot be served.
+    pub fn why_broken(&self, catalog: Option<&str>, schema: &str, table: &str) -> Option<String> {
+        let part = match catalog {
+            Some(catalog) => self.parts.iter().find(|part| part.name == catalog)?,
+            None => self.parts.first()?,
+        };
+        why_broken(&part.name, &*part.database, schema, table)
     }
 
     /// The rows of `table` that its grants let a client see; `None` if it may read none.

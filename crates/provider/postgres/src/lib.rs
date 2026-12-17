@@ -19,10 +19,11 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
 use crate::transaction::{Transaction, stream};
-use crate::types::{Described, Tables, describe};
+use crate::types::{Described, PRIVILEGES, Tables, describe};
 pub use crate::watch::{CHANNEL, Changes, TRIGGER, WatchError};
 use crate::write::Writer;
-use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
+use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo, Unservable};
+use n6k_fusion_core::outage::Outage;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::types::Type;
@@ -36,6 +37,10 @@ pub struct PostgresDatabase {
     tables: Vec<TableInfo>,
     connector: Arc<Connector>,
     described: Arc<Tables>,
+    /// Those asked for that the user may no longer read.
+    unservable: Vec<Unservable>,
+    /// The verbs the user has no privilege for, of each table.
+    refused: HashMap<(String, String), Vec<&'static str>>,
 }
 
 impl PostgresDatabase {
@@ -45,7 +50,14 @@ impl PostgresDatabase {
         tables: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
         let connector = Arc::new(Connector::connect(params).await.map_err(|e| e.to_string())?);
+        let is_all = tables.is_none();
         let (opened, missing) = Self::open(connector, tables).await?;
+        if is_all && opened.tables.is_empty() {
+            return Err("the user may read no table of it".to_owned());
+        }
+        if let Some(of) = opened.unservable.first() {
+            return Err(format!("{}.{}: {}", of.schema, of.name, of.why));
+        }
         missing.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
     }
 
@@ -56,7 +68,17 @@ impl PostgresDatabase {
         };
         let mut described = Tables::new();
         let mut tables = Vec::new();
-        for Described { schema, name, columns, primary_key, unique_keys, row_ids } in found {
+        let (mut unservable, mut refused) = (Vec::new(), HashMap::new());
+        for Described { schema, name, columns, primary_key, unique_keys, row_ids, allowed } in found {
+            let verbs: Vec<_> =
+                PRIVILEGES.into_iter().zip(allowed).filter(|(_, is)| !is).map(|(verb, _)| verb).collect();
+            if verbs.contains(&"select") {
+                let why = "the user has no SELECT privilege on it".to_owned();
+                let told = "it may no longer be read";
+                let (schema, name) = (schema.clone(), name.clone());
+                unservable.push(Unservable { schema, name, is_rpc: false, why, told });
+            }
+            refused.insert((schema.clone(), name.clone()), verbs);
             let served = types::served(&columns);
             let row_ids = row_ids && !served.iter().any(|c| c.name.eq_ignore_ascii_case(ROW_ID));
             described.insert((schema.clone(), name.clone()), columns);
@@ -73,15 +95,22 @@ impl PostgresDatabase {
         let missing = asked.iter().flatten().filter(|table| !described.contains_key(*table));
         let missing = missing.map(|(s, t)| (format!("{s}.{t}"), "no such table, or it has no columns".to_owned()));
         let missing = missing.collect();
-        Ok((Self { asked, tables, connector, described: Arc::new(described) }, missing))
+        Ok((Self { asked, tables, connector, described: Arc::new(described), unservable, refused }, missing))
     }
 
     /// It as it is now, as `reopened` gives it; `None` if it is as it was.
     pub async fn refreshed(&self) -> Result<Option<(Self, Problems)>, String> {
         let keys = |table: &TableInfo| (table.primary_keys.clone(), table.unique_keys.clone(), table.row_ids);
         let (now, problems) = Self::open(Arc::clone(&self.connector), self.asked.clone()).await?;
-        let same = now.described == self.described && now.tables.iter().map(keys).eq(self.tables.iter().map(keys));
+        let same = now.described == self.described
+            && now.tables.iter().map(keys).eq(self.tables.iter().map(keys))
+            && now.unservable == self.unservable
+            && now.refused == self.refused;
         Ok((!same).then_some((now, problems)))
+    }
+
+    pub fn outage(&self) -> Arc<Outage> {
+        Arc::clone(&self.connector.outage)
     }
 
     pub async fn changes(&self) -> Result<Changes, WatchError> {
@@ -93,6 +122,15 @@ impl PostgresDatabase {
 impl Database for PostgresDatabase {
     fn tables(&self) -> Vec<TableInfo> {
         self.tables.clone()
+    }
+
+    fn unservable(&self) -> Vec<Unservable> {
+        self.unservable.clone()
+    }
+
+    fn refuses(&self, schema: &str, table: &str, verb: &str) -> Option<String> {
+        let refused = self.refused.get(&(schema.to_owned(), table.to_owned()))?;
+        refused.contains(&verb).then(|| format!("the user has no {} privilege on it", verb.to_uppercase()))
     }
 
     fn reading_can_fail(&self, schema: &str, table: &str) -> bool {

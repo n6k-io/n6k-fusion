@@ -96,12 +96,17 @@ catalogs:
 `$tenant` is a claim of the client's JWT, so it needs `--oidc-issuer-url` and `--oidc-audience` in place of `--api-key`.
 Agents read the descriptions by MCP, on the same socket.
 
-It listens at once, and a client that attaches a database that is still opening waits for it. One that cannot be opened
-is logged and tried again, while the others are served. `--check` opens them all, says what is wrong, and exits.
+It opens every database before it listens. If any cannot be served as the files say, it says all that is wrong and exits.
+`--check` does that and no more.
+
+A database that goes down later keeps its tables: queries on it fail with an error that says so, until it is back. With
+`max_downtime: 10m` beside `postgres` or `n6k`, the server exits once it has been down for that long, and will not start
+again until it is back. A table that is dropped is no longer served. One that its grant no longer fits stays listed, and
+queries on it fail with an error.
 
 `schema_refresh` is how a change to a Postgres schema is noticed: `listen`, the default, needs an event trigger, and the
 log has the SQL to make it; an interval looks that often; `off` waits for a `SIGHUP`, which reads both files and every
-schema again.
+schema again. If anything is wrong then, it is logged, and the server goes on as before.
 
 It does not serve TLS: put a proxy in front of it.
 

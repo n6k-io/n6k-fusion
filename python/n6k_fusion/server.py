@@ -175,8 +175,8 @@ class Server:
 
     def set_grants(self, name: str, grants: Grants) -> None:
         """Replaces all the grants this server has of its own for the database served as ``name``, from each client's next
-        statement on. Those of its provider still hold (``Provider.set_grants``). Attached clients are told. Where another server serves it too, a table its grants there no longer fit is logged and not
-        served."""
+        statement on. Those of its provider still hold (``Provider.set_grants``). Attached clients are told. Where another server serves it too, a table its grants there no longer fit is logged, and
+        what reads it there fails with that."""
         specs = specs_of(grants)
         with self._entry(name).backend.locked_after_opening():
             served = self._entry(name)

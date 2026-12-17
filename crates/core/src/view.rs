@@ -23,7 +23,7 @@ use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
 use crate::align::aligned;
 use crate::context::Context;
-use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo};
+use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, Unservable};
 use crate::fence::{Fence, plan_can_fail};
 use crate::split::{self, Part};
 use crate::transaction::Transaction;
@@ -185,6 +185,7 @@ struct View {
 pub struct Viewed {
     inner: Arc<dyn Database>,
     views: Arc<BTreeMap<Name, View>>,
+    unfit: Vec<Unservable>,
 }
 
 impl Viewed {
@@ -199,6 +200,7 @@ impl Viewed {
         }
         let mut fitting = BTreeMap::new();
         let mut problems = Problems::new();
+        let mut unfit = Vec::new();
         for (schema, name, sql) in views {
             let view = match planner.has(&schema, &name) {
                 true => Err(DataFusionError::Plan("there is a table or view of that name already".to_owned())),
@@ -209,10 +211,15 @@ impl Viewed {
                     planner.add(&view.info)?;
                     fitting.insert((schema, name), view);
                 }
-                Err(e) => problems.push((format!("{schema}.{name}"), e.strip_backtrace())),
+                Err(e) => {
+                    let why = e.strip_backtrace();
+                    problems.push((format!("{schema}.{name}"), why.clone()));
+                    let told = "it is a view that no longer fits what it reads";
+                    unfit.push(Unservable { schema, name, is_rpc: false, why, told });
+                }
             }
         }
-        Ok((Self { inner: Arc::clone(inner), views: Arc::new(fitting) }, problems))
+        Ok((Self { inner: Arc::clone(inner), views: Arc::new(fitting), unfit }, problems))
     }
 
     fn find(&self, schema: &str, name: &str) -> Option<&View> {
@@ -259,6 +266,19 @@ impl Database for Viewed {
         }
     }
 
+    fn unservable(&self) -> Vec<Unservable> {
+        let mut all = self.inner.unservable();
+        all.extend(self.unfit.iter().cloned());
+        all
+    }
+
+    fn refuses(&self, schema: &str, table: &str, verb: &str) -> Option<String> {
+        match self.find(schema, table) {
+            Some(_) => (verb != SELECT).then(|| "it is a view".to_owned()),
+            None => self.inner.refuses(schema, table, verb),
+        }
+    }
+
     fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
         self.inner.reading_can_fail(schema, table)
     }
@@ -300,7 +320,9 @@ impl Database for Viewed {
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, String> {
         let bound = self.inner.bind(context)?;
-        Ok(bound.map(|inner| Arc::new(Self { inner, views: Arc::clone(&self.views) }) as Arc<dyn Database>))
+        let unfit = || self.unfit.clone();
+        Ok(bound
+            .map(|inner| Arc::new(Self { inner, views: Arc::clone(&self.views), unfit: unfit() }) as Arc<dyn Database>))
     }
 
     fn has_function(&self, name: &str, args: &[Type]) -> bool {

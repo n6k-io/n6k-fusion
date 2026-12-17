@@ -128,6 +128,6 @@ class CustomProvider(Provider):
 
     def sync(self) -> None:
         """Calls ``tables`` and ``primary_keys`` again, wherever it is served. Attached clients are told, and need not attach
-        again. A table that is gone, or that its grant no longer fits, is logged and not served until a sync finds it
-        whole."""
+        again. A table that is gone is logged and not served. One that its grant no longer fits is logged and stays
+        listed: what reads it fails with that, until a sync finds it whole."""
         self._backend.sync()

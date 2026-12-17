@@ -187,8 +187,10 @@ def test_view_of_a_changed_table(
 ) -> None:
     functions.add_view("v", "SELECT id FROM items", grants={"select": True})
     functions.remove_table("items")
-    assert "not serving main.v" in caplog.text
-    assert_eventually_equals(lambda: columns(con), [])
+    assert "main.v cannot be served" in caplog.text
+    assert_eventually_equals(lambda: columns(con), [("v", "id", "BIGINT")])
+    with pytest.raises(duckdb.Error, match='"d.main.v" cannot be served: it is a view'):
+        rows(con, "v")
     functions.table("items", lambda: {"id": [2], "n": [3]})
     assert_eventually_equals(lambda: rows(con, "v"), [(2,)])
 

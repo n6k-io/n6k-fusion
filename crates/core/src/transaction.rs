@@ -10,6 +10,7 @@ use datafusion::error::{DataFusionError, Result};
 use tokio::sync::OnceCell;
 
 use crate::database::{Commits, Database};
+use crate::error::unavailable;
 
 /// One database's part of a client transaction. Dropped without `commit`, it rolls back.
 #[async_trait]
@@ -60,9 +61,9 @@ impl Transactions {
         part.get_or_try_init(|| database.begin(false)).await.cloned()
     }
 
-    fn take(&self) -> Vec<Arc<dyn Transaction>> {
+    fn take(&self) -> Vec<(String, Arc<dyn Transaction>)> {
         let mut open = self.open.lock().expect("transactions lock poisoned");
-        open.drain().filter_map(|(_, part)| part.get().cloned()).collect()
+        open.drain().filter_map(|(name, part)| Some((name, part.get()?.clone()))).collect()
     }
 
     /// Each is dropped, so rolls back, once the last statement using it has gone.
@@ -108,8 +109,8 @@ impl Transactions {
     }
 
     pub async fn commit(&self) -> Result<()> {
-        for transaction in self.take() {
-            transaction.commit().await?;
+        for (name, transaction) in self.take() {
+            transaction.commit().await.map_err(|error| unavailable(&name, error))?;
         }
         Ok(())
     }

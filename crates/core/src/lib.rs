@@ -8,6 +8,7 @@ pub mod fence;
 pub mod functions;
 pub mod grants;
 pub mod memory;
+pub mod outage;
 pub mod split;
 pub mod store;
 pub mod transaction;

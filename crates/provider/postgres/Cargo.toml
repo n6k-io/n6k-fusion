@@ -9,6 +9,7 @@ async-trait.workspace = true
 datafusion.workspace = true
 datafusion-table-providers = { version = "0.16", features = ["postgres"] }
 futures.workspace = true
+log.workspace = true
 n6k-fusion-core.workspace = true
 native-tls = "0.2"
 postgres-native-tls = "0.5"

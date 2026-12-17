@@ -303,13 +303,13 @@ impl PyRemote {
         self.remote.id()
     }
 
-    /// And what of it cannot be served: `(schema.name, why)`s. From now on `next_change` tells of it.
-    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<(PyDatabase, Problems)> {
+    /// From now on `next_change` tells of it.
+    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<PyDatabase> {
         let opened = block_on_open(py, async {
             self.listener.add(catalog).await.map_err(|e| e.to_string())?;
             N6kDatabase::open(&self.remote, catalog).await.map_err(|e| e.to_string())
         });
-        opened.map(|(database, problems)| (PyDatabase::of(database), problems))
+        opened.map(PyDatabase::of)
     }
 
     /// Waits for a catalog to change, and names it; `None` once this is closed.

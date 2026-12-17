@@ -370,13 +370,16 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     assert run_within(client, "SELECT n FROM d.types WHERE u8 > n") == [(1,)]
 
 
-def test_table_of_a_type_not_served(
-    of_duckdb: OfDuckDB, server: Server, host: str, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_table_of_a_type_not_served(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     of_duckdb.con.execute("CREATE TABLE src.odd (a BIGINT, b BIT)")
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    url = of_duckdb.serve()
+    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING))
+    with pytest.raises(ValueError, match=r"d: main\.odd: .*to leave it out of"):
+        wait_until_open(server)
+    server.remove("d")
+    without = {**EVERYTHING, "main.odd": {"select": False}}
+    server.add("d", N6kRemote(url).provider("src", grants=without))
     wait_until_open(server)
-    assert "main.odd" in caplog.text
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
     with pytest.raises(duckdb.Error, match="odd"):
@@ -852,9 +855,12 @@ def test_remote_changes_are_heard(
     remote.set_grants("src", {"main.items": {"select": "id = 1"}})
     assert_eventually_equals(lambda: tables(client), ["items"])
     assert run_within(client, "SELECT id FROM d.items") == [(1,)]
+    assert "not serving main.more: it is gone" in caplog.text
     remote.remove("src")
-    assert_eventually_equals(lambda: tables(client), [])
-    assert "main.items" in caplog.text
+    assert_eventually_equals(lambda: "could not be brought up to date" in caplog.text, True)
+    assert tables(client) == ["items"]
+    with pytest.raises(duckdb.Error, match='"d" is unavailable: its remote n6k server says: .*no database named src'):
+        run_within(client, "SELECT id FROM d.items")
     remote.add("src", functions, grants=EVERYTHING)
     assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
@@ -872,7 +878,7 @@ def test_changes_while_the_remote_is_not_there(
     cut.open = False
     cut.cut()
     functions.table("main.more", lambda: DATA["items"])
-    with pytest.raises(duckdb.Error, match="cannot be reached"):
+    with pytest.raises(duckdb.Error, match='IO Error: "d" is unavailable: its remote n6k server cannot be reached'):
         run_within(client, "SELECT count(*) FROM d.items")
     cut.open = True
     assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"], 15)
@@ -880,7 +886,14 @@ def test_changes_while_the_remote_is_not_there(
     cut.cut()
     remote.remove("src")
     cut.open = True
-    assert_eventually_equals(lambda: tables(client), [], 15)
+
+    def why_not() -> str:
+        with pytest.raises(duckdb.Error) as refused:
+            run_within(client, "SELECT count(*) FROM d.items")
+        return str(refused.value)
+
+    assert_eventually_equals(lambda: "no database named src" in why_not(), True, 15)
+    assert tables(client) == ["items", "more", "orders"]
 
 
 def test_failed_sync_refuses_clients_until_one_succeeds(

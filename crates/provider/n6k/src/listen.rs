@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use log::{debug, warn};
+use log::debug;
 use n6k_fusion_crossing::frame::{OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -56,21 +56,16 @@ impl Listener {
 /// The catalogs open on the socket that listens, by `ns`.
 type Open = HashMap<i64, String>;
 
-async fn open(socket: &Socket, open: &mut Open, catalog: &str) -> Result<(), RemoteError> {
-    let opened = socket.open(catalog).await?;
-    open.insert(opened.ns, catalog.to_owned());
+async fn open(remote: &Remote, socket: &Socket, open: &mut Open, catalog: &str) -> Result<(), RemoteError> {
+    let opened = socket.open(catalog).await;
+    remote.note(catalog, &opened);
+    open.insert(opened?.ns, catalog.to_owned());
     Ok(())
 }
 
 /// Whether changes of `catalog`, which the remote may serve, would not be heard on this socket.
-fn is_deaf(id: u64, catalog: &str, opened: &Result<(), RemoteError>) -> bool {
-    match opened {
-        Ok(()) | Err(RemoteError::NotServed(_)) => false,
-        Err(error) => {
-            warn!(target: LOG, "remote {id}: cannot listen to {catalog:?}, and will try again: {error}");
-            true
-        }
-    }
+fn is_deaf(opened: &Result<(), RemoteError>) -> bool {
+    !matches!(opened, Ok(()) | Err(RemoteError::NotServed(_)))
 }
 
 /// Waits, longer each time, or until something is asked. `false` once no one can ask.
@@ -112,6 +107,9 @@ async fn listen_until_closed(
             Ok(socket) => socket,
             Err(error) => {
                 debug!(target: LOG, "remote {id}: cannot listen to {catalogs:?}, again in {wait:?}: {error}");
+                for catalog in &catalogs {
+                    remote.note(catalog, &Err::<(), _>(error.clone()));
+                }
                 for (_, answer) in waiting.drain(..) {
                     let _ = answer.send(Err(error.clone()));
                 }
@@ -126,9 +124,9 @@ async fn listen_until_closed(
         // It may have changed while no one listened.
         let mut deaf = false;
         for catalog in &catalogs {
-            let done = open(&socket, &mut opened, catalog).await;
+            let done = open(&remote, &socket, &mut opened, catalog).await;
             debug!(target: LOG, "remote {id}: {catalog:?} may have changed while unheard; open {}", outcome(&done));
-            deaf |= is_deaf(id, catalog, &done);
+            deaf |= is_deaf(&done);
             let _ = changed.send(catalog.clone());
         }
         if deaf {
@@ -140,7 +138,7 @@ async fn listen_until_closed(
         wait = FIRST_WAIT;
         loop {
             for (catalog, answer) in waiting.drain(..) {
-                let done = open(&socket, &mut opened, &catalog).await;
+                let done = open(&remote, &socket, &mut opened, &catalog).await;
                 debug!(target: LOG, "remote {id}: listen for {catalog:?} on socket {}: {}", socket.id(), outcome(&done));
                 if done.is_ok() {
                     catalogs.insert(catalog);
@@ -181,8 +179,8 @@ async fn listen_until_closed(
                         }
                         opened.retain(|_, c| c != catalog);
                         if there {
-                            let done = open(&socket, &mut opened, catalog).await;
-                            deaf |= is_deaf(id, catalog, &done);
+                            let done = open(&remote, &socket, &mut opened, catalog).await;
+                            deaf |= is_deaf(&done);
                         }
                         let _ = changed.send(catalog.clone());
                     }

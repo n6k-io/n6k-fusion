@@ -4,11 +4,16 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use n6k_fusion_core::database::{Answer, Database, RpcFunction};
+use datafusion::error::Result;
+use datafusion::logical_expr::LogicalPlan;
+use n6k_fusion_core::database::{Answer, Commits, Database, RpcFunction, TableInfo, Unservable};
 use n6k_fusion_core::grants::{Governed, GrantSpec};
+use n6k_fusion_core::transaction::Transaction;
+use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{self, Memory, batch, row};
+use n6k_fusion_testing::plans::all_of;
 use n6k_fusion_testing::{run, serving};
 use rmpv::Value;
 
@@ -16,7 +21,7 @@ struct Answers;
 
 #[async_trait]
 impl RpcFunction for Answers {
-    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+    async fn call(&self, _: Vec<(String, Value)>) -> std::result::Result<(SchemaRef, Answer), String> {
         memory::answer(vec![batch(&[row(1, "a", 1.0, "x")])])
     }
 }
@@ -79,13 +84,89 @@ fn grants_that_do_not_fit_are_refused() {
 }
 
 #[test]
-fn those_that_do_not_fit_are_left_out() {
+fn those_that_do_not_fit_are_there_and_broken() {
     let grants =
         vec![all("select", None), GrantSpec::new("main", "hidden", "select", Some("gone = 1")), of("nope", "select")];
-    let (governed, problems) = Governed::of_those_that_fit(&database(), grants);
-    assert_eq!(governed.tables().into_iter().map(|t| t.name).collect::<Vec<_>>(), ["items"]);
+    let (governed, problems) = Governed::of_those_that_fit(&database(), grants, None);
     let of: Vec<&str> = problems.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(of, ["main.hidden", "main.nope"]);
+    let mut tables: Vec<_> = governed.tables().into_iter().map(|t| t.name).collect();
+    tables.sort();
+    assert_eq!(tables, ["hidden", "items"]);
+    assert!(!governed.grant("main", "hidden", "select").given());
+    run(async {
+        let mut client = Client::new(&serving([("d", Arc::new(governed))]), &["d"]).await;
+        assert!(client.alone(1, &all_of(&["main", "items"])).await.is_ok());
+        let error = client.alone(1, &all_of(&["main", "hidden"])).await.unwrap_err();
+        assert!(error.contains("\"d.main.hidden\" cannot be served: its schema changed"), "{error}");
+        assert!(!error.contains("gone"), "{error}");
+    });
+}
+
+/// Has `items`, and one that cannot be served.
+struct HasOdd(Arc<dyn Database>, &'static str);
+
+#[async_trait]
+impl Database for HasOdd {
+    fn tables(&self) -> Vec<TableInfo> {
+        self.0.tables().into_iter().filter(|t| t.name == "items").collect()
+    }
+
+    fn unservable(&self) -> Vec<Unservable> {
+        let (schema, name) = ("main".to_owned(), self.1.to_owned());
+        vec![Unservable { schema, name, is_rpc: false, why: "of type BIT".to_owned(), told: "it is odd" }]
+    }
+
+    fn refuses(&self, _: &str, _: &str, verb: &str) -> Option<String> {
+        (verb == "delete").then(|| "nothing is deleted".to_owned())
+    }
+
+    fn can_run(&self, read: &LogicalPlan) -> bool {
+        self.0.can_run(read)
+    }
+
+    fn commits(&self) -> Commits {
+        self.0.commits()
+    }
+
+    async fn begin(&self, single_read: bool) -> Result<Arc<dyn Transaction>> {
+        self.0.begin(single_read).await
+    }
+
+    async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output> {
+        self.0.execute(transaction, plan).await
+    }
+}
+
+#[test]
+fn what_cannot_be_served_is_refused_if_it_is_granted() {
+    let with = |grants: Vec<GrantSpec>| Governed::new(Arc::new(HasOdd(database(), "odd")), grants).err();
+    assert!(with(vec![all("select", None)]).unwrap().contains("main.odd: of type BIT; to leave it out"));
+    assert!(with(vec![of("odd", "select")]).unwrap().contains("main.odd: of type BIT"));
+    assert_eq!(with(vec![of("items", "select")]), None);
+    assert_eq!(with(vec![all("call", None)]), None);
+    assert_eq!(with(vec![all("select", None), nothing("odd")]), None);
+}
+
+#[test]
+fn verb_that_can_never_be_is_refused_by_name() {
+    let with = |grants: Vec<GrantSpec>| Governed::new(Arc::new(HasOdd(database(), "odd")), grants).err();
+    let error = with(vec![of("items", "delete")]).unwrap();
+    assert_eq!(error, "main.items: delete cannot be granted: nothing is deleted");
+    assert_eq!(with(vec![all("delete", None), nothing("odd")]), None);
+}
+
+#[test]
+fn table_that_breaks_keeps_the_columns_it_had() {
+    let grants = || vec![all("select", None)];
+    let (before, _) = Governed::of_those_that_fit(&database(), grants(), None);
+    let odd: Arc<dyn Database> = Arc::new(HasOdd(database(), "hidden"));
+    let (now, problems) = Governed::of_those_that_fit(&odd, grants(), Some(&before));
+    assert_eq!(problems.len(), 1);
+    let columns = |of: &Governed| of.table("main", "hidden").unwrap().columns.arrow().clone();
+    assert_eq!(columns(&now), columns(&before));
+    let (gone, _) = Governed::of_those_that_fit(&(Arc::new(HasOdd(database(), "odd")) as _), grants(), Some(&before));
+    assert!(gone.table("main", "hidden").is_none());
 }
 
 #[test]

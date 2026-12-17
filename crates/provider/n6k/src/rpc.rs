@@ -69,7 +69,7 @@ impl Call {
         let find = |name: &String| given.iter().find(|(n, _)| n == name).map(|(_, value)| value.clone());
         let args: Vec<Value> = self.params.iter().map_while(find).collect();
         let named = self.params.iter().skip(args.len()).filter_map(|p| Some((p.as_str().into(), find(p)?))).collect();
-        let (lent, opened) = self.remote.lend(&self.catalog).await?;
+        let (lent, opened) = self.remote.lend_to_client(&self.catalog).await?;
         let fields = vec![
             ("function", self.name.as_str().into()),
             ("schema", self.schema.as_str().into()),

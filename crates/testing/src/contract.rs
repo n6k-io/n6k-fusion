@@ -23,7 +23,14 @@ pub trait Provider: Sized + Send + Sync + 'static {
     fn stored(&self) -> impl Future<Output = Vec<Row>> + Send;
     /// `database` under `grants`.
     fn governed(&self, grants: Vec<GrantSpec>) -> Arc<dyn Database> {
-        Arc::new(Governed::new(self.database(), grants).unwrap())
+        let database = self.database();
+        let mut grants = grants;
+        for GrantSpec { on, verbs } in &mut grants {
+            if let Some((schema, name)) = on {
+                verbs.retain(|spec| database.refuses(schema, name, &spec.verb).is_none());
+            }
+        }
+        Arc::new(Governed::new(database, grants).unwrap())
     }
 }
 

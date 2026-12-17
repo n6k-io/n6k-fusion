@@ -35,18 +35,47 @@ pub enum Connection {
     },
 }
 
+pub struct Connected {
+    pub connection: Connection,
+    pub max_downtime: Option<Duration>,
+}
+
 /// A file's relative path is from `base`.
-pub fn parse(text: &str, base: &Path, lookup: Lookup<'_>) -> Result<BTreeMap<String, Connection>, String> {
+pub fn parse(text: &str, base: &Path, lookup: Lookup<'_>) -> Result<BTreeMap<String, Connected>, String> {
     let named = Fields::parse(text)?.rest()?;
     if named.is_empty() {
         return Err("it has no connections".to_owned());
     }
     let connections = named.into_iter().map(|(name, value)| {
         let fields = Fields::new(&name, filled(&name, value, lookup)?)?;
-        let connection = connection(&name, fields, base)?;
-        Ok((name, connection))
+        let connected = connected(&name, fields, base)?;
+        Ok((name, connected))
     });
     connections.collect()
+}
+
+fn connected(name: &str, mut fields: Fields, base: &Path) -> Result<Connected, String> {
+    let max_downtime = match fields.take("max_downtime") {
+        None => None,
+        Some(value) => {
+            let max = value.as_str().and_then(at_least_a_second);
+            Some(max.ok_or_else(|| format!("{name}.max_downtime must be how long, such as 10m"))?)
+        }
+    };
+    let connection = connection(name, fields, base)?;
+    let unnoticed = match &connection {
+        Connection::Files(_) => Some("files are never down"),
+        Connection::Postgres { refresh: Refresh::Off, .. } => Some("with schema_refresh: off, nothing would notice"),
+        Connection::Postgres { .. } | Connection::N6k { .. } => None,
+    };
+    match unnoticed.filter(|_| max_downtime.is_some()) {
+        Some(why) => Err(format!("{name} cannot have a max_downtime: {why}")),
+        None => Ok(Connected { connection, max_downtime }),
+    }
+}
+
+fn at_least_a_second(text: &str) -> Option<Duration> {
+    humantime::parse_duration(text).ok().filter(|time| *time >= Duration::from_secs(1))
 }
 
 fn connection(name: &str, mut fields: Fields, base: &Path) -> Result<Connection, String> {
@@ -64,13 +93,13 @@ fn connection(name: &str, mut fields: Fields, base: &Path) -> Result<Connection,
                     format!("{name}.schema_refresh must be listen, off, or how often to check, such as 30s")
                 })?,
             };
-            (Connection::Postgres { params, refresh }, "postgres, schema_refresh")
+            (Connection::Postgres { params, refresh }, "postgres, schema_refresh, max_downtime")
         }
         (None, Some(value), None) => {
             let at = fields.at("files");
-            (Connection::Files(files_of(&at, Fields::new(&at, value)?, base)?), "files")
+            (Connection::Files(files_of(&at, Fields::new(&at, value)?, base)?), "files, max_downtime")
         }
-        (None, None, Some(value)) => (n6k_of(name, &fields.at("n6k"), value)?, "n6k"),
+        (None, None, Some(value)) => (n6k_of(name, &fields.at("n6k"), value)?, "n6k, max_downtime"),
         _ => return Err(format!("{name} must have one of postgres, files or n6k")),
     };
     fields.finish(known)?;
@@ -83,10 +112,7 @@ fn refresh_of(value: &Value) -> Option<Refresh> {
         Value::Bool(false) => Some(Refresh::Off),
         Value::String(text) if text == "off" => Some(Refresh::Off),
         Value::String(text) if text == "listen" => Some(Refresh::Listen),
-        Value::String(text) => {
-            let every = humantime::parse_duration(text).ok()?;
-            (every >= Duration::from_secs(1)).then_some(Refresh::Poll(every))
-        }
+        Value::String(text) => at_least_a_second(text).map(Refresh::Poll),
         _ => None,
     }
 }
@@ -186,7 +212,7 @@ mod tests {
 
     fn one(text: &str) -> Result<Connection, String> {
         let lookup = |name: &str| (name == "PW").then(|| "p@ss w/rd".to_owned());
-        parse(text, Path::new("/etc/n6k"), &lookup).map(|mut all| all.pop_first().unwrap().1)
+        parse(text, Path::new("/etc/n6k"), &lookup).map(|mut all| all.pop_first().unwrap().1.connection)
     }
 
     fn postgres(text: &str) -> (BTreeMap<String, String>, Refresh) {
@@ -243,6 +269,25 @@ mod tests {
     }
 
     #[test]
+    fn max_downtime() {
+        let with =
+            |text: &str| parse(text, Path::new(""), &|_| None).map(|mut all| all.pop_first().unwrap().1.max_downtime);
+        assert_eq!(with("a: { n6k: 'n6k://h' }"), Ok(None));
+        assert_eq!(with("a: { n6k: 'n6k://h', max_downtime: 10m }"), Ok(Some(Duration::from_secs(600))));
+        for (text, error) in [
+            ("a: { n6k: 'n6k://h', max_downtime: 10 }", "a.max_downtime must be how long, such as 10m"),
+            ("a: { n6k: 'n6k://h', max_downtime: 0s }", "a.max_downtime must be how long, such as 10m"),
+            ("a: { files: { t: t }, max_downtime: 10m }", "a cannot have a max_downtime: files are never down"),
+            (
+                "a: { postgres: 'postgres://u@h/d', schema_refresh: off, max_downtime: 10m }",
+                "a cannot have a max_downtime: with schema_refresh: off, nothing would notice",
+            ),
+        ] {
+            assert_eq!(with(text), Err(error.to_owned()), "{text}");
+        }
+    }
+
+    #[test]
     fn files_are_beside_the_config() {
         let Connection::Files(files) = one("a: { files: { t: data/t.parquet, s.u: /u.parquet } }").unwrap() else {
             panic!("not files")
@@ -266,7 +311,7 @@ mod tests {
             ("a: 1", "a must be a mapping"),
             ("a: {}", "a must have one of postgres, files or n6k"),
             ("a: { files: { t: t }, n6k: 'n6k://h' }", "a must have one of postgres, files or n6k"),
-            ("a: { files: { t: t }, schema_refresh: off }", "a: \"schema_refresh\" is not one of files"),
+            ("a: { files: { t: t }, schema_refresh: off }", "a: \"schema_refresh\" is not one of files, max_downtime"),
             ("a: { files: {} }", "a.files has no tables"),
             ("a: { postgres: 'mysql://u@h/d' }", "a.postgres: its URL must start with postgres://"),
             ("a: { postgres: 'postgres://h/d' }", "a.postgres: it has no user"),

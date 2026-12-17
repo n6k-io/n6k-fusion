@@ -24,7 +24,7 @@ use n6k_fusion_core::types::{Decimal, Duration, Fields, Float, Int, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
 pub use codec::{Encoded, decode_rows, encode};
-pub use describe::{Column, Described, Tables, describe, served};
+pub use describe::{Column, Described, PRIVILEGES, Tables, describe, served};
 
 use codec::{CodecResult, Items, not_written};
 

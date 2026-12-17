@@ -9,9 +9,17 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::{AsyncMessage, Client};
 
-use crate::connector::Connector;
+use crate::connector::{Connector, postgres_error, with_causes};
 
 pub const CHANNEL: &str = "n6k_schema";
+
+impl Listening {
+    async fn ensure_trigger(&self) -> Result<(), WatchError> {
+        let found = self.client.query_one(HAS_TRIGGER, &[&CHANNEL]).await;
+        let found = found.map_err(|e| WatchError::Lost(postgres_error(e).to_string()))?;
+        if found.get::<_, bool>(0) { Ok(()) } else { Err(WatchError::NoTrigger) }
+    }
+}
 
 /// Makes what `PostgresDatabase::changes` needs.
 pub const TRIGGER: &str = "\
@@ -51,7 +59,8 @@ impl From<DataFusionError> for WatchError {
 }
 
 struct Listening {
-    payloads: UnboundedReceiver<String>,
+    /// An error is the last.
+    payloads: UnboundedReceiver<Result<String, String>>,
     client: Client,
 }
 
@@ -61,14 +70,19 @@ pub struct Changes {
 }
 
 async fn listen(connector: &Connector) -> Result<Listening, WatchError> {
-    let (client, mut connection) = connector.listening().await?;
+    let (client, mut connection) = connector.listening("n6k-fusion schema changes").await?;
     let (sender, payloads) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(Ok(message)) = poll_fn(|cx| connection.poll_message(cx)).await {
-            if let AsyncMessage::Notification(notification) = message
-                && sender.send(notification.payload().to_owned()).is_err()
-            {
-                return;
+        loop {
+            match poll_fn(|cx| connection.poll_message(cx)).await {
+                Some(Ok(AsyncMessage::Notification(notification))) => {
+                    if sender.send(Ok(notification.payload().to_owned())).is_err() {
+                        return;
+                    }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return drop(sender.send(Err(with_causes(&error)))),
+                None => return,
             }
         }
     });
@@ -83,17 +97,15 @@ impl Changes {
     /// Fails where a change would go unheard.
     pub(crate) async fn of(connector: Arc<Connector>) -> Result<Self, WatchError> {
         let mut listening = listen(&connector).await?;
-        let lost = |e: tokio_postgres::Error| WatchError::Lost(crate::connector::postgres_error(e).to_string());
-        if !listening.client.query_one(HAS_TRIGGER, &[&CHANNEL]).await.map_err(lost)?.get::<_, bool>(0) {
-            return Err(WatchError::NoTrigger);
-        }
+        let lost = |e: tokio_postgres::Error| WatchError::Lost(postgres_error(e).to_string());
+        listening.ensure_trigger().await?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let test = format!("{TEST}{now}");
         // From another connection: behind a pooler, this one may hear itself and no other.
         let other = connector.connect_pooled().await?;
         other.conn.execute("SELECT pg_catalog.pg_notify($1, $2)", &[&CHANNEL, &test]).await.map_err(lost)?;
         let arrives = async {
-            while let Some(payload) = listening.payloads.recv().await {
+            while let Some(Ok(payload)) = listening.payloads.recv().await {
                 if payload == test {
                     return true;
                 }
@@ -111,23 +123,44 @@ impl Changes {
     pub async fn next(&mut self) -> Result<(), WatchError> {
         let Some(listening) = &mut self.listening else {
             let mut wait = FIRST_WAIT;
+            let mut said = String::new();
             loop {
-                if let Ok(listening) = listen(&self.connector).await {
-                    self.listening = Some(listening);
-                    return Ok(());
+                let listening = match listen(&self.connector).await {
+                    Ok(listening) => listening.ensure_trigger().await.map(|()| listening),
+                    Err(why) => Err(why),
+                };
+                match listening {
+                    Ok(listening) => {
+                        self.listening = Some(listening);
+                        return Ok(());
+                    }
+                    // The connector tells of that.
+                    Err(_) if self.connector.outage.down().is_some() => {}
+                    Err(why) => {
+                        let why = why.to_string();
+                        if why != said {
+                            log::error!(target: "n6k_fusion", "schema changes are not heard, and will be tried again: {why}");
+                            said = why;
+                        }
+                    }
                 }
                 sleep(wait).await;
                 wait = (wait * 2).min(LONGEST_WAIT);
             }
         };
+        let mut why = "it was closed".to_owned();
         while let Some(payload) = listening.payloads.recv().await {
-            if !payload.starts_with(TEST) {
-                sleep(SETTLES).await;
-                while listening.payloads.try_recv().is_ok() {}
-                return Ok(());
+            match payload {
+                Ok(payload) if payload.starts_with(TEST) => {}
+                Ok(_) => {
+                    sleep(SETTLES).await;
+                    while let Ok(Ok(_)) = listening.payloads.try_recv() {}
+                    return Ok(());
+                }
+                Err(error) => why = error,
             }
         }
         self.listening = None;
-        Err(WatchError::Lost("the connection that listens for schema changes was lost".to_owned()))
+        Err(WatchError::Lost(format!("the connection that listens for schema changes was lost: {why}")))
     }
 }

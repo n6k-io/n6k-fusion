@@ -88,6 +88,29 @@ pub enum Commits {
 /// The tables and RPCs of a database that cannot be served, as `schema.name`, and why.
 pub type Problems = Vec<(String, String)>;
 
+/// A table or RPC that is there, and cannot be served.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unservable {
+    pub schema: String,
+    pub name: String,
+    pub is_rpc: bool,
+    /// For the server's owner.
+    pub why: String,
+    /// For clients, who may not see what a grant or a view says.
+    pub told: &'static str,
+}
+
+impl Unservable {
+    pub fn is(&self, schema: &str, name: &str) -> bool {
+        self.schema == schema && self.name == name
+    }
+
+    /// For clients of what is served as `catalog`.
+    pub fn message(&self, catalog: &str) -> String {
+        format!("\"{catalog}.{}.{}\" cannot be served: {}", self.schema, self.name, self.told)
+    }
+}
+
 /// The rows of a table a verb reaches. Filters are over its columns, unqualified.
 #[derive(Clone, Debug)]
 pub enum Grant {
@@ -150,6 +173,16 @@ pub trait Database: Any + Send + Sync {
 
     /// The plan of one of its `tables` that is a view (`view::Viewed`), over tables that need not be among them.
     fn view(&self, _schema: &str, _name: &str) -> Option<Result<LogicalPlan, DataFusionError>> {
+        None
+    }
+
+    /// What of it cannot be served. One that clients knew of is among its `tables` too.
+    fn unservable(&self) -> Vec<Unservable> {
+        Vec::new()
+    }
+
+    /// Why no one can ever `verb` a table, whatever is granted.
+    fn refuses(&self, _schema: &str, _table: &str, _verb: &str) -> Option<String> {
         None
     }
 

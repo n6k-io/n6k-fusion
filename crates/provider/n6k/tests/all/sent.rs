@@ -61,7 +61,7 @@ async fn sent(filter: Option<&str>, plan: &Json) -> Vec<Json> {
     let told = Arc::default();
     let here = Here(serving([("remote", Arc::new(memory) as _)]));
     let remote = Remote::new(Overheard { here, told: Arc::clone(&told) }, "");
-    let database: Arc<dyn Database> = Arc::new(N6kDatabase::open(&remote, "remote").await.unwrap().0);
+    let database: Arc<dyn Database> = Arc::new(N6kDatabase::open(&remote, "remote").await.unwrap());
     let grants = ALL.map(|verb| GrantSpec::new("main", "items", verb, filter));
     let governed = Arc::new(Governed::new(database, grants.into()).unwrap());
     let mut client = Client::new(&serving([("db", governed as _)]), &["db"]).await;

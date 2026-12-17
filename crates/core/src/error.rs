@@ -10,6 +10,10 @@ pub enum ErrorKind {
     /// A grant does not allow it.
     Permission,
     NotImplemented,
+    /// What a database is kept in cannot be reached. Its message does not say which database: `unavailable` does.
+    Down,
+    /// As `Down`, and says which.
+    Unavailable,
     Other,
 }
 
@@ -18,6 +22,19 @@ pub enum ErrorKind {
 pub struct ProviderError {
     pub kind: ErrorKind,
     pub message: String,
+}
+
+/// `error`, which says that `name` is unavailable if it is of kind `Down`.
+pub fn unavailable(name: &str, error: DataFusionError) -> DataFusionError {
+    let DataFusionError::External(source) = error.find_root() else {
+        return error;
+    };
+    match source.downcast_ref::<ProviderError>() {
+        Some(ProviderError { kind: ErrorKind::Down, message }) => {
+            ProviderError::of(ErrorKind::Unavailable, format!("{name:?} is unavailable: {message}"))
+        }
+        _ => error,
+    }
 }
 
 impl ProviderError {

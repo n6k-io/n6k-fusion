@@ -83,6 +83,21 @@ impl Folder {
         exe
     }
 
+    /// Of one that ends by itself: whether it was fine, and what it said.
+    fn ended(&self, flags: &[&str]) -> (bool, String) {
+        let mut child = self.command(flags).args(["--addr", "127.0.0.1:0"]).spawn().unwrap();
+        let until = Instant::now() + SOON;
+        while child.try_wait().unwrap().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let goes_on = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let done = child.wait_with_output().unwrap();
+        let said = String::from_utf8(done.stderr).unwrap();
+        assert!(!goes_on, "it goes on:\n{said}");
+        (done.status.success(), said)
+    }
+
     fn checked(&self, flags: &[&str]) -> (bool, String) {
         let done = self.command(flags).arg("--check").output().unwrap();
         (done.status.success(), String::from_utf8(done.stderr).unwrap())
@@ -128,7 +143,7 @@ impl Exe {
 
     async fn open(&self, token: &str, catalog: &str) -> Result<N6kDatabase, String> {
         let remote = Remote::new(WebSocket::new(&format!("n6k://{}", self.at)).unwrap(), token);
-        N6kDatabase::open(&remote, catalog).await.map(|(database, _)| database).map_err(|e| e.to_string())
+        N6kDatabase::open(&remote, catalog).await.map_err(|e| e.to_string())
     }
 
     /// The ids of `main.items`.
@@ -195,38 +210,62 @@ fn serves_what_is_granted() {
 }
 
 #[test]
-fn listens_before_it_has_opened_anything() {
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let connections = format!("{FILES}\nlate: {{ n6k: 'n6k://{}' }}", silent.local_addr().unwrap());
-    let perms =
-        "catalogs: { lake: { tables: { items: { select: true } } }, late: { tables: { '*': { select: true } } } }";
-    let folder = Folder::new(&connections, perms);
-    let exe = folder.start(&["--no-auth"]);
-    run(async {
-        assert_eq!(exe.read("", "lake").await, Ok(vec![1, 2, 3]));
-        let mut socket = raw(&exe, "").await;
-        assert_eq!(heard(&mut socket).await.frame_type(), FT_HELLO_ACK);
-        let open = vec![("t", FT_OPEN.into()), ("ns", 1.into()), ("catalog", "late".into())];
-        socket.send(Message::Binary(frame::encode(open, &[]).into())).await.unwrap();
-        assert_eq!(heard(&mut socket).await.frame_type(), FT_OPEN_PENDING);
-    });
+fn does_not_start_unless_all_of_it_opens() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let connections = format!("{FILES}\nup: {{ n6k: 'n6k://{free}' }}\nbad: {{ files: {{ t: gone.parquet }} }}");
+    let all = "{ tables: { '*': { select: true } } }";
+    let folder = Folder::new(&connections, &format!("catalogs: {{ lake: {all}, up: {all}, bad: {all} }}"));
+    let (fine, said) = folder.ended(&["--no-auth"]);
+    assert!(!fine && said.contains("up: ") && said.contains("bad: ") && said.contains("gone.parquet"), "{said}");
+    assert!(!said.contains("listening on"), "{said}");
+
+    let folder = Folder::new(FILES, ALL);
+    let (fine, said) = folder.ended(&["--oidc-issuer-url", &format!("http://{free}"), "--oidc-audience", "us"]);
+    assert!(!fine && said.contains("the issuer's keys could not be read"), "{said}");
 }
 
 #[test]
-fn what_fails_to_open_is_tried_again() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let connections = format!("up: {{ n6k: {{ url: 'n6k://{free}', token: key, catalog: lake }} }}");
-    let folder = Folder::new(&connections, "catalogs: { up: { tables: { '*': { select: true } } } }");
-    let mut exe = folder.start(&["--no-auth"]);
-    exe.says("up is not open, and will be tried again");
-    run(async {
-        let why = exe.open("", "up").await.err().unwrap();
-        assert_eq!(why, "up is not available: see the server's log");
-    });
+fn upstream_that_is_down_or_refuses() {
     let upstream = Folder::new(FILES, ALL);
-    let _upstream = upstream.start_at(&free, &["--api-key", "key"]);
-    exe.says("up is open");
-    run(async { assert_eq!(exe.read("", "up").await, Ok(vec![1, 2, 3])) });
+    let mut first = upstream.start(&["--no-auth"]);
+    let at = first.at.clone();
+    let up = |more: &str| format!("up: {{ n6k: {{ url: 'n6k://{at}', catalog: lake }}{more} }}");
+    let perms = "catalogs: { up: { tables: { '*': { select: true } } } }";
+    let (stays, stops) = (Folder::new(&up(""), perms), Folder::new(&up(", max_downtime: 2s"), perms));
+    let (mut stays, mut stops) = (stays.start(&["--no-auth"]), stops.start(&["--no-auth"]));
+    let items = all_of(&["main", "items"]);
+    run(async {
+        let database: Arc<dyn Database> = Arc::new(stays.open("", "up").await.unwrap());
+        let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
+        assert!(client.alone(1, &items).await.is_ok());
+
+        upstream.write("connections.yml", "pond: { files: { items: items.parquet } }");
+        upstream.write("perms.yml", "catalogs: { pond: { tables: { items: { select: true } } } }");
+        first.signal("-HUP");
+        first.says("reloaded");
+        stays.says("is unavailable, and will be tried again");
+        let error = client.alone(1, &items).await.unwrap_err();
+        let expected = "\"up\" is unavailable: its remote n6k server says: this server has no database named lake";
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(stays.open("", "up").await.unwrap().tables().len(), 1);
+
+        upstream.write("connections.yml", FILES);
+        upstream.write("perms.yml", ALL);
+        first.signal("-HUP");
+        first.says(" reloaded");
+        stays.says("is available again");
+        assert!(client.alone(1, &items).await.is_ok());
+
+        drop(first);
+        stays.says("is unavailable, and will be tried again");
+        let error = client.alone(1, &items).await.unwrap_err();
+        assert!(error.contains("\"up\" is unavailable: its remote n6k server cannot be reached ("), "{error}");
+        assert!(!error.contains(&at), "{error}");
+    });
+    let said = stops.says("up has been down for longer than its max_downtime of 2s");
+    assert!(said.contains("ERROR"), "{said}");
+    assert!(!stops.child.wait().unwrap().success());
+    assert!(stays.child.try_wait().unwrap().is_none());
 }
 
 #[test]
@@ -252,6 +291,18 @@ fn reloads() {
         assert!(said.contains(why), "{said}");
         run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![2])) });
     }
+
+    let every = "catalogs: { lake: { tables: { '*': { select: true } } } }";
+    folder.write("connections.yml", "lake: { files: { items: items.parquet, more: more.parquet } }");
+    folder.write("perms.yml", every);
+    std::fs::copy(folder.path().join("items.parquet"), folder.path().join("more.parquet")).unwrap();
+    exe.signal("-HUP");
+    exe.says(" reloaded");
+    std::fs::remove_file(folder.path().join("more.parquet")).unwrap();
+    exe.signal("-HUP");
+    let said = exe.says("not reloaded, and serving as before");
+    assert!(said.contains("main.more"), "{said}");
+    run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![1, 2, 3])) });
 
     folder.write("connections.yml", "pond: { files: { items: items.parquet } }");
     folder.write("perms.yml", "catalogs: { pond: { tables: { items: { select: true } } } }");
@@ -297,6 +348,13 @@ fn checks() {
         (FILES, ALL, &["--oidc-issuer-url", "http://x"], "--oidc-issuer-url needs --oidc-audience"),
         ("lake: { files: { items: '${N6K_GONE}' } }", ALL, &["--no-auth"], "N6K_GONE is not set"),
         ("lake: { files: { items: gone.parquet } }", ALL, &["--no-auth"], "gone.parquet"),
+        (FILES, ALL, &["--oidc-issuer-url", "http://127.0.0.1:1", "--oidc-audience", "us"], "the issuer's keys"),
+        (
+            FILES,
+            "catalogs: { lake: { tables: { items: { select: false } } } }",
+            &["--no-auth"],
+            "nothing of it is granted",
+        ),
         (FILES, tenant, &["--api-key", "k"], "only clients that sign in by OIDC have values"),
     ] {
         let (fine, said) = check(connections, perms, flags);
