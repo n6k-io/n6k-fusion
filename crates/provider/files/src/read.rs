@@ -87,10 +87,14 @@ impl PartitionStream for Served {
     }
 }
 
-fn served(held: Arc<dyn ExecutionPlan>, columns: impl Iterator<Item = types::Column>) -> Result<Arc<dyn ExecutionPlan>> {
+fn served(
+    held: Arc<dyn ExecutionPlan>,
+    columns: impl Iterator<Item = types::Column>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let columns = Columns::new(columns.collect());
     let schema = Arc::clone(columns.arrow());
-    let served = StreamingTableExec::try_new(schema, vec![Arc::new(Served { held, columns })], None, None, false, None)?;
+    let served =
+        StreamingTableExec::try_new(schema, vec![Arc::new(Served { held, columns })], None, None, false, None)?;
     Ok(Arc::new(served))
 }
 

@@ -39,12 +39,11 @@ impl Provider for Functions {
     async fn make(rows: &[Row]) -> Self {
         let held = Arc::new(Memory::new(rows));
         let database = FunctionDatabase::default();
-        for TableInfo { name, arrow_schema, schema_ipc, primary_keys, .. } in Store::tables(&*held) {
+        for TableInfo { name, columns, primary_keys, .. } in Store::tables(&*held) {
             let function: Arc<dyn TableFunction> =
                 if name == "items" { Arc::new(Held(Arc::clone(&held))) } else { Arc::new(Hidden) };
             let table = FunctionTable {
-                schema_ipc,
-                schema: arrow_schema,
+                columns,
                 primary_keys,
                 function,
                 inserter: held.inserter("main", &name),
@@ -106,8 +105,7 @@ impl Provider for Scanned {
         let tables = Store::tables(&*held).into_iter().map(|t| ScanTable {
             schema: t.schema,
             name: t.name,
-            arrow_schema: t.arrow_schema,
-            schema_ipc: t.schema_ipc,
+            columns: t.columns,
             primary_keys: t.primary_keys,
         });
         let writes = Writes { insert: true, update: true, delete: true, merge: false };

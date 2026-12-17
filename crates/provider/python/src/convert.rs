@@ -1,35 +1,23 @@
+use std::fmt::Display;
 use std::sync::Arc;
 
 use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchReader};
 use datafusion::common::ScalarValue;
 use n6k_fusion_core::context::{self, outside_limits};
 use n6k_fusion_core::memory::RowReservation;
 use n6k_fusion_core::store::ScannedRows;
+use n6k_fusion_core::types::{ColumnError, Columns};
 use pyo3::BoundObject;
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use rmpv::Value;
 
-use crate::column::{column, fitted};
+use crate::column::column;
 use crate::schema::{PySchema, column_name};
-
-/// What a column is served as: a client reads text, but not each way Arrow holds it.
-fn served_type(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
-        DataType::Dictionary(_, values) => served_type(values),
-        other => other.clone(),
-    }
-}
-
-pub fn served_schema(schema: &Schema) -> Schema {
-    let fields = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(served_type(f.data_type())));
-    Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone())
-}
 
 /// What `n6k_fusion.session()` gives on a connection.
 pub struct Session(pub Py<PyDict>);
@@ -114,7 +102,7 @@ pub struct PyLoaded {
 impl PyLoaded {
     #[new]
     fn new(what: &str, rows: &Bound<'_, PyAny>, returns: &PySchema) -> PyResult<Self> {
-        let expected = Expected { what: what.to_owned(), schema: Arc::clone(&returns.schema) };
+        let expected = Expected { what: what.to_owned(), columns: returns.columns.clone() };
         Ok(Self { batches: outside_limits(|| expected.batches_of(rows))? })
     }
 }
@@ -134,7 +122,7 @@ pub fn call_for_scan(py: Python<'_>, function: &Py<PyAny>, expected: &Expected) 
 pub struct Expected {
     /// Who gives them, for errors.
     pub what: String,
-    pub schema: SchemaRef,
+    pub columns: Columns,
 }
 
 impl Expected {
@@ -151,10 +139,9 @@ impl Expected {
         if let Ok(columns) = rows.cast::<PyDict>() {
             let names = columns.keys().iter().map(|name| column_name(&name)).collect::<PyResult<Vec<_>>>()?;
             self.find(&names)?;
-            let fields = self.schema.fields().iter();
-            let arrays = fields.map(|field| {
-                let given = columns.get_item(field.name())?.expect("it was found");
-                column(&given, Some(field.data_type())).map_err(|e| self.wrong(field.name(), &e, rows.py()))
+            let arrays = self.columns.iter().map(|wanted| {
+                let given = columns.get_item(&wanted.name)?.expect("it was found");
+                column(&given, Some(&wanted.data_type)).map_err(|e| wrong(&self.what, &wanted.name, e.value(rows.py())))
             });
             keep(self.batch(arrays.collect::<PyResult<_>>()?)?)?;
             return Ok(batches);
@@ -163,11 +150,9 @@ impl Expected {
         let names: Vec<String> = reader.schema().fields().iter().map(|f| f.name().clone()).collect();
         let at = self.find(&names)?;
         for batch in reader {
-            let batch = batch.map_err(|e| PyValueError::new_err(e.to_string()))?;
-            let arrays = self.schema.fields().iter().zip(&at).map(|(field, at)| {
-                fitted(batch.column(*at), field.data_type()).map_err(|e| self.wrong(field.name(), &e, rows.py()))
-            });
-            keep(self.batch(arrays.collect::<PyResult<_>>()?)?)?;
+            let batch = batch.and_then(|batch| batch.project(&at)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let fitted = self.columns.fit(&batch);
+            keep(fitted.map_err(|ColumnError { column, error }| wrong(&self.what, &column, error))?)?;
         }
         Ok(batches)
     }
@@ -175,27 +160,23 @@ impl Expected {
     /// Where each column is among `names`.
     fn find(&self, names: &[String]) -> PyResult<Vec<usize>> {
         let at: Option<Vec<usize>> =
-            self.schema.fields().iter().map(|field| names.iter().position(|name| name == field.name())).collect();
+            self.columns.iter().map(|column| names.iter().position(|name| *name == column.name)).collect();
         at.ok_or_else(|| {
-            let wanted: Vec<&str> = self.schema.fields().iter().map(|f| f.name().as_str()).collect();
+            let wanted: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
             let returned = if names.is_empty() { "no columns".to_owned() } else { names.join(", ") };
             PyValueError::new_err(format!("{} returned {returned}, not {}", self.what, wanted.join(", ")))
         })
     }
 
     fn batch(&self, columns: Vec<ArrayRef>) -> PyResult<RecordBatch> {
-        same_lengths(&self.what, &self.schema, &columns)?;
-        RecordBatch::try_new(Arc::clone(&self.schema), columns)
+        same_lengths(&self.what, self.columns.arrow(), &columns)?;
+        RecordBatch::try_new(Arc::clone(self.columns.arrow()), columns)
             .map_err(|e| PyValueError::new_err(format!("{}: {e}", self.what)))
-    }
-
-    fn wrong(&self, column: &str, why: &PyErr, py: Python<'_>) -> PyErr {
-        wrong(&self.what, column, why, py)
     }
 }
 
-fn wrong(what: &str, column: &str, why: &PyErr, py: Python<'_>) -> PyErr {
-    PyValueError::new_err(format!("{what}: {column}: {}", why.value(py)))
+fn wrong(what: &str, column: &str, why: impl Display) -> PyErr {
+    PyValueError::new_err(format!("{what}: {column}: {why}"))
 }
 
 fn same_lengths(what: &str, schema: &Schema, columns: &[ArrayRef]) -> PyResult<()> {
@@ -213,8 +194,13 @@ fn same_lengths(what: &str, schema: &Schema, columns: &[ArrayRef]) -> PyResult<(
     Ok(())
 }
 
-/// The schema of rows that `Expected::batches_of` takes.
-pub fn schema_of_rows(what: &str, rows: &Bound<'_, PyAny>) -> PyResult<Schema> {
+/// Those of rows that `Expected::batches_of` takes.
+pub fn columns_of_rows(what: &str, rows: &Bound<'_, PyAny>) -> PyResult<Columns> {
+    let supported = Columns::try_from(&schema_of_rows(what, rows)?);
+    supported.map_err(|ColumnError { column, error }| wrong(what, &column, error))
+}
+
+fn schema_of_rows(what: &str, rows: &Bound<'_, PyAny>) -> PyResult<Schema> {
     let Ok(columns) = rows.cast::<PyDict>() else {
         return Ok(reader_of(what, rows)?.schema().as_ref().clone());
     };
@@ -225,7 +211,7 @@ pub fn schema_of_rows(what: &str, rows: &Bound<'_, PyAny>) -> PyResult<Schema> {
     let mut arrays = Vec::new();
     for (name, values) in columns.iter() {
         let name = column_name(&name)?;
-        let array = column(&values, None).map_err(|e| wrong(what, &name, &e, rows.py()))?;
+        let array = column(&values, None).map_err(|e| wrong(what, &name, e.value(rows.py())))?;
         fields.push(Field::new(name, array.data_type().clone(), true));
         arrays.push(array);
     }

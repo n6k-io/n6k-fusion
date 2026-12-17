@@ -6,15 +6,14 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
     Int64Array, ListArray, PrimitiveArray, StringArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{CastOptions, can_cast_types, cast, cast_with_options};
 use datafusion::arrow::datatypes::{
-    DataType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type,
+    Field, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
-use n6k_fusion_core::functions::sql_type;
+use n6k_fusion_core::types::{Decimal, Float, Int, Type, TypeError};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -22,10 +21,6 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
-use crate::schema::{DECIMAL, TIME, TIMESTAMP, list_of, timestamp_tz};
-
-/// Of all that a `DECIMAL(38, s)` holds, whatever `s` is.
-const FINEST_DECIMAL: DataType = DataType::Decimal256(76, 38);
 const DAY_US: i64 = 86_400_000_000;
 /// `date(1970, 1, 1).toordinal()`
 const EPOCH: i64 = 719_163;
@@ -34,43 +29,12 @@ fn wrong<T>(why: impl Into<String>) -> PyResult<T> {
     Err(PyValueError::new_err(why.into()))
 }
 
-fn does_not_fit<T>(to: &DataType) -> PyResult<T> {
-    wrong(format!("a value does not fit exactly in a {}", sql_type(to)))
+fn does_not_fit<T>(to: &Type) -> PyResult<T> {
+    wrong(TypeError::DoesNotFit(to.clone()).to_string())
 }
 
-/// `values` as `to`, or an error if that would change one.
-pub fn fitted(values: &ArrayRef, to: &DataType) -> PyResult<ArrayRef> {
-    let from = values.data_type();
-    if from == to {
-        return Ok(Arc::clone(values));
-    }
-    if let DataType::Dictionary(_, held) = from {
-        let held = cast(values, held).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        return fitted(&held, to);
-    }
-    if matches!((from, to), (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None))) {
-        return wrong(format!("a {} is not a {}: it has a timezone", sql_type(from), sql_type(to)));
-    }
-    if !can_cast_types(from, to) {
-        return wrong(format!("a {} is not a {}", sql_type(from), sql_type(to)));
-    }
-    let strict = CastOptions { safe: false, ..CastOptions::default() };
-    let Ok(cast) = cast_with_options(values, to, &strict) else {
-        return does_not_fit(to);
-    };
-    let same_as = |as_type: &DataType| {
-        let (given, made) = (cast_with_options(values, as_type, &strict), cast_with_options(&cast, as_type, &strict));
-        given.is_ok_and(|given| made.is_ok_and(|made| made == given))
-    };
-    let is_text = matches!(from, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
-    let fits = match to {
-        DataType::Utf8 => true,
-        _ if from.is_floating() && to.is_floating() => true,
-        // As text, 1.5 and 1.50 are not the same.
-        DataType::Decimal128(..) if is_text => same_as(&FINEST_DECIMAL),
-        _ => is_text || same_as(from),
-    };
-    if fits { Ok(cast) } else { does_not_fit(to) }
+pub fn fitted(values: &ArrayRef, to: &Type) -> PyResult<ArrayRef> {
+    to.fit(values).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +130,7 @@ fn cells<'py>(items: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>) -> PyRes
 }
 
 /// A column, of the type `to` or else the one its values tell.
-pub fn column(given: &Bound<'_, PyAny>, to: Option<&DataType>) -> PyResult<ArrayRef> {
+pub fn column(given: &Bound<'_, PyAny>, to: Option<&Type>) -> PyResult<ArrayRef> {
     let listed;
     let items = if is_numpy(given)? {
         if let Some(values) = of_numpy(given, to)? {
@@ -187,7 +151,7 @@ pub fn column(given: &Bound<'_, PyAny>, to: Option<&DataType>) -> PyResult<Array
     }
 }
 
-fn told_by(cells: &[Cell<'_>]) -> PyResult<DataType> {
+fn told_by(cells: &[Cell<'_>]) -> PyResult<Type> {
     const DECLARE: &str = "declare the columns with returns=";
     let mut found: Option<Kind> = None;
     for (kind, _) in cells.iter().flatten() {
@@ -202,15 +166,15 @@ fn told_by(cells: &[Cell<'_>]) -> PyResult<DataType> {
     }
     Ok(match found {
         None => return wrong(format!("it has no values to tell its type: {DECLARE}")),
-        Some(Kind::Bool) => DataType::Boolean,
-        Some(Kind::Int) => DataType::Int64,
-        Some(Kind::Float) => DataType::Float64,
-        Some(Kind::Str) => DataType::Utf8,
-        Some(Kind::Bytes) => DataType::Binary,
-        Some(Kind::Date) => DataType::Date32,
-        Some(Kind::Time) => TIME,
-        Some(Kind::Decimal) => DECIMAL,
-        Some(Kind::List) => list_of(told_by(&items_of(cells)?.1)?),
+        Some(Kind::Bool) => Type::Boolean,
+        Some(Kind::Int) => Type::Int(Int::I64),
+        Some(Kind::Float) => Type::Float(Float::F64),
+        Some(Kind::Str) => Type::Text,
+        Some(Kind::Bytes) => Type::Binary,
+        Some(Kind::Date) => Type::Date,
+        Some(Kind::Time) => Type::Time,
+        Some(Kind::Decimal) => Type::Decimal(Decimal::DEFAULT),
+        Some(Kind::List) => Type::List(Box::new(told_by(&items_of(cells)?.1)?)),
         Some(Kind::DateTime) => {
             let mut zoned =
                 cells.iter().flatten().map(|(_, value)| Ok::<_, PyErr>(!value.call_method0("utcoffset")?.is_none()));
@@ -220,7 +184,7 @@ fn told_by(cells: &[Cell<'_>]) -> PyResult<DataType> {
                     return wrong(format!("only some of its values have a timezone: {DECLARE}"));
                 }
             }
-            if first { timestamp_tz() } else { TIMESTAMP }
+            if first { Type::TimestampTz } else { Type::Timestamp(TimeUnit::Microsecond) }
         }
     })
 }
@@ -241,43 +205,43 @@ fn items_of<'py>(cells: &[Cell<'py>]) -> PyResult<(Vec<usize>, Vec<Cell<'py>>)> 
 
 fn each<'py, T>(
     cells: &[Cell<'py>],
-    to: &DataType,
+    to: &Type,
     takes: &[Kind],
     value: impl Fn(Kind, &Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<Option<T>>> {
     let one = |cell: &Cell<'py>| match cell {
         None => Ok(None),
         Some((kind, given)) if takes.contains(kind) => value(*kind, given).map(Some),
-        Some((kind, _)) => wrong(format!("a value is of type {}, not a {}", kind.name(), sql_type(to))),
+        Some((kind, _)) => wrong(format!("a value is of type {}, not a {to}", kind.name())),
     };
     cells.iter().map(one).collect()
 }
 
-fn of_cells(cells: &[Cell<'_>], to: &DataType) -> PyResult<ArrayRef> {
+fn of_cells(cells: &[Cell<'_>], to: &Type) -> PyResult<ArrayRef> {
     let values: ArrayRef = match to {
-        DataType::Boolean => Arc::new(BooleanArray::from(each(cells, to, &[Kind::Bool], |_, v| v.extract::<bool>())?)),
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+        Type::Boolean => Arc::new(BooleanArray::from(each(cells, to, &[Kind::Bool], |_, v| v.extract::<bool>())?)),
+        Type::Float(_) => {
             let float = |kind, v: &Bound<'_, PyAny>| match v.extract::<f64>() {
                 Ok(float) if kind != Kind::Int || v.eq(float)? => Ok(float),
                 _ => does_not_fit(to),
             };
             Arc::new(Float64Array::from(each(cells, to, &[Kind::Float, Kind::Int], float)?))
         }
-        to if to.is_integer() => {
+        Type::Int(Int::U64) => {
+            let int = |_, v: &Bound<'_, PyAny>| v.extract::<u64>().or_else(|_| does_not_fit(to));
+            Arc::new(UInt64Array::from(each(cells, to, &[Kind::Int], int)?))
+        }
+        Type::Int(_) => {
             let int = |_, v: &Bound<'_, PyAny>| v.extract::<i64>().or_else(|_| does_not_fit(to));
             Arc::new(Int64Array::from(each(cells, to, &[Kind::Int], int)?))
         }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            Arc::new(StringArray::from(each(cells, to, &[Kind::Str], |_, v| v.extract::<String>())?))
-        }
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => {
+        Type::Text => Arc::new(StringArray::from(each(cells, to, &[Kind::Str], |_, v| v.extract::<String>())?)),
+        Type::Binary => {
             let bytes = each(cells, to, &[Kind::Bytes], |_, v| Ok(v.extract::<PyBackedBytes>()?))?;
             Arc::new(bytes.iter().map(Option::as_deref).collect::<BinaryArray>())
         }
-        DataType::Date32 | DataType::Date64 => {
-            Arc::new(Date32Array::from(each(cells, to, &[Kind::Date], |_, v| Ok(days(v)? as i32))?))
-        }
-        DataType::Time32(_) | DataType::Time64(_) => {
+        Type::Date => Arc::new(Date32Array::from(each(cells, to, &[Kind::Date], |_, v| Ok(days(v)? as i32))?)),
+        Type::Time => {
             let time = |_, v: &Bound<'_, PyAny>| {
                 if !v.getattr("tzinfo")?.is_none() {
                     return wrong("a value has a timezone, and a TIME has none");
@@ -286,26 +250,28 @@ fn of_cells(cells: &[Cell<'_>], to: &DataType) -> PyResult<ArrayRef> {
             };
             Arc::new(Time64MicrosecondArray::from(each(cells, to, &[Kind::Time], time)?))
         }
-        DataType::Timestamp(_, zone) => {
-            let moment = |_, v: &Bound<'_, PyAny>| moment(v, zone.is_some());
-            let values = TimestampMicrosecondArray::from(each(cells, to, &[Kind::DateTime], moment)?);
-            Arc::new(values.with_timezone_opt(zone.clone()))
+        Type::Timestamp(_) => {
+            let values = each(cells, to, &[Kind::DateTime], |_, v| moment(v, false))?;
+            Arc::new(TimestampMicrosecondArray::from(values))
         }
-        DataType::Decimal128(precision, scale) => {
-            let digits = |_, v: &Bound<'_, PyAny>| unscaled(v, *precision, *scale);
-            let values = Decimal128Array::from(each(cells, to, &[Kind::Decimal, Kind::Int], digits)?);
-            let sized = values.with_precision_and_scale(*precision, *scale);
+        Type::TimestampTz => {
+            let values = each(cells, to, &[Kind::DateTime], |_, v| moment(v, true))?;
+            Arc::new(TimestampMicrosecondArray::from(values).with_timezone("UTC"))
+        }
+        Type::Decimal(size) => {
+            let digits = each(cells, to, &[Kind::Decimal, Kind::Int], |_, v| unscaled(v, *size))?;
+            let sized = Decimal128Array::from(digits).with_precision_and_scale(size.precision(), size.scale() as i8);
             Arc::new(sized.map_err(|e| PyValueError::new_err(e.to_string()))?)
         }
-        DataType::List(item) => {
+        Type::List(item) => {
             each(cells, to, &[Kind::List], |_, _| Ok(()))?;
             let (lengths, items) = items_of(cells)?;
-            let items = of_cells(&items, item.data_type())?;
+            let items = of_cells(&items, item)?;
             let there = NullBuffer::from_iter(cells.iter().map(Option::is_some));
-            let lists = ListArray::try_new(Arc::clone(item), OffsetBuffer::from_lengths(lengths), items, Some(there));
+            let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+            let lists = ListArray::try_new(item, OffsetBuffer::from_lengths(lengths), items, Some(there));
             Arc::new(lists.map_err(|e| PyValueError::new_err(e.to_string()))?)
         }
-        _ => return wrong(format!("a {} column cannot be made of Python values", sql_type(to))),
     };
     fitted(&values, to)
 }
@@ -338,7 +304,7 @@ fn moment(value: &Bound<'_, PyAny>, zoned: bool) -> PyResult<i64> {
     }
 }
 
-fn unscaled(value: &Bound<'_, PyAny>, precision: u8, scale: i8) -> PyResult<i128> {
+fn unscaled(value: &Bound<'_, PyAny>, size: Decimal) -> PyResult<i128> {
     let shown: String =
         value.call_method1("__format__", (if value.is_instance_of::<PyInt>() { "d" } else { "f" },))?.extract()?;
     let (negative, digits) = shown.strip_prefix('-').map_or((false, shown.as_str()), |digits| (true, digits));
@@ -346,21 +312,21 @@ fn unscaled(value: &Bound<'_, PyAny>, precision: u8, scale: i8) -> PyResult<i128
     if !whole.bytes().all(|b| b.is_ascii_digit()) {
         return wrong("a value is NaN or infinite, and no DECIMAL is");
     }
-    let (part, scale) = (part.trim_end_matches('0'), scale.max(0) as usize);
+    let (part, scale) = (part.trim_end_matches('0'), usize::from(size.scale()));
     if part.len() > scale {
         return wrong(format!("a value has more than {scale} decimal places"));
     }
     let digits = format!("{whole}{part:0<scale$}");
     let digits = digits.trim_start_matches('0');
-    if digits.len() > precision as usize {
-        return wrong(format!("a value has too many digits for a DECIMAL({precision},{scale})"));
+    if digits.len() > usize::from(size.precision()) {
+        return wrong(format!("a value has too many digits for a {}", Type::Decimal(size)));
     }
     let value: i128 = if digits.is_empty() { 0 } else { digits.parse().expect("at most 38 digits") };
     Ok(if negative { -value } else { value })
 }
 
 /// `None` where its `tolist` is to be read instead.
-fn of_numpy(array: &Bound<'_, PyAny>, to: Option<&DataType>) -> PyResult<Option<ArrayRef>> {
+fn of_numpy(array: &Bound<'_, PyAny>, to: Option<&Type>) -> PyResult<Option<ArrayRef>> {
     if array.getattr("ndim")?.extract::<usize>()? != 1 {
         return Ok(None);
     }
@@ -375,16 +341,16 @@ fn of_numpy(array: &Bound<'_, PyAny>, to: Option<&DataType>) -> PyResult<Option<
         }
         array = array.call_method1("filled", (dtype.getattr("type")?.call1(("NaT", "us"))?,))?;
     }
-    let fits = |to: &DataType| match kind {
-        'b' => matches!(to, DataType::Boolean),
-        'i' | 'u' => to.is_numeric(),
-        'f' => to.is_floating(),
-        'M' => matches!(to, DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)),
-        'm' => matches!(to, DataType::Time32(_) | DataType::Time64(_)),
+    let fits = |to: &Type| match kind {
+        'b' => matches!(to, Type::Boolean),
+        'i' | 'u' => matches!(to, Type::Int(_) | Type::Float(_) | Type::Decimal(_)),
+        'f' => matches!(to, Type::Float(_)),
+        'M' => matches!(to, Type::Date | Type::Timestamp(_)),
+        'm' => matches!(to, Type::Time),
         _ => true,
     };
     if let Some(to) = to.filter(|to| !fits(to)) {
-        return wrong(format!("its values are of type {}, not a {}", dtype.str()?, sql_type(to)));
+        return wrong(format!("its values are of type {}, not a {to}", dtype.str()?));
     }
     Ok(Some(match (kind, size) {
         ('b', _) => Arc::new(BooleanArray::from_iter(copied::<u8>(&array, "u1")?.iter().map(|v| Some(*v != 0)))),
@@ -432,7 +398,7 @@ fn counted(array: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<Option<i64>>> 
 fn moments(array: &Bound<'_, PyAny>, dtype: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
     Ok(match unit_of(dtype)?.as_str() {
         "Y" | "M" | "W" | "D" => {
-            let day = |day: i64| i32::try_from(day).or_else(|_| does_not_fit(&DataType::Date32));
+            let day = |day: i64| i32::try_from(day).or_else(|_| does_not_fit(&Type::Date));
             let days = counted(array, "M8[D]")?.into_iter().map(|days| days.map(day).transpose());
             Arc::new(Date32Array::from(days.collect::<PyResult<Vec<_>>>()?))
         }
@@ -453,7 +419,7 @@ fn times_of_day(array: &Bound<'_, PyAny>, dtype: &Bound<'_, PyAny>) -> PyResult<
     let nanos = unit == TimeUnit::Nanosecond;
     let counts = counted(array, if nanos { "m8[ns]" } else { "m8[us]" })?;
     if counts.iter().flatten().any(|count| !(0..per_day).contains(count)) {
-        return does_not_fit(&TIME);
+        return does_not_fit(&Type::Time);
     }
     Ok(if nanos {
         Arc::new(Time64NanosecondArray::from(counts))

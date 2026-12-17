@@ -41,7 +41,7 @@ impl RpcFunction for PyRpc {
         let steps = blocking(begin).await.map_err(|e| e.to_string())?.map_err(|e: PyErr| logged(&e))?;
         let answer =
             stream::try_unfold(steps, |mut steps| async { Ok(steps.next().await?.map(|batches| (batches, steps))) });
-        Ok((Arc::clone(&self.returns.schema), answer.boxed()))
+        Ok((Arc::clone(self.returns.columns.arrow()), answer.boxed()))
     }
 }
 

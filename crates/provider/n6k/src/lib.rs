@@ -229,9 +229,10 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
         let of = vec![("schema", schema.as_str().into()), ("table", name.as_str().into())];
         let (_, arrow) = socket.request(opened.ns, OP_TABLE_SCHEMA, of, free).await?;
         let remote = StreamReader::try_new(Cursor::new(arrow), None)?.schema();
-        let served = remote.fields().iter().map(|field| {
-            Column::of(field).map_err(|error| ColumnError { column: field.name().clone(), error })
-        });
+        let served = remote
+            .fields()
+            .iter()
+            .map(|field| Column::of(field).map_err(|error| ColumnError { column: field.name().clone(), error }));
         let served = match served.collect::<Result<Vec<_>, _>>() {
             Ok(served) => served,
             Err(error) => {

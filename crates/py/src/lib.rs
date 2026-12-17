@@ -5,7 +5,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::datafusion_common::ScalarValue;
-use n6k_fusion_core::functions::sql_type;
 use n6k_fusion_core::grants::{GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::QueuedFrame;
@@ -122,7 +121,7 @@ impl PyDatabase {
     /// Its tables, `(schema, name, is a view, [(column, SQL type)])`s, and its RPCs, `(schema, name, parameters)`s.
     fn described(&self) -> (Vec<DescribedTable>, Vec<DescribedRpc>) {
         let tables = self.inner.tables().into_iter().map(|table| {
-            let columns = table.arrow_schema.fields().iter().map(|f| (f.name().clone(), sql_type(f.data_type())));
+            let columns = table.columns.iter().map(|c| (c.name.clone(), c.data_type.to_string()));
             let is_view = self.inner.view(&table.schema, &table.name).is_some();
             (table.schema, table.name, is_view, columns.collect())
         });
