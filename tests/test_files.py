@@ -94,8 +94,8 @@ def test_bad_path_fails_at_opening(tmp_path: Path, server: Server, path: str, me
 
 
 def test_unsupported_column_fails_at_opening(tmp_path: Path, server: Server) -> None:
-    write(tmp_path / "a.parquet", id=[1], where=[{"x": 1}])
-    with pytest.raises(ValueError, match='main.events.*column "where": Struct.* is not a type n6k-fusion supports'):
+    write(tmp_path / "a.parquet", id=[1], where=pa.array([[("x", 1)]], pa.map_(pa.string(), pa.int64())))
+    with pytest.raises(ValueError, match='main.events.*column "where": Map.* is not a type n6k-fusion supports'):
         server.add("d", Files({"main.events": tmp_path / "a.parquet"}, grants=EVERYTHING))
         wait_until_open(server)
 
