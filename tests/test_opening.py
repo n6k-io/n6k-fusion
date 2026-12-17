@@ -101,13 +101,20 @@ def test_all_are_opened_at_once(server: Server, host: str) -> None:
     assert ids(connect(host, "ann/1")) == [1]
 
 
-async def test_wait_until_open_waits_for_all_and_names_each_that_failed(server: Server, slow: Slow) -> None:
+async def test_wait_until_open_waits_for_all_and_names_each_that_failed(
+    server: Server, server_url: str, slow: Slow
+) -> None:
     fails = Slow(fails="no luck")
     server.add("one", fails)
     server.add("two", slow)
     finalizing = asyncio.create_task(server.wait_until_open())
     fails.go.set()
-    await asyncio.sleep(0.1)
+    async with websockets.connect(f"ws://{server_url}/ws") as ws:
+        await hello(ws)
+        told = await asks(ws, 1, "one")
+        while told["t"] == PENDING:
+            told = (await recv(ws))[0]
+    assert told["t"] == ERR
     assert not finalizing.done()
     slow.go.set()
     with pytest.raises(ValueError) as failed:

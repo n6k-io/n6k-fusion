@@ -1,5 +1,4 @@
 import threading
-import time
 
 import duckdb
 import pyarrow as pa
@@ -60,9 +59,10 @@ def test_python_error_reaches_client(
 def test_interrupted_query_leaves_connection_usable(
     database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
-    release = threading.Event()
+    started, release = threading.Event(), threading.Event()
 
     def slow() -> pa.Table:
+        started.set()
         release.wait(20)
         return ITEMS
 
@@ -80,7 +80,7 @@ def test_interrupted_query_leaves_connection_usable(
     thread = threading.Thread(target=run)
     thread.start()
     try:
-        time.sleep(1)
+        assert started.wait(10)
         client.interrupt()
         thread.join(timeout=5)
         assert not thread.is_alive(), "interrupt did not stop the query"

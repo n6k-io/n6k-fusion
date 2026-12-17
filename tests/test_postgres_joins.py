@@ -66,18 +66,19 @@ def copies(
     return client
 
 
-@pytest.mark.parametrize("shape", SHAPES)
-def test_join_shape(copies: duckdb.DuckDBPyConnection, statements: Callable[[], list[str]], shape: str) -> None:
-    sql = SHAPES[shape]
-    expected = run_within(copies, sql.format(**{name: f"memory.{name}" for name in TABLES}))
-
+def test_join_shape(
+    copies: duckdb.DuckDBPyConnection, statements: Callable[[], list[str]], subtests: pytest.Subtests
+) -> None:
     def queries() -> list[str]:
         return [s for s in statements() if '"public"' in s]
 
-    before = len(queries())
-    got = run_within(copies, sql.format(**{name: f'"all".{table}' for name, table in TABLES.items()}))
-    if "ORDER BY" in sql.rpartition(")")[2]:
-        assert got == expected
-    else:
-        assert sorted(got, key=str) == sorted(expected, key=str)
-    assert len(queries()) - before == 1, queries()[before:]
+    for shape, sql in SHAPES.items():
+        with subtests.test(shape):
+            expected = run_within(copies, sql.format(**{name: f"memory.{name}" for name in TABLES}))
+            before = len(queries())
+            got = run_within(copies, sql.format(**{name: f'"all".{table}' for name, table in TABLES.items()}))
+            if "ORDER BY" in sql.rpartition(")")[2]:
+                assert got == expected
+            else:
+                assert sorted(got, key=str) == sorted(expected, key=str)
+            assert len(queries()) - before == 1, queries()[before:]

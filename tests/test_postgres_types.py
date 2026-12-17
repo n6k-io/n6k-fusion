@@ -47,14 +47,19 @@ def test_values_equal_what_postgres_has(
         assert [row[i + 1] for row in rows] == [row[i] for row in expected], name
 
 
-@pytest.mark.parametrize("name", TYPES)
 def test_one_column_alone(
-    typed: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, name: str
+    typed: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    subtests: pytest.Subtests,
 ) -> None:
     attach(server, server_url, client, public__types={"select": True})
-    expected = typed.execute(f"SELECT {in_postgres(name)} FROM public.types".encode()).fetchall()
-    rows = run_within(client, f"SELECT {in_duckdb(name)} FROM pg.public.types")
-    assert sorted(rows, key=str) == sorted(expected, key=str)
+    for name in TYPES:
+        with subtests.test(name):
+            expected = typed.execute(f"SELECT {in_postgres(name)} FROM public.types".encode()).fetchall()
+            rows = run_within(client, f"SELECT {in_duckdb(name)} FROM pg.public.types")
+            assert sorted(rows, key=str) == sorted(expected, key=str)
 
 
 MOMENTS = [

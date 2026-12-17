@@ -393,34 +393,34 @@ def test_demo2(database: PythonDatabase, server: Server, host: str, name: str) -
     assert sorted(map(repr, found)) == sorted(map(repr, expected)) and found
 
 
-@pytest.mark.parametrize(
-    "expression, described, value",
-    [
-        ("row_number() OVER (ORDER BY id)", "BIGINT", 1),
-        ("rank() OVER (ORDER BY id)", "BIGINT", 1),
-        ("NULL", "INTEGER", None),
-        ("now() > TIMESTAMP '2020-01-01'", "BOOLEAN", True),
-        ("CAST('2024-02-03' AS DATE)", "DATE", date(2024, 2, 3)),
-        ("date_trunc('month', DATE '2024-02-03')", None, datetime(2024, 2, 1)),
-        ("length(name)", None, 3),
-        ("name || '!'", "VARCHAR", "ann!"),
-        ("CAST(1.25 AS DECIMAL(10, 2))", "DECIMAL(10,2)", Decimal("1.25")),
-        ("[id, 2]", "BIGINT[]", [1, 2]),
-        ("CASE WHEN id = 1 THEN 'one' END", "VARCHAR", "one"),
-    ],
-)
-def test_types(
-    provider: Provider, server: Server, host: str, expression: str, described: str | None, value: object
-) -> None:
+EXPRESSIONS: list[tuple[str, str | None, object]] = [
+    ("row_number() OVER (ORDER BY id)", "BIGINT", 1),
+    ("rank() OVER (ORDER BY id)", "BIGINT", 1),
+    ("NULL", "INTEGER", None),
+    ("now() > TIMESTAMP '2020-01-01'", "BOOLEAN", True),
+    ("CAST('2024-02-03' AS DATE)", "DATE", date(2024, 2, 3)),
+    ("date_trunc('month', DATE '2024-02-03')", None, datetime(2024, 2, 1)),
+    ("length(name)", None, 3),
+    ("name || '!'", "VARCHAR", "ann!"),
+    ("CAST(1.25 AS DECIMAL(10, 2))", "DECIMAL(10,2)", Decimal("1.25")),
+    ("[id, 2]", "BIGINT[]", [1, 2]),
+    ("CASE WHEN id = 1 THEN 'one' END", "VARCHAR", "one"),
+]
+
+
+def test_types(provider: Provider, server: Server, host: str, subtests: pytest.Subtests) -> None:
     made = provider.make(ROWS[:1])
-    made.view("main.v")(lambda: f"SELECT {expression} AS x, id FROM main.items")
+    for i, (expression, _, _) in enumerate(EXPRESSIONS):
+        made.add_view(f"main.v{i}", f"SELECT {expression} AS x, id FROM main.items", grants={"select": True})
     server.add("d", made)
     client = connect(host, "ann/1")
-    assert run_within(client, "SELECT x FROM d.main.v WHERE id = 1") == [(value,)]
-    if described is not None:
-        assert run_within(client, "DESCRIBE d.main.v")[0][1] == described
-    if value is not None:
-        assert run_within(client, "SELECT id FROM d.main.v WHERE x IS NOT NULL") == [(1,)]
+    for i, (expression, described, value) in enumerate(EXPRESSIONS):
+        with subtests.test(expression):
+            assert run_within(client, f"SELECT x FROM d.main.v{i} WHERE id = 1") == [(value,)]
+            if described is not None:
+                assert run_within(client, f"DESCRIBE d.main.v{i}")[0][1] == described
+            if value is not None:
+                assert run_within(client, f"SELECT id FROM d.main.v{i} WHERE x IS NOT NULL") == [(1,)]
 
 
 def test_of_no_table(database: PythonDatabase, server: Server, host: str) -> None:

@@ -1,5 +1,6 @@
 """A client's transaction is one Postgres transaction: one snapshot, and nothing left behind."""
 
+import threading
 import time
 from collections.abc import Callable
 
@@ -11,6 +12,7 @@ from helpers import (
     PG,
     PG_DATABASE,
     add_postgres,
+    assert_eventually_equals,
     count_open_transactions,
     run_within,
     settles,
@@ -123,17 +125,21 @@ def test_interrupt_stops_the_query(pg: duckdb.DuckDBPyConnection, admin: psycopg
         pg.execute("BEGIN")
         run_within(pg, "SELECT count(*) FROM pg.public.orders")
         locker.execute("LOCK TABLE public.users IN ACCESS EXCLUSIVE MODE")
-        import threading
 
-        timer = threading.Timer(1, pg.interrupt)
-        timer.start()
+        def waiting() -> object:
+            sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'"
+            return admin.execute(sql, [PG_DATABASE]).fetchone()
+
+        def interrupt() -> None:
+            assert_eventually_equals(waiting, (1,))
+            pg.interrupt()
+
+        interrupting = threading.Thread(target=interrupt)
+        interrupting.start()
         with pytest.raises(duckdb.InterruptException):
             run_within(pg, COUNT)
-        waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'"
-        deadline = time.monotonic() + 5
-        while admin.execute(waiting, [PG_DATABASE]).fetchone() != (0,):
-            assert time.monotonic() < deadline, "the cancelled read still waits in Postgres"
-            time.sleep(0.05)
+        interrupting.join()
+        assert_eventually_equals(waiting, (0,))
     assert settles(admin)
 
 

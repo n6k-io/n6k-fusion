@@ -58,11 +58,12 @@ def test_hidden_rows_do_not_fail(client: duckdb.DuckDBPyConnection) -> None:
     assert run_within(client, "SELECT sum(name::INTEGER) FROM d.main.v") == [(3,)]
 
 
-@pytest.mark.parametrize("probe", PROBES)
-def test_an_error_tells_of_no_hidden_row(client: duckdb.DuckDBPyConnection, probe: str) -> None:
-    hit, miss = (outcome(client, PROBES[probe].format(v=v)) for v in ("TOPSECRET", "NOPE"))
-    assert miss[0] == "ok", miss
-    assert hit == miss
+def test_an_error_tells_of_no_hidden_row(client: duckdb.DuckDBPyConnection, subtests: pytest.Subtests) -> None:
+    for probe, sql in PROBES.items():
+        with subtests.test(probe):
+            hit, miss = (outcome(client, sql.format(v=v)) for v in ("TOPSECRET", "NOPE"))
+            assert miss[0] == "ok", miss
+            assert hit == miss
 
 
 FAILING = {

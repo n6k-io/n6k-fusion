@@ -2,7 +2,9 @@
 
 import contextlib
 import gc
+import logging
 import math
+import re
 import socket
 import threading
 import time
@@ -259,9 +261,12 @@ def remote(url: str, server: Server, host: str) -> duckdb.DuckDBPyConnection:
     return connect(host, "ann/1")
 
 
-@pytest.mark.parametrize("sql", QUERIES)
-def test_same_answers(remote: duckdb.DuckDBPyConnection, local: duckdb.DuckDBPyConnection, sql: str) -> None:
-    assert nan_comparable(run_within(remote, sql)) == nan_comparable(local.execute(sql).fetchall())
+def test_same_answers(
+    remote: duckdb.DuckDBPyConnection, local: duckdb.DuckDBPyConnection, subtests: pytest.Subtests
+) -> None:
+    for sql in QUERIES:
+        with subtests.test(sql):
+            assert nan_comparable(run_within(remote, sql)) == nan_comparable(local.execute(sql).fetchall())
 
 
 @pytest.mark.parametrize(
@@ -362,45 +367,6 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     for column in TYPES:
         sql = f"SELECT n FROM d.types WHERE {column} = {as_served(column)}"
         assert run_within(client, sql) == [(1,)], column
-
-
-HIDING = {
-    "table": "main.big",
-    "view with a filter in its grant": "main.granted",
-    "view with a filter in its SQL": "main.narrowed",
-}
-
-
-@pytest.fixture(params=["cat = 'x'", "upper(cat) = 'X'"], ids=["cheap filter", "dear filter"])
-def big(
-    request: pytest.FixtureRequest, of_duckdb: OfDuckDB, server: Server, host: str
-) -> duckdb.DuckDBPyConnection:
-    """Row 2 is hidden, and its ``h`` is more than a DECIMAL(38,0) holds. DuckDB tries a cheap filter first."""
-    visible = request.param
-    of_duckdb.con.execute("CREATE TABLE src.big (id INTEGER, name VARCHAR, cat VARCHAR, h HUGEINT)")
-    of_duckdb.con.execute(f"INSERT INTO src.big VALUES (1, 'ann', 'x', 1), (2, 'TOPSECRET', 'y', {2**127 - 1})")
-    provider = N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING)
-    provider.add_view("granted", "SELECT * FROM big", grants={"select": visible})
-    provider.add_view("narrowed", f"SELECT * FROM big WHERE {visible}", grants={"select": True})
-    provider.add_view("shown", "SELECT * FROM big", grants={"select": True})
-    server.add("d", provider, grants={"*": {"select": True}, "main.big": {"select": visible}})
-    return connect(host, "ann/1")
-
-
-def test_hugeint_that_does_not_fit_is_an_error(big: duckdb.DuckDBPyConnection) -> None:
-    with pytest.raises(duckdb.Error, match="(?i)cast|convert|range|decimal"):
-        run_within(big, "SELECT h FROM d.shown WHERE id = 2")
-
-
-@pytest.mark.parametrize("hiding", HIDING)
-@pytest.mark.parametrize("condition", ["h > 0 AND name = '{}'", "name = '{}' AND h > 0"])
-def test_hidden_hugeint_that_does_not_fit_is_not_told_of(
-    big: duckdb.DuckDBPyConnection, hiding: str, condition: str
-) -> None:
-    table = HIDING[hiding]
-    assert run_within(big, f"SELECT id, h FROM d.{table} WHERE h > 0") == [(1, 1)]
-    for name in ("TOPSECRET", "NOPE"):
-        assert run_within(big, f"SELECT id FROM d.{table} WHERE {condition.format(name)}") == [], name
 
 
 def test_table_of_a_type_not_served(
@@ -720,6 +686,7 @@ class Cut:
         self.sockets: list[socket.socket] = []
         self.flows = threading.Event()
         self.flows.set()
+        self.held = threading.Event()
         self.open = True
         threading.Thread(target=self.accept, daemon=True).start()
         self.url = f"n6k://127.0.0.1:{self.listener.getsockname()[1]}/{self.to[2]}"
@@ -742,6 +709,8 @@ class Cut:
     def forward(self, one: socket.socket, other: socket.socket) -> None:
         try:
             while data := one.recv(1 << 16):
+                if not self.flows.is_set():
+                    self.held.set()
                 self.flows.wait()
                 other.sendall(data)
         except OSError:
@@ -815,27 +784,44 @@ def test_what_cannot_be_connected_to(url: str, server: Server) -> None:
         wait_until_open(server)
 
 
-def test_lost_connection(url: str, server: Server, host: str, through: Callable[[str], Cut]) -> None:
+def cut_until_noticed(cut: Cut, caplog: pytest.LogCaptureFixture) -> None:
+    def sockets(said: str) -> set[str]:
+        return set(re.findall(rf"socket (\d+): {said}", caplog.text))
+
+    connected = sockets("connect done")
+    assert connected - sockets("over")
+    cut.cut()
+    assert_eventually_equals(lambda: connected - sockets("over"), set())
+
+
+def test_lost_connection(
+    url: str, server: Server, host: str, through: Callable[[str], Cut], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, "n6k_fusion.remote")
     cut = through(url)
     server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     client = connect(host, "ann/1")
     count = "SELECT count(*) FROM d.items"
     assert run_within(client, count) == [(5,)]
-    cut.cut()
-    time.sleep(0.2)
+    cut_until_noticed(cut, caplog)
     assert run_within(client, count) == [(5,)]
     client.execute("BEGIN")
     run_within(client, "INSERT INTO d.items (id) VALUES (6)")
-    cut.cut()
-    time.sleep(0.2)
+    cut_until_noticed(cut, caplog)
     with pytest.raises(duckdb.Error, match="COMMIT.*may or may not|cannot be reached"):
         client.execute("COMMIT")
     assert run_within(client, count) == [(5,)]
 
 
 def test_commit_elsewhere_when_a_remote_it_read_is_lost(
-    url: str, server: Server, host: str, through: Callable[[str], Cut], admin: psycopg.Connection
+    url: str,
+    server: Server,
+    host: str,
+    through: Callable[[str], Cut],
+    admin: psycopg.Connection,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.DEBUG, "n6k_fusion.remote")
     cut = through(url)
     server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     add_postgres(server, "pg", public__users=ALL_ROWS)
@@ -844,8 +830,7 @@ def test_commit_elsewhere_when_a_remote_it_read_is_lost(
     client.execute("BEGIN")
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
     run_within(client, "INSERT INTO pg.public.users VALUES (9, 'ida', 1)")
-    cut.cut()
-    time.sleep(0.2)
+    cut_until_noticed(cut, caplog)
     client.execute("COMMIT")
     assert admin.execute("SELECT count(*) FROM public.users").fetchone() == (4,)
 
@@ -928,7 +913,7 @@ def test_sync_that_waits_holds_up_no_one(url: str, server: Server, host: str, th
     cut.flows.clear()
     syncing = threading.Thread(target=provider.sync, daemon=True)  # type: ignore[attr-defined]
     syncing.start()
-    time.sleep(0.2)
+    assert cut.held.wait(5)
     began = time.monotonic()
     server.set_grants("d", {"main.items": {"select": True}})
     assert time.monotonic() - began < 1 and syncing.is_alive()

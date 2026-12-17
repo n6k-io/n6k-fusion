@@ -82,9 +82,10 @@ class Endless:
     def __init__(self) -> None:
         self.go = threading.Semaphore(0)
         self.given = 0
-        self.ended = threading.Event()
+        self.begun, self.ended = threading.Event(), threading.Event()
 
     def sync(self) -> Iterator[pa.Table]:
+        self.begun.set()
         try:
             while True:
                 while not self.go.acquire(timeout=0.02):
@@ -96,6 +97,7 @@ class Endless:
             self.ended.set()
 
     async def later(self) -> AsyncIterator[pa.Table]:
+        self.begun.set()
         try:
             while True:
                 while not self.go.acquire(blocking=False):
@@ -136,7 +138,7 @@ async def test_it_is_stopped(endless: Endless, host: str, how: str, started: boo
         endless.go.release()
         assert await call.take() == [0]
     else:
-        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(endless.begun.wait, 5)
     if how == "cancel":
         await call.cancel()
         assert await call.take() == END
@@ -151,7 +153,8 @@ async def test_slow_client_holds_it_back(endless: Endless, host: str) -> None:
     call = Call(await opened(host))
     await call.start("f")
     assert await call.take() == SCHEMA
-    await asyncio.sleep(0.3)
+    await asyncio.to_thread(until, lambda: endless.given >= 9)
+    await asyncio.sleep(0.1)
     # Eight are sent on credit, and one waits for it.
     assert endless.given == 9
     for n in range(8):
