@@ -83,8 +83,11 @@ impl Columns {
     }
 
     /// With why each may not be read as it is, by its place.
-    pub fn with_reasons(self, reasons: Vec<Option<TypeError>>) -> Self {
-        let columns = self.iter().zip(reasons).map(|(column, unsupported)| Column { unsupported, ..column.clone() });
+    pub fn with_reasons(self, reasons: Vec<Option<ColumnError>>) -> Self {
+        let columns = self
+            .iter()
+            .zip(reasons)
+            .map(|(column, reason)| Column { unsupported: reason.map(|reason| reason.error), ..column.clone() });
         Self::new(columns.collect())
     }
 

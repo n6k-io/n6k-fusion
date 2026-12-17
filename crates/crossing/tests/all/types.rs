@@ -266,6 +266,39 @@ fn intervals_are_not_compared() {
 }
 
 #[test]
+fn unsupported_type_is_read_only_as_text() {
+    run(async {
+        let held = datafusion::arrow::compute::cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16);
+        let (mut client, inserted) = client_of(&held.unwrap()).await;
+        let text = nullable_type("string");
+        let bare = client.alone(1, &plans::query(read(&text), 1)).await.unwrap_err();
+        let mut sorted = plans::select(read(&text), 1, &[cast(field(0), &text)]);
+        sorted["project"]["input"] = json!({ "sort": { "input": read(&text), "sorts": [
+            { "expr": field(0), "direction": "SORT_DIRECTION_ASC_NULLS_LAST" }
+        ] } });
+        let sorted = client.alone(1, &plans::query(sorted, 1)).await.unwrap_err();
+        for error in [bare, sorted] {
+            assert!(error.contains("column \"v\": Float16 is not a type n6k-fusion supports yet"), "{error}");
+        }
+        let select = plans::select(read(&text), 1, &[cast(field(0), &text)]);
+        let rows = client.alone(1, &plans::query(select, 1)).await.unwrap();
+        let expected: ArrayRef = Arc::new(StringArray::from(vec![Some("1.5"), None]));
+        assert_holds(&rows, &expected, &text);
+
+        let mut insert = async |values: Vec<Option<&str>>| {
+            let sent: ArrayRef = Arc::new(StringArray::from(values));
+            let link = client.link(1, None);
+            client.insert_with(link, &insert(&text), &ipc(&Holds::new(&sent).held));
+            client.reply(link).await?;
+            client.end(link, "COMMIT").await
+        };
+        assert!(insert(vec![Some("2.5")]).await.unwrap_err().contains("column \"v\": Float16 is not a type"));
+        insert(vec![None]).await.unwrap();
+        assert_eq!(inserted.lock().unwrap().len(), 1);
+    });
+}
+
+#[test]
 fn struct_literals_are_refused() {
     run(async {
         let (mut client, _) = client_of(&(Arc::new(Int64Array::from(vec![1])) as _)).await;

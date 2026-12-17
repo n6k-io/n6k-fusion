@@ -128,7 +128,7 @@ impl<'a> Reader<'a> {
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
         let reasons = given_by(&logical, &|scan| self.columns_of(&scan.table_name))?;
-        refuse_any(logical.schema(), &reasons)?;
+        refuse_any(&reasons)?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
 

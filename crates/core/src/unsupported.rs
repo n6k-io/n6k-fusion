@@ -11,17 +11,20 @@ use datafusion::logical_expr::{Cast, Distinct, Expr, JoinType, LogicalPlan, Tabl
 
 use crate::types::{ColumnError, Columns, Type, TypeError};
 
-/// Why each column may not be read as it is, by its place; `None` for one that may.
-pub type Reasons = Vec<Option<TypeError>>;
+/// Why each column may not be read as it is, by its place; `None` for one that may. They name the table's column.
+pub type Reasons = Vec<Option<ColumnError>>;
 
 pub fn reasons_of(columns: &Columns, schema: &DFSchema) -> Reasons {
-    schema.fields().iter().map(|field| columns.get(field.name())?.unsupported.clone()).collect()
+    let reason = |name: &String| {
+        let error = columns.get(name)?.unsupported.clone()?;
+        Some(ColumnError { column: name.clone(), error })
+    };
+    schema.fields().iter().map(|field| reason(field.name())).collect()
 }
 
-/// An error for the first of `reasons`, which are of the columns of `schema`.
-pub fn refuse_any(schema: &DFSchema, reasons: &Reasons) -> Result<()> {
-    let found = schema.fields().iter().zip(reasons).find_map(|(field, reason)| Some((field, reason.clone()?)));
-    found.map_or(Ok(()), |(field, error)| Err(ColumnError { column: field.name().clone(), error }.into()))
+/// The first of `reasons`, as an error.
+pub fn refuse_any(reasons: &Reasons) -> Result<()> {
+    reasons.iter().flatten().next().map_or(Ok(()), |reason| Err(reason.clone().into()))
 }
 
 /// An error if `expr`, over the columns of `schema`, reads one of them as it is.
@@ -41,7 +44,7 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn reason(&self, column: &Column) -> Option<&'a TypeError> {
+    fn reason(&self, column: &Column) -> Option<&'a ColumnError> {
         self.reasons.get(self.schema.maybe_index_of_column(column)?)?.as_ref()
     }
 }
@@ -53,11 +56,11 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn outer_reason(&self, column: &Column) -> Option<&TypeError> {
+    fn outer_reason(&self, column: &Column) -> Option<&ColumnError> {
         self.outer.iter().rev().find_map(|(schema, reasons)| Scope { schema, reasons }.reason(column))
     }
 
-    fn reason<'r>(&'r self, expr: &Expr, scope: &'r Scope<'_>) -> Option<&'r TypeError> {
+    fn reason<'r>(&'r self, expr: &Expr, scope: &'r Scope<'_>) -> Option<&'r ColumnError> {
         match expr {
             Expr::Column(column) => scope.reason(column),
             Expr::OuterReferenceColumn(_, column) => self.outer_reason(column),
@@ -133,25 +136,19 @@ impl Walk<'_> {
             },
             LogicalPlan::Distinct(Distinct::On(_)) | LogicalPlan::Aggregate(_) => vec![None; width],
             _ => {
-                refuse_any(&schema, &reasons)?;
+                refuse_any(&reasons)?;
                 vec![None; width]
             }
         })
     }
 
     fn check(&self, expr: &Expr, scope: &Scope<'_>) -> Result<()> {
-        let read_as_it_is = |expr: &Expr, reason: &TypeError| {
-            let column = match expr {
-                Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => column.name.clone(),
-                other => other.schema_name().to_string(),
-            };
-            Err(ColumnError { column, error: reason.clone() }.into())
-        };
         expr.apply(|e| {
             let allowed = match e {
                 Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
                     let is_text = Type::try_from(field.as_ref()) == Ok(Type::Text);
-                    is_text && matches!(self.reason(expr, scope), Some(TypeError::OnlyAsText(_)))
+                    is_text
+                        && matches!(self.reason(expr, scope), Some(ColumnError { error: TypeError::OnlyAsText(_), .. }))
                 }
                 Expr::IsNull(expr) | Expr::IsNotNull(expr) => self.reason(expr, scope).is_some(),
                 Expr::AggregateFunction(call) if call.func.name() == "count" && !call.params.distinct => {
@@ -174,12 +171,12 @@ impl Walk<'_> {
                 outer.push((Arc::new(scope.schema.clone()), scope.reasons.clone()));
                 let given = Walk { tables: self.tables, outer }.plan(&subquery.subquery)?;
                 if !matches!(e, Expr::Exists(_)) {
-                    refuse_any(subquery.subquery.schema(), &given)?;
+                    refuse_any(&given)?;
                 }
             }
             match e {
                 Expr::Column(_) | Expr::OuterReferenceColumn(..) => match self.reason(e, scope) {
-                    Some(reason) => read_as_it_is(e, reason),
+                    Some(reason) => Err(reason.clone().into()),
                     None => Ok(TreeNodeRecursion::Continue),
                 },
                 _ => Ok(TreeNodeRecursion::Continue),

@@ -128,7 +128,7 @@ pub fn info(table: &str, schema: &SchemaRef, verbs: &[&'static str]) -> TableInf
     TableInfo {
         schema: "main".to_owned(),
         name: table.to_owned(),
-        columns: Columns::try_from(schema.as_ref()).unwrap(),
+        columns: Columns::of_table(schema),
         primary_keys: vec!["id".to_owned()],
         unique_keys: Vec::new(),
         row_ids: true,
