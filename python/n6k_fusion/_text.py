@@ -13,7 +13,7 @@ class TextSession:
         self.context = context
         """Who the client is, as ``n6k_fusion.context()`` has it."""
         self.capabilities = capabilities
-        """Those of ``mcp`` and ``jsonrpc`` it was granted: what it offered and ``serve`` has a handler for."""
+        """Those of ``mcp`` and ``jsonrpc`` it was granted: what it offered and ``handle`` has a handler for."""
         self._send = send
         self._messages: asyncio.Queue[str] = asyncio.Queue(WAITING)
         self._over = False

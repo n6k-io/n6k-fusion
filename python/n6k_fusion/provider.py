@@ -3,9 +3,12 @@ import logging
 import threading
 import weakref
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, NamedTuple
 
 from n6k_fusion import _core
+from n6k_fusion._members import View
 from n6k_fusion.grants import Grants, Specs, Verbs, specs_of, split_name
 
 if TYPE_CHECKING:
@@ -17,6 +20,16 @@ Problems = list[tuple[str, str]]
 ViewFn = Callable[[], str]
 
 _ALL: Specs = [(None, [(verb, None, None) for verb in ("select", "insert", "update", "delete", "call")])]
+
+
+class Description(NamedTuple):
+    """What a provider has, by ``schema.name``."""
+
+    tables: dict[str, dict[str, str]]
+    """The SQL type of each column."""
+    views: dict[str, dict[str, str]]
+    rpcs: dict[str, list[str]]
+    """The names of the parameters."""
 
 
 class Change(NamedTuple):
@@ -42,8 +55,12 @@ def warn(changes: list[Change], gone: Problems) -> None:
             _log.warning("%s: not serving %s: %s", change.name, of, why)
 
 
+def why_of(exc: BaseException) -> str:
+    return str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
+
+
 class Provider:
-    """What ``Server.add`` serves: ``Postgres``, ``Files``, ``Functions``, a ``CustomProvider`` of your own, or what
+    """What ``Server.add`` serves: ``Postgres``, ``Files``, ``PythonDatabase``, a ``CustomProvider`` of your own, or what
     another server serves (``Server.provider``). One may be added to several servers, or to one under several names.
 
     Its grants (``{"schema.name": {verb: True | False | "filter"}}``) are all that a client reaches: ``select``,
@@ -55,7 +72,7 @@ class Provider:
     ``{"using": "filter", "check": "filter"}``: the rows it reaches, and what they must be afterwards. Without
     ``check``, ``using`` is for both; without ``using``, it reaches every row. An ``insert`` may be
     ``{"check": "filter"}``. ``update`` and ``delete`` need ``select`` granted too, and reach only the rows its filter
-    keeps as well. What they name must exist when it is added to a server, and their filters fit it."""
+    keeps as well. What they name must exist when a server opens it, and their filters fit it."""
 
     def __init__(self, grants: Grants | None) -> None:
         self._grants: Specs = specs_of(grants or {})
@@ -67,9 +84,38 @@ class Provider:
         self._serving: list[tuple[weakref.ref[Server], str]] = []
         # Those it was ever added to: a transaction may commit after ``Server.remove``.
         self._servers: list[weakref.ref[Server]] = []
+        # Of each server it is being added to (``_Served.opening``).
+        self._openings: list[Future[str | None]] = []
+        self._opener: int | None = None
+        self._failure: str | None = None
 
     def _open(self) -> _core.Database:
         raise NotImplementedError
+
+    def _ready(self) -> None:
+        """Waits for what ``_open`` needs, without the lock."""
+
+    def _add_opening(self, opening: Future[str | None]) -> None:
+        self._openings = [*(one for one in self._openings if not one.done()), opening]
+
+    @contextmanager
+    def _opened_here(self) -> Iterator[None]:
+        """With the lock."""
+        self._opener = threading.get_ident()
+        try:
+            yield
+        finally:
+            self._opener = None
+
+    @contextmanager
+    def _settled(self) -> Iterator[None]:
+        """Holds the lock, once each server this was added to has opened it or failed to. But a host's function that is
+        called to open it may change it."""
+        if self._opener != threading.get_ident():
+            wait(self._openings)
+            self._ready()
+        with self._lock:
+            yield
 
     def _reopen(self, database: _core.Database) -> tuple[_core.Database, Problems]:
         reopened: tuple[_core.Database, Problems] = database.reopened()
@@ -78,7 +124,30 @@ class Provider:
     def _served(self) -> list[tuple[Server, str]]:
         return [(server, name) for ref, name in self._serving if (server := ref()) is not None]
 
+    def start_serving(self, server: Server, name: str) -> None:
+        """With the lock."""
+        self._serving.append((weakref.ref(server), name))
+
+    def stop_serving(self, server: Server, name: str) -> None:
+        """With the lock."""
+        self._serving = [(ref, n) for ref, n in self._serving if (ref(), n) != (server, name)]
+
+    def fail(self, exc: BaseException) -> None:
+        """Refuses every client's statements on this with what went wrong, wherever it is served."""
+        with self._lock:
+            self._failure = why_of(exc)
+            for server, name in self._served():
+                server.fail(name, self._failure)
+
+    def raise_if_failed(self) -> None:
+        if self._failure is not None:
+            raise ValueError(self._failure)
+
     def _current(self) -> _core.Database | None:
+        self.raise_if_failed()
+        return self._last()
+
+    def _last(self) -> _core.Database | None:
         return next((server._databases[name].database for server, name in self._served()), None)
 
     def _includes(self) -> list[str]:
@@ -108,7 +177,7 @@ class Provider:
         # That there is no such table to grant says less than why the view is not there.
         return governed, list({**dict(problems), **dict(unfit)}.items())
 
-    def view(self, name: str, *, grants: Verbs | None = None) -> Callable[[ViewFn], ViewFn]:
+    def view(self, name: str, *, grants: Verbs | None = None) -> Callable[[ViewFn], View]:
         """A decorator of a function that gives the SQL of a view: one ``SELECT``, as DataFusion reads it, over the tables
         of this and the views before it, as ``schema.name`` or, in ``main``, ``name``. It is called once, here. A view is
         read only, and its columns are those of its ``SELECT``.
@@ -120,11 +189,12 @@ class Provider:
         another server serves (``Server.provider``) shows here only what that server grants.
 
         Where it is served already, attached clients are told. SQL or a grant that does not fit fails here; where it is
-        not yet served, when it is added to a server (``Functions``: here)."""
+        not yet served, when a server opens it (``Server.finalize``). Of a ``PythonDatabase`` here too, unless a table's
+        columns are not known yet."""
 
-        def add(fn: ViewFn) -> ViewFn:
+        def add(fn: ViewFn) -> View:
             self._add_view(name, fn(), {"select": True} if grants is None else grants)
-            return fn
+            return View(self, *split_name(name))
 
         return add
 
@@ -139,7 +209,7 @@ class Provider:
         if unfit := [verb for verb, rows in (verbs or {}).items() if verb != "select" and rows is not False]:
             raise ValueError(f"{added}: a view is read only, and {unfit[0]} cannot be granted")
         own = [] if verbs is None else specs_of({added: verbs})
-        with self._lock:
+        with self._settled():
             before = self._views, self._grants
             self._views = [*self._views, (*of, sql)]
             self._grants = [*self._grants, *own]
@@ -152,13 +222,25 @@ class Provider:
                 self._views, self._grants = before
                 raise
 
+    def describe(self) -> Description:
+        """All it has, whatever its grants; of ``Server.provider``, what that server grants. One not yet served is opened to find out, so ``Postgres`` and ``ConnectN6k``
+        connect. That blocks: from async code, use ``asyncio.to_thread``."""
+        with self._settled():
+            database, _ = (self._current() or self._open()).viewed(self._views)
+        listed, rpcs = database.described()
+        tables: dict[str, dict[str, str]] = {}
+        views: dict[str, dict[str, str]] = {}
+        for schema, name, is_view, columns in listed:
+            (views if is_view else tables)[f"{schema}.{name}"] = dict(columns)
+        return Description(tables, views, {f"{schema}.{name}": names for schema, name, names in rpcs})
+
     def set_grants(self, grants: Grants) -> None:
         """Replaces all the grants of this, those given with a table or an RPC too, from each client's next statement on.
         Attached clients are told. A table that a server's own grants then no longer fit is logged and not served there."""
         specs = specs_of(grants)
         # What fits no longer for another reason must not keep the owner from taking a grant back.
         named = {"*" if on is None else ".".join(on) for on, _ in specs}
-        with self._lock:
+        with self._settled():
             before = self._grants, self._passes
             self._grants, self._passes = specs, False
             try:
@@ -196,7 +278,7 @@ class Provider:
         return changes
 
     def _sync(self) -> None:
-        with self._lock:
+        with self._settled():
             before = self._current()
             if before is None:
                 return

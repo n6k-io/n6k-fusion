@@ -8,16 +8,20 @@ import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from typing import Any
 
-import pyarrow as pa
-
 _log = logging.getLogger(__name__)
 
-Check = Callable[[object], pa.Table]
-Outcome = tuple[pa.Table | None, BaseException | None]
+Outcome = tuple[object, BaseException | None]
 
 
 def is_async(fn: Callable[..., object]) -> bool:
     return inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
+
+
+def _given(what: str, rows: object) -> object:
+    # `None` says there are no more.
+    if rows is None:
+        raise TypeError(f"{what} returned None, not a dict of columns or an Arrow table")
+    return rows
 
 
 def _each(fn: Callable[..., Any], values: dict[str, object]) -> Iterator[object]:
@@ -37,15 +41,15 @@ class Steps:
 
     is_async = False
 
-    def __init__(self, fn: Callable[..., object], values: dict[str, object], check: Check) -> None:
+    def __init__(self, fn: Callable[..., object], values: dict[str, object], what: str) -> None:
         self._results = _each(fn, values)
-        self._check = check
+        self._what = what
         # One for all steps, as a generator has in one thread.
         self._context = contextvars.copy_context()
         self._running = threading.Lock()
         self._stopped = False
 
-    def next(self) -> pa.Table | None:
+    def next(self) -> object:
         """``None`` at the end."""
         try:
             with self._running:
@@ -54,9 +58,9 @@ class Steps:
             if self._stopped:
                 self._close()
 
-    def _step(self) -> pa.Table | None:
+    def _step(self) -> object:
         for rows in self._results:
-            return self._check(rows)
+            return _given(self._what, rows)
         return None
 
     def stop(self) -> None:
@@ -81,21 +85,21 @@ class AsyncSteps:
     is_async = True
 
     def __init__(
-        self, loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], values: dict[str, object], check: Check
+        self, loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], values: dict[str, object], what: str
     ) -> None:
         self._loop = loop
         self._results = fn(**values) if inspect.isasyncgenfunction(fn) else _each_async(fn, values)
-        self._check = check
+        self._what = what
         self._context = contextvars.copy_context()
-        self._asked: asyncio.Queue[Callable[[pa.Table | None, BaseException | None], None]] = asyncio.Queue()
+        self._asked: asyncio.Queue[Callable[[object, BaseException | None], None]] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
         self._stopped = False
 
-    def ask(self, answer: Callable[[pa.Table | None, BaseException | None], None]) -> None:
+    def ask(self, answer: Callable[[object, BaseException | None], None]) -> None:
         """``answer(rows, error)`` is called on the loop; ``rows`` is ``None`` at the end. From any thread."""
         self._loop.call_soon_threadsafe(self._ask, answer)
 
-    def _ask(self, answer: Callable[[pa.Table | None, BaseException | None], None]) -> None:
+    def _ask(self, answer: Callable[[object, BaseException | None], None]) -> None:
         self._asked.put_nowait(answer)
         if self._task is None:
             self._task = self._loop.create_task(self._run(), context=self._context)
@@ -135,7 +139,7 @@ class AsyncSteps:
 
     async def _step(self, step: Awaitable[object]) -> Outcome:
         try:
-            return self._check(await step), None
+            return _given(self._what, await step), None
         except StopAsyncIteration:
             return None, None
         except asyncio.CancelledError as exc:

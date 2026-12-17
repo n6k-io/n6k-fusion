@@ -47,7 +47,8 @@ pub fn serving_until_idle<const N: usize>(
 /// `databases`, served by `served`, which has none.
 pub fn serving_by<const N: usize>(served: Served, databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
     for (name, database) in databases {
-        served.add(name, database, Vec::new()).unwrap();
+        let entry = served.add(name, Vec::new()).unwrap();
+        served.opened(name, &entry, database);
     }
     Arc::new(served)
 }

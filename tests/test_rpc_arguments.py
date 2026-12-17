@@ -10,7 +10,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import AWKWARD, run_within
-from n6k_fusion import Functions
+from n6k_fusion import PythonDatabase
 
 NOTHING = pa.schema([pa.field("x", pa.int64())])
 ID = UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
@@ -20,7 +20,7 @@ Ask = Callable[[str], object]
 
 
 @pytest.fixture
-def serve(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[..., Ask]:
+def serve(database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[..., Ask]:
     """Serves ``db.f(x)``, whose ``x`` is of a type, and gives what it got for SQL."""
 
     def serve(annotation: object, default: object = REQUIRED) -> Ask:
@@ -184,7 +184,7 @@ def test_types_are_listed(serve: Callable[..., Ask], client: duckdb.DuckDBPyConn
 
 
 @pytest.mark.parametrize("annotation", [bytes, int | str, list, list[list[int]], list[Any], dict[str, int], None])
-def test_other_types_are_refused(database: Functions, annotation: object) -> None:
+def test_other_types_are_refused(database: PythonDatabase, annotation: object) -> None:
     def f(x):  # type: ignore[no-untyped-def]
         return NOTHING.empty_table()
 
@@ -193,7 +193,7 @@ def test_other_types_are_refused(database: Functions, annotation: object) -> Non
         database.rpc("main.f", f, returns=NOTHING)
 
 
-def test_default_that_has_no_literal_is_refused(database: Functions) -> None:
+def test_default_that_has_no_literal_is_refused(database: PythonDatabase) -> None:
     def f(x: datetime = datetime(2024, 1, 1, tzinfo=UTC)) -> pa.Table:
         return NOTHING.empty_table()
 

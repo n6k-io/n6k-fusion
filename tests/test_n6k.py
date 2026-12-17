@@ -15,8 +15,8 @@ import psycopg
 import pyarrow as pa
 import pytest
 from conftest import Hosted, Web
-from helpers import EVERYTHING, ITEMS, add_postgres, connect, free_port, run_within
-from n6k_fusion import ConnectN6k, Event, Functions, Server
+from helpers import EVERYTHING, ITEMS, add_postgres, connect, finalize, free_port, run_within
+from n6k_fusion import ConnectN6k, Event, PythonDatabase, Rows, Server
 from n6k_fusion.grants import Grants
 from n6k_fusion.n6k import _listen
 from n6k_server.extension import load_n6k_server
@@ -104,6 +104,13 @@ def duckdb_server() -> Iterator[OfDuckDB]:
     remote.stop()
 
 
+@pytest.fixture(autouse=True)
+def disconnected() -> Iterator[None]:
+    """A server keeps its connections to a remote until collected."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture
 def of_duckdb(duckdb_server: OfDuckDB) -> OfDuckDB:
     duckdb_server.reset()
@@ -129,7 +136,7 @@ class Kept:
 
     def __init__(self) -> None:
         self.rows = {name: {row[rows.column_names[0]]: row for row in rows.to_pylist()} for name, rows in DATA.items()}
-        self.functions = Functions()
+        self.functions = PythonDatabase()
         self.calls: list[str] = []
         for name, rows in DATA.items():
             self.add(name, rows.schema)
@@ -137,22 +144,22 @@ class Kept:
     def add(self, name: str, schema: pa.Schema) -> None:
         key, held = schema.names[0], self.rows[name]
 
-        def put(rows: pa.Table) -> None:
+        def put(rows: Rows) -> None:
             held.update({row[key]: row for row in rows.to_pylist()})
 
-        def change(rows: pa.Table) -> None:
+        def change(rows: Rows) -> None:
             for row in rows.to_pylist():
                 held[row[key]] = held[row[key]] | row
 
-        def drop(keys: pa.Table) -> None:
+        def drop(keys: Rows) -> None:
             for row in keys.to_pylist():
                 del held[row[key]]
 
-        def insert(rows: pa.Table) -> None:
+        def insert(rows: Rows) -> None:
             self.calls.append("insert")
             put(rows)
 
-        def merge(inserts: pa.Table, updates: pa.Table, columns: list[str], deletes: pa.Table) -> None:
+        def merge(inserts: Rows, updates: Rows, columns: list[str], deletes: Rows) -> None:
             self.calls.append("merge")
             drop(deletes)
             change(updates)
@@ -169,8 +176,8 @@ class Kept:
         )
 
 
-def functions() -> Functions:
-    functions = Functions()
+def functions() -> PythonDatabase:
+    functions = PythonDatabase()
     for name, rows in DATA.items():
         key = rows.column_names[0]
 
@@ -362,6 +369,7 @@ def test_table_of_a_type_not_served(
 ) -> None:
     of_duckdb.con.execute("CREATE TABLE src.odd (a BIGINT, b BIT)")
     server.add("d", ConnectN6k(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    finalize(server)
     assert "main.odd" in caplog.text
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
@@ -626,7 +634,7 @@ def test_rpc(server: Server, host: str, hosts: Callable[[Server], str]) -> None:
             raise RuntimeError("too few")
         return pa.table({"i": list(range(n)), "v": [i * factor for i in range(n)]}, schema=SCALED)
 
-    functions, remote = Functions(), Server()
+    functions, remote = PythonDatabase(), Server()
     functions.rpc("main.scaled", scaled, returns=SCALED)
     remote.add("src", functions, grants=EVERYTHING)
     server.add("d", ConnectN6k(hosts(remote)).provider("src", grants=EVERYTHING), grants={"*": {"call": True}})
@@ -740,6 +748,7 @@ def test_token(hosts: Callable[[Server], str], server: Server, host: str, caplog
     assert run_within(connect(host, "ann/1"), "SELECT id FROM d.items") == [(1,)]
     with pytest.raises(ValueError, match="<token> is no one") as refused:
         server.add("e", ConnectN6k(url, token="wr0ng").provider("src", grants=EVERYTHING), grants=EVERYTHING)
+        finalize(server)
     assert "wr0ng" not in str(refused.value) + caplog.text
 
 
@@ -749,8 +758,11 @@ def test_what_cannot_be_connected_to(url: str, server: Server) -> None:
             ConnectN6k(bad)
     with pytest.raises(ValueError, match="cannot be reached"):
         server.add("d", ConnectN6k("n6k://127.0.0.1:1").provider("src", grants=EVERYTHING), grants=EVERYTHING)
+        finalize(server)
+    server.remove("d")
     with pytest.raises(ValueError, match="nope"):
         server.add("d", ConnectN6k(url).provider("nope", grants=EVERYTHING), grants=EVERYTHING)
+        finalize(server)
 
 
 def test_lost_connection(url: str, server: Server, host: str, through: Callable[[str], Cut]) -> None:
@@ -832,10 +844,37 @@ def test_changes_while_the_remote_is_not_there(
     soon(lambda: tables(client), [], 15)
 
 
+def test_failed_sync_refuses_clients_until_one_succeeds(
+    server: Server, host: str, hosts: Callable[[Server], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote = Server()
+    remote.add("src", Kept().functions, grants=EVERYTHING)
+    provider = ConnectN6k(hosts(remote)).provider("src", grants=EVERYTHING)
+    server.add("d", provider, grants=EVERYTHING)
+    count = "SELECT count(*) FROM d.items"
+    client = connect(host, "ann/1")
+    assert run_within(client, count) == [(5,)]
+
+    def broken(*_: object) -> None:
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "_replace", broken)
+        with pytest.raises(RuntimeError, match="broken"):
+            provider.sync()  # type: ignore[attr-defined]
+    with pytest.raises(duckdb.Error, match="d: RuntimeError: broken"):
+        run_within(client, count)
+    with pytest.raises(ValueError, match="broken"):
+        server.set_grants("d", EVERYTHING)
+    provider.sync()  # type: ignore[attr-defined]
+    assert run_within(client, count) == [(5,)]
+
+
 def test_sync_that_waits_holds_up_no_one(url: str, server: Server, host: str, through: Callable[[str], Cut]) -> None:
     cut = through(url)
     provider = ConnectN6k(cut.url).provider("src", grants=EVERYTHING)
     server.add("d", provider, grants=EVERYTHING)
+    finalize(server)
     cut.flows.clear()
     syncing = threading.Thread(target=provider.sync, daemon=True)  # type: ignore[attr-defined]
     syncing.start()
@@ -861,6 +900,7 @@ def test_connections_end_with_it(server: Server, hosts: Callable[[Server], str])
     remote.add("src", functions(), grants=EVERYTHING)
     n6k = ConnectN6k(hosts(remote))
     server.add("d", n6k.provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    finalize(server)
     listening = [t for t in threading.enumerate() if getattr(t, "_target", None) is _listen]
     assert listening
     server.remove("d")

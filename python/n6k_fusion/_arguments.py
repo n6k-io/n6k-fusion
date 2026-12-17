@@ -10,6 +10,7 @@ import types
 import typing
 from collections.abc import Callable
 from datetime import date, datetime, time
+from decimal import Decimal
 from typing import Annotated, Any, NamedTuple, Union
 from uuid import UUID
 
@@ -134,16 +135,26 @@ def _type(annotation: object) -> Type | None:
     return Type(annotation) if annotation is Any or annotation in _SQL_TYPES else None
 
 
-def literal(value: object) -> str:
-    """A Python default as `duckdb_functions()` spells a parameter default."""
+def literal(value: Any) -> str:
+    """As `duckdb_functions()` spells a parameter default."""
+    if hasattr(value, "__array_interface__"):
+        given, value = value, value.tolist()
+        # numpy makes a number of a time finer than Python's.
+        if given.dtype.kind in "mM" and not isinstance(value, (date, list)):
+            raise ValueError(f"{given!r} has no SQL literal")
     if value is None:
         return "NULL"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float) and not math.isfinite(value):
         return f"'{value}'::DOUBLE"
-    if isinstance(value, (int, float)):
-        return repr(value)
+    # Not its own `repr`, which an enum has another of.
+    if isinstance(value, int):
+        return int.__repr__(value)
+    if isinstance(value, float):
+        return float.__repr__(value)
+    if isinstance(value, Decimal) and value.is_finite():
+        return f"{value:f}"
     if isinstance(value, str):
         return "'" + value.replace("'", "''") + "'"
     if isinstance(value, datetime) and value.tzinfo is None:
@@ -156,7 +167,7 @@ def literal(value: object) -> str:
         return f"'{value}'::UUID"
     if isinstance(value, (list, tuple)):
         return f"[{', '.join(map(literal, value))}]"
-    raise ValueError(f"default {value!r} has no SQL literal")
+    raise ValueError(f"{value!r} has no SQL literal")
 
 
 class Parameters:
@@ -183,6 +194,19 @@ class Parameters:
                 of = of._replace(optional=of.optional or param.default is None)
             self._types[param.name] = of
             self.listed.append((param.name, of.sql, default))
+
+    def sql(self, given: dict[str, object]) -> str:
+        """The arguments of a call. Optional ones are named, so any may be left out."""
+        if unknown := [name for name in given if name not in self._types]:
+            raise TypeError(f"{self._name} has no parameter {unknown[0]!r}: it has {list(self._types)}")
+        arguments = []
+        for name, _, default in self.listed:
+            if name in given:
+                quoted = name.replace('"', '""')
+                arguments.append(("" if default is None else f'"{quoted}" := ') + literal(given[name]))
+            elif default is None:
+                raise TypeError(f"{self._name} needs an argument for {name!r}")
+        return ", ".join(arguments)
 
     def values(self, sent: dict[str, object]) -> dict[str, object]:
         values = {}

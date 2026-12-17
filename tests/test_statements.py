@@ -16,7 +16,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 from helpers import PG, PG_DATABASE, run_within
-from n6k_fusion import Functions, Postgres, Server
+from n6k_fusion import Postgres, PythonDatabase, Rows, Server
 from n6k_fusion.grants import Grants
 
 Row = tuple[int, str | None, int | None, float | None]
@@ -37,48 +37,48 @@ class Python:
         self.rows = {row[0]: row for row in STOCK}
         self.calls: list[str] = []
         self.grants: Grants = {"main.stock": grants, "main.deliveries": {"select": True}}
-        self.database = Functions()
+        self.database = PythonDatabase()
         hooks: dict[str, Any] = {"on_merge": self.merge} if merges else {}
         self.database.table(
             "main.stock",
             lambda: table_of(list(self.rows.values())),
-            arrow_schema=SCHEMA,
+            returns=SCHEMA,
             primary_keys=["id"],
             on_insert=self.insert,
             on_update=self.update,
             on_delete=self.delete,
             **hooks,
         )
-        self.database.table("main.deliveries", lambda: table_of(DELIVERIES), arrow_schema=SCHEMA)
+        self.database.table("main.deliveries", lambda: table_of(DELIVERIES), returns=SCHEMA)
 
-    def _insert(self, rows: pa.Table) -> None:
+    def _insert(self, rows: Rows) -> None:
         for row in rows.to_pylist():
             assert row["id"] not in self.rows, "inserted twice"
             self.rows[row["id"]] = tuple(row.values())
 
-    def _update(self, rows: pa.Table, columns: list[str]) -> None:
+    def _update(self, rows: Rows, columns: list[str]) -> None:
         for row in rows.to_pylist():
             held = dict(zip(SCHEMA.names, self.rows[row["id"]], strict=True))
             held.update({c: row[c] for c in columns})
             self.rows[row["id"]] = tuple(held.values())  # type: ignore[assignment]
 
-    def _delete(self, keys: pa.Table) -> None:
+    def _delete(self, keys: Rows) -> None:
         for key in keys.to_pylist():
             del self.rows[key["id"]]
 
-    def insert(self, rows: pa.Table) -> None:
+    def insert(self, rows: Rows) -> None:
         self.calls.append("insert")
         self._insert(rows)
 
-    def update(self, rows: pa.Table, columns: list[str]) -> None:
+    def update(self, rows: Rows, columns: list[str]) -> None:
         self.calls.append("update")
         self._update(rows, columns)
 
-    def delete(self, keys: pa.Table) -> None:
+    def delete(self, keys: Rows) -> None:
         self.calls.append("delete")
         self._delete(keys)
 
-    def merge(self, inserts: pa.Table, updates: pa.Table, columns: list[str], deletes: pa.Table) -> None:
+    def merge(self, inserts: Rows, updates: Rows, columns: list[str], deletes: Rows) -> None:
         self.calls.append("merge")
         self._insert(inserts)
         self._update(updates, columns)

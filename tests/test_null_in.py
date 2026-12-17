@@ -4,7 +4,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import run_within
-from n6k_fusion import Functions
+from n6k_fusion import PythonDatabase
 
 QUERIES = {
     "not_in_nulls": "SELECT x FROM {a} WHERE x NOT IN (SELECT y FROM {b})",
@@ -22,7 +22,7 @@ QUERIES = {
 
 
 @pytest.mark.parametrize("query", QUERIES)
-def test_in_subquery(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection, query: str) -> None:
+def test_in_subquery(database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection, query: str) -> None:
     ints = pa.int64()
     database.table(
         "main.a", lambda: pa.table({"x": pa.array([1, 2, None, 2], ints), "g": pa.array([1, 1, 2, 3], ints)})

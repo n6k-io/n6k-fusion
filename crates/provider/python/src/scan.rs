@@ -11,7 +11,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 
 use n6k_fusion_core::context::blocking;
 use n6k_fusion_core::database::{Deleter, Inserter, Merger, TableInfo, Updater};
-use n6k_fusion_core::held::{Store, numbers_rows};
+use n6k_fusion_core::held::{Scan, Store, numbers_rows};
 use n6k_fusion_core::write::Rows;
 
 /// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
@@ -133,14 +133,15 @@ impl Store for ScanDatabase {
             .collect()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<Vec<RecordBatch>> {
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<Scan> {
         let hints: Vec<FilterHint> = filters.iter().filter_map(hint).collect();
         let (scanner, schema, table, columns) =
             (Arc::clone(&self.scanner), schema.to_owned(), table.to_owned(), columns.to_vec());
-        blocking(move || scanner.scan(&schema, &table, columns, hints))
+        let batches = blocking(move || scanner.scan(&schema, &table, columns, hints))
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .map_err(DataFusionError::Execution)
+            .map_err(DataFusionError::Execution)?;
+        Ok(batches.into())
     }
 
     fn inserter(&self, schema: &str, table: &str) -> Option<Arc<dyn Inserter>> {

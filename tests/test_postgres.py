@@ -2,7 +2,7 @@
 
 import duckdb
 import pytest
-from helpers import PG, add_postgres, run_within
+from helpers import PG, add_postgres, finalize, run_within
 from n6k_fusion import Postgres, Server
 
 
@@ -23,12 +23,14 @@ def test_filter_and_aggregate(pg: duckdb.DuckDBPyConnection) -> None:
     assert run_within(pg, "SELECT count(*), sum(total) FROM pg.public.orders WHERE user_id = 3") == [(2, 10.0)]
 
 
-def test_grant_for_missing_table_fails_at_add(pg_tables: None, server: Server) -> None:
+def test_grant_for_missing_table_fails_at_opening(pg_tables: None, server: Server) -> None:
     with pytest.raises(ValueError, match="public.nope"):
         add_postgres(server, "pg", public__nope={"select": True})
+        finalize(server)
 
 
-def test_unreachable_server_fails_at_add(server: Server) -> None:
+def test_unreachable_server_fails_at_opening(server: Server) -> None:
     bad = Postgres(host=PG["host"], port=1, user=PG["user"], database=PG["database"], sslmode="disable", grants={})
     with pytest.raises(ValueError, match="pg"):
         server.add("pg", bad, grants={})
+        finalize(server)

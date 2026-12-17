@@ -7,7 +7,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import EVERYTHING, ITEMS, run_within
-from n6k_fusion import CustomProvider, Functions, Server
+from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server
 
 ROWS = pa.table(
     {
@@ -25,10 +25,10 @@ class Hooks:
         self.updates: list[tuple[list[str], list[dict[str, Any]]]] = []
         self.deletes: list[list[dict[str, Any]]] = []
 
-    def update(self, rows: pa.Table, columns: list[str]) -> None:
+    def update(self, rows: Rows, columns: list[str]) -> None:
         self.updates.append((columns, sorted(rows.to_pylist(), key=lambda r: r["id"])))
 
-    def delete(self, keys: pa.Table) -> None:
+    def delete(self, keys: Rows) -> None:
         self.deletes.append(sorted(keys.to_pylist(), key=lambda r: r["id"]))
 
 
@@ -36,7 +36,7 @@ class Hooks:
 def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[..., Hooks]:
     def serve(grants: dict[str, dict[str, Any]] | None = None, primary_keys: tuple[str, ...] = ("id",)) -> Hooks:
         hooks = Hooks()
-        database = Functions()
+        database = PythonDatabase()
         database.table(
             "main.items",
             lambda: ROWS,
@@ -104,10 +104,10 @@ class Store(CustomProvider):
     def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> pa.Table:
         return ROWS.select(columns)
 
-    def update(self, table: str, rows: pa.Table, columns: list[str]) -> None:
+    def update(self, table: str, rows: Rows, columns: list[str]) -> None:
         self.calls.append(("update", table, (columns, rows.to_pylist())))
 
-    def delete(self, table: str, keys: pa.Table) -> None:
+    def delete(self, table: str, keys: Rows) -> None:
         self.calls.append(("delete", table, keys.to_pylist()))
 
 

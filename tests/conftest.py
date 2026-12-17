@@ -22,7 +22,7 @@ from helpers import (
     add_postgres,
     quoted,
 )
-from n6k_fusion import Functions, Server
+from n6k_fusion import PythonDatabase, Server
 from providers import PROVIDERS, Provider
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
@@ -34,19 +34,20 @@ os.environ.setdefault(
 
 
 @pytest.fixture
-def database() -> Functions:
-    return Functions()
+def database() -> PythonDatabase:
+    return PythonDatabase()
 
 
 @pytest.fixture(autouse=True)
-def released() -> Iterator[None]:
+def released(request: pytest.FixtureRequest) -> Iterator[None]:
     """A server keeps its Postgres connections until collected; the tests together would use them all."""
     yield
-    gc.collect()
+    if "pg_tables" in request.fixturenames:
+        gc.collect()
 
 
 @pytest.fixture
-def server(database: Functions) -> Server:
+def server(database: PythonDatabase) -> Server:
     """Serves ``database`` as ``db``."""
     server = Server()
     server.add("db", database, grants=EVERYTHING)
@@ -62,28 +63,28 @@ class Web:
         self.port = helpers.free_port()
 
     async def plain(self, websocket: WebSocket) -> None:
-        await self.servers[websocket.path_params["n"]].serve(websocket)
+        await self.servers[websocket.path_params["n"]].handle(websocket)
 
     async def authenticated(self, websocket: WebSocket) -> None:
         params = websocket.path_params
         context = {"sub": params["sub"], "tenant": int(params["tenant"])}
-        await self.servers[params["n"]].serve(websocket, context=context)
+        await self.servers[params["n"]].handle(websocket, context=context)
 
 
 class Hosted:
-    """A server whose host calls ``serve`` with ``options``."""
+    """A server whose host calls ``handle`` with ``options``."""
 
     def __init__(self, server: Server, **options: Any) -> None:
         self.server = server
         self.options = options
 
-    async def serve(self, websocket: WebSocket, **given: Any) -> None:
-        await self.server.serve(websocket, **self.options, **given)
+    async def handle(self, websocket: WebSocket, **given: Any) -> None:
+        await self.server.handle(websocket, **self.options, **given)
 
 
 @pytest.fixture
 def hosting(web: Web, server: Server) -> Iterator[Callable[..., str]]:
-    """Serves ``server`` with options for ``serve``, and gives where."""
+    """Serves ``server`` with options for ``handle``, and gives where."""
     numbers: list[int] = []
 
     def hosting(**options: Any) -> str:
@@ -230,6 +231,6 @@ def tasks(
 
 @pytest.fixture(params=PROVIDERS)
 def provider(request: pytest.FixtureRequest) -> Provider:
-    if request.param == "postgres":
+    if "postgres" in request.param:
         request.getfixturevalue("pg_tables")
     return PROVIDERS[request.param]()

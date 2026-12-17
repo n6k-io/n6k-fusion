@@ -7,6 +7,7 @@ mod grants;
 mod hostile;
 mod memory;
 mod nested;
+mod opening;
 mod pieces;
 mod security;
 mod wire;

@@ -1,64 +1,34 @@
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use arrow::ffi_stream::FFI_ArrowArrayStream;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
-use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator};
-use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, Updater, schema_ipc};
+use datafusion::arrow::record_batch::RecordBatch;
+use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, Updater};
+use n6k_fusion_core::held::Scan;
 use n6k_fusion_core::write::Rows;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyCapsule, PyString};
+use pyo3::types::{PyBool, PyString};
 
-use crate::convert::{call, call_for_batches, served_schema};
+use crate::convert::{Expected, call, call_for_batches, call_for_scan};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
+use crate::rows::PyRows;
 use crate::rpc::PyRpc;
 use crate::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
-
-/// The host's schema as it is served, and that encoded.
-fn served(ipc: &[u8]) -> PyResult<(SchemaRef, Vec<u8>)> {
-    let schema = try_schema_from_ipc_buffer(ipc).map(|schema| served_schema(&schema));
-    let encoded = schema.and_then(|schema| Ok((schema_ipc(&schema)?, schema)));
-    let (ipc, schema) = encoded.map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok((Arc::new(schema), ipc))
-}
+use crate::schema::PySchema;
 
 struct PyTableFunction {
     function: Py<PyAny>,
+    returns: Expected,
 }
 
 impl TableFunction for PyTableFunction {
-    fn batches(&self) -> Result<Vec<RecordBatch>, String> {
-        Python::attach(|py| call_for_batches(py, &self.function, ())).map_err(|e| e.to_string())
+    fn batches(&self) -> Result<Scan, String> {
+        Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| e.to_string())
     }
 }
 
-/// Rows for Python, read once through the Arrow PyCapsule interface (`pa.table(stream)`).
-#[pyclass(name = "ArrowStream")]
-struct PyArrowStream {
-    stream: Mutex<Option<FFI_ArrowArrayStream>>,
-}
-
-#[pymethods]
-impl PyArrowStream {
-    #[pyo3(signature = (requested_schema = None))]
-    fn __arrow_c_stream__<'py>(
-        &self,
-        py: Python<'py>,
-        requested_schema: Option<Py<PyAny>>,
-    ) -> PyResult<Bound<'py, PyCapsule>> {
-        let _ = requested_schema;
-        let stream = self
-            .stream
-            .try_lock()
-            .ok()
-            .and_then(|mut s| s.take())
-            .ok_or_else(|| PyValueError::new_err("this stream was already read"))?;
-        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
-    }
-}
-
-/// `function(rows: ArrowStream)`.
+/// `function(rows: Rows)`.
 struct PyInserter {
     function: Py<PyAny>,
 }
@@ -73,7 +43,7 @@ impl Inserter for PyInserter {
     }
 }
 
-/// `function(rows: ArrowStream, columns: list[str])`, `function(keys: ArrowStream)`.
+/// `function(rows: Rows, columns: list[str])`, `function(keys: Rows)`.
 struct PyWriteFunction {
     function: Py<PyAny>,
 }
@@ -98,7 +68,7 @@ impl Deleter for PyWriteFunction {
     }
 }
 
-/// `function(inserts: ArrowStream, updates: ArrowStream, columns: list[str], deletes: ArrowStream)`.
+/// `function(inserts: Rows, updates: Rows, columns: list[str], deletes: Rows)`.
 impl Merger for PyWriteFunction {
     fn merge(&self, inserts: Rows, updates: Rows, columns: Vec<String>, deletes: Rows) -> Result<(), String> {
         Python::attach(|py| -> PyResult<()> {
@@ -110,15 +80,15 @@ impl Merger for PyWriteFunction {
     }
 }
 
-fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyArrowStream>> {
-    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    Py::new(py, PyArrowStream { stream: Mutex::new(Some(FFI_ArrowArrayStream::new(Box::new(reader)))) })
+fn rows_for_python(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyRows>> {
+    Py::new(py, PyRows { schema, batches })
 }
 
-/// `scan(schema, table, columns, filters) -> pa.Table`, `insert(schema, table, rows)`,
+/// `scan(schema, table, columns, filters)`, `insert(schema, table, rows)`,
 /// `update(schema, table, rows, columns)`, `delete(schema, table, keys)`,
 /// `merge(schema, table, inserts, updates, columns, deletes)`.
 struct PyScanner {
+    schemas: HashMap<(String, String), SchemaRef>,
     scan: Py<PyAny>,
     insert: Option<Py<PyAny>>,
     update: Option<Py<PyAny>>,
@@ -134,6 +104,10 @@ impl Scanner for PyScanner {
         columns: Vec<String>,
         filters: Vec<FilterHint>,
     ) -> Result<Vec<RecordBatch>, String> {
+        let all = self.schemas.get(&(schema.to_owned(), table.to_owned())).ok_or("no such table")?;
+        let wanted = columns.iter().map(|c| all.index_of(c)).collect::<Result<Vec<_>, _>>();
+        let wanted = wanted.and_then(|at| all.project(&at)).map_err(|e| e.to_string())?;
+        let expected = Expected { what: format!("{schema}.{table}: scan"), schema: Arc::new(wanted) };
         Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
             let hints = filters
                 .into_iter()
@@ -147,7 +121,7 @@ impl Scanner for PyScanner {
                     Ok((f.column, f.op, value))
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            call_for_batches(py, &self.scan, (schema, table, columns, hints))
+            call_for_batches(py, &self.scan, (schema, table, columns, hints), &expected)
         })
         .map_err(|e| e.to_string())
     }
@@ -205,9 +179,9 @@ impl Scanner for PyScanner {
     }
 }
 
-/// `tables`: `(schema, table, schema IPC, primary keys)`.
+/// `tables`: `(schema, table, schema, primary keys)`.
 pub fn scan_database(
-    tables: Vec<(String, String, Vec<u8>, Vec<String>)>,
+    tables: Vec<(String, String, Py<PySchema>, Vec<String>)>,
     scan: Py<PyAny>,
     insert: Option<Py<PyAny>>,
     update: Option<Py<PyAny>>,
@@ -216,14 +190,15 @@ pub fn scan_database(
 ) -> PyResult<ScanDatabase> {
     let tables = tables
         .into_iter()
-        .map(|(schema, name, schema_ipc, primary_keys)| {
-            let (arrow_schema, schema_ipc) = served(&schema_ipc)?;
+        .map(|(schema, name, declared, primary_keys)| {
+            let (arrow_schema, schema_ipc) = declared.get().served()?;
             Ok(ScanTable { schema, name, arrow_schema, schema_ipc, primary_keys })
         })
         .collect::<PyResult<Vec<_>>>()?;
+    let schemas = tables.iter().map(|t| ((t.schema.clone(), t.name.clone()), Arc::clone(&t.arrow_schema))).collect();
     let writes =
         Writes { insert: insert.is_some(), update: update.is_some(), delete: delete.is_some(), merge: merge.is_some() };
-    let scanner = Arc::new(PyScanner { scan, insert, update, delete, merge });
+    let scanner = Arc::new(PyScanner { schemas, scan, insert, update, delete, merge });
     Ok(ScanDatabase::new(tables, scanner, writes))
 }
 
@@ -239,13 +214,13 @@ impl PyFunctionDatabase {
         Self { inner: Arc::default() }
     }
 
-    #[pyo3(signature = (schema, name, schema_ipc, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None))]
+    #[pyo3(signature = (schema, name, returns, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_table(
         &self,
         schema: &str,
         name: &str,
-        schema_ipc: Vec<u8>,
+        returns: &PySchema,
         primary_keys: Vec<String>,
         function: Py<PyAny>,
         on_insert: Option<Py<PyAny>>,
@@ -253,12 +228,13 @@ impl PyFunctionDatabase {
         on_delete: Option<Py<PyAny>>,
         on_merge: Option<Py<PyAny>>,
     ) -> PyResult<()> {
-        let (arrow_schema, schema_ipc) = served(&schema_ipc)?;
+        let (arrow_schema, schema_ipc) = returns.served()?;
+        let returns = Expected { what: format!("{schema}.{name}"), schema: Arc::clone(&arrow_schema) };
         let table = FunctionTable {
             schema_ipc,
             schema: arrow_schema,
             primary_keys,
-            function: Arc::new(PyTableFunction { function }),
+            function: Arc::new(PyTableFunction { function, returns }),
             inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
             updater: on_update.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Updater>),
             deleter: on_delete.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Deleter>),
@@ -281,13 +257,13 @@ impl PyFunctionDatabase {
         schema: &str,
         name: &str,
         params: Vec<(String, String, Option<String>)>,
-        returns_ipc: Vec<u8>,
+        returns: &PySchema,
         function: Py<PyAny>,
     ) -> PyResult<()> {
-        let (returns, _) = served(&returns_ipc)?;
+        let returns = Expected { what: format!("rpc {schema}.{name}"), schema: Arc::clone(&returns.schema) };
         let rpc = Rpc {
             params: params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect(),
-            function: Arc::new(PyRpc { function: Arc::new(function), returns }),
+            function: Arc::new(PyRpc { function: Arc::new(function), returns: Arc::new(returns) }),
         };
         self.inner.add_rpc(schema, name, rpc).map_err(|e| PyValueError::new_err(e.to_string()))
     }

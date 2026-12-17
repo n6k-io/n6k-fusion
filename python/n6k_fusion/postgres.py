@@ -7,9 +7,9 @@ from n6k_fusion.provider import Provider
 
 class Postgres(Provider):
     """A Postgres database. ``tables`` are those it has to grant (``["schema.table"]``); without, all the
-    tables and views ``user`` may read, but no partition of another. Those are found when it is added and at each
+    tables and views ``user`` may read, but no partition of another. Those are found when a server opens it and at each
     ``sync``, so a grant of ``"*"`` then shows a table made since.
-    Connects when added to a server. Each client transaction that reads or
+    Connects once added to a server, on a thread. Each client transaction that reads or
     writes it has a connection of its own; a read outside one uses a shared pool."""
 
     def __init__(

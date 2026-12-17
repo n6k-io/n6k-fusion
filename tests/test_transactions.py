@@ -5,12 +5,12 @@ import pyarrow as pa
 import pytest
 from conftest import Web
 from helpers import EVERYTHING, ITEMS, run_within
-from n6k_fusion import Functions, Server
+from n6k_fusion import PythonDatabase, Rows, Server
 from test_writes import Recorder
 
 
 @pytest.fixture
-def tables(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> tuple[Recorder, Recorder]:
+def tables(database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection) -> tuple[Recorder, Recorder]:
     a, b = Recorder(), Recorder()
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
     database.table("main.b", lambda: ITEMS.empty_table(), on_insert=b)
@@ -68,7 +68,7 @@ def test_reads_before_a_write(client: duckdb.DuckDBPyConnection, tables: tuple[R
     assert len(a.calls) == 1
 
 
-def test_read_inside_transaction(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+def test_read_inside_transaction(database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     database.table("main.items", lambda: pa.table({"id": pa.array([7], pa.int64())}))
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
@@ -77,8 +77,10 @@ def test_read_inside_transaction(database: Functions, server_url: str, client: d
     run_within(client, "COMMIT")
 
 
-def test_commit_failure_reaches_client(database: Functions, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
-    def refuse(rows: pa.Table) -> None:
+def test_commit_failure_reaches_client(
+    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
+    def refuse(rows: Rows) -> None:
         raise ValueError("ledger is closed")
 
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=refuse)
@@ -90,7 +92,7 @@ def test_commit_failure_reaches_client(database: Functions, server_url: str, cli
 
 
 def test_failed_statement_discards_transaction(
-    server: Server, database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
+    server: Server, database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     a = Recorder()
 
@@ -98,8 +100,8 @@ def test_failed_statement_discards_transaction(
         raise RuntimeError("source down")
 
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
-    other = Functions()
-    other.table("main.broken", broken, arrow_schema=ITEMS)
+    other = PythonDatabase()
+    other.table("main.broken", broken, returns=ITEMS)
     server.add("other", other, grants=EVERYTHING)
     for name in ("db", "other"):
         client.execute(f"ATTACH 'n6k://{server_url}' AS {name} (TYPE n6k)")
@@ -113,7 +115,7 @@ def test_failed_statement_discards_transaction(
 
 
 def test_disconnect_mid_transaction_applies_nothing(
-    database: Functions, server_url: str, client: duckdb.DuckDBPyConnection
+    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     a = Recorder()
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
@@ -125,7 +127,7 @@ def test_disconnect_mid_transaction_applies_nothing(
 
 
 def test_idle_transaction_is_rolled_back_and_the_client_goes_on(
-    database: Functions, client: duckdb.DuckDBPyConnection, web: Web
+    database: PythonDatabase, client: duckdb.DuckDBPyConnection, web: Web
 ) -> None:
     saved: list[pa.Table] = []
     schema = pa.schema([("id", pa.int64())])

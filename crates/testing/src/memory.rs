@@ -12,7 +12,7 @@ use datafusion::logical_expr::Expr;
 use futures::StreamExt;
 use n6k_fusion_core::database::{Answer, Deleter, Inserter, Rpc, RpcFunction, TableInfo, Updater};
 use n6k_fusion_core::functions;
-use n6k_fusion_core::held::Store;
+use n6k_fusion_core::held::{Scan, Store};
 
 /// `(id, name, price, cat)`
 pub type Row = (i64, Option<String>, Option<f64>, Option<String>);
@@ -117,14 +117,14 @@ impl Store for Memory {
         ["hidden", "items"].map(|table| info(table, &items(), &["select", "insert", "update", "delete"])).to_vec()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<Vec<RecordBatch>> {
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<Scan> {
         let held = match (schema, table) {
             ("main", "items") => batch(&self.stored()),
             ("main", "hidden") => batch(&[row(1, SECRET, 1.0, "x")]),
             _ => return Err(DataFusionError::Plan(format!("no table {schema}.{table}"))),
         };
         let wanted: Vec<usize> = columns.iter().map(|c| items().index_of(c).unwrap()).collect();
-        Ok(vec![held.project(&wanted)?])
+        Ok(vec![held.project(&wanted)?].into())
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {

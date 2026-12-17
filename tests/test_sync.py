@@ -149,6 +149,7 @@ async def test_clients_are_told(pg_tables: None, admin: psycopg.Connection, serv
     """Every session on the database, by its `ns`, of the schemas before and after; no other session."""
     admin.execute("DROP SCHEMA IF EXISTS n6k_gone CASCADE; CREATE SCHEMA n6k_gone; CREATE TABLE n6k_gone.t (x integer)")
     upstream = add_postgres(server, "pg", public__users=ALL, n6k_gone__t=ALL)
+    await server.finalize()
     async with websockets.connect(f"ws://{server_url}/ws") as ws:
         await hello(ws)
         for ns, catalog in ((1, "db"), (2, "pg"), (3, "pg")):

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use crate::event::Events;
 use crate::frame::{FT_PUSH, OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED, encode, strings};
 use crate::stream::Outbound;
@@ -21,9 +23,16 @@ struct Client {
     outbound: Outbound,
 }
 
+pub enum State {
+    Opening,
+    Open(Arc<dyn Database>),
+    /// And why.
+    Failed(String),
+}
+
 /// A database, there for the clients that every `include` allows.
 pub struct Entry {
-    pub database: Arc<dyn Database>,
+    pub state: State,
     include: Arc<[Include]>,
 }
 
@@ -41,6 +50,8 @@ pub struct Served {
     pub idle_timeout: Option<Duration>,
     pub events: Events,
     databases: RwLock<BTreeMap<String, Arc<Entry>>>,
+    /// One of them has been opened, has failed, or is gone.
+    settled: watch::Sender<()>,
     clients: Mutex<Vec<Client>>,
 }
 
@@ -65,8 +76,9 @@ impl Served {
         self.databases.read().expect("databases lock poisoned").get(name).cloned()
     }
 
-    pub fn add(&self, name: &str, database: Arc<dyn Database>, include: Vec<Include>) -> Result<(), DatabaseError> {
-        let entry = Arc::new(Entry { database, include: include.into() });
+    /// Lists `name`, which is opening until what this gives is `opened`, or `failed`.
+    pub fn add(&self, name: &str, include: Vec<Include>) -> Result<Arc<Entry>, DatabaseError> {
+        let entry = Arc::new(Entry { state: State::Opening, include: include.into() });
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
             if databases.contains_key(name) {
@@ -75,7 +87,33 @@ impl Served {
             databases.insert(name.to_owned(), Arc::clone(&entry));
         }
         self.tell_of_change(&entry);
-        Ok(())
+        Ok(entry)
+    }
+
+    /// `false` if `entry` has been removed.
+    pub fn opened(&self, name: &str, entry: &Arc<Entry>, database: Arc<dyn Database>) -> bool {
+        self.settle(name, entry, State::Open(database))
+    }
+
+    /// `why` is for clients to read. `false` if `entry` has been removed.
+    pub fn failed(&self, name: &str, entry: &Arc<Entry>, why: String) -> bool {
+        self.settle(name, entry, State::Failed(why))
+    }
+
+    fn settle(&self, name: &str, entry: &Arc<Entry>, state: State) -> bool {
+        {
+            let mut databases = self.databases.write().expect("databases lock poisoned");
+            let Some(served) = databases.get_mut(name).filter(|served| Arc::ptr_eq(served, entry)) else {
+                return false;
+            };
+            *served = Arc::new(Entry { state, include: Arc::clone(&entry.include) });
+        }
+        self.settled.send_replace(());
+        true
+    }
+
+    pub fn settled(&self) -> watch::Receiver<()> {
+        self.settled.subscribe()
     }
 
     /// What runs on it goes on, and a transaction that has used it may end.
@@ -83,6 +121,7 @@ impl Served {
         let removed = self.databases.write().expect("databases lock poisoned").remove(name);
         let removed = removed.ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
         self.tell_of_change(&removed);
+        self.settled.send_replace(());
         Ok(())
     }
 
@@ -115,11 +154,34 @@ impl Served {
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
             let served = databases.get_mut(name).ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
-            schemas.extend(served.database.schemas());
-            *served = Arc::new(Entry { database, include: Arc::clone(&served.include) });
+            if let State::Open(before) = &served.state {
+                schemas.extend(before.schemas());
+            }
+            *served = Arc::new(Entry { state: State::Open(database), include: Arc::clone(&served.include) });
         }
         schemas.sort_unstable();
         schemas.dedup();
+        self.tell_to_look_again(name, &schemas);
+        Ok(())
+    }
+
+    /// Refuses each client's next statement on `name` with `why`, until it is `replace`d.
+    pub fn fail(&self, name: &str, why: String) -> Result<(), DatabaseError> {
+        let schemas = {
+            let mut databases = self.databases.write().expect("databases lock poisoned");
+            let served = databases.get_mut(name).ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
+            let schemas = match &served.state {
+                State::Open(before) => before.schemas(),
+                State::Opening | State::Failed(_) => Vec::new(),
+            };
+            *served = Arc::new(Entry { state: State::Failed(why), include: Arc::clone(&served.include) });
+            schemas
+        };
+        self.tell_to_look_again(name, &schemas);
+        Ok(())
+    }
+
+    fn tell_to_look_again(&self, name: &str, schemas: &[String]) {
         self.each_client(|client, attached| {
             for (ns, _) in attached.iter().filter(|(_, open)| *open == name) {
                 let _ = client.outbound.send(encode(
@@ -127,13 +189,12 @@ impl Served {
                         ("t", FT_PUSH.into()),
                         ("op", OP_CATALOG_INVALIDATED.into()),
                         ("ns", (*ns).into()),
-                        ("schemas", strings(&schemas)),
+                        ("schemas", strings(schemas)),
                     ],
                     &[],
                 ));
             }
         });
-        Ok(())
     }
 
     /// Once it has been greeted: nothing may reach a client before that.

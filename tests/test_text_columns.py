@@ -6,7 +6,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from helpers import EVERYTHING, run_within
-from n6k_fusion import CustomProvider, Functions, Server
+from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server
 
 KINDS = {"dictionary": pa.dictionary(pa.int8(), pa.string()), "large": pa.large_string(), "view": pa.string_view()}
 
@@ -23,7 +23,7 @@ class Computed(CustomProvider):
     def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> pa.Table:
         return self.rows.select(columns)
 
-    def insert(self, table: str, rows: pa.Table) -> None:
+    def insert(self, table: str, rows: Rows) -> None:
         self.saved.append(rows)
 
 
@@ -34,7 +34,7 @@ def test_text(kind: str, provider: str, server: Server, server_url: str, client:
     rows = pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "day": days})
     computed = Computed(rows)
     if provider == "functions":
-        functions = Functions()
+        functions = PythonDatabase()
         functions.table("main.t", lambda: rows, on_insert=computed.saved.append)
         server.add("d", functions)
     else:

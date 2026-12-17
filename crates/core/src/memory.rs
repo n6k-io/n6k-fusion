@@ -141,18 +141,38 @@ pub fn runtime() -> Result<Arc<RuntimeEnv>> {
 pub struct Kept {
     held: MemoryReservation,
     seen: HashSet<usize>,
+    /// Rows that are not this client's to count. Held, so that no other allocation takes the place of one.
+    shared: Vec<RecordBatch>,
+    /// The allocations of `shared`.
+    free: HashSet<usize>,
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Self { held: reservation("rows"), seen: HashSet::new() }
+        Self { held: reservation("rows"), seen: HashSet::new(), shared: Vec::new(), free: HashSet::new() }
     }
 }
 
 impl Kept {
     /// Does not count again what `others` do: they must live as long.
     pub fn beside<'a>(others: impl IntoIterator<Item = &'a Arc<Kept>>) -> Self {
-        Self { seen: others.into_iter().flat_map(|kept| kept.seen.iter().copied()).collect(), ..Self::default() }
+        let mut beside = Self::default();
+        for kept in others {
+            beside.seen.extend(&kept.seen);
+            beside.free.extend(&kept.free);
+            beside.shared.extend(kept.shared.iter().cloned());
+        }
+        beside
+    }
+
+    /// Counts none of `shared`, which the host holds for all clients.
+    pub fn sharing(shared: Vec<RecordBatch>) -> Self {
+        let mut kept = Self::default();
+        for column in shared.iter().flat_map(RecordBatch::columns) {
+            kept.unseen(&column.to_data());
+        }
+        kept.free = std::mem::take(&mut kept.seen);
+        Self { shared, ..kept }
     }
 
     pub fn of<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Self> {
@@ -180,7 +200,10 @@ impl Kept {
             .buffers()
             .iter()
             .chain(nulls)
-            .map(|buffer| if self.seen.insert(buffer.data_ptr().as_ptr() as usize) { buffer.capacity() } else { 0 })
+            .map(|buffer| {
+                let at = buffer.data_ptr().as_ptr() as usize;
+                if !self.free.contains(&at) && self.seen.insert(at) { buffer.capacity() } else { 0 }
+            })
             .sum();
         own + data.child_data().iter().map(|child| self.unseen(child)).sum::<usize>()
     }
@@ -249,7 +272,7 @@ impl ExecutionPlan for Counted {
 
     fn execute(&self, partition: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let held = MemoryConsumer::new("window").register(task.memory_pool());
-        let mut kept = Kept { held, seen: HashSet::new() };
+        let mut kept = Kept { held, ..Kept::default() };
         let schema: SchemaRef = self.schema();
         let rows = self.0.execute(partition, task)?.map(move |batch| {
             let batch = batch?;
@@ -294,10 +317,31 @@ mod tests {
         assert_eq!(server.used(), 0);
     }
 
+    fn numbers() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))]).unwrap()
+    }
+
+    #[test]
+    fn shared_rows_are_not_counted() {
+        let shared = numbers();
+        let mut kept = Kept::sharing(vec![shared.clone()]);
+        kept.add(&shared.slice(10, 10)).unwrap();
+        assert_eq!(kept.held.size(), 0);
+        kept.only([&shared]).unwrap();
+        assert_eq!(kept.held.size(), 0);
+        let own = numbers();
+        kept.only([&shared, &own]).unwrap();
+        assert_eq!(kept.held.size(), Kept::of([&own]).unwrap().held.size());
+        let mut beside = Kept::beside([&Arc::new(kept)]);
+        beside.add(&shared).unwrap();
+        beside.only([&shared]).unwrap();
+        assert_eq!(beside.held.size(), 0);
+    }
+
     #[test]
     fn rows_that_share_memory_are_counted_once() {
-        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)]));
-        let whole = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))]).unwrap();
+        let whole = numbers();
         let bytes = whole.column(0).to_data().buffers()[0].capacity();
         let first = Arc::new(Kept::of([&whole, &whole.slice(0, 10), &whole.slice(500, 10)]).unwrap());
         assert_eq!(first.held.size(), bytes);

@@ -18,7 +18,6 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    "pyarrow>=23",
     "starlette>=0.48",
 ]
 
@@ -34,6 +33,9 @@ dev = [
     "duckdb==2.0.0",
     "n6k-duckdb>=0.14.7",
     "psycopg[binary]>=3.2",
+    "pyarrow>=23",
+    "numpy>=2",
+    "polars>=1",
     "ruff>=0.17.7",
     "mypy>=2.5",
 ]

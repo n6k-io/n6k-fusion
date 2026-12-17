@@ -1,6 +1,8 @@
 """What is served of a provider, and how that changes while clients are connected."""
 
-from collections.abc import Callable, Iterator
+import asyncio
+import weakref
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +12,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from conftest import Web
-from helpers import EVERYTHING, PG, connect, run_within, soon
-from n6k_fusion import ConnectN6k, CustomProvider, Files, Functions, Postgres, Server
+from helpers import EVERYTHING, PG, connect, finalize, hello_frame, run_within, soon, warned
+from n6k_fusion import ConnectN6k, CustomProvider, Files, Postgres, PythonDatabase, Server
+from n6k_fusion.client import Authenticate
 from n6k_fusion.custom import Filter
 from providers import Provider, Row
+from starlette.websockets import WebSocket
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y")]
 IDS = pa.schema([("id", pa.int64())])
@@ -88,15 +92,16 @@ def test_both_grants_hold(provider: Provider, server: Server, host: str, caplog:
     soon(lambda: tables(client), [])
 
 
-def test_misfit_of_the_provider_fails_at_add(provider: Provider, server: Server) -> None:
+def test_misfit_of_the_provider_fails_at_opening(provider: Provider, server: Server) -> None:
     made = provider.make(ROWS)
     made._grants = [(("main", "items"), [("select", "nope = 1", "nope = 1")])]
     with pytest.raises(ValueError, match="d: main.items.*nope"):
         server.add("d", made)
+        finalize(server)
 
 
 def test_grants_of_a_function(server: Server, host: str) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     saved: list[pa.Table] = []
     served = pa.table({"id": [1, 2]}, schema=IDS)
     functions.table("main.open", lambda: served, on_insert=saved.append)
@@ -129,13 +134,13 @@ def test_grants_of_a_function(server: Server, host: str) -> None:
 
 @pytest.mark.parametrize("is_served", [False, True])
 def test_bad_grant_of_a_function_adds_nothing(server: Server, host: str, is_served: bool) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     if is_served:
         server.add("d", functions)
     served = pa.table({"id": [1]}, schema=IDS)
     for bad in ({"select": "nope = 1"}, {"insert": True}, {"call": True}, {"drop": True}, {"select": 3}):
         with pytest.raises(ValueError, match="main.items"):
-            functions.table("main.items", lambda: served, grants=bad)  # type: ignore[arg-type]
+            functions.table("main.items", lambda: served, returns=IDS, grants=bad)  # type: ignore[arg-type]
     for bad in ({"select": True}, {"call": "1 = 1"}):
         with pytest.raises(ValueError, match="main.items"):
             functions.rpc("main.items", lambda: served, returns=IDS, grants=bad)
@@ -176,15 +181,17 @@ def test_entry_of_its_own_replaces_everything(provider: Provider, server: Server
 
 def test_verbs_without_a_table_are_refused(server: Server) -> None:
     with pytest.raises(ValueError, match="schema.name"):
-        server.add("d", Functions(), grants={"select": True})  # type: ignore[dict-item]
+        server.add("d", PythonDatabase(), grants={"select": True})  # type: ignore[dict-item]
 
 
 def test_rpc_needs_a_grant(server: Server, host: str) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     for name in ("main.open", "main.closed"):
         functions.rpc(name, lambda: pa.table({"id": [1]}, schema=IDS), returns=IDS)
     with pytest.raises(ValueError, match="main.open.*call"):
         server.add("d", functions, grants={"main.open": {"call": "1 = 1"}})
+        finalize(server)
+    server.remove("d")
     server.add("d", functions, grants={"main.open": {"call": True}})
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT * FROM d.open()") == [(1,)]
@@ -224,7 +231,7 @@ def test_one_provider_on_two_servers(provider: Provider, hosts: Callable[[Server
 
 
 def test_functions_added_while_served(server: Server, host: str) -> None:
-    functions = Functions()
+    functions = PythonDatabase()
     functions.table("main.items", lambda: pa.table({"id": [1]}, schema=IDS))
     server.add("d", functions, grants={"*": {"select": "id > 1", "call": True}})
     client = connect(host, "ann/1")
@@ -300,7 +307,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     files.sync()
     soon(lambda: [c[0] for c in run_within(client, "DESCRIBE d.main.items")], ["name", "tenant"])
     assert run_within(client, "SELECT * FROM d.main.items") == [("a", 1)]
-    assert not caplog.records
+    assert not warned(caplog)
 
     more.unlink()
     files.sync()
@@ -319,7 +326,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     caplog.clear()
     write(items, id=[1], tenant=[1])
     files.sync()
-    assert not caplog.records
+    assert not warned(caplog)
     soon(lambda: tables(client), ["items", "more"])
 
 
@@ -364,6 +371,7 @@ def test_all_tables_are_opened_in_as_many_statements_as_one(
     def opened(**options: Any) -> int:
         before = len(postgres_log())
         server.add("d", Postgres(**PG, sslmode="disable", grants=READ, **options))
+        finalize(server)
         return len(postgres_log()) - before
 
     admin.execute("DROP SCHEMA IF EXISTS n6k_many CASCADE; CREATE SCHEMA n6k_many")
@@ -383,3 +391,63 @@ def test_all_tables_are_opened_in_as_many_statements_as_one(
 def test_everything_is_granted_to_everyone(provider: Provider, server: Server, host: str) -> None:
     server.add("d", provider.make(ROWS), grants=EVERYTHING)
     assert tables(connect(host, "ann/1")) == ["hidden", "items"]
+
+
+async def never(token: str) -> dict[str, object]:
+    await asyncio.Event().wait()
+    return {}
+
+
+@pytest.mark.parametrize("authenticate", [None, never], ids=["connected", "authenticating"])
+async def test_server_is_released_when_its_client_leaves(authenticate: Authenticate | None) -> None:
+    messages: list[dict[str, Any]] = [
+        {"type": "websocket.connect"},
+        {"type": "websocket.receive", "bytes": hello_frame()},
+        {"type": "websocket.disconnect", "code": 1000},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        return messages.pop(0)
+
+    async def send(message: object) -> None:
+        pass
+
+    server = Server()
+    released = weakref.ref(server)
+    await server.handle(WebSocket({"type": "websocket"}, receive, send), authenticate=authenticate)
+    del server
+    assert released() is None
+
+
+async def serve_until_a_send_raises(error: Exception) -> None:
+    messages: list[dict[str, Any]] = [
+        {"type": "websocket.connect"},
+        {"type": "websocket.receive", "bytes": hello_frame()},
+    ]
+    greeted = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        if not messages:
+            await asyncio.Event().wait()
+        return messages.pop(0)
+
+    async def send(message: Mapping[str, Any]) -> None:
+        if greeted.is_set():
+            raise error
+        if message["type"] == "websocket.send":
+            greeted.set()
+
+    server = Server()
+    handling = asyncio.create_task(server.handle(WebSocket({"type": "websocket"}, receive, send)))
+    await greeted.wait()
+    server.add("db", PythonDatabase(), grants=READ)
+    await asyncio.wait_for(handling, 5)
+
+
+async def test_crash_while_sending_ends_the_client() -> None:
+    with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="broken")):
+        await serve_until_a_send_raises(RuntimeError("broken"))
+
+
+async def test_client_that_leaves_while_it_is_sent_to_is_no_error() -> None:
+    await serve_until_a_send_raises(OSError("gone"))

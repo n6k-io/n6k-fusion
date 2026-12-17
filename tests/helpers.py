@@ -3,6 +3,7 @@
 import asyncio
 import getpass
 import json
+import logging
 import os
 import socket
 import struct
@@ -62,6 +63,10 @@ def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10)
     if isinstance(outcome[0], BaseException):
         raise outcome[0]
     return outcome[0]  # type: ignore[return-value]
+
+
+def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
 def soon(what: Callable[[], object], expected: object) -> None:
@@ -224,6 +229,10 @@ def add_postgres(server: Server, name: str, **grants: Verbs) -> Postgres:
     provider = Postgres(**PG, sslmode="disable", tables=list(of), grants=of)
     server.add(name, provider)
     return provider
+
+
+def finalize(server: Server) -> None:
+    asyncio.run(server.finalize())
 
 
 def in_transaction(admin: psycopg.Connection) -> int:

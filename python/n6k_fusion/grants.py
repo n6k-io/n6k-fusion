@@ -6,6 +6,7 @@ Grants = Mapping[str, Verbs]
 Verb = tuple[str, str | None, str | None]
 Specs = list[tuple[tuple[str, str] | None, list[Verb]]]
 
+_VERBS = ["select", "insert", "update", "delete", "call"]
 # What a verb's grant may be given apart: the rows it reaches (`using`), and what those it writes must be (`check`).
 _PARTS = {"update": ("using", "check"), "insert": ("check",)}
 
@@ -43,6 +44,8 @@ def specs_of(grants: Grants) -> Specs:
 
 
 def _verb(name: str, verb: str, rows: object) -> Verb:
+    if verb not in _VERBS:
+        raise ValueError(f"{name}: {verb!r} is not one of {_VERBS}")
     if not isinstance(rows, Mapping):
         if rows is not True and not isinstance(rows, str):
             raise ValueError(f"{name}: {verb} must be True, False or a filter string, not {rows!r}")
