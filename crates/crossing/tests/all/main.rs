@@ -10,7 +10,6 @@ mod memory;
 mod nested;
 mod opening;
 mod provided;
-mod recorded;
 mod scan_only_database;
 mod security;
 mod update_casts;

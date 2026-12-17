@@ -394,6 +394,33 @@ impl Provided {
         self.change_or_restore(|provision| provision.grants.extend(grants), database, Some(added), |_| Ok(())).map(drop)
     }
 
+    /// Serves `database`, where a table is replaced or removed, with `grants` in place of the table's; without, it keeps
+    /// those it has. An error if one does not fit `replaced`. `is_rpc_too`: what is granted of the RPC of its name stays.
+    pub fn replace_table(
+        &self,
+        table: (&str, &str),
+        grants: Option<Vec<GrantSpec>>,
+        is_rpc_too: bool,
+        database: Option<&Arc<dyn Database>>,
+        replaced: Option<&str>,
+    ) -> Result<ProblemsByServedName, String> {
+        let change = |provision: &mut Provision| {
+            let Some(grants) = grants else {
+                return;
+            };
+            provision.grants.retain_mut(|spec| {
+                if !spec.on.as_ref().is_some_and(|(schema, name)| (schema.as_str(), name.as_str()) == table) {
+                    return true;
+                }
+                spec.verbs.retain(|verb| verb.verb == "call");
+                // One of nothing keeps a grant of everything from the RPC.
+                is_rpc_too
+            });
+            provision.grants.extend(grants);
+        };
+        self.change_or_restore(change, database, replaced, |_| Ok(()))
+    }
+
     /// Without `grants`, one of everything is for it, or it is not served until `set_grants` names it.
     pub fn add_view(
         &self,

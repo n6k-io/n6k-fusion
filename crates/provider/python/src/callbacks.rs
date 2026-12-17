@@ -247,8 +247,13 @@ impl PyFunctionDatabase {
         self.inner.remove_table(schema, name);
     }
 
-    fn remove_rpc(&self, schema: &str, name: &str) {
-        self.inner.remove_rpc(schema, name);
+    fn has_rpc(&self, schema: &str, name: &str) -> bool {
+        self.inner.has_rpc(schema, name)
+    }
+
+    /// What is then changed in either is not in the other.
+    fn copy(&self) -> Self {
+        Self { inner: Arc::new(self.inner.as_ref().clone()) }
     }
 
     /// `params`: `(name, DuckDB type, default SQL text or None)`.

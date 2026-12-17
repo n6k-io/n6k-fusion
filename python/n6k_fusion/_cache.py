@@ -13,7 +13,7 @@ class Source:
         self._fn = fn
         self._returns = None if returns is None else _core.Schema(returns)
         self._keep = keep
-        self._parent = parent
+        self.parent = parent
         self._children: list[Source] = []
         # Held by a load, which others wait for. `_lock` is never held while a host's function runs.
         self._loading = threading.RLock()
@@ -23,7 +23,7 @@ class Source:
 
     @property
     def keeps(self) -> bool:
-        return self._keep and (self._parent is None or self._parent.keeps)
+        return self._keep and (self.parent is None or self.parent.keeps)
 
     def schema(self) -> _core.Schema:
         if self._returns is None:
@@ -40,8 +40,19 @@ class Source:
         return value if loaded is None else loaded
 
     def attach_to_parent(self) -> None:
-        if self._parent is not None:
-            self._parent._children.append(self)
+        if self.parent is not None:
+            self.parent._children.append(self)
+
+    def detach_from_parent(self) -> None:
+        if self.parent is not None:
+            self.parent._children = [child for child in self.parent._children if child is not self]
+
+    def take_children_of(self, other: Source) -> None:
+        """And forgets what is kept of them."""
+        self._children, other._children = other._children, []
+        for child in self._children:
+            child.parent = self
+            child.clear()
 
     def clear(self) -> None:
         """Does not wait for a load: what one that began before gives is not kept."""

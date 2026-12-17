@@ -53,6 +53,15 @@ pub struct FunctionDatabase {
     rpcs: RwLock<BTreeMap<(String, String), Arc<Rpc>>>,
 }
 
+impl Clone for FunctionDatabase {
+    fn clone(&self) -> Self {
+        Self {
+            tables: RwLock::new(self.tables.read().expect("tables lock poisoned").clone()),
+            rpcs: RwLock::new(self.rpcs.read().expect("rpcs lock poisoned").clone()),
+        }
+    }
+}
+
 impl FunctionDatabase {
     pub fn add_table(&self, schema: &str, name: &str, table: FunctionTable) -> Result<(), DatabaseError> {
         insert_new(&self.tables, schema, name, Arc::new(table))
@@ -66,8 +75,8 @@ impl FunctionDatabase {
         self.tables.write().expect("tables lock poisoned").remove(&(schema.to_owned(), name.to_owned()));
     }
 
-    pub fn remove_rpc(&self, schema: &str, name: &str) {
-        self.rpcs.write().expect("rpcs lock poisoned").remove(&(schema.to_owned(), name.to_owned()));
+    pub fn has_rpc(&self, schema: &str, name: &str) -> bool {
+        self.rpcs.read().expect("rpcs lock poisoned").contains_key(&(schema.to_owned(), name.to_owned()))
     }
 
     fn function_table(&self, schema: &str, name: &str) -> Option<Arc<FunctionTable>> {

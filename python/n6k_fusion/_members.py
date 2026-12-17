@@ -67,6 +67,7 @@ class Table[R](Member):
         self, provider: PythonDatabase, schema: str, name: str, source: Source, add_table: Callable[..., Table[Any]]
     ) -> None:
         super().__init__(provider, schema, name)
+        # Of what last replaced it: those derived from it read it here.
         self._source = source
         self._add_table = add_table
 
@@ -90,9 +91,10 @@ class Table[R](Member):
         returns: Any = None,
         primary_keys: Sequence[str] = (),
         grants: Verbs | None = None,
+        replace: bool = False,
     ) -> Callable[[Callable[[R], S]], Table[S]]:
         """A decorator of a function that makes another table of what this one's returns. It is cached if this one is, and
-        cleared with it. Clients only read it.
+        cleared with it. Clients only read it. ``replace`` is as ``PythonDatabase.table`` says.
 
         **The filters of this table's grants do not apply to it**: without ``grants``, every client reads all of it."""
 
@@ -104,7 +106,8 @@ class Table[R](Member):
                 primary_keys=primary_keys,
                 grants=grants,
                 cache=True,
-                parent=self._source,
+                parent=self,
+                replace=replace,
             )
 
         return add

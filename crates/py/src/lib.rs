@@ -239,6 +239,24 @@ impl PyProvided {
         py.detach(|| self.0.add_grants(grants, database, added)).map_err(PyValueError::new_err)
     }
 
+    /// What is then not served, by name.
+    #[pyo3(signature = (schema, name, grants, is_rpc_too, database, replaced))]
+    #[allow(clippy::too_many_arguments)]
+    fn replace_table(
+        &self,
+        py: Python<'_>,
+        schema: &str,
+        name: &str,
+        grants: Option<Grants>,
+        is_rpc_too: bool,
+        database: Option<&PyDatabase>,
+        replaced: Option<&str>,
+    ) -> PyResult<ProblemsByServedName> {
+        let (grants, database) = (grants.map(specs), database.map(|d| &d.inner));
+        py.detach(|| self.0.replace_table((schema, name), grants, is_rpc_too, database, replaced))
+            .map_err(PyValueError::new_err)
+    }
+
     /// `view`: `(schema, name, SQL)`.
     #[pyo3(signature = (view, grants, database))]
     fn add_view(

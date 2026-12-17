@@ -1,14 +1,14 @@
 from collections.abc import Callable, Sequence
-from typing import Any, overload
+from typing import Any, NamedTuple, overload
 
 from n6k_fusion import _core
 from n6k_fusion._arguments import Parameters
-from n6k_fusion._backend import Backend
+from n6k_fusion._backend import Backend, log_unserved
 from n6k_fusion._cache import Source
 from n6k_fusion._members import Rpc, Table
 from n6k_fusion._rows import Rows
 from n6k_fusion._rpc import AsyncSteps, Steps, is_async
-from n6k_fusion.grants import Verbs, specs_of, split_name
+from n6k_fusion.grants import Grants, Verbs, specs_of, split_name
 from n6k_fusion.provider import Provider
 
 InsertFn = Callable[[Rows], object]
@@ -17,35 +17,41 @@ DeleteFn = Callable[[Rows], object]
 MergeFn = Callable[[Rows, Rows, list[str], Rows], object]
 
 
+class _Unopened(NamedTuple):
+    """A table whose function is yet to tell its columns."""
+
+    columns: Callable[[], _core.Schema]
+    add_to: Callable[[_core.FunctionDatabase, _core.Schema], None]
+
+
 class _PythonBackend(Backend):
     def __init__(self) -> None:
         super().__init__({})
+        # What is served is not changed, but a copy served in its place.
         self.core = _core.FunctionDatabase()
-        self.tables: set[tuple[str, str]] = set()
-        # Adds each table whose function is yet to tell its columns.
-        self.pending: list[Callable[[], None]] = []
+        self.tables: dict[tuple[str, str], Table[Any]] = {}
+        self.unopened: dict[tuple[str, str], _Unopened] = {}
+        # Tables whose grants are only what their hooks allow.
+        self.granted_by_default: set[tuple[str, str]] = set()
 
     def open(self) -> _core.Database:
-        while self.pending:
-            self.pending[0]()
-            del self.pending[0]
+        while self.unopened:
+            of, table = next(iter(self.unopened.items()))
+            columns = table.columns()
+            # Its function may have replaced or removed it.
+            if self.unopened.get(of) is table:
+                table.add_to(self.core, columns)
+                del self.unopened[of]
         return _core.open_functions(self.core)
 
     def database(self) -> _core.Database | None:
-        return None if self.pending else self.open()
-
-    def grant_or_remove(self, schema: str, name: str, verbs: Verbs, remove: Callable[[str, str], None]) -> None:
-        of = f"{schema}.{name}"
-        try:
-            self.provided.add_grants(specs_of({of: verbs}), _core.open_functions(self.core), of)
-        except ValueError:
-            remove(schema, name)
-            raise
+        return None if self.unopened else self.open()
 
 
 class PythonDatabase(Provider):
     """Tables and RPCs made from Python functions. Attached clients are told of one added where it is served already, if
-    the grants of the server, where it has any, are for it. One that those do not fit is not added.
+    the grants of the server, where it has any, are for it. One that those do not fit is not added. Tables may be replaced
+    and removed too, also by the function of an RPC.
 
     A function returns a dict of columns, each a list or a numpy array, or an Arrow table of any library (pyarrow, Polars,
     …). ``returns`` says what the columns are: ``{"id": int, "price": "DECIMAL(18,2)"}``, or an Arrow schema. A type is
@@ -77,6 +83,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        replace: bool = False,
     ) -> Table[R]: ...
 
     @overload
@@ -93,6 +100,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        replace: bool = False,
     ) -> Callable[[Callable[[], R]], Table[R]]: ...
 
     def table(
@@ -108,6 +116,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        replace: bool = False,
     ) -> Any:
         """``fn`` is called when the table is first read, and its rows kept for all clients until a write hook has been
         called, or ``clear()`` is. They are in no client's memory limit, nor in the server's. ``fn`` cannot ask for the
@@ -128,7 +137,13 @@ class PythonDatabase(Provider):
         instead for a statement that changes rows in more than one way, as ``CustomProvider.merge`` says.
 
         ``RETURNING`` answers with the rows the hook will be given, before it is: store them as they are. An INSERT
-        that leaves a column out cannot have one, since a hook may fill the column in."""
+        that leaves a column out cannot have one, since a hook may fill the column in.
+
+        With ``replace``, a table of that name may be there, and this takes its place, with other columns or the same.
+        Attached clients are told once. If anything is wrong with the new one, the old one stays. Without ``grants``, it
+        keeps those that were given for it. Tables derived from the old one are then of the new one, and their functions are
+        called again when next needed; their own columns stay as they are. A ``Table`` given for the old one is of the
+        new one too."""
 
         def add(fn: Callable[[], Any]) -> Table[Any]:
             return self._add_table(
@@ -142,6 +157,7 @@ class PythonDatabase(Provider):
                 on_delete=on_delete,
                 on_merge=on_merge,
                 grants=grants,
+                replace=replace,
             )
 
         return add if fn is None else add(fn)
@@ -159,63 +175,124 @@ class PythonDatabase(Provider):
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
-        parent: Source | None = None,
+        parent: Table[Any] | None = None,
+        replace: bool,
     ) -> Table[Any]:
         backend = self._backend
-        schema, table = split_name(name)
-        source = Source(f"{schema}.{table}", fn, returns, keep=cache, parent=parent)
+        key = schema, table = split_name(name)
+        of = f"{schema}.{table}"
         hooks = {"insert": on_insert, "update": on_update, "delete": on_delete}
         there = {"select": True, **{verb: True for verb, hook in hooks.items() if hook is not None}}
         for verb, rows in (grants or {}).items():
             if verb not in there and rows is not False:
                 why = f"there is no on_{verb}" if verb in hooks else "it is a table"
-                raise ValueError(f"{schema}.{table}: {verb} is granted, but {why}")
-
-        def clearing(hook: Callable[..., object] | None) -> Callable[..., None] | None:
-            if hook is None:
-                return None
-
-            def call(*changes: Any) -> None:
-                try:
-                    hook(*changes)
-                finally:
-                    # One that raises may have saved some rows.
-                    source.clear()
-
-            return call
-
-        verbs = there if grants is None else grants
-
-        def tell() -> None:
-            try:
-                columns = source.schema()
-            except Exception as exc:
-                why = str(exc) if isinstance(exc, (TypeError, ValueError)) else f"{type(exc).__name__}: {exc}"
-                what = f"{schema}.{table}: "
-                raise ValueError(why if why.startswith(what) else what + why) from exc
-            if missing := [k for k in primary_keys if k not in columns.names]:
-                raise ValueError(f"{name}: primary keys {missing} are not columns of {columns.names}")
-            written = map(clearing, (on_insert, on_update, on_delete, on_merge))
-            backend.core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
-
-        def remove(schema: str, table: str) -> None:
-            backend.core.remove_table(schema, table)
-            backend.tables.discard((schema, table))
+                raise ValueError(f"{of}: {verb} is granted, but {why}")
 
         with backend.locked_after_opening():
-            if (schema, table) in backend.tables:
-                raise ValueError(f"{schema}.{table} is already registered")
-            if returns is None and backend.provided.database() is None:
-                of = f"{schema}.{table}"
-                backend.provided.add_grants(specs_of({of: verbs}), None, of)
-                backend.pending.append(tell)
-                backend.tables.add((schema, table))
+            before = backend.tables.get(key)
+            if before is not None and not replace:
+                raise ValueError(f"{of} is already registered")
+            if parent is not None:
+                self._check_parent(parent, key)
+            source = Source(of, fn, returns, keep=cache, parent=None if parent is None else parent._source)
+            made = before or Table(self, schema, table, source, self._add_table)
+
+            def clearing(hook: Callable[..., object] | None) -> Callable[..., None] | None:
+                if hook is None:
+                    return None
+
+                def call(*changes: Any) -> None:
+                    try:
+                        hook(*changes)
+                    finally:
+                        # One that raises may have saved some rows.
+                        made.clear()
+
+                return call
+
+            def columns() -> _core.Schema:
+                try:
+                    told = source.schema()
+                except Exception as exc:
+                    why = str(exc) if isinstance(exc, (TypeError, ValueError)) else f"{type(exc).__name__}: {exc}"
+                    raise ValueError(why if why.startswith(f"{of}: ") else f"{of}: {why}") from exc
+                if missing := [k for k in primary_keys if k not in told.names]:
+                    raise ValueError(f"{name}: primary keys {missing} are not columns of {told.names}")
+                return told
+
+            def add_to(core: _core.FunctionDatabase, columns: _core.Schema) -> None:
+                written = map(clearing, (on_insert, on_update, on_delete, on_merge))
+                core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
+
+            is_opened = returns is not None or backend.provided.database() is not None
+            # It may call the host's function, which may change the database: before that is copied.
+            told = columns() if is_opened else None
+            core = backend.core.copy()
+            if before is not None:
+                core.remove_table(schema, table)
+            if told is not None:
+                add_to(core, told)
+            database = _core.open_functions(core) if is_opened else None
+            is_default = grants is None and (before is None or key in backend.granted_by_default)
+            specs = specs_of({of: there if grants is None else grants})
+            if before is None:
+                backend.provided.add_grants(specs, database, of)
             else:
-                tell()
-                backend.tables.add((schema, table))
-                backend.grant_or_remove(schema, table, verbs, remove)
+                given = None if grants is None and not is_default else specs
+                is_rpc_too = core.has_rpc(schema, table)
+                log_unserved(backend.provided.replace_table(schema, table, given, is_rpc_too, database, of), [])
+
+            backend.core = core
+            backend.tables[key] = made
+            backend.unopened.pop(key, None)
+            if not is_opened:
+                backend.unopened[key] = _Unopened(columns, add_to)
+            (backend.granted_by_default.add if is_default else backend.granted_by_default.discard)(key)
+            replaced, made._source = made._source, source
+            if replaced is not source:
+                replaced.detach_from_parent()
+                source.take_children_of(replaced)
             source.attach_to_parent()
-        return Table(self, schema, table, source, self._add_table)
+        return made
+
+    def _check_parent(self, parent: Table[Any], key: tuple[str, str]) -> None:
+        if self._backend.tables.get((parent.schema, parent.name)) is not parent:
+            raise ValueError(f"{parent.schema}.{parent.name} has been removed")
+        before = self._backend.tables.get(key)
+        source: Source | None = parent._source
+        while source is not None:
+            if before is not None and source is before._source:
+                raise ValueError(f"{'.'.join(key)} would be derived from itself")
+            source = source.parent
+
+    def remove_table(self, name: str) -> None:
+        """Attached clients are told. The grants given for it go with it, but not those of a server (``Server.add``), which
+        hold again for another table of its name. ``ValueError`` if a table is derived from it. A view that reads it is
+        logged and not served until there is another."""
+        backend = self._backend
+        key = schema, table = split_name(name)
+        of = f"{schema}.{table}"
+        with backend.locked_after_opening():
+            if (removed := backend.tables.get(key)) is None:
+                raise ValueError(f"{of} is not a table")
+            source = removed._source
+            if derived := [f"{t.schema}.{t.name}" for t in backend.tables.values() if t._source.parent is source]:
+                raise ValueError(f"{of}: {', '.join(derived)} is derived from it")
+            core = backend.core.copy()
+            core.remove_table(schema, table)
+            database = None if backend.provided.database() is None else _core.open_functions(core)
+            is_rpc_too = core.has_rpc(schema, table)
+            log_unserved(backend.provided.replace_table(schema, table, [], is_rpc_too, database, None), [])
+            backend.core = core
+            del backend.tables[key]
+            backend.unopened.pop(key, None)
+            backend.granted_by_default.discard(key)
+            source.detach_from_parent()
+
+    def set_grants(self, grants: Grants) -> None:
+        with self._backend.locked_after_opening():
+            super().set_grants(grants)
+            self._backend.granted_by_default.clear()
 
     @overload
     def rpc[**P, R](self, name: str, fn: Callable[P, R], *, returns: Any, grants: Verbs | None = None) -> Rpc[P, R]: ...
@@ -252,8 +329,10 @@ class PythonDatabase(Provider):
             return AsyncSteps(backend.running_loop(), fn, values, what) if is_async(fn) else Steps(fn, values, what)
 
         with backend.locked_after_opening():
-            backend.core.add_rpc(schema, function, params.listed, _core.Schema(returns), call)
-            backend.grant_or_remove(
-                schema, function, {"call": True} if grants is None else grants, backend.core.remove_rpc
-            )
+            core = backend.core.copy()
+            core.add_rpc(schema, function, params.listed, _core.Schema(returns), call)
+            of = f"{schema}.{function}"
+            specs = specs_of({of: {"call": True} if grants is None else grants})
+            backend.provided.add_grants(specs, _core.open_functions(core), of)
+            backend.core = core
         return Rpc(self, schema, function, fn, params)
