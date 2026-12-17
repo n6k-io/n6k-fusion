@@ -25,7 +25,7 @@ use crate::plan::{self, ClientPlan};
 use crate::reader::{Name, Reader};
 use crate::session::{Seam, Session};
 use crate::stream::{
-    CONTROL_STREAM, CROSSING_DONE, Incoming, LinkOut, PlanFrame, Stage, Uncredited, frame_rows, link_end, slice_stream,
+    CONTROL_STREAM, CROSSING_DONE, Incoming, LinkOut, PlanFrame, Uncredited, frame_rows, link_end, slice_stream,
     split_payload, stream_credit, stream_data_frames, stream_end, stream_payload,
 };
 use n6k_fusion_core::database::Database;
@@ -522,13 +522,15 @@ impl Statement {
         }
         // Otherwise any transaction open is another link's, which commits it.
         self.outbound.enter_ending()?;
-        if self.continues || self.wrote.load(Ordering::SeqCst) {
-            let _committing = self.transaction.begin_commit();
+        let commits = self.continues || self.wrote.load(Ordering::SeqCst);
+        let committing = commits.then(|| self.transaction.begin_commit());
+        if commits {
             commit(&self.transactions).await?;
         }
         if self.transactions.is_empty() {
             self.transaction.log.end(Ending::committed());
         }
+        drop(committing);
         // The client may have closed the link meanwhile, which does not undo the commit.
         let _ = self.send(stream_end(self.ns, self.link, CONTROL_STREAM));
         self.outbound.end(link_end(self.ns, self.link, None));

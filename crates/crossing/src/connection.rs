@@ -120,7 +120,9 @@ struct Session {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.log.end(Outcome::Ok, None);
-        self.links.values().for_each(Link::stop);
+        for link in self.links.values() {
+            link.stop();
+        }
         for request in self.requests.values() {
             request.task.abort();
         }

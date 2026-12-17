@@ -62,6 +62,7 @@ impl Link {
 
     /// The client is done with the link: if its transaction was not, that rolls back.
     pub(super) fn close(&mut self) {
+        self.stage();
         if matches!(self.stop(), Stage::Open | Stage::Running) {
             self.transaction.roll_back_unless_committing(Ending::rolled_back(Outcome::Cancelled, None));
         }
@@ -70,6 +71,7 @@ impl Link {
 
     /// Ends it, whatever statement it runs, and rolls its transaction back. Not while that ends by itself.
     fn end(&mut self, outcome: Outcome, error: &LinkError) {
+        self.stage();
         let why = (outcome == Outcome::Error).then(|| error.message.clone());
         let roll_back = || self.transaction.roll_back_unless_committing(Ending::rolled_back(outcome, why));
         if !self.out.end_unless_ending(link_end(self.key.0, self.key.1, Some(error)), roll_back) {

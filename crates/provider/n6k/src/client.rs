@@ -261,6 +261,12 @@ impl Socket {
         receiver
     }
 
+    /// As `open`, whether or not it is open already.
+    pub async fn open_afresh(&self, catalog: &str) -> Result<Opened, RemoteError> {
+        self.waiting.lock().expect("waiting lock poisoned").opened.remove(catalog);
+        self.open(catalog).await
+    }
+
     /// `catalog`, opened on this socket if it is not yet.
     pub async fn open(&self, catalog: &str) -> Result<Opened, RemoteError> {
         if let Some(opened) = self.waiting.lock().expect("waiting lock poisoned").opened.get(catalog) {

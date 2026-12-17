@@ -94,7 +94,7 @@ def test_both_grants_hold(provider: Provider, server: Server, host: str, caplog:
 
 def test_misfit_of_the_provider_fails_at_opening(provider: Provider, server: Server) -> None:
     made = provider.make(ROWS)
-    made._provided.add_grants([(("main", "items"), [("select", "nope = 1", "nope = 1")])], None, "main.items")
+    made.set_grants({"main.items": {"select": "nope = 1"}})
     with pytest.raises(ValueError, match="d: main.items.*nope"):
         server.add("d", made)
         finalize(server)

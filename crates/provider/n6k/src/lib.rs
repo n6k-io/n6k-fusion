@@ -61,11 +61,16 @@ impl N6kDatabase {
     /// Connects, and opens `catalog`. Its tables that cannot be served are left out, and given with why.
     pub async fn open(remote: &Arc<Remote>, catalog: &str) -> Result<(Self, Problems), RemoteError> {
         let (lent, opened) = remote.lend(catalog).await?;
-        let listed = listed(&lent, &opened).await.map_err(|e| match lent.is_lost() {
-            true => lent.lost(),
-            false => RemoteError::Said { kind: String::new(), message: e.to_string() },
-        });
-        let Listed { tables, columns, calls, rpcs, problems } = listed?;
+        let listed = match listed(&lent, &opened).await {
+            Ok(listed) => listed,
+            Err(_) if lent.is_lost() => return Err(lent.lost()),
+            Err(error) => {
+                // One that was open already may have gone since, which a request does not tell apart from other errors.
+                lent.open_afresh(catalog).await?;
+                return Err(RemoteError::Said { kind: String::new(), message: error.to_string() });
+            }
+        };
+        let Listed { tables, columns, calls, rpcs, problems } = listed;
         let rpcs = rpcs.into_iter().map(|(schema, name, params)| {
             let function = rpc::Call::new(remote, catalog, &schema, &name, &params);
             (schema, name, Arc::new(Rpc { params, function: Arc::new(function) }))
