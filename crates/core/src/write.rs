@@ -6,7 +6,8 @@ use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{Field, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::simplify::SimplifyContext;
@@ -14,7 +15,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 
 use crate::database::Grant;
-use crate::memory::Kept;
+use crate::memory::RowReservation;
 
 pub enum Plan {
     Read(LogicalPlan),
@@ -33,11 +34,11 @@ pub struct Rows {
     pub schema: SchemaRef,
     pub batches: Vec<RecordBatch>,
     /// What counts them in the client's memory.
-    pub kept: Vec<Arc<Kept>>,
+    pub kept: Vec<Arc<RowReservation>>,
 }
 
 impl Rows {
-    pub fn new(schema: SchemaRef, batches: Vec<RecordBatch>, kept: Kept) -> Self {
+    pub fn new(schema: SchemaRef, batches: Vec<RecordBatch>, kept: RowReservation) -> Self {
         Self { schema, batches, kept: vec![Arc::new(kept)] }
     }
 
@@ -134,4 +135,14 @@ pub fn coerced(expr: Expr, schema: &Arc<DFSchema>) -> Result<Expr> {
 pub fn fitted(values: &ArrayRef, field: &Field) -> Result<ArrayRef> {
     let options = CastOptions { safe: false, ..Default::default() };
     Ok(cast_with_options(values, field.data_type(), &options)?)
+}
+
+/// `expr` over the columns of `schema`, typed and simplified as DataFusion does a plan's.
+pub fn typed(expr: &Expr, schema: &SchemaRef) -> Result<Expr> {
+    let schema = Arc::new(DFSchema::try_from(schema.as_ref().clone())?);
+    let expr = expr.clone().transform(|e| match e {
+        Expr::Column(c) => Ok(Transformed::yes(Expr::Column(Column::from_name(c.name)))),
+        other => Ok(Transformed::no(other)),
+    })?;
+    coerced(expr.data, &schema)
 }

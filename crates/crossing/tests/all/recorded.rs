@@ -19,7 +19,7 @@ use n6k_fusion_crossing::event::{Events, Kind};
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{batch, info, items, row};
-use n6k_fusion_testing::plans::{self, Functions, WIDTH, a, cast, field, fixture, literal};
+use n6k_fusion_testing::plans::{self, Functions, WIDTH, cast, field, fixture, literal, nullable_type};
 use n6k_fusion_testing::{run, serving_by};
 use serde_json::{Value as Json, json};
 use tokio::time::timeout;
@@ -128,7 +128,7 @@ impl Database for Recorder {
 }
 
 fn read_of_kinds(columns: &[usize]) -> Json {
-    let types = ["time", "timestamp", "timestampTz", "binary"].map(a);
+    let types = ["time", "timestamp", "timestampTz", "binary"].map(nullable_type);
     let items: Vec<Json> = columns.iter().map(|i| json!({ "field": i })).collect();
     json!({ "read": {
         "baseSchema": {

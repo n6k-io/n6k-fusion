@@ -7,11 +7,11 @@ use rmpv::Value;
 use tokio::sync::Semaphore;
 
 use crate::error::log_panic;
-use crate::event::{Entry, Outcome};
+use crate::event::{Outcome, PendingEvent};
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
 use n6k_fusion_core::database::{Rpc, RpcFunction};
-use n6k_fusion_core::memory::Kept;
+use n6k_fusion_core::memory::RowReservation;
 
 pub struct RpcError {
     pub exception_type: &'static str,
@@ -88,7 +88,7 @@ pub struct Call {
 }
 
 impl Call {
-    pub async fn run(self, mut entry: Entry) {
+    pub async fn run(self, mut entry: PendingEvent) {
         let (ns, id, outbound) = (self.ns, self.id, self.outbound.clone());
         let done = AssertUnwindSafe(self.respond(&mut entry)).catch_unwind().await;
         let done = done.unwrap_or_else(|panic| {
@@ -105,7 +105,7 @@ impl Call {
     }
 
     /// Notes the rows as it sends them.
-    async fn respond(self, entry: &mut Entry) -> Result<(), RpcError> {
+    async fn respond(self, entry: &mut PendingEvent) -> Result<(), RpcError> {
         let raised = |e: String| RpcError::invalid_input(format!("{}: {e}", self.function_name));
         let (returns, mut answer) = self.function.call(self.args).await.map_err(raised)?;
         let mut sent = 0;
@@ -127,7 +127,7 @@ impl Call {
         };
         while let Some(batches) = answer.next().await {
             let batches = batches.map_err(raised)?;
-            let _kept = Kept::of(&batches).map_err(out_of_memory)?;
+            let _kept = RowReservation::of(&batches).map_err(out_of_memory)?;
             for batch in &batches {
                 let most = frame_rows(batch);
                 for offset in (0..batch.num_rows()).step_by(most) {

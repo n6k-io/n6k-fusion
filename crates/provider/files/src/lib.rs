@@ -12,28 +12,28 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionConfig;
 use n6k_fusion_core::database::{Commits, Database, DatabaseError, Problems, TableInfo};
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::held::scan_of;
 use n6k_fusion_core::memory;
+use n6k_fusion_core::store::scan_of;
 use n6k_fusion_core::transaction::Transaction;
 use n6k_fusion_core::write::{Output, Plan};
 
 use crate::table::Table;
 
 /// `(schema, name, path)`: a path is a file, a directory, or a directory's files by a glob.
-pub type Asked = (String, String, String);
+pub type TableSpec = (String, String, String);
 
 pub struct FilesDatabase {
-    asked: Vec<Asked>,
+    asked: Vec<TableSpec>,
     tables: Vec<Arc<Table>>,
 }
 
 impl FilesDatabase {
-    pub async fn open(asked: Vec<Asked>) -> Result<Self, String> {
-        let (opened, problems) = Self::open_those_there(asked).await?;
+    pub async fn open(asked: Vec<TableSpec>) -> Result<Self, String> {
+        let (opened, problems) = Self::open_reporting_problems(asked).await?;
         problems.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
     }
 
-    async fn open_those_there(asked: Vec<Asked>) -> Result<(Self, Problems), String> {
+    async fn open_reporting_problems(asked: Vec<TableSpec>) -> Result<(Self, Problems), String> {
         let state = session().map_err(|e| e.to_string())?;
         let mut tables = Vec::new();
         let mut problems = Problems::new();
@@ -47,7 +47,7 @@ impl FilesDatabase {
     }
 
     /// This database with one table more.
-    pub async fn added(&self, table: Asked) -> Result<Self, String> {
+    pub async fn with_table(&self, table: TableSpec) -> Result<Self, String> {
         if self.asked.iter().any(|(schema, name, _)| (schema, name) == (&table.0, &table.1)) {
             return Err(DatabaseError::Duplicate { schema: table.0, name: table.1 }.to_string());
         }
@@ -65,10 +65,10 @@ fn session() -> Result<SessionState> {
     Ok(SessionStateBuilder::new().with_config(config).with_runtime_env(memory::runtime()?).build())
 }
 
-struct Nothing;
+struct NoTransaction;
 
 #[async_trait]
-impl Transaction for Nothing {
+impl Transaction for NoTransaction {
     async fn commit(&self) -> Result<()> {
         Ok(())
     }
@@ -89,7 +89,7 @@ impl Database for FilesDatabase {
     }
 
     async fn begin(&self, _single_read: bool) -> Result<Arc<dyn Transaction>> {
-        Ok(Arc::new(Nothing))
+        Ok(Arc::new(NoTransaction))
     }
 
     async fn execute(&self, _: Arc<dyn Transaction>, plan: Plan) -> Result<Output> {
@@ -110,7 +110,7 @@ impl Database for FilesDatabase {
     }
 
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
-        let (opened, problems) = Self::open_those_there(self.asked.clone()).await?;
+        let (opened, problems) = Self::open_reporting_problems(self.asked.clone()).await?;
         Ok(Some((Arc::new(opened), problems)))
     }
 

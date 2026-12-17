@@ -10,7 +10,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
-use n6k_fusion_core::memory::{self, Kept};
+use n6k_fusion_core::memory::{self, RowReservation};
 use n6k_fusion_core::transaction;
 use n6k_fusion_crossing::error::log_panic;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, mpsc};
@@ -56,7 +56,7 @@ impl Queue {
         Place(self)
     }
 
-    async fn someone(&self) {
+    async fn wait_for_waiter(&self) {
         loop {
             let mut joined = std::pin::pin!(self.joined.notified());
             joined.as_mut().enable();
@@ -99,41 +99,41 @@ impl Transaction {
         }
     }
 
-    async fn opened(&self) -> Result<Link> {
+    async fn open_link(&self) -> Result<Link> {
         let (lent, opened) = self.remote.lend(&self.catalog).await?;
         Ok(Link::open(lent, opened.ns)?)
     }
 
     /// The link, once no other statement runs on it.
-    pub async fn link(&self) -> Result<Held> {
+    pub async fn lock_link(&self) -> Result<Held> {
         let _place = self.queue.join();
         let mut link = Arc::clone(&self.link).lock_owned().await;
         if link.is_none() {
-            *link = Some(self.opened().await?);
+            *link = Some(self.open_link().await?);
         }
         Ok(Held(link))
     }
 
-    pub async fn writing(&self) -> Result<Held> {
+    pub async fn lock_link_for_write(&self) -> Result<Held> {
         if self.single {
             return Err(DataFusionError::Internal("a write in a transaction begun for a read".to_owned()));
         }
         self.wrote.store(true, Ordering::SeqCst);
-        self.link().await
+        self.lock_link().await
     }
 
     /// The rows of a statement of one slice. Those not yet taken are counted in the memory of the client this is called for.
     pub async fn read(self: Arc<Self>, statement: Statement) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let held = memory::reservation("rows from a remote");
         if self.single {
-            let mut link = self.opened().await?;
-            link.run(&statement, true)?;
+            let mut link = self.open_link().await?;
+            link.start(&statement, true)?;
             return Ok(alone(link, held).boxed());
         }
-        let mut link = self.link().await?;
-        link.run(&statement, false)?;
+        let mut link = self.lock_link().await?;
+        link.start(&statement, false)?;
         let (sender, receiver) = mpsc::channel(1);
-        let pump = pumped(link, Arc::clone(&self.queue), sender.clone(), Kept::default());
+        let pump = pumped(link, Arc::clone(&self.queue), sender.clone(), RowReservation::default());
         let pump = tokio::spawn(async move {
             let pumped = AssertUnwindSafe(pump).catch_unwind().await;
             let pumped = pumped.unwrap_or_else(|panic| {
@@ -159,7 +159,7 @@ impl Transaction {
 fn alone(link: Link, held: MemoryReservation) -> impl Stream<Item = Result<RecordBatch>> + Send {
     futures::stream::try_unfold((link, held), |(mut link, held)| async move {
         let Some(batches) = link.next(0).await? else {
-            link.finish().await?;
+            link.discard_rest().await?;
             return Ok::<_, DataFusionError>(None);
         };
         held.try_resize(batches.iter().map(RecordBatch::get_array_memory_size).sum())?;
@@ -174,7 +174,7 @@ async fn pumped(
     mut link: Held,
     queue: Arc<Queue>,
     sender: mpsc::Sender<Result<RecordBatch>>,
-    mut kept: Kept,
+    mut kept: RowReservation,
 ) -> Result<()> {
     let mut left = Vec::new();
     while let Some(batches) = link.next(0).await? {
@@ -189,7 +189,7 @@ async fn pumped(
                         }
                         continue;
                     }
-                    () = queue.someone() => {}
+                    () = queue.wait_for_waiter() => {}
                 }
             }
             if !sender.is_closed() {
@@ -198,7 +198,7 @@ async fn pumped(
             }
         }
     }
-    link.finish().await?;
+    link.discard_rest().await?;
     drop(link);
     for batch in left {
         if sender.send(Ok(batch)).await.is_err() {
@@ -215,7 +215,7 @@ impl transaction::Transaction for Transaction {
         if !self.wrote.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.link().await?.commit().await
+        self.lock_link().await?.commit().await
     }
 }
 

@@ -48,13 +48,13 @@ pub fn serving_until_idle<const N: usize>(
 pub fn serving_by<const N: usize>(served: Served, databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
     for (name, database) in databases {
         let entry = served.add(name, Vec::new()).unwrap();
-        served.opened(name, &entry, database);
+        served.finish_opening(name, &entry, database);
     }
     Arc::new(served)
 }
 
 /// Soon, nothing is counted any more.
-pub async fn given_back(served: &Served) {
+pub async fn assert_memory_released(served: &Served) {
     for _ in 0..200 {
         if served.memory.used() == 0 {
             return;

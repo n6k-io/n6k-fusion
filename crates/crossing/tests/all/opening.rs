@@ -7,9 +7,9 @@ use n6k_fusion_core::database::Database;
 use n6k_fusion_core::datafusion_common::ScalarValue;
 use n6k_fusion_core::grants::{Governed, GrantSpec, Include};
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_crossing::served::{Entry, Served};
+use n6k_fusion_crossing::served::{Served, ServedDatabase};
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, row};
+use n6k_fusion_testing::memory::{Memory, batch, row};
 use n6k_fusion_testing::plans;
 use n6k_fusion_testing::{run, serving};
 
@@ -18,7 +18,7 @@ fn database() -> Arc<dyn Database> {
 }
 
 /// `db` is open, and `late` is not yet.
-fn served() -> (Arc<Served>, Arc<Entry>) {
+fn served() -> (Arc<Served>, Arc<ServedDatabase>) {
     let served = serving([("db", database())]);
     let late = served.add("late", Vec::new()).unwrap();
     (served, late)
@@ -39,7 +39,7 @@ fn pending_until_it_is_open() {
             assert_eq!((pending.frame_type(), pending.int("ns")), (FT_OPEN_PENDING, Some(2)));
         }
         assert_eq!(reads(&mut client, 1).await, Ok(1));
-        assert!(served.opened("late", &late, database()));
+        assert!(served.finish_opening("late", &late, database()));
         let ack = client.recv().await.0;
         assert_eq!((ack.frame_type(), ack.int("ns")), (FT_OPEN_ACK, Some(2)));
         assert_eq!(ack.strings("capabilities"), ["catalog_plans"]);
@@ -53,7 +53,7 @@ fn failure_is_told_to_those_who_wait_and_those_who_come_later() {
         let (served, late) = served();
         let mut client = Client::new(&served, &["db"]).await;
         assert_eq!(client.open(2, "late").await.frame_type(), FT_OPEN_PENDING);
-        assert!(served.failed("late", &late, "late: no luck".to_owned()));
+        assert!(served.fail_opening("late", &late, "late: no luck".to_owned()));
         let waited = client.recv().await.0;
         for said in [waited, client.open(2, "late").await] {
             assert_eq!((said.frame_type(), said.str("exception_message")), (FT_OPEN_ERR, Some("late: no luck")));
@@ -74,9 +74,9 @@ fn removed_while_a_client_waits() {
         assert_eq!(said.frame_type(), FT_OPEN_ERR);
         assert!(said.str("exception_message").unwrap().contains("no database named late"));
         let newer = served.add("late", Vec::new()).unwrap();
-        assert!(!served.opened("late", &late, database()));
-        assert!(!served.failed("late", &late, String::new()));
-        assert!(served.opened("late", &newer, database()));
+        assert!(!served.finish_opening("late", &late, database()));
+        assert!(!served.fail_opening("late", &late, String::new()));
+        assert!(served.finish_opening("late", &newer, database()));
     });
 }
 
@@ -89,7 +89,7 @@ fn client_that_stops_waiting_hears_no_more() {
         let twice = client.open(2, "late").await;
         assert_eq!(twice.str("exception_message"), Some("ns is already open"));
         client.send(vec![("t", FT_CANCEL.into()), ("ns", 2.into()), ("id", 0.into())], &[]);
-        served.opened("late", &late, database());
+        served.finish_opening("late", &late, database());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(client.answered().is_none());
         assert_eq!(client.open(2, "late").await.frame_type(), FT_OPEN_ACK);
@@ -133,7 +133,7 @@ fn grant_that_needs_more_of_the_context_refuses_once_it_is_open() {
         let mut client = Client::new(&served, &[]).await;
         client.open(1, "late").await;
         let own = GrantSpec::new("main", "items", "select", Some("name = $sub"));
-        served.opened("late", &late, Arc::new(Governed::new(database(), vec![own]).unwrap()));
+        served.finish_opening("late", &late, Arc::new(Governed::new(database(), vec![own]).unwrap()));
         let said = client.recv().await.0;
         assert_eq!(said.frame_type(), FT_OPEN_ERR);
         assert!(said.str("exception_message").unwrap().contains("sub"));
@@ -167,7 +167,7 @@ fn statement_on_one_that_is_opened_again() {
         while client.answered().is_some() {}
         let error = reads(&mut client, 1).await.unwrap_err();
         assert!(error.contains("db is not open yet"), "{error}");
-        served.opened("db", &again, database());
+        served.finish_opening("db", &again, database());
         assert_eq!(reads(&mut client, 1).await, Ok(1));
     });
 }
@@ -179,11 +179,12 @@ fn table_of_another_database_that_failed_says_why() {
         let mut client = Client::new(&served, &["db", "other"]).await;
         served.fail("other", "other: the disk is gone".to_owned()).unwrap();
         assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
-        for plan in
-            [plans::all_of(&["other", "main", "items"]), plans::captured("insert", &[("catalog", "other".into())])]
-        {
-            let error = client.alone(1, &plan).await.unwrap_err();
-            assert!(error.contains("the disk is gone"), "{error}");
-        }
+
+        let error = client.alone(1, &plans::all_of(&["other", "main", "items"])).await.unwrap_err();
+        assert!(error.contains("the disk is gone"), "{error}");
+
+        let link = client.link(1, None);
+        let error = client.insert(link, "other", &batch(&[row(3, "c", 3.0, "x")])).await.unwrap_err();
+        assert!(error.contains("the disk is gone"), "{error}");
     });
 }

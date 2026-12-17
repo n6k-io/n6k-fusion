@@ -36,7 +36,7 @@ struct Queue {
 }
 
 /// A frame on its way to the client, counted in its memory until it is sent.
-pub struct Sent {
+pub struct QueuedFrame {
     pub bytes: Vec<u8>,
     _held: MemoryReservation,
     _queued: Queued,
@@ -59,13 +59,13 @@ pub struct Closed;
 
 #[derive(Clone)]
 pub struct Outbound {
-    sender: UnboundedSender<Sent>,
+    sender: UnboundedSender<QueuedFrame>,
     memory: Arc<dyn MemoryPool>,
     queue: Arc<Queue>,
 }
 
 impl Outbound {
-    pub fn new(sender: UnboundedSender<Sent>, memory: Arc<dyn MemoryPool>) -> Self {
+    pub fn new(sender: UnboundedSender<QueuedFrame>, memory: Arc<dyn MemoryPool>) -> Self {
         Self { sender, memory, queue: Arc::default() }
     }
 
@@ -76,7 +76,7 @@ impl Outbound {
     fn queue(&self, bytes: Vec<u8>, held: MemoryReservation) -> Result<(), Closed> {
         self.queue.bytes.fetch_add(bytes.len(), Ordering::SeqCst);
         let queued = Queued { queue: Arc::clone(&self.queue), bytes: bytes.len() };
-        self.sender.send(Sent { bytes, _held: held, _queued: queued }).map_err(|_| Closed)
+        self.sender.send(QueuedFrame { bytes, _held: held, _queued: queued }).map_err(|_| Closed)
     }
 
     /// For frames without rows, which may go past the limit: an error must reach the client.
@@ -88,7 +88,7 @@ impl Outbound {
 
     /// Waits while there is no memory for `frames` and the client has others to take.
     pub async fn send_rows(&self, frames: Vec<Vec<u8>>) -> Result<(), LinkError> {
-        let held = self.room(&frames).await?;
+        let held = self.reserve_room(&frames).await?;
         self.send_held(frames, &held)
     }
 
@@ -100,7 +100,7 @@ impl Outbound {
         Ok(())
     }
 
-    async fn room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
+    async fn reserve_room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
         let held = self.reservation();
         let bytes = frames.iter().map(Vec::len).sum();
         loop {
@@ -171,11 +171,11 @@ impl LinkOut {
     }
 
     /// Waits while there is no memory for `frames` and the client has others to take.
-    pub async fn room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
-        self.outbound.room(frames).await
+    pub async fn reserve_room(&self, frames: &[Vec<u8>]) -> Result<MemoryReservation, LinkError> {
+        self.outbound.reserve_room(frames).await
     }
 
-    /// `held` is their `room`.
+    /// `held` is from their `reserve_room`.
     pub fn send_rows(&self, frames: Vec<Vec<u8>>, held: &MemoryReservation) -> Result<(), LinkError> {
         self.unless_ended(|out| out.send_held(frames, held))
     }
@@ -328,7 +328,7 @@ pub enum Incoming {
 }
 
 /// Whether a stream carries rows near → far (a seam), rather than far → near.
-pub fn into_far(stream: i64) -> bool {
+pub fn carries_rows_to_far(stream: i64) -> bool {
     stream > CONTROL_STREAM && ((stream - 1) >> 16) & 1 == 1
 }
 

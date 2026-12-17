@@ -9,7 +9,7 @@ use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::context::Context;
-use n6k_fusion_crossing::Sent;
+use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{Connection, ProtocolError};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
@@ -32,7 +32,7 @@ pub type Link = (i64, i64);
 pub struct Client {
     connection: Connection,
     replies: VecDeque<Vec<u8>>,
-    outbound: UnboundedReceiver<Sent>,
+    outbound: UnboundedReceiver<QueuedFrame>,
     links: i64,
     patience: Duration,
 }

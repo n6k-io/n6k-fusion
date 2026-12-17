@@ -14,4 +14,4 @@ mod session;
 mod statement;
 pub mod stream;
 
-pub use stream::Sent;
+pub use stream::QueuedFrame;

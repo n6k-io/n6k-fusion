@@ -11,7 +11,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
 use crate::error::LinkError;
-use crate::event::{Ending, Outcome, Transacting};
+use crate::event::{Ending, Outcome, TransactionLog};
 use crate::stream::{LinkOut, link_end};
 
 /// Frames a client has sent part of, by stream.
@@ -35,7 +35,7 @@ struct Activity {
 /// One client transaction: links the client gives the same `txn` share it.
 pub struct ClientTransaction {
     pub transactions: Arc<Transactions>,
-    pub log: Transacting,
+    pub log: TransactionLog,
     activity: Mutex<Activity>,
     /// How many of its links commit.
     commits: Mutex<usize>,
@@ -46,7 +46,7 @@ impl Default for ClientTransaction {
     fn default() -> Self {
         Self {
             transactions: Arc::default(),
-            log: Transacting::default(),
+            log: TransactionLog::default(),
             activity: Mutex::new(Activity { busy: 0, since: Instant::now(), over: false }),
             commits: Mutex::default(),
             links: Mutex::default(),
@@ -72,9 +72,9 @@ impl Drop for Committing {
     }
 }
 
-struct Resumed<'a>(&'a ClientTransaction);
+struct Paused<'a>(&'a ClientTransaction);
 
-impl Drop for Resumed<'_> {
+impl Drop for Paused<'_> {
     fn drop(&mut self) {
         self.0.activity().busy += 1;
     }
@@ -107,7 +107,7 @@ impl ClientTransaction {
     }
 
     /// An error once the transaction has been ended for being idle.
-    pub fn work(self: &Arc<Self>) -> Result<Busy, LinkError> {
+    pub fn begin_work(self: &Arc<Self>) -> Result<Busy, LinkError> {
         let mut activity = self.activity();
         if activity.over {
             return Err(LinkError::invalid_input("the transaction was idle for too long"));
@@ -122,10 +122,10 @@ impl ClientTransaction {
         activity.since = Instant::now();
     }
 
-    /// `client`, within `work`, waits for the client to do something, or for other `work`.
-    pub async fn waiting<F: Future>(&self, client: F) -> F::Output {
+    /// `client`, within `begin_work`, waits for the client to do something, or for other work.
+    pub async fn pause_work_for<F: Future>(&self, client: F) -> F::Output {
         self.rest();
-        let _resumed = Resumed(self);
+        let _resumed = Paused(self);
         client.await
     }
 
@@ -151,9 +151,9 @@ impl ClientTransaction {
 }
 
 /// A connection's transactions, each ended once it has been idle for `timeout`.
-pub struct Watched(Option<Arc<Mutex<Vec<Weak<ClientTransaction>>>>>);
+pub struct IdleWatcher(Option<Arc<Mutex<Vec<Weak<ClientTransaction>>>>>);
 
-impl Watched {
+impl IdleWatcher {
     pub fn new(timeout: Option<Duration>, runtime: &Handle) -> Self {
         let Some(timeout) = timeout else {
             return Self(None);

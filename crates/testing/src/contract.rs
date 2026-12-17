@@ -277,7 +277,7 @@ pub async fn select_filter_hides_rows<P: Provider>() {
     let plan = functions.declared_in(plans::query(filter(plans::table(ITEMS), in_y), WIDTH));
     assert_eq!(read(&mut client, &plan).await, []);
     let mut functions = Functions::default();
-    let total = plans::aggregate(plans::table(ITEMS), functions.anchor("sum"), "fp64", field(2));
+    let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "fp64", field(2));
     let found = client.alone(1, &functions.declared_in(plans::query(total, 1))).await.unwrap();
     use datafusion::arrow::{array::AsArray, datatypes::Float64Type};
     assert_eq!(found[0].column(0).as_primitive::<Float64Type>().value(0), 4.0);
@@ -307,7 +307,7 @@ pub async fn insert_policy<P: Provider>() {
 
 pub async fn update_policy<P: Provider>() {
     let (provider, mut client) = made::<P>(&four(), &[("select", ""), ("update", "cat = 'x'")]).await;
-    for new in [literal("string", "y"), json!({ "literal": { "null": plans::a("string") } })] {
+    for new in [literal("string", "y"), json!({ "literal": { "null": plans::nullable_type("string") } })] {
         let plan = setting("cat", new, &Functions::captured(), Json::Null);
         let error = committed(&mut client, &plan).await.unwrap_err();
         assert!(error.contains("update policy"), "{error}");
@@ -525,6 +525,6 @@ pub async fn undeclared_function_in_a_new_value_is_refused<P: Provider>() {
 pub async fn undeclared_types_of_a_declared_function_are_refused<P: Provider>() {
     let (_provider, mut client) = made::<P>(&four(), ALL).await;
     let mut functions = Functions::default();
-    let total = plans::aggregate(plans::table(ITEMS), functions.anchor("sum"), "i64", field(0));
+    let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "i64", field(0));
     assert_refused(client.alone(1, &functions.declared_in(plans::query(total, 1))).await.map(drop), "sum");
 }

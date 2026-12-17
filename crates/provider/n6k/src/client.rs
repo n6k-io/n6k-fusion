@@ -33,6 +33,9 @@ pub enum RemoteError {
     /// What the remote said, under its name for the kind of error.
     #[error("{message}")]
     Said { kind: String, message: String },
+    /// It is at fault: what it answered makes no sense.
+    #[error("{0}")]
+    Unexpected(String),
     /// It refused to open a catalog.
     #[error("{0}")]
     NotServed(String),
@@ -49,7 +52,7 @@ impl RemoteError {
     }
 
     pub fn unexpected(what: impl std::fmt::Display) -> Self {
-        Self::Said { kind: String::new(), message: format!("the remote n6k server answered with {what}") }
+        Self::Unexpected(format!("the remote n6k server answered with {what}"))
     }
 }
 
@@ -64,7 +67,7 @@ impl From<RemoteError> for DataFusionError {
                 "Not implemented" | "NotImplemented" => ErrorKind::NotImplemented,
                 _ => ErrorKind::Other,
             },
-            RemoteError::NotServed(_) | RemoteError::Lost(_) => ErrorKind::Other,
+            RemoteError::Unexpected(_) | RemoteError::NotServed(_) | RemoteError::Lost(_) => ErrorKind::Other,
         };
         ProviderError::of(kind, error.to_string())
     }
@@ -160,15 +163,15 @@ impl Frame {
 
 /// What a frame answers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Of {
+pub enum AnswerTo {
     Open(i64),
     Request(i64, i64),
     Link(i64, i64),
 }
 
 #[derive(Default)]
-struct Waiting {
-    by: HashMap<Of, UnboundedSender<Frame>>,
+struct SocketState {
+    by: HashMap<AnswerTo, UnboundedSender<Frame>>,
     pushes: Option<UnboundedSender<Frame>>,
     opened: HashMap<String, Opened>,
     lost: Option<String>,
@@ -185,7 +188,7 @@ pub struct Socket {
     /// In logs.
     id: u64,
     send: UnboundedSender<Vec<u8>>,
-    waiting: Arc<Mutex<Waiting>>,
+    waiting: Arc<Mutex<SocketState>>,
     numbers: AtomicI64,
 }
 
@@ -219,7 +222,7 @@ impl Socket {
                 t => return Err(RemoteError::unexpected(format!("frame {t} before its greeting"))),
             }
         }
-        let waiting = Arc::<Mutex<Waiting>>::default();
+        let waiting = Arc::<Mutex<SocketState>>::default();
         tokio::spawn(route(id, receive, send.downgrade(), Arc::clone(&waiting)));
         Ok(Self { id, send, waiting, numbers: AtomicI64::new(0) })
     }
@@ -238,7 +241,7 @@ impl Socket {
     }
 
     /// Never used again on this socket.
-    pub fn number(&self) -> i64 {
+    pub fn next_number(&self) -> i64 {
         self.numbers.fetch_add(1, Ordering::Relaxed) + 1
     }
 
@@ -247,7 +250,7 @@ impl Socket {
     }
 
     /// What answers `of` from now on.
-    pub fn answers(&self, of: Of) -> Result<UnboundedReceiver<Frame>, RemoteError> {
+    pub fn subscribe_answers(&self, of: AnswerTo) -> Result<UnboundedReceiver<Frame>, RemoteError> {
         let (sender, receiver) = unbounded_channel();
         let mut waiting = self.waiting.lock().expect("waiting lock poisoned");
         if let Some(lost) = &waiting.lost {
@@ -257,11 +260,11 @@ impl Socket {
         Ok(receiver)
     }
 
-    pub fn forget(&self, of: Of) {
+    pub fn forget(&self, of: AnswerTo) {
         self.waiting.lock().expect("waiting lock poisoned").by.remove(&of);
     }
 
-    pub fn pushes(&self) -> UnboundedReceiver<Frame> {
+    pub fn subscribe_pushes(&self) -> UnboundedReceiver<Frame> {
         let (sender, receiver) = unbounded_channel();
         let mut waiting = self.waiting.lock().expect("waiting lock poisoned");
         if waiting.lost.is_none() {
@@ -281,9 +284,9 @@ impl Socket {
         if let Some(opened) = self.waiting.lock().expect("waiting lock poisoned").opened.get(catalog) {
             return Ok(opened.clone());
         }
-        let ns = self.number();
+        let ns = self.next_number();
         debug!(target: LOG, "socket {}: opening {catalog:?} as ns {ns}", self.id);
-        let mut answers = self.answers(Of::Open(ns))?;
+        let mut answers = self.subscribe_answers(AnswerTo::Open(ns))?;
         self.send(encode(
             vec![
                 ("t", FT_OPEN.into()),
@@ -303,7 +306,7 @@ impl Socket {
                 _ => break Err(RemoteError::NotServed(RemoteError::said(&header).to_string())),
             }
         };
-        self.forget(Of::Open(ns));
+        self.forget(AnswerTo::Open(ns));
         debug!(target: LOG, "socket {}: ns {ns}: {}", self.id, outcome(&opened));
         let opened = opened?;
         self.waiting.lock().expect("waiting lock poisoned").opened.insert(catalog.to_owned(), opened.clone());
@@ -350,8 +353,8 @@ pub struct Reply<S: Deref<Target = Socket>> {
 
 impl<S: Deref<Target = Socket>> Reply<S> {
     fn to(socket: S, ns: i64, op: i64, fields: Vec<(&str, Value)>) -> Result<Self, RemoteError> {
-        let id = socket.number();
-        let answers = socket.answers(Of::Request(ns, id))?;
+        let id = socket.next_number();
+        let answers = socket.subscribe_answers(AnswerTo::Request(ns, id))?;
         let reply = Self { socket, ns, id, answers, owes: false, over: false };
         let mut header = vec![("t", FT_REQ.into()), ("ns", ns.into()), ("id", id.into()), ("op", op.into())];
         header.extend(fields);
@@ -384,7 +387,7 @@ impl<S: Deref<Target = Socket>> Reply<S> {
 
 impl<S: Deref<Target = Socket>> Drop for Reply<S> {
     fn drop(&mut self) {
-        self.socket.forget(Of::Request(self.ns, self.id));
+        self.socket.forget(AnswerTo::Request(self.ns, self.id));
         if !self.over {
             let cancel = vec![("t", FT_CANCEL.into()), ("ns", self.ns.into()), ("id", self.id.into())];
             let _ = self.socket.send(encode(cancel, &[]));
@@ -401,7 +404,7 @@ async fn route(
     id: u64,
     mut receive: UnboundedReceiver<Result<Vec<u8>, String>>,
     send: tokio::sync::mpsc::WeakUnboundedSender<Vec<u8>>,
-    waiting: Arc<Mutex<Waiting>>,
+    waiting: Arc<Mutex<SocketState>>,
 ) {
     let mut heard = Instant::now();
     let mut quiet = tokio::time::interval(QUIET);
@@ -439,9 +442,9 @@ async fn route(
                 reply(FT_PONG, header.int("id"));
                 continue;
             }
-            FT_OPEN_ACK | FT_OPEN_ERR | FT_OPEN_PENDING => Of::Open(ns),
-            FT_RESP_SCHEMA | FT_RESP_CHUNK | FT_RESP_END | FT_ERR => Of::Request(ns, int("id")),
-            FT_LINK_END | FT_STREAM_DATA | FT_STREAM_END | FT_STREAM_CREDIT => Of::Link(ns, int("link")),
+            FT_OPEN_ACK | FT_OPEN_ERR | FT_OPEN_PENDING => AnswerTo::Open(ns),
+            FT_RESP_SCHEMA | FT_RESP_CHUNK | FT_RESP_END | FT_ERR => AnswerTo::Request(ns, int("id")),
+            FT_LINK_END | FT_STREAM_DATA | FT_STREAM_END | FT_STREAM_CREDIT => AnswerTo::Link(ns, int("link")),
             FT_PUSH => {
                 let mut waiting = waiting.lock().expect("waiting lock poisoned");
                 if header.int("op") == Some(OP_CATALOGS_CHANGED) {
@@ -463,7 +466,7 @@ async fn route(
     };
     debug!(target: LOG, "socket {id}: over: {lost}");
     let mut waiting = waiting.lock().expect("waiting lock poisoned");
-    *waiting = Waiting { lost: Some(lost), ..Waiting::default() };
+    *waiting = SocketState { lost: Some(lost), ..SocketState::default() };
 }
 
 /// A remote n6k server, and the sockets to it.
@@ -496,7 +499,7 @@ impl Remote {
         socket
     }
 
-    fn idle(&self) -> Option<Socket> {
+    fn take_idle(&self) -> Option<Socket> {
         let mut idle = self.idle.lock().expect("idle lock poisoned");
         idle.retain(|socket| !socket.is_lost());
         idle.pop()
@@ -504,7 +507,7 @@ impl Remote {
 
     /// A socket with `catalog` open, until what is lent is dropped.
     pub async fn lend(self: &Arc<Self>, catalog: &str) -> Result<(Lent, Opened), RemoteError> {
-        while let Some(socket) = self.idle() {
+        while let Some(socket) = self.take_idle() {
             let mut lent = Lent { socket: Some(socket), remote: Arc::clone(self) };
             match lent.open(catalog).await {
                 Err(RemoteError::Lost(_)) => drop(lent.socket.take()),

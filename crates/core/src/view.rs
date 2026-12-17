@@ -114,7 +114,7 @@ fn shown(plan: LogicalPlan, visible: Option<Expr>) -> Result<LogicalPlan> {
     }
 }
 
-fn scan(name: &Name, schema: &SchemaRef, stands_for: StandsFor) -> Arc<dyn TableProvider> {
+fn placeholder_table(name: &Name, schema: &SchemaRef, stands_for: StandsFor) -> Arc<dyn TableProvider> {
     Arc::new(Named { name: name.clone(), schema: Arc::clone(schema), stands_for })
 }
 
@@ -141,7 +141,7 @@ pub fn table(
     };
     let plan = shown(plan, visible)?;
     let stands_for = StandsFor::View { hides: hides(&plan)?, fails: plan_can_fail(&plan, &fails)?, plan };
-    Ok(scan(&name, &table.arrow_schema, stands_for))
+    Ok(placeholder_table(&name, &table.arrow_schema, stands_for))
 }
 
 /// Whether `plan` leaves out rows of what it reads. What the scans leave out is not read.
@@ -230,7 +230,7 @@ impl Viewed {
             if let Some(plan) = self.inner.view(schema, name) {
                 return shown(plan?, visible);
             }
-            let provider = scan(&base.name, &base.schema, StandsFor::Table { visible });
+            let provider = placeholder_table(&base.name, &base.schema, StandsFor::Table { visible });
             LogicalPlanBuilder::scan(
                 TableReference::partial(schema.as_str(), name.as_str()),
                 provider_as_source(provider),
@@ -284,10 +284,10 @@ impl Database for Viewed {
         }
     }
 
-    fn check(&self, schema: &str, table: &str, verb: &str) -> Grant {
+    fn write_policy(&self, schema: &str, table: &str, verb: &str) -> Grant {
         match self.find(schema, table) {
             Some(_) => Grant::No,
-            None => self.inner.check(schema, table, verb),
+            None => self.inner.write_policy(schema, table, verb),
         }
     }
 
@@ -332,7 +332,7 @@ impl Planner {
             self.catalog.register_schema(&table.schema, Arc::new(MemorySchemaProvider::new()))?;
         }
         let name = (table.schema.clone(), table.name.clone());
-        let provider = scan(&name, &table.arrow_schema, StandsFor::Table { visible: None });
+        let provider = placeholder_table(&name, &table.arrow_schema, StandsFor::Table { visible: None });
         let schema = self.catalog.schema(&table.schema).expect("registered above");
         schema.register_table(table.name.clone(), provider).map(drop)
     }
@@ -340,7 +340,7 @@ impl Planner {
     fn view(&self, schema: &str, name: &str, sql: &str) -> Result<View> {
         let state = self.context.state();
         let plan = futures::executor::block_on(state.create_logical_plan(sql))?;
-        check(&plan)?;
+        ensure_plain_select(&plan)?;
         // Typed now, so that its columns are what they will be when it runs.
         let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
         let plan = served(checked_sums(plan)?)?;
@@ -360,7 +360,7 @@ impl Planner {
 }
 
 /// It is a `SELECT` of the database's tables, and nothing else.
-fn check(plan: &LogicalPlan) -> Result<()> {
+fn ensure_plain_select(plan: &LogicalPlan) -> Result<()> {
     let only = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
     only.verify_plan(plan)?;
     let refuse = |what: String| Err(DataFusionError::Plan(format!("a view is one SELECT, without {what}")));

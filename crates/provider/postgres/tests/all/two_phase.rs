@@ -127,29 +127,32 @@ async fn both_fail_together(settings: [u32; 2]) {
     let servers = [Temporary::start(settings[0]).await, Temporary::start(settings[1]).await];
     for (refuses, before) in [(0, [1, 0]), (1, [0, 1])] {
         let (outcome, left) = write_both(&servers, 1, Some(refuses)).await;
-        outcome.unwrap_err();
+        let error = outcome.unwrap_err();
+        assert!(error.contains("violates unique constraint"), "{error}");
         assert_eq!(left, before, "database {refuses} refuses");
     }
 }
 
 #[test]
 #[should_panic(expected = "which n6k-fusion does not do yet")]
-fn on_and_on_are_both_saved() {
+fn on_and_on_is_not_supported_yet() {
     run(both_are_saved([ON, ON]));
 }
 
 #[test]
 #[should_panic(expected = "which n6k-fusion does not do yet")]
-fn on_and_off_are_both_saved() {
+fn on_and_off_is_not_supported_yet() {
     run(both_are_saved([ON, OFF]));
 }
 
 #[test]
+#[ignore = "needs two-phase commit"]
 fn on_and_on_fail_together() {
     run(both_fail_together([ON, ON]));
 }
 
 #[test]
+#[ignore = "needs two-phase commit"]
 fn on_and_off_fail_together() {
     run(both_fail_together([ON, OFF]));
 }

@@ -22,7 +22,7 @@ pub enum DatabaseError {
     #[error("{schema}.{name} is already registered")]
     Duplicate { schema: String, name: String },
     #[error("a database named {0} is already added")]
-    Served(String),
+    AlreadyServed(String),
     #[error("no database named {0} is served")]
     NotServed(String),
 }
@@ -189,7 +189,7 @@ pub trait Database: Any + Send + Sync {
     }
 
     /// And what the rows `verb` writes must be.
-    fn check(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {
+    fn write_policy(&self, _schema: &str, _table: &str, _verb: &str) -> Grant {
         Grant::All
     }
 

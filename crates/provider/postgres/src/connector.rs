@@ -49,17 +49,17 @@ pub struct Connector {
 
 impl Connector {
     /// `params` are the pool's: `host`, `port`, `user`, `pass`, `db`, `sslmode`.
-    pub async fn new(params: HashMap<String, String>) -> Result<Self> {
+    pub async fn connect(params: HashMap<String, String>) -> Result<Self> {
         let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect)?;
         Ok(Self { params, pool })
     }
 
-    pub async fn pooled(&self) -> Result<PostgresConnection> {
+    pub async fn connect_pooled(&self) -> Result<PostgresConnection> {
         self.pool.connect_direct().await.map_err(cannot_connect)
     }
 
     /// The provider connects only through a pool: one of one, which goes when its connection does.
-    pub async fn own(&self) -> Result<PostgresConnection> {
+    pub async fn connect_dedicated(&self) -> Result<PostgresConnection> {
         let mut params = self.params.clone();
         params.insert("connection_pool_size".to_owned(), "1".to_owned());
         let pool = PostgresConnectionPool::new(to_secret_map(params)).await.map_err(cannot_connect)?;

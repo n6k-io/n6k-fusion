@@ -1,6 +1,7 @@
 //! The frames of a connection, one at a time.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -9,12 +10,14 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::Expr;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Answer, RpcFunction, TableInfo};
-use n6k_fusion_core::held::{Scan, Store};
+use n6k_fusion_core::store::{ScannedRows, Store};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, payload};
 use n6k_fusion_testing::memory::{Memory, info, items};
 use n6k_fusion_testing::{plans, run, serving};
 use rmpv::Value;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 async fn client() -> Client {
     Client::new(&serving([("db", Arc::new(Memory::new(&[])))]), &["db"]).await
@@ -124,24 +127,58 @@ fn has_function_answers() {
     });
 }
 
-struct Waits;
+/// Work that never ends, and tells when it has begun and when it is stopped.
+#[derive(Clone, Default)]
+struct Unending {
+    begun: Arc<Notify>,
+    stopped: Arc<Notify>,
+}
+
+struct TellsWhenDropped(Arc<Notify>);
+
+impl Drop for TellsWhenDropped {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl Unending {
+    async fn run<T>(&self) -> T {
+        let _stopped = TellsWhenDropped(Arc::clone(&self.stopped));
+        self.begun.notify_one();
+        std::future::pending().await
+    }
+
+    async fn has_begun(&self) {
+        timeout(Duration::from_secs(5), self.begun.notified()).await.expect("it does not begin");
+    }
+
+    async fn is_stopped(&self) {
+        timeout(Duration::from_secs(5), self.stopped.notified()).await.expect("it goes on");
+    }
+}
+
+struct Waits(Unending);
 
 #[async_trait]
 impl RpcFunction for Waits {
     async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
-        std::future::pending().await
+        self.0.run().await
     }
 }
 
 #[test]
 fn cancelled_rpc_ends_cancelled() {
     run(async {
-        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits));
+        let work = Unending::default();
+        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits(work.clone())));
         let mut client = Client::new(&serving([("db", Arc::new(database))]), &["db"]).await;
         client.send([request(5, OP_RPC_SCALAR), vec![("function", "slow".into())]].concat(), &[]);
+        work.has_begun().await;
         client.send(vec![("t", FT_CANCEL.into()), ("id", 5.into()), ("ns", 1.into())], &[]);
         let (end, _) = client.recv().await;
         assert_eq!((end.frame_type(), end.int("id"), end.bool("cancelled")), (FT_RESP_END, Some(5), Some(true)));
+        work.is_stopped().await;
     });
 }
 
@@ -194,7 +231,7 @@ fn commit_may_follow_done_at_once() {
 }
 
 /// Its table is never done being read.
-struct Endless;
+struct Endless(Unending);
 
 #[async_trait]
 impl Store for Endless {
@@ -202,19 +239,22 @@ impl Store for Endless {
         vec![info("items", &items(), &["select"])]
     }
 
-    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr]) -> Result<Scan, DataFusionError> {
-        std::future::pending().await
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr]) -> Result<ScannedRows, DataFusionError> {
+        self.0.run().await
     }
 }
 
 #[test]
 fn cancelled_link_interrupts_its_statement() {
     run(async {
-        let mut client = Client::new(&serving([("db", Arc::new(Endless))]), &["db"]).await;
+        let work = Unending::default();
+        let mut client = Client::new(&serving([("db", Arc::new(Endless(work.clone())))]), &["db"]).await;
         let link = client.link(1, None);
         client.control(link, &format!("PLAN\n1\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
+        work.has_begun().await;
         client.on(FT_LINK_CANCEL, link, Vec::new());
         assert_eq!(client.recv().await.0.str("exception_type"), Some("INTERRUPT"));
+        work.is_stopped().await;
     });
 }
 
@@ -297,7 +337,7 @@ fn malformed_requests_are_refused() {
     let has = [request(1, OP_HAS_FUNCTION), vec![("name", "sum".into()), ("args", Value::Array(vec![1.into()]))]];
     run(async {
         for malformed in [call(("args", "a".into())), call(("named", "a".into())), has.concat()] {
-            let mut client = with_rpc(Waits).await;
+            let mut client = with_rpc(Waits(Unending::default())).await;
             client.send(malformed, &[]);
             let (answer, _) = client.recv().await;
             assert_eq!(

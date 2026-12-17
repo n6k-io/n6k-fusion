@@ -18,14 +18,14 @@ use self::open::{Answer, Opening, bound, not_served};
 use crate::error::LinkError;
 use crate::event::{self, Ending, Facts, Kind, Outcome};
 use crate::frame::*;
-use crate::idle::{Busy, ClientTransaction, OpenLink, Partial, Watched};
+use crate::idle::{Busy, ClientTransaction, IdleWatcher, OpenLink, Partial};
 use crate::rpc::{Call, bind_arguments};
-use crate::served::{Attached, Entry, Served, State};
+use crate::served::{Attached, Served, ServedDatabase, State};
 use crate::statement::{Logged, Statement, commit};
 use crate::stream::{
-    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, Sent, Stage,
-    Uncredited, control_error, into_far, link_end, parse_plan_frame, slice_stream, split_payload, stream_data_frames,
-    stream_end, stream_payload,
+    CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, QueuedFrame, Stage,
+    Uncredited, carries_rows_to_far, control_error, link_end, parse_plan_frame, slice_stream, split_payload,
+    stream_data_frames, stream_end, stream_payload,
 };
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use n6k_fusion_core::context::Scope;
@@ -98,9 +98,9 @@ pub struct Connection {
     links: HashMap<link::Key, Link>,
     /// By the `txn` its links were opened with.
     transactions: HashMap<String, Weak<ClientTransaction>>,
-    watched: Watched,
+    watched: IdleWatcher,
     requests: HashMap<(i64, i64), InFlight>,
-    log: event::Entry,
+    log: event::PendingEvent,
 }
 
 struct InFlight {
@@ -112,7 +112,7 @@ struct InFlight {
 struct Session {
     name: String,
     /// As served when `database` was bound from it.
-    source: Arc<Entry>,
+    source: Arc<ServedDatabase>,
     /// For this connection's context.
     database: Arc<dyn Database>,
     /// Why it is not there any more.
@@ -178,12 +178,12 @@ pub fn hello_err(exception_type: &str, message: &str) -> Vec<u8> {
 }
 
 impl Connection {
-    pub fn new(served: Arc<Served>, context: Context, runtime: Handle, outbound: UnboundedSender<Sent>) -> Self {
+    pub fn new(served: Arc<Served>, context: Context, runtime: Handle, outbound: UnboundedSender<QueuedFrame>) -> Self {
         let attached = Attached::default();
         let memory = Arc::new(ClientMemory::new(Arc::clone(&served.memory)));
         let outbound = Outbound::new(outbound, Arc::clone(&memory) as _);
         let log = served.events.start(Kind::Connection, &context);
-        let watched = Watched::new(served.idle_timeout, &runtime);
+        let watched = IdleWatcher::new(served.idle_timeout, &runtime);
         Self {
             served,
             attached,
@@ -211,13 +211,13 @@ impl Connection {
     }
 
     /// Text frames are for the host to answer, as the capabilities `names` say.
-    pub fn with_text(mut self, names: Vec<String>) -> Self {
+    pub fn with_text_capabilities(mut self, names: Vec<String>) -> Self {
         self.text = names;
         self
     }
 
-    /// Those of `with_text` that the client has been granted.
-    pub fn text(&self) -> &[String] {
+    /// Those of `with_text_capabilities` that the client has been granted.
+    pub fn granted_text_capabilities(&self) -> &[String] {
         if self.greeted { &self.text } else { &[] }
     }
 
@@ -309,7 +309,7 @@ impl Connection {
         if let Err(message) = check_hello(header) {
             return Err((vec![hello_err("IOException", &message)], ProtocolError::HandshakeRejected));
         }
-        self.served.connected(&self.attached, Arc::clone(&self.context), self.outbound.clone());
+        self.served.add_client(&self.attached, Arc::clone(&self.context), self.outbound.clone());
         self.greeted = true;
         let offered = header.strings("capabilities");
         let mut caps = intersect(&offered, SERVER_HELLO_CAPS);

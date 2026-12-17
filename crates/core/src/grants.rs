@@ -354,9 +354,9 @@ impl Database for Governed {
         self.inner.grant(schema, table, verb).and(own)
     }
 
-    fn check(&self, schema: &str, table: &str, verb: &str) -> Grant {
+    fn write_policy(&self, schema: &str, table: &str, verb: &str) -> Grant {
         let own = self.granted(schema, table, verb).map_or(Grant::No, |granted| granted.check.grant());
-        self.inner.check(schema, table, verb).and(own)
+        self.inner.write_policy(schema, table, verb).and(own)
     }
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {

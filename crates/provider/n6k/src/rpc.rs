@@ -120,7 +120,7 @@ impl Rows {
     }
 }
 
-fn said(error: DataFusionError) -> String {
+fn root_message(error: DataFusionError) -> String {
     match error.find_root() {
         DataFusionError::External(said) => said.to_string(),
         other => other.to_string(),
@@ -130,9 +130,9 @@ fn said(error: DataFusionError) -> String {
 #[async_trait]
 impl RpcFunction for Call {
     async fn call(&self, args: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
-        let (schema, rows) = self.run(args).await.map_err(said)?;
+        let (schema, rows) = self.run(args).await.map_err(root_message)?;
         let answer = stream::try_unfold(rows, |mut rows| async {
-            Ok(rows.next().await.map_err(said)?.map(|batches| (batches, rows)))
+            Ok(rows.next().await.map_err(root_message)?.map(|batches| (batches, rows)))
         });
         Ok((schema, answer.boxed()))
     }

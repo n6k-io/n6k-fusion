@@ -13,8 +13,8 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use futures::StreamExt;
 use n6k_fusion_core::database::{Answer, Deleter, Grant, Inserter, Rpc, RpcFunction, TableInfo, Updater};
 use n6k_fusion_core::functions;
-use n6k_fusion_core::held::{Scan, Store};
-use n6k_fusion_core::memory::Kept;
+use n6k_fusion_core::memory::RowReservation;
+use n6k_fusion_core::store::{ScannedRows, Store};
 use n6k_fusion_core::write::{self, Action, Plan, Source, Write};
 
 /// `(id, name, price, cat)`
@@ -85,7 +85,7 @@ pub fn insert_into_items(rows: &[Row]) -> Plan {
         more: false,
         action: Action::Insert(columns),
         condition: None,
-        source: Some(Source::Rows(write::Rows::new(items(), vec![batch(rows)], Kept::default()))),
+        source: Some(Source::Rows(write::Rows::new(items(), vec![batch(rows)], RowReservation::default()))),
         returning: false,
         select: Grant::All,
         update: Grant::All,
@@ -143,7 +143,7 @@ impl Store for Memory {
         ["hidden", "items"].map(|table| info(table, &items(), &["select", "insert", "update", "delete"])).to_vec()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<Scan> {
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
         let held = match (schema, table) {
             ("main", "items") => batch(&self.stored()),
             ("main", "hidden") => batch(&[row(1, SECRET, 1.0, "x")]),

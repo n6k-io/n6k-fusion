@@ -88,11 +88,15 @@ async fn paused(wait: &mut Duration, asked: &mut UnboundedReceiver<Asked>, waiti
 async fn listen(remote: Arc<Remote>, asked: UnboundedReceiver<Asked>, changed: UnboundedSender<String>) {
     let id = remote.id();
     debug!(target: LOG, "remote {id}: listening");
-    heard(remote, asked, changed).await;
+    listen_until_closed(remote, asked, changed).await;
     debug!(target: LOG, "remote {id}: listening no more");
 }
 
-async fn heard(remote: Arc<Remote>, mut asked: UnboundedReceiver<Asked>, changed: UnboundedSender<String>) {
+async fn listen_until_closed(
+    remote: Arc<Remote>,
+    mut asked: UnboundedReceiver<Asked>,
+    changed: UnboundedSender<String>,
+) {
     let id = remote.id();
     let mut catalogs: BTreeSet<String> = BTreeSet::new();
     let mut waiting: Vec<Asked> = Vec::new();
@@ -117,7 +121,7 @@ async fn heard(remote: Arc<Remote>, mut asked: UnboundedReceiver<Asked>, changed
                 continue;
             }
         };
-        let mut pushes = socket.pushes();
+        let mut pushes = socket.subscribe_pushes();
         let mut opened = Open::new();
         // It may have changed while no one listened.
         let mut deaf = false;

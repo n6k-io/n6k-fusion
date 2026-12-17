@@ -52,7 +52,7 @@ impl fmt::Debug for Part {
 impl Part {
     async fn read(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let transaction = match &self.transactions {
-            Some(transactions) => transactions.of(&self.name, &*self.database).await?,
+            Some(transactions) => transactions.get_or_begin(&self.name, &*self.database).await?,
             None => self.database.begin(true).await?,
         };
         match self.database.execute(transaction, Plan::Read(plan)).await? {
@@ -225,11 +225,11 @@ impl Split {
             return Err(DataFusionError::NotImplemented(format!("{} cannot scan {}", self.0.name, scan.table_name)));
         }
         let inputs = plan.inputs().into_iter().cloned().map(|i| self.split(i)).collect::<Result<_>>()?;
-        let exprs = plan.expressions().into_iter().map(|e| self.subqueries(e)).collect::<Result<_>>()?;
+        let exprs = plan.expressions().into_iter().map(|e| self.split_scalar_subqueries(e)).collect::<Result<_>>()?;
         plan.with_new_exprs(exprs, inputs)
     }
 
-    fn subqueries(&self, expr: Expr) -> Result<Expr> {
+    fn split_scalar_subqueries(&self, expr: Expr) -> Result<Expr> {
         expr.transform(|e| match e {
             Expr::ScalarSubquery(subquery) => {
                 let plan = Arc::new(self.split(subquery.subquery.as_ref().clone())?);

@@ -28,7 +28,7 @@ use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
-pub struct SqlDatabase {
+pub struct PostgresDatabase {
     /// `(schema, table)`; `None` for all the user may read.
     asked: Option<Vec<(String, String)>>,
     tables: Vec<TableInfo>,
@@ -36,20 +36,20 @@ pub struct SqlDatabase {
     described: Arc<Tables>,
 }
 
-impl SqlDatabase {
+impl PostgresDatabase {
     /// Connects, and opens `tables` (`(schema, table)`) or all the user may read; `params` are `Connector`'s.
-    pub async fn postgres(
+    pub async fn connect(
         params: HashMap<String, String>,
         tables: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
-        let connector = Arc::new(Connector::new(params).await.map_err(|e| e.to_string())?);
+        let connector = Arc::new(Connector::connect(params).await.map_err(|e| e.to_string())?);
         let (opened, missing) = Self::open(connector, tables).await?;
         missing.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
     }
 
     async fn open(connector: Arc<Connector>, asked: Option<Vec<(String, String)>>) -> Result<(Self, Problems), String> {
         let found = {
-            let connection = connector.pooled().await.map_err(|e| e.to_string())?;
+            let connection = connector.connect_pooled().await.map_err(|e| e.to_string())?;
             describe(&connection.conn, asked.as_deref()).await.map_err(|e| postgres_error(e).to_string())?
         };
         let mut described = Tables::new();
@@ -79,7 +79,7 @@ impl SqlDatabase {
 }
 
 #[async_trait]
-impl Database for SqlDatabase {
+impl Database for PostgresDatabase {
     fn tables(&self) -> Vec<TableInfo> {
         self.tables.clone()
     }

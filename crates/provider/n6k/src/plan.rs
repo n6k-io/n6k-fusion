@@ -17,8 +17,8 @@ use datafusion::logical_expr::{
 };
 use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::split;
-use n6k_fusion_core::visible::typed;
 use n6k_fusion_core::write::ROW_ID;
+use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
 use serde_json::{Value as Json, json};
 
@@ -54,11 +54,11 @@ pub type Write = extension::Write<Json, Json>;
 
 /// What one slice of a statement does, and how many columns it answers with.
 pub struct Root {
-    pub does: Does,
+    pub does: Operation,
     pub width: usize,
 }
 
-pub enum Does {
+pub enum Operation {
     Read(Json),
     Write(Box<Write>, Source),
 }
@@ -80,10 +80,10 @@ pub struct Statement {
 impl Root {
     fn json(&self, id: i64) -> Json {
         let input = match &self.does {
-            Does::Read(read) => read.clone(),
-            Does::Write(write, Source::Nowhere) => write.leaf(),
-            Does::Write(write, Source::Relation(source)) => write.over(source.clone()),
-            Does::Write(write, Source::Sent(types)) => {
+            Operation::Read(read) => read.clone(),
+            Operation::Write(write, Source::Nowhere) => write.leaf(),
+            Operation::Write(write, Source::Relation(source)) => write.over(source.clone()),
+            Operation::Write(write, Source::Sent(types)) => {
                 write.over(Seam { id, ordered: true, types: types.clone() }.leaf())
             }
         };
@@ -194,7 +194,7 @@ impl<'a> Writer<'a> {
         if depth(&statement.plan(0)) > DEEPEST { unsupported("so deep a plan") } else { Ok(statement) }
     }
 
-    fn anchor(&mut self, name: &str) -> usize {
+    fn declare_function(&mut self, name: &str) -> usize {
         let known = self.functions.iter().position(|n| n == name);
         1 + known.unwrap_or_else(|| {
             self.functions.push(name.to_owned());
@@ -204,13 +204,13 @@ impl<'a> Writer<'a> {
 
     pub fn call(&mut self, name: &str, returns: &DataType, arguments: Vec<Json>) -> Result<Json> {
         let arguments: Vec<Json> = arguments.into_iter().map(|a| json!({ "value": a })).collect();
-        let reference = self.anchor(name);
+        let reference = self.declare_function(name);
         Ok(json!({ "scalarFunction": {
             "functionReference": reference, "outputType": type_of(returns)?, "arguments": arguments
         } }))
     }
 
-    fn holds(&mut self, name: &str, arguments: Vec<Json>) -> Result<Json> {
+    fn boolean_call(&mut self, name: &str, arguments: Vec<Json>) -> Result<Json> {
         self.call(name, &DataType::Boolean, arguments)
     }
 
@@ -218,7 +218,7 @@ impl<'a> Writer<'a> {
         match conditions.len() {
             0 => Ok(json!({ "literal": { "boolean": true } })),
             1 => Ok(conditions.remove(0)),
-            _ => self.holds("and", conditions),
+            _ => self.boolean_call("and", conditions),
         }
     }
 
@@ -426,12 +426,12 @@ impl<'a> Writer<'a> {
             NullEquality::NullEqualsNull => "is_not_distinct_from",
         };
         for (l, r) in &join.on {
-            same_type(&l.get_type(join.left.schema())?, &r.get_type(join.right.schema())?)?;
+            require_same_type(&l.get_type(join.left.schema())?, &r.get_type(join.right.schema())?)?;
             let l = self.over(std::slice::from_ref(l), &join.left)?.remove(0);
             let r = self.over(std::slice::from_ref(r), &join.right)?.remove(0);
             let (near, mut far) = if swapped { (r, l) } else { (l, r) };
             shift(&mut far, offset);
-            conditions.push(self.holds(equal, vec![near, far])?);
+            conditions.push(self.boolean_call(equal, vec![near, far])?);
         }
         if let Some(condition) = &join.filter {
             let schema = join.left.schema().join(join.right.schema())?;
@@ -470,7 +470,7 @@ impl<'a> Writer<'a> {
 
     /// The call an aggregate is: its name's number, its arguments and its type.
     fn aggregated(&mut self, call: &AggregateFunction, scope: &Scope) -> Result<Json> {
-        self.check(&Expr::AggregateFunction(call.clone()), scope)?;
+        self.require_functions(&Expr::AggregateFunction(call.clone()), scope)?;
         let params = &call.params;
         if !params.order_by.is_empty() || params.null_treatment.is_some_and(|n| n != NullTreatment::RespectNulls) {
             return unsupported("an ordered aggregate");
@@ -483,7 +483,7 @@ impl<'a> Writer<'a> {
             params.args.iter().map(|a| self.expression(a, scope)).collect::<Result<Vec<_>>>()?
         };
         let returns = Expr::AggregateFunction(call.clone()).get_type(scope.schema)?;
-        let reference = self.anchor(name);
+        let reference = self.declare_function(name);
         Ok(json!({
             "functionReference": reference,
             "outputType": type_of(&returns)?,
@@ -529,7 +529,7 @@ impl<'a> Writer<'a> {
             WindowFunctionDefinition::WindowUDF(function)
                 if ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist"].contains(&function.name()) =>
             {
-                let reference = self.anchor(function.name());
+                let reference = self.declare_function(function.name());
                 let fraction = ["percent_rank", "cume_dist"].contains(&function.name());
                 json!({
                     "functionReference": reference,
@@ -561,7 +561,7 @@ impl<'a> Writer<'a> {
         Ok(json!({ "windowFunction": window }))
     }
 
-    fn check(&self, expr: &Expr, scope: &Scope) -> Result<()> {
+    fn require_functions(&self, expr: &Expr, scope: &Scope) -> Result<()> {
         let has = |name: &str, args: &[String]| {
             // Whatever it counts.
             let args = if name == "count" { vec!["BIGINT".to_owned()] } else { args.to_vec() };
@@ -574,30 +574,30 @@ impl<'a> Writer<'a> {
     }
 
     pub fn expression(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
-        self.check(expr, scope)?;
-        self.written(expr, scope)
+        self.require_functions(expr, scope)?;
+        self.expression_unchecked(expr, scope)
     }
 
-    fn written(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
+    fn expression_unchecked(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
         let of = |e: &Expr| e.get_type(scope.schema);
         match expr {
-            Expr::Alias(alias) => self.written(&alias.expr, scope),
+            Expr::Alias(alias) => self.expression_unchecked(&alias.expr, scope),
             Expr::Column(column) => match scope.place {
                 Some(place) => place(column),
                 None => Ok(field(scope.schema.index_of_column(column)?)),
             },
             Expr::Literal(value, _) => literal(value),
             Expr::Not(e) => {
-                let e = self.written(e, scope)?;
-                self.holds("not", vec![e])
+                let e = self.expression_unchecked(e, scope)?;
+                self.boolean_call("not", vec![e])
             }
             Expr::IsNull(e) => {
-                let e = self.written(e, scope)?;
-                self.holds("is_null", vec![e])
+                let e = self.expression_unchecked(e, scope)?;
+                self.boolean_call("is_null", vec![e])
             }
             Expr::IsNotNull(e) => {
-                let e = self.written(e, scope)?;
-                self.holds("is_not_null", vec![e])
+                let e = self.expression_unchecked(e, scope)?;
+                self.boolean_call("is_not_null", vec![e])
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 let name = match op {
@@ -617,8 +617,8 @@ impl<'a> Writer<'a> {
                     Operator::Divide => "divide",
                     other => return unsupported(format!("the operator {other}")),
                 };
-                same_type(&of(left)?, &of(right)?)?;
-                let sides = vec![self.written(left, scope)?, self.written(right, scope)?];
+                require_same_type(&of(left)?, &of(right)?)?;
+                let sides = vec![self.expression_unchecked(left, scope)?, self.expression_unchecked(right, scope)?];
                 self.call(name, &of(expr)?, sides)
             }
             Expr::Like(like) => {
@@ -627,52 +627,56 @@ impl<'a> Writer<'a> {
                 if like.negated || like.case_insensitive || like.escape_char.is_some() || !plain {
                     return unsupported("this LIKE");
                 }
-                let sides = vec![self.written(&like.expr, scope)?, self.written(&like.pattern, scope)?];
-                self.holds("like", sides)
+                let sides = vec![
+                    self.expression_unchecked(&like.expr, scope)?,
+                    self.expression_unchecked(&like.pattern, scope)?,
+                ];
+                self.boolean_call("like", sides)
             }
             Expr::InList(InList { expr: value, list, negated }) => {
                 let kind = of(value)?;
-                list.iter().try_for_each(|option| same_type(&kind, &of(option)?))?;
-                let value = self.written(value, scope)?;
-                let options = list.iter().map(|o| self.written(o, scope)).collect::<Result<Vec<_>>>()?;
+                list.iter().try_for_each(|option| require_same_type(&kind, &of(option)?))?;
+                let value = self.expression_unchecked(value, scope)?;
+                let options = list.iter().map(|o| self.expression_unchecked(o, scope)).collect::<Result<Vec<_>>>()?;
                 let found = json!({ "singularOrList": { "value": value, "options": options } });
-                if *negated { self.holds("not", vec![found]) } else { Ok(found) }
+                if *negated { self.boolean_call("not", vec![found]) } else { Ok(found) }
             }
             Expr::Case(case) => {
                 let mut ifs = Vec::new();
                 for (when, then) in &case.when_then_expr {
                     let when = match &case.expr {
-                        None => self.written(when, scope)?,
+                        None => self.expression_unchecked(when, scope)?,
                         Some(value) => {
-                            same_type(&of(value)?, &of(when)?)?;
-                            let sides = vec![self.written(value, scope)?, self.written(when, scope)?];
-                            self.holds("equal", sides)?
+                            require_same_type(&of(value)?, &of(when)?)?;
+                            let sides =
+                                vec![self.expression_unchecked(value, scope)?, self.expression_unchecked(when, scope)?];
+                            self.boolean_call("equal", sides)?
                         }
                     };
-                    ifs.push(json!({ "if": when, "then": self.written(then, scope)? }));
+                    ifs.push(json!({ "if": when, "then": self.expression_unchecked(then, scope)? }));
                 }
                 let mut whole = json!({ "ifs": ifs });
                 whole["else"] = match &case.else_expr {
-                    Some(otherwise) => self.written(otherwise, scope)?,
+                    Some(otherwise) => self.expression_unchecked(otherwise, scope)?,
                     None => json!({ "literal": { "null": type_of(&of(expr)?)? } }),
                 };
                 Ok(json!({ "ifThen": whole }))
             }
             Expr::Cast(c) => {
                 let (from, to) = (of(&c.expr)?, c.field.data_type());
-                let input = self.written(&c.expr, scope)?;
+                let input = self.expression_unchecked(&c.expr, scope)?;
                 if from == *to || is_text(&from) && is_text(to) {
                     return Ok(input);
                 }
-                if !widens(&from, to) {
+                if !casts_alike_everywhere(&from, to) {
                     return unsupported(format!("a cast of {from} to {to}"));
                 }
                 Ok(cast(input, &type_of(to)?))
             }
             Expr::ScalarFunction(call) if ["upper", "lower", "coalesce"].contains(&call.name()) => {
                 let kinds = call.args.iter().map(of).collect::<Result<Vec<_>>>()?;
-                kinds.windows(2).try_for_each(|pair| same_type(&pair[0], &pair[1]))?;
-                let arguments = call.args.iter().map(|a| self.written(a, scope)).collect::<Result<_>>()?;
+                kinds.windows(2).try_for_each(|pair| require_same_type(&pair[0], &pair[1]))?;
+                let arguments = call.args.iter().map(|a| self.expression_unchecked(a, scope)).collect::<Result<_>>()?;
                 self.call(call.name(), &of(expr)?, arguments)
             }
             other => unsupported(format!("the expression {other}")),
@@ -696,7 +700,7 @@ fn scope_of(input: &LogicalPlan) -> Scope<'_> {
     Scope { place: None, schema: input.schema() }
 }
 
-fn same_type(left: &DataType, right: &DataType) -> Result<()> {
+fn require_same_type(left: &DataType, right: &DataType) -> Result<()> {
     if left == right || is_text(left) && is_text(right) {
         return Ok(());
     }
@@ -704,7 +708,7 @@ fn same_type(left: &DataType, right: &DataType) -> Result<()> {
 }
 
 /// A cast that fails on no value, and gives the same one everywhere.
-fn widens(from: &DataType, to: &DataType) -> bool {
+fn casts_alike_everywhere(from: &DataType, to: &DataType) -> bool {
     use DataType::{Float32, Float64, Int8, Int16, Int32, Int64};
     let whole = |t: &DataType| [Int8, Int16, Int32, Int64].iter().position(|i| i == t);
     match (whole(from), whole(to)) {
@@ -777,7 +781,7 @@ fn can_fail(expr: &Expr) -> Result<bool> {
 
 /// An error if `plan`, or one of `beside`, which are over its rows, may fail on a row the client may not see: the remote
 /// may try it on one before it hides it, and what it says would tell of it.
-pub fn tells_of_none(plan: &LogicalPlan, beside: &[&Expr]) -> Result<()> {
+pub fn refuse_if_errors_could_reveal_hidden_rows(plan: &LogicalPlan, beside: &[&Expr]) -> Result<()> {
     let (mut hides, mut fails) = (false, false);
     for expr in beside {
         fails |= can_fail(expr)?;
@@ -793,9 +797,9 @@ pub fn tells_of_none(plan: &LogicalPlan, beside: &[&Expr]) -> Result<()> {
 }
 
 /// A read, whole; an error if any part of it is not for the remote.
-pub fn read(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Statement> {
-    tells_of_none(plan, &[])?;
+pub fn read_statement(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Statement> {
+    refuse_if_errors_could_reveal_hidden_rows(plan, &[])?;
     let mut writer = Writer::new(tables, calls);
     let relation = writer.relation(plan)?;
-    writer.statement(vec![Root { does: Does::Read(relation.json), width: relation.width }])
+    writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
 }

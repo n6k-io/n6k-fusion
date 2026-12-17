@@ -30,7 +30,7 @@ pub fn inserting(source: Json) -> Json {
     plan
 }
 
-pub fn a(kind: &str) -> Json {
+pub fn nullable_type(kind: &str) -> Json {
     json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } })
 }
 
@@ -43,7 +43,7 @@ pub fn literal(kind: &str, value: impl Into<Json>) -> Json {
 }
 
 pub fn cast(input: Json, kind: &str) -> Json {
-    json!({ "cast": { "type": a(kind), "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
+    json!({ "cast": { "type": nullable_type(kind), "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
 }
 
 /// The functions a plan declares: calling one declares it.
@@ -56,7 +56,7 @@ impl Functions {
         Self(vec!["equal".to_owned(), "add".to_owned()])
     }
 
-    pub fn anchor(&mut self, name: &str) -> usize {
+    pub fn declare(&mut self, name: &str) -> usize {
         let known = self.0.iter().position(|n| n == name);
         1 + known.unwrap_or_else(|| {
             self.0.push(name.to_owned());
@@ -67,7 +67,7 @@ impl Functions {
     pub fn call(&mut self, name: &str, returns: &str, arguments: &[Json]) -> Json {
         let arguments: Vec<Json> = arguments.iter().map(|a| json!({ "value": a })).collect();
         json!({ "scalarFunction": {
-            "functionReference": self.anchor(name), "outputType": a(returns), "arguments": arguments
+            "functionReference": self.declare(name), "outputType": nullable_type(returns), "arguments": arguments
         } })
     }
 
@@ -87,7 +87,7 @@ impl Functions {
 
 /// Every row and column of what `source` names, read as `main.items` is.
 pub fn read(source: Json) -> Json {
-    let types = ["i64", "string", "fp64", "string"].map(a);
+    let types = ["i64", "string", "fp64", "string"].map(nullable_type);
     let mut read = json!({ "baseSchema": {
         "names": ["id", "name", "price", "cat"],
         "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" }
@@ -115,7 +115,7 @@ pub fn select(input: Json, width: usize, expressions: &[Json]) -> Json {
 pub fn aggregate(input: Json, function: usize, returns: &str, argument: Json) -> Json {
     let measure = json!({
         "functionReference": function,
-        "outputType": a(returns),
+        "outputType": nullable_type(returns),
         "phase": "AGGREGATION_PHASE_INITIAL_TO_RESULT",
         "invocation": "AGGREGATION_INVOCATION_ALL",
         "arguments": [{ "value": argument }],

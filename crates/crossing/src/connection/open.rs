@@ -62,7 +62,7 @@ impl Asked {
     }
 
     async fn wait(self, answer: Arc<Mutex<Answer>>) {
-        let mut changes = self.served.settled();
+        let mut changes = self.served.subscribe_to_settled();
         let interval = Duration::from_millis(PENDING_INTERVAL_MS);
         let mut next = Instant::now() + interval;
         loop {

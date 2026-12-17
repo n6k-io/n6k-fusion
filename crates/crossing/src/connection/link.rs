@@ -35,13 +35,11 @@ impl Link {
         }
     }
 
-    /// Its stage, having let go of a statement that is done: it may still have to tell the host so.
-    fn stage(&mut self) -> Stage {
-        let stage = self.out.stage();
-        if matches!(stage, Stage::Open | Stage::Ended) {
+    /// Lets go of a statement that is done, so that it is not aborted: it may still have to tell the host so.
+    fn release_finished_statement(&mut self) {
+        if matches!(self.out.stage(), Stage::Open | Stage::Ended) {
             (self.task, self.incoming) = (None, None);
         }
-        stage
     }
 
     fn abort(&self) {
@@ -62,7 +60,7 @@ impl Link {
 
     /// The client is done with the link: if its transaction was not, that rolls back.
     pub(super) fn close(&mut self) {
-        self.stage();
+        self.release_finished_statement();
         if matches!(self.stop(), Stage::Open | Stage::Running) {
             self.transaction.roll_back_unless_committing(Ending::rolled_back(Outcome::Cancelled, None));
         }
@@ -71,7 +69,7 @@ impl Link {
 
     /// Ends it, whatever statement it runs, and rolls its transaction back. Not while that ends by itself.
     fn end(&mut self, outcome: Outcome, error: &LinkError) {
-        self.stage();
+        self.release_finished_statement();
         let why = (outcome == Outcome::Error).then(|| error.message.clone());
         let roll_back = || self.transaction.roll_back_unless_committing(Ending::rolled_back(outcome, why));
         if !self.out.end_unless_ending(link_end(self.key.0, self.key.1, Some(error)), roll_back) {
@@ -132,7 +130,8 @@ impl Connection {
         let Some(state) = self.links.get_mut(&key) else {
             return Err(ProtocolError::UnknownLink { ns, link });
         };
-        let stage = state.stage();
+        state.release_finished_statement();
+        let stage = state.out.stage();
         let stream = header.int("stream").unwrap_or(0);
         match header.frame_type() {
             FT_LINK_CLOSE => {
@@ -151,14 +150,14 @@ impl Connection {
                     state.fail(&LinkError::invalid_input(refusal));
                     return Ok(());
                 }
-                if into_far(stream)
+                if carries_rows_to_far(stream)
                     && let Some(incoming) = &state.incoming
                 {
                     let _ = incoming.send(Incoming::End { stream });
                 }
             }
             FT_STREAM_DATA if stage != Stage::Ended => {
-                let (payload, held) = match whole(&state.partial, &self.memory, stream, body, header) {
+                let (payload, held) = match append_piece(&state.partial, &self.memory, stream, body, header) {
                     Ok(Some(whole)) => whole,
                     Ok(None) => return Ok(()),
                     Err(error) => {
@@ -166,7 +165,7 @@ impl Connection {
                         return Ok(());
                     }
                 };
-                if into_far(stream) {
+                if carries_rows_to_far(stream) {
                     let mut uncredited = state.uncredited.lock().expect("uncredited lock poisoned");
                     let frames = uncredited.entry(stream).or_default();
                     *frames += 1;
@@ -204,7 +203,8 @@ impl Connection {
         if self.links.len() >= MAX_KNOWN_LINKS {
             return Err(ProtocolError::TooManyLinks);
         }
-        let open = self.links.values_mut().filter_map(|link| (link.stage() != Stage::Ended).then_some(()));
+        self.links.values_mut().for_each(Link::release_finished_statement);
+        let open = self.links.values().filter(|link| link.out.stage() != Stage::Ended);
         if open.count() >= MAX_LINKS {
             let mut refused = Link::new(key, &self.outbound, Arc::default());
             let refusal = format!("too many links open on this connection (limit {MAX_LINKS})");
@@ -213,7 +213,7 @@ impl Connection {
             return Ok(());
         }
         let transaction = match txn {
-            Some(txn) => self.transaction_of(txn),
+            Some(txn) => self.transaction_or_new(txn),
             None => self.new_transaction(),
         };
         let link = Link::new(key, &self.outbound, transaction);
@@ -229,7 +229,7 @@ impl Connection {
         transaction
     }
 
-    fn transaction_of(&mut self, txn: &str) -> Arc<ClientTransaction> {
+    fn transaction_or_new(&mut self, txn: &str) -> Arc<ClientTransaction> {
         self.transactions.retain(|_, transaction| transaction.strong_count() > 0);
         if let Some(transaction) = self.transactions.get(txn).and_then(Weak::upgrade) {
             return transaction;
@@ -245,7 +245,7 @@ impl Connection {
         let scope = self.scope();
         if header == CROSSING_COMMIT || header == CROSSING_ROLLBACK {
             let state = self.links.get_mut(&key).expect("checked by link_frame");
-            let busy = state.transaction.work()?;
+            let busy = state.transaction.begin_work()?;
             state.end_transaction(header == CROSSING_COMMIT, busy, &self.runtime, scope);
             return Ok(());
         }
@@ -281,7 +281,7 @@ impl Connection {
             }
         }
         let (incoming, incoming_rx) = unbounded_channel();
-        let busy = state.transaction.work()?;
+        let busy = state.transaction.begin_work()?;
         state.incoming = Some(incoming);
         state.uncredited = Arc::default();
         state.transaction.log.start(&self.served.events, &self.context);
@@ -319,14 +319,14 @@ impl Connection {
 }
 
 /// A frame of `stream`, once `body` is the last of its pieces.
-fn whole(
+fn append_piece(
     partial: &Partial,
     memory: &Arc<ClientMemory>,
     stream: i64,
     body: &[u8],
     header: &Header,
 ) -> Result<Option<(Vec<u8>, MemoryReservation)>, LinkError> {
-    let most = if into_far(stream) { memory.client_limit() / 2 } else { MAX_CONTROL_BYTES };
+    let most = if carries_rows_to_far(stream) { memory.client_limit() / 2 } else { MAX_CONTROL_BYTES };
     let mut more = body.len();
     let mut partials = partial.lock().expect("partial lock poisoned");
     let (pieces, held) = partials.entry(stream).or_insert_with(|| {

@@ -11,7 +11,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 
 use n6k_fusion_core::context::blocking;
 use n6k_fusion_core::database::{Deleter, Inserter, Merger, TableInfo, Updater};
-use n6k_fusion_core::held::{Scan, Store, numbers_rows};
+use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
 use n6k_fusion_core::write::Rows;
 
 /// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
@@ -119,7 +119,7 @@ impl Store for ScanDatabase {
                 schema_ipc: t.schema_ipc.clone(),
                 primary_keys: t.primary_keys.clone(),
                 unique_keys: Vec::new(),
-                row_ids: numbers_rows(&t.primary_keys, &t.arrow_schema),
+                row_ids: can_have_row_ids(&t.primary_keys, &t.arrow_schema),
                 verbs: [
                     ("select", true),
                     ("insert", self.writes.insert),
@@ -133,7 +133,7 @@ impl Store for ScanDatabase {
             .collect()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<Scan> {
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<ScannedRows> {
         let hints: Vec<FilterHint> = filters.iter().filter_map(hint).collect();
         let (scanner, schema, table, columns) =
             (Arc::clone(&self.scanner), schema.to_owned(), table.to_owned(), columns.to_vec());

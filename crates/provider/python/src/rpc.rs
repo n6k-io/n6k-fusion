@@ -54,12 +54,12 @@ struct Steps {
 
 impl Steps {
     async fn next(&mut self) -> Result<Option<Vec<RecordBatch>>, String> {
-        let batches = if self.is_async { self.asked().await? } else { self.stepped().await? };
+        let batches = if self.is_async { self.next_on_loop().await? } else { self.next_blocking().await? };
         self.over = batches.is_none();
         Ok(batches)
     }
 
-    async fn stepped(&self) -> Result<Option<Vec<RecordBatch>>, String> {
+    async fn next_blocking(&self) -> Result<Option<Vec<RecordBatch>>, String> {
         let steps = Arc::clone(&self.steps);
         let returns = Arc::clone(&self.returns);
         let step = move || Python::attach(|py| read(&returns, steps.bind(py).call_method0("next")?));
@@ -67,7 +67,7 @@ impl Steps {
     }
 
     /// Holds no thread while the step runs on the event loop.
-    async fn asked(&self) -> Result<Option<Vec<RecordBatch>>, String> {
+    async fn next_on_loop(&self) -> Result<Option<Vec<RecordBatch>>, String> {
         let (sender, receiver) = oneshot::channel();
         let answered = Answered(Mutex::new(Some(sender)));
         Python::attach(|py| self.steps.call_method1(py, "ask", (answered,))).map_err(|e| e.to_string())?;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, Updater};
-use n6k_fusion_core::held::Scan;
+use n6k_fusion_core::store::ScannedRows;
 use n6k_fusion_core::write::Rows;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -23,7 +23,7 @@ struct PyTableFunction {
 }
 
 impl TableFunction for PyTableFunction {
-    fn batches(&self) -> Result<Scan, String> {
+    fn batches(&self) -> Result<ScannedRows, String> {
         Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| logged(&e))
     }
 }

@@ -13,10 +13,11 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Expr;
 use futures::TryStreamExt;
+use n6k_fusion_core::changes::{Changes, Policies};
 use n6k_fusion_core::database::TableInfo;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::held::{Changes, Policies, output};
-use n6k_fusion_core::memory::Kept;
+use n6k_fusion_core::memory::RowReservation;
+use n6k_fusion_core::store::output;
 use n6k_fusion_core::write::{
     Action, MERGE_ACTION, Matched, Output, ROW_ID, Rows, SOURCE, Source, TARGET, Then, When, Write, coerced,
 };
@@ -25,7 +26,8 @@ use serde_json::{Value as Json, json};
 
 use crate::client::RemoteError;
 use crate::plan::{
-    Does, Root, Scope, Source as RowsFrom, Statement, Write as Written, Writer, field, field_as, tells_of_none,
+    Operation, Root, Scope, Source as RowsFrom, Statement, Write as Written, Writer, field, field_as,
+    refuse_if_errors_could_reveal_hidden_rows,
 };
 use crate::transaction::Transaction;
 use crate::types::{Column, substrait};
@@ -70,7 +72,7 @@ impl Target<'_> {
     }
 
     /// Has it answer with the rows it writes, of so many columns.
-    fn returning(&self, write: &mut Written, merges: bool) -> usize {
+    fn add_returning(&self, write: &mut Written, merges: bool) -> usize {
         write.returning = self.columns.iter().map(|c| c.name.clone()).collect();
         write.returning_types = self.columns.iter().map(|c| c.remote.clone()).collect();
         if merges {
@@ -86,7 +88,7 @@ impl Target<'_> {
     }
 
     /// The schema of what a write answers with.
-    fn answer(&self, merges: bool) -> SchemaRef {
+    fn answer_schema(&self, merges: bool) -> SchemaRef {
         let mut fields = self.table.arrow_schema.fields().to_vec();
         if merges {
             fields.push(Arc::new(Field::new(MERGE_ACTION, DataType::Utf8, true)));
@@ -109,7 +111,7 @@ fn sent(schema: &SchemaRef) -> Result<(RowsFrom, usize)> {
 /// `write` over the rows of `source`, which has `source_width` columns. It answers with `width`.
 fn root(mut write: Written, (source, source_width): (RowsFrom, usize), width: usize) -> Root {
     write.source_width = source_width;
-    Root { does: Does::Write(Box::new(write), source), width }
+    Root { does: Operation::Write(Box::new(write), source), width }
 }
 
 /// Those an UPDATE, DELETE or MERGE has.
@@ -131,14 +133,14 @@ fn expressions(write: &Write) -> Vec<&Expr> {
 }
 
 /// `rows` as values of `fields`, by place.
-fn as_fields(rows: &Rows, fields: Vec<Field>) -> Result<Rows> {
+fn cast_to_fields(rows: &Rows, fields: Vec<Field>) -> Result<Rows> {
     let schema = Arc::new(Schema::new(fields));
     let batches = rows.batches.iter().map(|batch| served(batch, &schema)).collect::<Result<_>>()?;
     Ok(Rows { schema, batches, kept: rows.kept.clone() })
 }
 
 /// An error if it takes a column an INSERT leaves out to tell whether `policy` holds: only the remote knows its default.
-fn knows(table: &TableInfo, policy: Option<&Expr>, given: &[String]) -> Result<()> {
+fn require_policy_columns_given(table: &TableInfo, policy: Option<&Expr>, given: &[String]) -> Result<()> {
     let unknown = policy.into_iter().flat_map(Expr::column_refs).find(|c| !given.contains(&c.name));
     match unknown {
         Some(column) => refuse(format!(
@@ -152,7 +154,7 @@ fn knows(table: &TableInfo, policy: Option<&Expr>, given: &[String]) -> Result<(
 impl N6kDatabase {
     pub(crate) async fn write(&self, transaction: Arc<Transaction>, write: Write) -> Result<Output> {
         let name = TableReference::partial(write.schema.as_str(), write.table.as_str());
-        let (table, columns) = self.of(&name)?;
+        let (table, columns) = self.table_and_columns(&name)?;
         let target = Target { table: &table, columns };
         if let Action::Insert(given) = &write.action {
             let given = given.clone();
@@ -180,11 +182,11 @@ impl N6kDatabase {
         if free
             && !(write.more || write.continues)
             && !(write.returning && target.casts())
-            && let Ok((slice, merges)) = self.as_it_is(&target, &write)
+            && let Ok((slice, merges)) = self.pushed_down(&target, &write)
         {
             return self.run(&transaction, &target, slice, write.returning.then_some(merges)).await;
         }
-        self.worked_out(&transaction, &target, write).await
+        self.write_computed_here(&transaction, &target, write).await
     }
 
     async fn rows(&self, transaction: &Arc<Transaction>, source: Source) -> Result<Rows> {
@@ -207,8 +209,8 @@ impl N6kDatabase {
     ) -> Result<Output> {
         let table = target.table;
         let shown = if write.returning { write.select.filter() } else { None };
-        knows(table, write.insert_check.filter(), &given)?;
-        knows(table, shown, &given)?;
+        require_policy_columns_given(table, write.insert_check.filter(), &given)?;
+        require_policy_columns_given(table, shown, &given)?;
         // What it returns is then worked out here, from what it is given.
         let part = write.more || write.continues;
         let here = write.returning && (target.casts() || part);
@@ -218,9 +220,9 @@ impl N6kDatabase {
         let checked = write.insert_check.filter().is_some() || shown.is_some() || here || part;
         let mut written = target.write(Verb::Insert);
         written.set_columns = given.clone();
-        let width = if write.returning && !here { target.returning(&mut written, false) } else { 1 };
+        let width = if write.returning && !here { target.add_returning(&mut written, false) } else { 1 };
         let source = match write.source {
-            Some(Source::Plan(plan)) if !checked && tells_of_none(&plan, &[]).is_ok() => {
+            Some(Source::Plan(plan)) if !checked && refuse_if_errors_could_reveal_hidden_rows(&plan, &[]).is_ok() => {
                 let mut writer = Writer::new(&self.columns, &self.calls);
                 let relation = writer.relation(&plan)?;
                 // An INSERT's source has a column for each it sets, and no more.
@@ -250,7 +252,7 @@ impl N6kDatabase {
         };
         let fields =
             given.iter().map(|c| table.arrow_schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>()?;
-        let rows = as_fields(&self.rows(transaction, source).await?, fields)?;
+        let rows = cast_to_fields(&self.rows(transaction, source).await?, fields)?;
         let new = Changes { inserts: rows.batches.clone(), ..Changes::default() };
         new.check(&Policies {
             schema: &write.schema,
@@ -263,7 +265,7 @@ impl N6kDatabase {
         if part {
             let count = rows.count();
             let slice = Slice { verb: Verb::Insert, rows, keys: Vec::new(), set: given };
-            let written = self.parts(transaction, target, vec![slice], count, write.more).await?;
+            let written = self.hold_or_send_slices(transaction, target, vec![slice], count, write.more).await?;
             if !write.returning {
                 return Ok(Output::Count(written));
             }
@@ -288,12 +290,12 @@ impl N6kDatabase {
     }
 
     /// An UPDATE, DELETE or MERGE for the remote to work out, and whether it answers as a MERGE.
-    fn as_it_is(&self, target: &Target<'_>, write: &Write) -> Result<(Ready, bool)> {
+    fn pushed_down(&self, target: &Target<'_>, write: &Write) -> Result<(Ready, bool)> {
         let mut writer = Writer::new(&self.columns, &self.calls);
         let (source, fields, rows) = match &write.source {
             None => ((RowsFrom::Nowhere, 0), None, None),
             Some(Source::Plan(plan)) => {
-                tells_of_none(plan, &expressions(write))?;
+                refuse_if_errors_could_reveal_hidden_rows(plan, &expressions(write))?;
                 let relation = writer.relation(plan)?;
                 let fields = plan.schema().as_arrow().clone();
                 if relation.width != fields.fields().len() {
@@ -329,13 +331,18 @@ impl N6kDatabase {
         if scope.row_ids {
             written.target_columns.push(ROW_ID.to_owned());
         }
-        let width = if write.returning { target.returning(&mut written, merges) } else { 1 };
+        let width = if write.returning { target.add_returning(&mut written, merges) } else { 1 };
         let plan = writer.statement(vec![root(written, source, width)])?;
         Ok((Ready { plan, rows: vec![rows] }, merges))
     }
 
     /// Reads the rows the client may see, works out here what becomes of them, and sends that.
-    async fn worked_out(&self, transaction: &Arc<Transaction>, target: &Target<'_>, write: Write) -> Result<Output> {
+    async fn write_computed_here(
+        &self,
+        transaction: &Arc<Transaction>,
+        target: &Target<'_>,
+        write: Write,
+    ) -> Result<Output> {
         let (table, name) = (target.table, write.name());
         let merges = matches!(write.action, Action::Merge(_));
         let whens = match write.action {
@@ -351,8 +358,8 @@ impl N6kDatabase {
                 Then::Update(set) => sets.extend(set.iter().map(|(column, _)| column.clone())),
                 Then::Insert(set) => {
                     let given: Vec<String> = set.iter().map(|(column, _)| column.clone()).collect();
-                    knows(table, write.insert_check.filter(), &given)?;
-                    knows(table, shown, &given)?;
+                    require_policy_columns_given(table, write.insert_check.filter(), &given)?;
+                    require_policy_columns_given(table, shown, &given)?;
                     if write.returning && given.len() < target.columns.len() {
                         return refuse(format!(
                             "RETURNING from {name} needs an INSERT that gives every column a value"
@@ -376,14 +383,14 @@ impl N6kDatabase {
         };
         let readable = table.readable();
         let names: Vec<String> = readable.fields().iter().map(|f| f.name().clone()).collect();
-        let (written, schema, here) = self.rows_of(
+        let (written, schema, here) = self.rows_statement(
             &TableReference::partial(write.schema.as_str(), write.table.as_str()),
             names,
             write.select.filter(),
         )?;
         let rows = crate::answer(Arc::clone(transaction).read(written).await?, Arc::clone(&schema));
         let check = here.map(|v| condition(&v, &schema)).transpose()?;
-        let mut kept = Kept::default();
+        let mut kept = RowReservation::default();
         let mut batches: Vec<RecordBatch> = Vec::new();
         let mut rows = rows;
         while let Some(mut batch) = rows.try_next().await? {
@@ -397,7 +404,7 @@ impl N6kDatabase {
         let old = concat_batches(&readable, &batches)?;
         kept.add(&old)?;
         drop(batches);
-        kept.only([&old])?;
+        kept.recount([&old])?;
 
         let grants = (write.update.filter(), write.delete.filter());
         let changes = Changes::of(&old, source.as_ref(), write.condition, &whens, merges, grants).await?;
@@ -414,7 +421,7 @@ impl N6kDatabase {
         let kept = Arc::new(kept);
         let count = changes.count();
         let slices = slices(target, &changes, &keys, &sets, &kept)?;
-        let written = self.parts(transaction, target, slices, count, write.more).await?;
+        let written = self.hold_or_send_slices(transaction, target, slices, count, write.more).await?;
         if written != count {
             if write.returning {
                 ensure_all_written(written, count)?;
@@ -422,7 +429,8 @@ impl N6kDatabase {
             return Ok(Output::Count(written));
         }
         if write.returning {
-            let rows = changes.only(target.columns.len())?.returned(&table.arrow_schema, merges, &[kept])?;
+            let rows =
+                changes.with_first_columns(target.columns.len())?.returned(&table.arrow_schema, merges, &[kept])?;
             return Ok(output(rows));
         }
         Ok(Output::Count(count))
@@ -430,7 +438,7 @@ impl N6kDatabase {
 
     /// Sends `slices`, with those held before them, as one statement; or, where there are `more` to come, holds them. How
     /// many of their `count` rows were written.
-    async fn parts(
+    async fn hold_or_send_slices(
         &self,
         transaction: &Arc<Transaction>,
         target: &Target<'_>,
@@ -475,12 +483,12 @@ impl N6kDatabase {
         ready: Ready,
         returns: Option<bool>,
     ) -> Result<Output> {
-        let mut link = transaction.writing().await?;
-        link.run(&ready.plan, false)?;
+        let mut link = transaction.lock_link_for_write().await?;
+        link.start(&ready.plan, false)?;
         let mut count = 0;
         let mut batches = Vec::new();
-        let mut kept = Kept::default();
-        let schema = target.answer(returns == Some(true));
+        let mut kept = RowReservation::default();
+        let schema = target.answer_schema(returns == Some(true));
         for (slice, rows) in (0..).zip(&ready.rows) {
             // The remote takes a slice's rows only once it has answered the one before.
             if let Some(rows) = rows {
@@ -505,7 +513,7 @@ impl N6kDatabase {
                 }
             }
         }
-        link.finish().await?;
+        link.discard_rest().await?;
         Ok(match returns {
             Some(_) => output(Rows::new(schema, batches, kept)),
             None => Output::Count(
@@ -528,8 +536,8 @@ struct Ready {
     rows: Vec<Option<Rows>>,
 }
 
-async fn collected(mut rows: SendableRecordBatchStream) -> Result<(Vec<RecordBatch>, Kept)> {
-    let (mut batches, mut kept) = (Vec::new(), Kept::default());
+async fn collected(mut rows: SendableRecordBatchStream) -> Result<(Vec<RecordBatch>, RowReservation)> {
+    let (mut batches, mut kept) = (Vec::new(), RowReservation::default());
     while let Some(batch) = rows.try_next().await? {
         kept.add(&batch)?;
         batches.push(batch);
@@ -570,7 +578,7 @@ fn slices(
     changes: &Changes,
     keys: &[String],
     sets: &BTreeSet<String>,
-    kept: &Arc<Kept>,
+    kept: &Arc<RowReservation>,
 ) -> Result<Vec<Slice>> {
     let readable = target.table.readable();
     let slice = |verb: Verb, batches: &[RecordBatch], keys: &[String], set: Vec<String>| -> Result<Option<Slice>> {

@@ -8,13 +8,13 @@ use n6k_fusion_core::database::{Database, DatabaseError, Problems};
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_core::view::Viewed;
 
-use crate::served::{Entry, Served};
+use crate::served::{Served, ServedDatabase};
 
 /// `(schema, name, SQL)`
 pub type View = (String, String, String);
 
 /// What is not served as a name, and why.
-pub type Unserved = Vec<(String, Problems)>;
+pub type ProblemsByServedName = Vec<(String, Problems)>;
 
 const VERBS: [&str; 5] = ["select", "insert", "update", "delete", "call"];
 
@@ -38,7 +38,7 @@ struct Serving {
     server: Weak<Served>,
     name: String,
     /// What the server gave for it when it was added, which no other has.
-    entry: Arc<Entry>,
+    entry: Arc<ServedDatabase>,
     /// The server's own.
     grants: Option<Vec<GrantSpec>>,
     governed: Arc<dyn Database>,
@@ -60,7 +60,7 @@ impl Serving {
 #[derive(Default)]
 struct Provision {
     /// What it serves again; `None` for a provider's own database.
-    again: Option<Arc<Entry>>,
+    again: Option<Arc<ServedDatabase>>,
     views: Vec<View>,
     grants: Vec<GrantSpec>,
     /// All it has is granted, but for what `grants` names.
@@ -94,7 +94,7 @@ impl Provision {
         Ok((Arc::new(viewed), unfit))
     }
 
-    fn let_go(&mut self) {
+    fn prune_dead_servings(&mut self) {
         self.servings.retain(|serving| serving.server.strong_count() > 0);
         if self.servings.is_empty() {
             self.database = None;
@@ -126,7 +126,7 @@ impl Family {
         self.provisions.get_mut(&of).expect("there for as long as its `Provided`")
     }
 
-    fn again(&self, entry: &Arc<Entry>) -> Option<u64> {
+    fn provision_served_from(&self, entry: &Arc<ServedDatabase>) -> Option<u64> {
         let of = |p: &Provision| p.again.as_ref().is_some_and(|again| Arc::ptr_eq(again, entry));
         self.provisions.iter().find(|(_, provision)| of(provision)).map(|(id, _)| *id)
     }
@@ -150,7 +150,7 @@ impl Family {
             let (governed, mut problems) = serving.govern(&own);
             fits(&problems, added).map_err(|why| format!("{name}: {why}"))?;
             problems.extend(misfits.iter().cloned());
-            let again = self.again(&serving.entry);
+            let again = self.provision_served_from(&serving.entry);
             let database = Arc::clone(database);
             changes.push(Change { of, server, name, database, governed: Arc::clone(&governed), problems });
             if let Some(again) = again {
@@ -160,8 +160,8 @@ impl Family {
         Ok(())
     }
 
-    fn apply(&mut self, changes: Vec<Change>) -> Unserved {
-        let mut unserved = Unserved::new();
+    fn apply(&mut self, changes: Vec<Change>) -> ProblemsByServedName {
+        let mut unserved = ProblemsByServedName::new();
         for Change { of, server, name, database, governed, problems } in changes {
             let provision = self.provision(of);
             provision.database = Some(database);
@@ -174,7 +174,12 @@ impl Family {
         unserved
     }
 
-    fn replace(&mut self, of: u64, database: &Arc<dyn Database>, added: Option<&str>) -> Result<Unserved, String> {
+    fn replace(
+        &mut self,
+        of: u64,
+        database: &Arc<dyn Database>,
+        added: Option<&str>,
+    ) -> Result<ProblemsByServedName, String> {
         let mut changes = Vec::new();
         self.changes(of, database, added, &mut changes)?;
         Ok(self.apply(changes))
@@ -185,7 +190,7 @@ impl Family {
             if let Some(server) = serving.server.upgrade() {
                 let _ = server.fail(&serving.name, format!("{}: {why}", serving.name));
             }
-            if let Some(again) = self.again(&serving.entry) {
+            if let Some(again) = self.provision_served_from(&serving.entry) {
                 self.fail(again, why);
             }
         }
@@ -201,8 +206,8 @@ impl Family {
         let provision = self.provision(of);
         let at = provision.servings.iter().position(|serving| serving.is(server, name));
         let serving = at.map(|at| provision.servings.remove(at));
-        provision.let_go();
-        if let Some(again) = serving.and_then(|serving| self.again(&serving.entry)) {
+        provision.prune_dead_servings();
+        if let Some(again) = serving.and_then(|serving| self.provision_served_from(&serving.entry)) {
             let servings = &self.provision(again).servings;
             let servings: Vec<_> = servings.iter().map(|s| (s.server.upgrade(), s.name.clone())).collect();
             for (server, name) in servings {
@@ -236,7 +241,7 @@ impl Provided {
     }
 
     /// What a server serves of this as `entry`, for other servers to serve.
-    pub fn again(&self, entry: &Arc<Entry>) -> Self {
+    pub fn served_from(&self, entry: &Arc<ServedDatabase>) -> Self {
         let again = Some(Arc::clone(entry));
         Self::within(Arc::clone(&self.family), Provision { again, passes: true, ..Provision::default() })
     }
@@ -260,11 +265,11 @@ impl Provided {
     pub fn database(&self) -> Option<Arc<dyn Database>> {
         let mut family = self.family();
         let provision = family.provision(self.id);
-        provision.let_go();
+        provision.prune_dead_servings();
         provision.database.clone()
     }
 
-    /// Of one made by `again`: what that server serves; `None` once it does not.
+    /// Of one made by `served_from`: what that server serves; `None` once it does not.
     pub fn source(&self) -> Option<Arc<dyn Database>> {
         let family = self.family();
         let entry = family.provisions[&self.id].again.as_ref()?;
@@ -286,7 +291,7 @@ impl Provided {
         &self,
         server: &Arc<Served>,
         name: &str,
-        entry: &Arc<Entry>,
+        entry: &Arc<ServedDatabase>,
         database: Arc<dyn Database>,
         grants: Option<Vec<GrantSpec>>,
     ) -> Result<bool, String> {
@@ -303,7 +308,7 @@ impl Provided {
         let (governed, problems) = serving.govern(&serving.governed);
         of(problems)?;
         serving.governed = Arc::clone(&governed);
-        if !server.opened(&serving.name, &serving.entry, governed) {
+        if !server.finish_opening(&serving.name, &serving.entry, governed) {
             return Ok(false);
         }
         provision.servings.push(serving);
@@ -326,7 +331,7 @@ impl Provided {
     }
 
     /// Serves `database` wherever this is served.
-    pub fn replace(&self, database: &Arc<dyn Database>) -> Result<Unserved, String> {
+    pub fn replace(&self, database: &Arc<dyn Database>) -> Result<ProblemsByServedName, String> {
         let mut family = self.family();
         let unserved = family.replace(self.id, database, None)?;
         family.failure = None;
@@ -334,19 +339,19 @@ impl Provided {
     }
 
     /// Makes `change`, and serves `database`, if there is one, as it then is. On an error nothing has changed.
-    fn changed(
+    fn change_or_restore(
         &self,
         change: impl FnOnce(&mut Provision),
         database: Option<&Arc<dyn Database>>,
         added: Option<&str>,
         check: impl FnOnce(&Problems) -> Result<(), String>,
-    ) -> Result<Unserved, String> {
+    ) -> Result<ProblemsByServedName, String> {
         let mut family = self.family();
         let provision = family.provision(self.id);
         let before = (provision.views.clone(), provision.grants.clone(), provision.passes);
         change(provision);
         let Some(database) = database else {
-            return Ok(Unserved::new());
+            return Ok(ProblemsByServedName::new());
         };
         let checked = provision.govern(database).and_then(|(_, problems)| check(&problems));
         let done = checked.and_then(|()| family.replace(self.id, database, added));
@@ -358,7 +363,11 @@ impl Provided {
     }
 
     /// Replaces all its grants. An error if one does not fit what it names; a server's own that no longer fit are given.
-    pub fn set_grants(&self, grants: Vec<GrantSpec>, database: Option<&Arc<dyn Database>>) -> Result<Unserved, String> {
+    pub fn set_grants(
+        &self,
+        grants: Vec<GrantSpec>,
+        database: Option<&Arc<dyn Database>>,
+    ) -> Result<ProblemsByServedName, String> {
         let name =
             |spec: &GrantSpec| spec.on.as_ref().map_or("*".to_owned(), |(schema, name)| format!("{schema}.{name}"));
         // What fits no longer for another reason must not keep the owner from taking a grant back.
@@ -367,7 +376,12 @@ impl Provided {
             Some((of, why)) => Err(format!("{of}: {why}")),
             None => Ok(()),
         };
-        self.changed(|provision| (provision.grants, provision.passes) = (grants, false), database, None, check)
+        self.change_or_restore(
+            |provision| (provision.grants, provision.passes) = (grants, false),
+            database,
+            None,
+            check,
+        )
     }
 
     /// With `grants` too, those of `added`, which `database` now has.
@@ -377,7 +391,7 @@ impl Provided {
         database: Option<&Arc<dyn Database>>,
         added: &str,
     ) -> Result<(), String> {
-        self.changed(|provision| provision.grants.extend(grants), database, Some(added), |_| Ok(())).map(drop)
+        self.change_or_restore(|provision| provision.grants.extend(grants), database, Some(added), |_| Ok(())).map(drop)
     }
 
     /// Without `grants`, one of everything is for it, or it is not served until `set_grants` names it.
@@ -398,12 +412,17 @@ impl Provided {
             provision.grants.extend(grants.or(nothing).unwrap_or_default());
             provision.views.push(view);
         };
-        self.changed(change, database, Some(&added), |_| Ok(())).map(drop)
+        self.change_or_restore(change, database, Some(&added), |_| Ok(())).map(drop)
     }
 
     /// Replaces the grants `server` has of its own for this as `name`. An error if one does not fit; what serves it again
     /// and no longer fits is given.
-    pub fn set_grants_of(&self, server: &Arc<Served>, name: &str, grants: Vec<GrantSpec>) -> Result<Unserved, String> {
+    pub fn set_grants_of(
+        &self,
+        server: &Arc<Served>,
+        name: &str,
+        grants: Vec<GrantSpec>,
+    ) -> Result<ProblemsByServedName, String> {
         let mut family = self.family();
         let provision = family.provision(self.id);
         let at = provision.servings.iter().position(|serving| serving.is(server, name));
@@ -416,7 +435,7 @@ impl Provided {
         }
         let entry = Arc::clone(&provision.servings[at].entry);
         let mut changes = Vec::new();
-        if let Some(again) = family.again(&entry) {
+        if let Some(again) = family.provision_served_from(&entry) {
             family.changes(again, &governed, None, &mut changes)?;
         }
         server.replace(name, Arc::clone(&governed)).map_err(|e| e.to_string())?;

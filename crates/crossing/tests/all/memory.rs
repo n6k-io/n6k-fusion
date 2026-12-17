@@ -18,8 +18,8 @@ use n6k_fusion_crossing::frame::FT_LINK_CLOSE;
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::{self, Client};
 use n6k_fusion_testing::memory::{Memory, Row, batch, info, items, row};
-use n6k_fusion_testing::plans::{self, Functions, WIDTH, a, captured, field};
-use n6k_fusion_testing::{given_back, run, serving_within};
+use n6k_fusion_testing::plans::{self, Functions, WIDTH, captured, field, nullable_type};
+use n6k_fusion_testing::{assert_memory_released, run, serving_within};
 use serde_json::{Value as Json, json};
 
 const MB: usize = 1 << 20;
@@ -90,7 +90,7 @@ async fn is_refused(plan: &Json) {
     let mut client = Client::new(&served, &["db"]).await;
     let error = client.with_patience(60).alone(1, plan).await.map(drop).unwrap_err();
     assert!(error.contains("16 MB") || error.contains("out of memory"), "{error}");
-    given_back(&served).await;
+    assert_memory_released(&served).await;
     client.still_answers().await;
 }
 
@@ -102,7 +102,7 @@ fn read_larger_than_the_limit_is_served() {
         let mut client = Client::new(&served, &["db"]).await;
         let rows = client.with_patience(60).alone(1, &plans::all_of(ITEMS)).await.unwrap();
         assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), (BATCHES * ROWS) as usize);
-        given_back(&served).await;
+        assert_memory_released(&served).await;
     });
 }
 
@@ -129,7 +129,7 @@ fn join_over_the_limit_is_refused() {
 fn aggregate_over_the_limit_is_refused() {
     run(async {
         let mut functions = Functions::default();
-        let count = plans::aggregate(plans::table(ITEMS), functions.anchor("count"), "i64", field(0));
+        let count = plans::aggregate(plans::table(ITEMS), functions.declare("count"), "i64", field(0));
         let mut by_name = count;
         by_name["aggregate"]["groupingExpressions"] = json!([field(1)]);
         by_name["aggregate"]["groupings"] = json!([{ "expressionReferences": [0], "groupingExpressions": [field(1)] }]);
@@ -143,12 +143,12 @@ fn window_over_the_limit_is_refused() {
     run(async {
         let mut functions = Functions::default();
         let window = json!({ "windowFunction": {
-            "functionReference": functions.anchor("max"),
+            "functionReference": functions.declare("max"),
             "arguments": [{ "value": field(1) }],
             "boundsType": "BOUNDS_TYPE_ROWS",
             "lowerBound": { "unbounded": {} },
             "upperBound": { "unbounded": {} },
-            "outputType": a("string"),
+            "outputType": nullable_type("string"),
             "invocation": "AGGREGATION_INVOCATION_ALL",
         } });
         let rows = plans::select(plans::table(ITEMS), WIDTH, &[window]);
@@ -165,7 +165,7 @@ fn plan_that_takes_too_much_to_read_is_refused() {
         client.control(link, &format!("PLAN\n1\n1\n0\n{{\"relations\":[{}[]]}}", "[],".repeat(MB / 2)));
         let error = client.reply(link).await.unwrap_err();
         assert!(error.contains("16 MB"), "{error}");
-        given_back(&served).await;
+        assert_memory_released(&served).await;
     });
 }
 
@@ -204,7 +204,7 @@ fn insert_over_the_limit_saves_nothing() {
             }
         };
         assert!(error.contains("16 MB") && error.contains("fewer rows"), "{error}");
-        given_back(&served).await;
+        assert_memory_released(&served).await;
         assert!(memory.stored().is_empty());
     });
 }
@@ -224,7 +224,7 @@ fn rows_held_for_commit_are_counted_until_the_transaction_ends() {
                 client.end(link, end).await.unwrap();
                 client.on(FT_LINK_CLOSE, link, Vec::new());
             }
-            given_back(&served).await;
+            assert_memory_released(&served).await;
             assert_eq!(memory.stored().len(), if end == "COMMIT" { 4 * ROWS as usize } else { 0 });
         }
     });

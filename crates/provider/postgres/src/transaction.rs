@@ -34,7 +34,7 @@ const ROW_BYTES: usize = 64;
 pub enum Failure {
     Postgres(tokio_postgres::Error),
     /// Here, so it may still run there.
-    Here(DataFusionError),
+    Local(DataFusionError),
 }
 
 impl From<tokio_postgres::Error> for Failure {
@@ -48,7 +48,7 @@ pub async fn collected(rows: RowStream, held: &MemoryReservation) -> Result<Vec<
     let mut rows = pin!(rows);
     let mut all = Vec::new();
     while let Some(row) = rows.try_next().await? {
-        held.try_grow(row.raw_size_bytes() + ROW_BYTES).map_err(Failure::Here)?;
+        held.try_grow(row.raw_size_bytes() + ROW_BYTES).map_err(Failure::Local)?;
         all.push(row);
     }
     Ok(all)
@@ -65,18 +65,18 @@ impl Transaction {
         Self { connector: Arc::clone(connector), begun: (!single_read).then(OnceCell::new) }
     }
 
-    async fn begun(&self) -> Result<&Begun> {
+    async fn begin_once(&self) -> Result<&Begun> {
         let Some(begun) = &self.begun else {
             return Err(DataFusionError::Internal("a write in a transaction begun for a read".to_owned()));
         };
-        begun.get_or_try_init(|| Begun::new(&self.connector)).await
+        begun.get_or_try_init(|| Begun::begin(&self.connector)).await
     }
 
     pub async fn run<T, E: Into<Failure>>(
         &self,
         statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, E>,
     ) -> Result<T> {
-        self.begun().await?.run(statement).await
+        self.begin_once().await?.run(statement).await
     }
 }
 
@@ -100,9 +100,9 @@ struct Begun {
 }
 
 impl Begun {
-    async fn new(connector: &Connector) -> Result<Self> {
+    async fn begin(connector: &Connector) -> Result<Self> {
         let begun = Self {
-            connection: connector.own().await?,
+            connection: connector.connect_dedicated().await?,
             statement: AsyncMutex::new(()),
             running: AtomicBool::new(false),
             cursors: AtomicU64::new(0),
@@ -120,12 +120,12 @@ impl Begun {
         let _alone = self.statement.lock().await;
         self.running.store(true, Ordering::SeqCst);
         match statement(&self.connection.conn).await.map_err(Into::into) {
-            Err(Failure::Here(error)) => Err(error),
+            Err(Failure::Local(error)) => Err(error),
             done => {
                 self.running.store(false, Ordering::SeqCst);
                 done.map_err(|failure| match failure {
                     Failure::Postgres(error) => postgres_error(error),
-                    Failure::Here(error) => error,
+                    Failure::Local(error) => error,
                 })
             }
         }
@@ -142,7 +142,7 @@ impl Drop for Begun {
     /// Postgres notices a closed connection only between statements, so one still running is cancelled.
     fn drop(&mut self) {
         if *self.running.get_mut() {
-            abandon(&self.connection);
+            cancel_and_retire(&self.connection);
         }
     }
 }
@@ -156,7 +156,7 @@ fn stream_in(
     held: MemoryReservation,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send {
     futures::stream::once(async move {
-        let begun = transaction.begun().await?;
+        let begun = transaction.begin_once().await?;
         let cursor = format!("n6k_{}", begun.cursors.fetch_add(1, Ordering::SeqCst));
         let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR {sql}");
         begun.run(async |client| client.batch_execute(&declare).await).await?;
@@ -169,7 +169,7 @@ fn stream_in(
                         return Ok(None);
                     };
                     held.free();
-                    let begun = transaction.begun().await?;
+                    let begun = transaction.begin_once().await?;
                     let (rows, fetch) = begun
                         .run(async |client| {
                             let fetch = match fetch {
@@ -198,14 +198,14 @@ fn stream_in(
     .try_flatten()
 }
 
-/// A connection whose query is abandoned unless `finish`ed.
+/// A connection whose query is abandoned unless `mark_finished`.
 struct Running {
     connection: PostgresConnection,
     finished: bool,
 }
 
 impl Running {
-    fn finish(&mut self) {
+    fn mark_finished(&mut self) {
         self.finished = true;
     }
 }
@@ -213,14 +213,14 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if !self.finished {
-            abandon(&self.connection);
+            cancel_and_retire(&self.connection);
         }
     }
 }
 
 /// Cancels what the connection runs and keeps the pool from using it again. The provider does both
 /// when a query of its own is dropped part way, and offers no other way to ask.
-fn abandon(connection: &PostgresConnection) {
+fn cancel_and_retire(connection: &PostgresConnection) {
     let _ = connection.query_arrow("SELECT 1", &[], None).now_or_never();
 }
 
@@ -246,7 +246,7 @@ fn stream_alone(
     held: MemoryReservation,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send {
     futures::stream::once(async move {
-        let running = Running { connection: connector.pooled().await?, finished: false };
+        let running = Running { connection: connector.connect_pooled().await?, finished: false };
         let rows = running
             .connection
             .conn
@@ -264,7 +264,7 @@ fn stream_alone(
                 let mut batch = Vec::new();
                 while batch.len() < BATCH_ROWS && held.size() < READ_BYTES {
                     let Some(row) = rows.try_next().await.map_err(postgres_error)? else {
-                        running.finish();
+                        running.mark_finished();
                         break;
                     };
                     held.try_grow(row.raw_size_bytes() + ROW_BYTES)?;

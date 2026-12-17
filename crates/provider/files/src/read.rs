@@ -14,14 +14,14 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{PhysicalExpr, execute_stream};
-use n6k_fusion_core::checked::checked;
-use n6k_fusion_core::held::Scanned;
-use n6k_fusion_core::visible::typed;
+use n6k_fusion_core::checked::with_overflow_errors;
+use n6k_fusion_core::store::ScanRequest;
+use n6k_fusion_core::write::typed;
 
 use crate::table::Table;
 
-pub async fn read(state: &SessionState, table: &Table, scanned: Scanned<'_>) -> Result<SendableRecordBatchStream> {
-    let Scanned { scan, visible, predicate } = scanned;
+pub async fn read(state: &SessionState, table: &Table, scanned: ScanRequest<'_>) -> Result<SendableRecordBatchStream> {
+    let ScanRequest { scan, visible, predicate } = scanned;
     let all = &table.info.arrow_schema;
     let visible = visible.map(|v| typed(v, all)).transpose()?;
     let asked: Vec<&Expr> = predicate.into_iter().chain(&scan.filters).flat_map(split_conjunction).collect();
@@ -34,7 +34,7 @@ pub async fn read(state: &SessionState, table: &Table, scanned: Scanned<'_>) -> 
     }
     let columns: Vec<usize> = columns.into_iter().collect();
     let mut first: Vec<Expr> = visible.iter().flat_map(split_conjunction).cloned().collect();
-    first.extend(asked.iter().filter_map(|e| harmless(e, &scan.projected_schema)));
+    first.extend(asked.iter().filter_map(|e| infallible_comparison(e, &scan.projected_schema)));
     let mut plan = table.files.scan(state, Some(&columns), &first, None).await?;
     if let Some(first) = conjunction(first) {
         let schema = DFSchema::try_from(all.project(&columns)?)?;
@@ -51,7 +51,7 @@ pub async fn read(state: &SessionState, table: &Table, scanned: Scanned<'_>) -> 
     });
     plan = Arc::new(ProjectionExec::try_new(places.collect::<Vec<_>>(), plan)?);
     if let Some(asked) = conjunction(asked.into_iter().cloned()) {
-        let asked = checked(asked, &scan.projected_schema)?.data;
+        let asked = with_overflow_errors(asked, &scan.projected_schema)?.data;
         plan = Arc::new(FilterExec::try_new(state.create_physical_expr(asked, &scan.projected_schema)?, plan)?);
     }
     if scan.skip.is_some() || scan.fetch.is_some() {
@@ -61,7 +61,7 @@ pub async fn read(state: &SessionState, table: &Table, scanned: Scanned<'_>) -> 
 }
 
 /// `asked`, if it compares a column with a value of its type: that fails on no row, so it may be used to read less.
-fn harmless(asked: &Expr, schema: &DFSchema) -> Option<Expr> {
+fn infallible_comparison(asked: &Expr, schema: &DFSchema) -> Option<Expr> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = asked else {
         return None;
     };

@@ -53,7 +53,8 @@ fn condition_cannot_read_a_table() {
             let tuples = plans::table(&["pg", "main", table]);
             let exists =
                 json!({ "subquery": { "setPredicate": { "predicateOp": "PREDICATE_OP_EXISTS", "tuples": tuples } } });
-            client.alone(1, &captured("delete", &[("condition", exists)])).await.unwrap_err();
+            let error = client.alone(1, &captured("delete", &[("condition", exists)])).await.unwrap_err();
+            assert!(error.contains("n6k-fusion refuses"), "{error}");
         }
         assert_eq!(postgres.stored().await, held());
     });

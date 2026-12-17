@@ -30,19 +30,19 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionContext;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use n6k_fusion_core::checked::checked;
+use n6k_fusion_core::checked::with_overflow_errors;
 use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo};
 use n6k_fusion_core::functions;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
-use n6k_fusion_core::visible::typed;
+use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{Output, Plan, fitted};
 use n6k_fusion_crossing::frame::*;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
 use crate::client::{Opened, Socket};
 pub use crate::listen::Listener;
-use crate::plan::{Calls, Does, Root, Statement, Tables, Writer};
+use crate::plan::{Calls, Operation, Root, Statement, Tables, Writer};
 use crate::transaction::Transaction;
 use crate::types::Column;
 use rmpv::Value;
@@ -62,13 +62,13 @@ impl N6kDatabase {
     /// Connects, and opens `catalog`. Its tables that cannot be served are left out, and given with why.
     pub async fn open(remote: &Arc<Remote>, catalog: &str) -> Result<(Self, Problems), RemoteError> {
         let (lent, opened) = remote.lend(catalog).await?;
-        let listed = match listed(&lent, &opened).await {
+        let listed = match fetch_listing(&lent, &opened).await {
             Ok(listed) => listed,
             Err(_) if lent.is_lost() => return Err(lent.lost()),
             Err(error) => {
                 // One that was open already may have gone since, which a request does not tell apart from other errors.
                 lent.open_afresh(catalog).await?;
-                return Err(RemoteError::Said { kind: String::new(), message: error.to_string() });
+                return Err(RemoteError::Unexpected(error.to_string()));
             }
         };
         let Listed { tables, columns, calls, rpcs, problems } = listed;
@@ -82,7 +82,7 @@ impl N6kDatabase {
 
     async fn read(&self, transaction: Arc<Transaction>, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let schema = Arc::new(plan.schema().as_arrow().clone());
-        let rows = match (plan::read(&plan, &self.columns, &self.calls), split::scan(&plan)) {
+        let rows = match (plan::read_statement(&plan, &self.columns, &self.calls), split::scan(&plan)) {
             (Ok(written), _) => answer(transaction.read(written).await?, Arc::clone(&schema)),
             (Err(_), Some((scan, visible))) => self.scan(transaction, scan, visible).await?,
             (Err(error), _) => return Err(error),
@@ -91,7 +91,7 @@ impl N6kDatabase {
     }
 
     /// The columns a remote table has here, and there.
-    fn of(&self, name: &TableReference) -> Result<(TableInfo, &[Column])> {
+    fn table_and_columns(&self, name: &TableReference) -> Result<(TableInfo, &[Column])> {
         let key = (name.schema().unwrap_or("main").to_owned(), name.table().to_owned());
         match (self.table(&key.0, &key.1), self.columns.get(&key)) {
             (Some(table), Some(columns)) => Ok((table, columns)),
@@ -101,19 +101,19 @@ impl N6kDatabase {
 
     /// `names` of the rows that meet `visible`, then any more columns it takes to tell, and what is still to be applied
     /// of it here.
-    fn rows_of(
+    fn rows_statement(
         &self,
         name: &TableReference,
         mut names: Vec<String>,
         visible: Option<&Expr>,
     ) -> Result<(Statement, SchemaRef, Option<Expr>)> {
-        let (table, columns) = self.of(name)?;
+        let (table, columns) = self.table_and_columns(name)?;
         let readable = table.readable();
         let visible = visible.map(|v| typed(v, &readable)).transpose()?;
         let sent = |names: &[String], visible: Option<&Expr>| {
             let mut writer = Writer::new(&self.columns, &self.calls);
             let relation = writer.read(name, columns, names, visible)?;
-            writer.statement(vec![Root { does: Does::Read(relation.json), width: relation.width }])
+            writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
         };
         let (written, here) = match sent(&names, visible.as_ref()) {
             Ok(written) => (written, None),
@@ -137,7 +137,7 @@ impl N6kDatabase {
         let wanted: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
         let mut names = wanted.clone();
         add_columns(&mut names, &scan.filters);
-        let (written, schema, here) = self.rows_of(&scan.table_name, names, visible)?;
+        let (written, schema, here) = self.rows_statement(&scan.table_name, names, visible)?;
         let checks =
             here.iter().map(|v| condition(v, &schema)).chain(scan.filters.iter().map(|f| condition(f, &schema)));
         let checks = checks.collect::<Result<Vec<_>>>()?;
@@ -179,7 +179,7 @@ fn add_columns<'a>(names: &mut Vec<String>, exprs: impl IntoIterator<Item = &'a 
 /// `expr` over the columns of `schema`, whatever table it says they are of.
 fn condition(expr: &Expr, schema: &SchemaRef) -> Result<Arc<dyn PhysicalExpr>> {
     let of = DFSchema::try_from(schema.as_ref().clone())?;
-    SessionContext::new().create_physical_expr(checked(typed(expr, schema)?, &of)?.data, &of)
+    SessionContext::new().create_physical_expr(with_overflow_errors(typed(expr, schema)?, &of)?.data, &of)
 }
 
 /// What the remote answers, by place, as the columns of `schema`. It may send one for the rows to be counted by.
@@ -205,7 +205,7 @@ struct Listed {
     problems: Problems,
 }
 
-async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
+async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
     let free = |_: usize| Ok(());
     let (answers, _) = socket.request(opened.ns, OP_TABLES_LIST, vec![("table_functions", true.into())], free).await?;
     let rows = |key: &str| -> Result<Vec<Header>, RemoteError> {
@@ -300,7 +300,7 @@ impl Database for N6kDatabase {
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
-        split::scan(read).is_some() || plan::read(read, &self.columns, &self.calls).is_ok()
+        split::scan(read).is_some() || plan::read_statement(read, &self.columns, &self.calls).is_ok()
     }
 
     /// One that has none refuses what would need them itself: the protocol does not say which do.

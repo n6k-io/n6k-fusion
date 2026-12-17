@@ -58,7 +58,7 @@ impl ScalarUDFImpl for Arithmetic {
 }
 
 /// `expr` with its integer `+`, `-` and `*` failing on overflow.
-pub fn checked(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+pub fn with_overflow_errors(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
         let Expr::BinaryExpr(BinaryExpr {
             left,
@@ -99,7 +99,7 @@ impl OptimizerRule for Checked {
             let before = Arc::clone(node.schema());
             let named = node.map_expressions(|e| {
                 let name = e.schema_name().to_string();
-                let checked = checked(e, &schema)?;
+                let checked = with_overflow_errors(e, &schema)?;
                 // Those above know it by its name.
                 Ok(checked.update_data(|e| if e.schema_name().to_string() == name { e } else { e.alias(name) }))
             })?;
