@@ -9,7 +9,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import pytest
-from helpers import run_within
+from helpers import run_within, soon
 from n6k_fusion import PythonDatabase, Rows
 
 COLUMNS: dict[str, Any] = {
@@ -142,7 +142,6 @@ def test_what_it_gives_can_be_returned(
     plain = {name: declared for name, declared in COLUMNS.items() if name != "zoned"}
     database.table("again", rows.to_numpy, returns=plain)
     database.table("same", lambda: rows)
-    assert run_within(client, "SELECT * FROM db.again") == [
-        tuple(value for name, value in row.items() if name != "zoned") for row in (FIRST, NOTHING)
-    ]
-    assert run_within(client, "SELECT * EXCLUDE zoned FROM db.same") == run_within(client, "SELECT * FROM db.again")
+    expected = [tuple(value for name, value in row.items() if name != "zoned") for row in (FIRST, NOTHING)]
+    soon(lambda: run_within(client, "SELECT * FROM db.again"), expected)
+    soon(lambda: run_within(client, "SELECT * EXCLUDE zoned FROM db.same"), expected)

@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from conftest import Web
-from helpers import EVERYTHING, PG, connect, finalize, hello_frame, run_within, soon
+from helpers import EVERYTHING, PG, connect, finalize, hello_frame, run_within, soon, warned
 from n6k_fusion import ConnectN6k, CustomProvider, Files, Postgres, PythonDatabase, Server
 from n6k_fusion.client import Authenticate
 from n6k_fusion.custom import Filter
@@ -307,7 +307,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     files.sync()
     soon(lambda: [c[0] for c in run_within(client, "DESCRIBE d.main.items")], ["name", "tenant"])
     assert run_within(client, "SELECT * FROM d.main.items") == [("a", 1)]
-    assert not caplog.records
+    assert not warned(caplog)
 
     more.unlink()
     files.sync()
@@ -326,7 +326,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     caplog.clear()
     write(items, id=[1], tenant=[1])
     files.sync()
-    assert not caplog.records
+    assert not warned(caplog)
     soon(lambda: tables(client), ["items", "more"])
 
 

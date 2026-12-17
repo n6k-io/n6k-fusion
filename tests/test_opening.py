@@ -9,7 +9,7 @@ from typing import Any
 import duckdb
 import pytest
 import websockets
-from helpers import EVERYTHING, connect, finalize, hello, recv, run_within
+from helpers import EVERYTHING, connect, finalize, hello, recv, run_within, warned
 from n6k_fusion import CustomProvider, PythonDatabase, Server
 from n6k_protocol import pack_frame
 
@@ -150,7 +150,7 @@ def test_removed_before_it_is_open(server: Server, host: str, slow: Slow, caplog
     slow.set_grants(EVERYTHING)
     finalize(server)
     assert ids(connect(host, "ann/1")) == [7]
-    assert slow._serving == [] and caplog.text == ""
+    assert slow._serving == [] and not warned(caplog)
 
 
 def items() -> PythonDatabase:

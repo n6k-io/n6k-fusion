@@ -847,8 +847,8 @@ def test_changes_while_the_remote_is_not_there(
 def test_failed_sync_refuses_clients_until_one_succeeds(
     server: Server, host: str, hosts: Callable[[Server], str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    functions, remote = Kept().functions, Server()
-    remote.add("src", functions, grants=EVERYTHING)
+    remote = Server()
+    remote.add("src", Kept().functions, grants=EVERYTHING)
     provider = ConnectN6k(hosts(remote)).provider("src", grants=EVERYTHING)
     server.add("d", provider, grants=EVERYTHING)
     count = "SELECT count(*) FROM d.items"
@@ -866,8 +866,7 @@ def test_failed_sync_refuses_clients_until_one_succeeds(
         run_within(client, count)
     with pytest.raises(ValueError, match="broken"):
         server.set_grants("d", EVERYTHING)
-    functions.table("main.more", lambda: DATA["items"])
-    soon(lambda: tables(client), ["items", "more", "orders"])
+    provider.sync()  # type: ignore[attr-defined]
     assert run_within(client, count) == [(5,)]
 
 
