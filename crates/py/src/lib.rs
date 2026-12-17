@@ -22,7 +22,7 @@ use n6k_fusion_provider_python::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
 
@@ -32,12 +32,14 @@ fn scalar_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ScalarVa
         Ok(ScalarValue::Null)
     } else if let Ok(v) = value.cast::<PyBool>() {
         Ok(ScalarValue::Boolean(Some(v.is_true())))
-    } else if let Ok(v) = value.extract::<i64>() {
-        Ok(ScalarValue::Int64(Some(v)))
-    } else if let Ok(v) = value.extract::<f64>() {
-        Ok(ScalarValue::Float64(Some(v)))
-    } else if let Ok(v) = value.extract::<String>() {
-        Ok(ScalarValue::Utf8(Some(v)))
+    } else if value.is_instance_of::<PyInt>() {
+        let fits = value.extract::<i64>();
+        let fits = fits.map_err(|_| PyValueError::new_err(format!("context value {name:?} does not fit in 64 bits")));
+        Ok(ScalarValue::Int64(Some(fits?)))
+    } else if value.is_instance_of::<PyFloat>() {
+        Ok(ScalarValue::Float64(Some(value.extract()?)))
+    } else if value.is_instance_of::<PyString>() {
+        Ok(ScalarValue::Utf8(Some(value.extract()?)))
     } else {
         Err(PyValueError::new_err(format!(
             "context value {name:?} must be str, int, float, bool or None, not {}",
@@ -169,10 +171,10 @@ impl PyProvided {
         py.detach(|| self.0.failure())
     }
 
-    /// `database` with the views of this.
-    fn viewed(&self, py: Python<'_>, database: &PyDatabase) -> PyResult<PyDatabase> {
+    /// `database` with the views of this, and what of those does not fit it: `(schema.name, why)`s.
+    fn viewed(&self, py: Python<'_>, database: &PyDatabase) -> PyResult<(PyDatabase, Problems)> {
         let viewed = py.detach(|| self.0.viewed(&database.inner));
-        viewed.map(|inner| PyDatabase { inner }).map_err(PyValueError::new_err)
+        viewed.map(|(inner, problems)| (PyDatabase { inner }, problems)).map_err(PyValueError::new_err)
     }
 
     /// Opens `entry`, which `server` lists as `name`, with `database`, under `grants` too. `False` if it has been removed.
@@ -414,12 +416,12 @@ impl PyConnection {
         })
     }
 
-    /// `(frames to send, close the socket after sending them)`.
-    fn receive<'py>(&mut self, py: Python<'py>, frame: &[u8]) -> PyResult<(Vec<Bound<'py, PyBytes>>, bool)> {
+    /// `(frames to send, why to close the socket after sending them or None)`.
+    fn receive<'py>(&mut self, py: Python<'py>, frame: &[u8]) -> PyResult<(Vec<Bound<'py, PyBytes>>, Option<String>)> {
         let connection = self.inner.as_mut().ok_or_else(|| PyValueError::new_err("connection is closed"))?;
         let (frames, close) = match connection.receive(frame) {
-            Ok(frames) => (frames, false),
-            Err((frames, _)) => (frames, true),
+            Ok(frames) => (frames, None),
+            Err((frames, error)) => (frames, Some(error.to_string())),
         };
         Ok((frames.iter().map(|f| PyBytes::new(py, f)).collect(), close))
     }

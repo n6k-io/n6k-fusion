@@ -170,7 +170,10 @@ class Provider:
         """All it has, whatever its grants; of ``Server.provider``, what that server grants. One not yet served is opened to find out, so ``Postgres`` and ``ConnectN6k``
         connect. That blocks: from async code, use ``asyncio.to_thread``."""
         with self._settled():
-            database = self._provided.viewed(self._current() or self._open())
+            served = self._current()
+            database, unfit = self._provided.viewed(served or self._open())
+            if unfit and served is None:
+                raise ValueError("\n".join(f"{of}: {why}" for of, why in unfit))
         listed, rpcs = database.described()
         tables: dict[str, dict[str, str]] = {}
         views: dict[str, dict[str, str]] = {}

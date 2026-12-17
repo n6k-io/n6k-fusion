@@ -9,6 +9,7 @@ async-trait.workspace = true
 datafusion.workspace = true
 datafusion-federation.workspace = true
 futures.workspace = true
+log.workspace = true
 rmpv.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -485,7 +485,13 @@ pub struct Policies<'a> {
 async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output> {
     let (schema, named, name) = (write.schema.as_str(), write.table.as_str(), write.name());
     let table = info(store, schema, named)?;
-    let before = if write.continues { held.statements.lock().expect("held lock poisoned").pop() } else { None };
+    let before = if write.continues {
+        let before = held.statements.lock().expect("held lock poisoned").pop();
+        let before = before.filter(|before| (&before.table.schema, &before.table.name) == (&table.schema, &table.name));
+        Some(before.ok_or_else(|| DataFusionError::Internal(format!("no write of {name} to continue")))?)
+    } else {
+        None
+    };
     let mut statement = before.unwrap_or_else(|| Statement {
         hooks: Hooks {
             inserter: store.inserter(schema, named),

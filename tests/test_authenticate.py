@@ -185,3 +185,20 @@ async def test_client_that_says_nothing_is_closed(hosting: Hosting, monkeypatch:
 async def test_context_and_authenticate_are_not_given_together(server: Server) -> None:
     with pytest.raises(ValueError, match="not both"):
         await server.handle(None, {}, authenticate=by_name)  # type: ignore[arg-type]
+
+
+async def test_client_that_breaks_the_protocol_is_told_why(hosting: Hosting, caplog: pytest.LogCaptureFixture) -> None:
+    async with websockets.connect(f"ws://{hosting()}/ws") as ws:
+        await ws.send(hello_frame("ann"))
+        await recv(ws)
+        await ws.send(b"\x00")
+        with pytest.raises(websockets.ConnectionClosed) as closed:
+            await recv(ws)
+    assert closed.value.rcvd is not None and closed.value.rcvd.code == 1002
+    assert closed.value.rcvd.reason == "frame header is not a map"
+    assert "frame header is not a map" in caplog.text
+
+
+async def test_text_in_place_of_a_greeting(hosting: Hosting) -> None:
+    said, code = await refused(hosting(), "hello")
+    assert "text" in str(said["exception_message"]) and code == 1002

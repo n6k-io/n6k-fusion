@@ -53,6 +53,23 @@ fn in_context<T>(py: Python<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult
     done
 }
 
+/// What a client is told of an error in the host's code, which is logged with its traceback.
+pub fn logged(error: &PyErr) -> String {
+    let said = error.to_string();
+    Python::attach(|py| {
+        let log = || {
+            let exc_info = PyDict::new(py);
+            exc_info.set_item("exc_info", error.value(py))?;
+            let logger = py.import("logging")?.call_method1("getLogger", ("n6k_fusion",))?;
+            logger.call_method("error", ("a function of the host's raised",), Some(&exc_info))
+        };
+        if let Err(error) = log() {
+            error.write_unraisable(py, None);
+        }
+    });
+    said
+}
+
 /// `function(*args)`
 pub fn call<'py, A: IntoPyObject<'py, Target = PyTuple>>(
     py: Python<'py>,

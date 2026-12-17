@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 import traceback
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
@@ -103,7 +104,9 @@ class Client:
             first = await asyncio.wait_for(self.receive(), _core.HELLO_TIMEOUT_MS / 1000)
         except TimeoutError:
             raise Refused("IOException", f"no FT_HELLO within {_core.HELLO_TIMEOUT_MS}ms", 1002) from None
-        return b"" if isinstance(first, str) else first
+        if isinstance(first, str):
+            raise Refused("IOException", "the first frame must be FT_HELLO, not text", 1002)
+        return first
 
     async def connect(self, hello: bytes, following: asyncio.Task[bytes | str | None]) -> Connection | None:
         if self.authenticate is None or (token := _core.token_of(hello)) is None:
@@ -157,15 +160,21 @@ class Client:
     ) -> None:
         while True:
             if isinstance(message, bytes):
-                frames, close = connection.receive(message)
+                frames, broken_by = connection.receive(message)
                 for frame in frames:
                     await self.send(frame)
-                if close:
-                    await self.websocket.close(code=1002)
+                if broken_by is not None:
+                    log.warning("%s: closed, because it broke the protocol: %s", self.name, broken_by)
+                    # All that a close frame holds.
+                    reason = broken_by.encode()[:123].decode(errors="ignore")
+                    await self.websocket.close(code=1002, reason=reason)
                     return
                 if self.session is None and (granted := connection.text()):
                     self.session = TextSession(dict(self.context), frozenset(granted), self.send_text)
                     self.start(self.converse(self.session))
+            elif self.session is not None and self.session._over:
+                if (answer := unanswered(message)) is not None:
+                    await self.send(answer)
             elif self.session is not None and not self.session._take(message):
                 await self.websocket.close(code=1008)
                 return
@@ -206,6 +215,18 @@ async def asked(authenticate: Authenticate, token: str) -> dict[str, object]:
     if not isinstance(context, dict):
         raise TypeError(f"authenticate returned {type(context).__name__}, not a dict")
     return context
+
+
+def unanswered(message: str) -> str | None:
+    """The error to a JSON-RPC request that has no handler any more; ``None`` if ``message`` waits for no answer."""
+    try:
+        request = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(request, dict) or "method" not in request or "id" not in request:
+        return None
+    error = {"code": -32603, "message": "the server's handler has ended"}
+    return json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": error})
 
 
 def without(token: str, text: str) -> str:

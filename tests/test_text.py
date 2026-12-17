@@ -166,3 +166,16 @@ async def other(session: TextSession) -> None:
 async def test_handlers_that_are_refused(server: Server, text: dict[str, object], why: str) -> None:
     with pytest.raises(ValueError, match=why):
         await server.handle(None, text=text)  # type: ignore[arg-type]
+
+
+async def test_request_to_a_handler_that_is_over_is_answered(hosting: Hosting) -> None:
+    async def leaves(session: TextSession) -> None:
+        return
+
+    async with websockets.connect(f"ws://{hosting(text={'mcp': leaves})}/ws") as ws:
+        await greeted(ws, "mcp")
+        await asyncio.sleep(0.1)
+        await ws.send(json.dumps({"jsonrpc": "2.0", "method": "note"}))
+        await ws.send(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ask"}))
+        answer = json.loads(await said(ws))
+        assert answer["id"] == 7 and answer["error"]["code"] == -32603

@@ -1,5 +1,6 @@
 //! A remote's RPCs.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,21 +22,27 @@ pub fn params(row: &Header) -> Result<Vec<Param>, String> {
     let [overload] = overloads else {
         return Err(format!("it has {} signatures, and one is served", overloads.len()));
     };
-    let overload = Header::of(overload.as_map().cloned().unwrap_or_default());
-    let params = overload.get("params").and_then(Value::as_array).into_iter().flatten();
-    params
-        .map(|param| {
-            let param = Header::of(param.as_map().cloned().unwrap_or_default());
+    let overload = Header::of(overload.as_map().ok_or("its signature is not a map")?.clone());
+    let params = overload.get("params").and_then(Value::as_array).into_iter().flatten().enumerate();
+    let params = params
+        .map(|(place, param)| {
+            let param = Header::of(param.as_map().ok_or("a parameter of it is not a map")?.clone());
+            let name = param.str("name").filter(|name| !name.is_empty());
             match param.str("kind") {
                 Some("standard" | "positional_only") => Ok(Param {
-                    name: param.str("name").unwrap_or_default().to_owned(),
+                    name: name.map_or_else(|| format!("col{place}"), str::to_owned),
                     type_name: param.str("type").unwrap_or("ANY").to_owned(),
                     default: param.str("default").map(str::to_owned),
                 }),
                 kind => Err(format!("a parameter that is {} is not served", kind.unwrap_or("of no kind"))),
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut names = HashSet::new();
+    match params.iter().find(|param| !names.insert(&param.name)) {
+        Some(twice) => Err(format!("two of its parameters are named {}", twice.name)),
+        None => Ok(params),
+    }
 }
 
 pub struct Call {
@@ -128,5 +135,30 @@ impl RpcFunction for Call {
             Ok(rows.next().await.map_err(said)?.map(|batches| (batches, rows)))
         });
         Ok((schema, answer.boxed()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use n6k_fusion_crossing::frame::map;
+
+    use super::*;
+
+    fn of(params: &[Option<&str>]) -> Header {
+        let param = |name: &Option<&str>| {
+            let mut fields = vec![("kind", "standard".into()), ("type", "BIGINT".into())];
+            fields.extend(name.map(|name| ("name", name.into())));
+            map(fields)
+        };
+        let overload = map(vec![("params", Value::Array(params.iter().map(param).collect()))]);
+        let Value::Map(row) = map(vec![("overloads", Value::Array(vec![overload]))]) else { unreachable!() };
+        Header::of(row)
+    }
+
+    #[test]
+    fn unnamed_parameters_are_told_apart() {
+        let names = |given: &[Option<&str>]| params(&of(given)).map(|all| all.into_iter().map(|p| p.name).collect());
+        assert_eq!(names(&[None, Some("b"), None]), Ok(vec!["col0".to_owned(), "b".to_owned(), "col2".to_owned()]));
+        assert!(names(&[None, Some("col0")]).is_err());
     }
 }

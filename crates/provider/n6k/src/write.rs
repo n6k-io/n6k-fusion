@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use datafusion::arrow::array::AsArray;
+use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{cast, concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -158,19 +158,23 @@ impl N6kDatabase {
             let given = given.clone();
             return self.insert(&transaction, &target, write, given).await;
         }
-        let (updates, deletes) = match &write.action {
+        let (inserts, updates, deletes) = match &write.action {
             Action::Merge(whens) => {
                 let does = |test: fn(&Then) -> bool| whens.iter().any(|w| test(&w.then));
-                (does(|t| matches!(t, Then::Update(_))), does(|t| matches!(t, Then::Delete)))
+                (
+                    does(|t| matches!(t, Then::Insert(_))),
+                    does(|t| matches!(t, Then::Update(_))),
+                    does(|t| matches!(t, Then::Delete)),
+                )
             }
-            action => (matches!(action, Action::Update(_)), matches!(action, Action::Delete)),
+            action => (false, matches!(action, Action::Update(_)), matches!(action, Action::Delete)),
         };
         let policies = [
             Some(&write.select),
             updates.then_some(&write.update),
             deletes.then_some(&write.delete),
             updates.then_some(&write.update_check),
-            matches!(write.action, Action::Merge(_)).then_some(&write.insert_check),
+            inserts.then_some(&write.insert_check),
         ];
         let free = policies.into_iter().flatten().all(|grant| grant.filter().is_none());
         if free
@@ -259,18 +263,23 @@ impl N6kDatabase {
         if part {
             let count = rows.count();
             let slice = Slice { verb: Verb::Insert, rows, keys: Vec::new(), set: given };
-            self.parts(transaction, target, vec![slice], count, write.more).await?;
+            let written = self.parts(transaction, target, vec![slice], count, write.more).await?;
             if !write.returning {
-                return Ok(Output::Count(count));
+                return Ok(Output::Count(written));
             }
+            ensure_all_written(written, count)?;
         } else {
+            let count = rows.count();
             let root = root(written, sent(&rows.schema)?, width);
             let plan = Writer::new(&self.columns, &self.calls).statement(vec![root])?;
             let ready = Ready { plan, rows: vec![Some(rows)] };
             if !here {
                 return self.run(transaction, target, ready, write.returning.then_some(false)).await;
             }
-            self.run(transaction, target, ready, None).await?;
+            let Output::Count(written) = self.run(transaction, target, ready, None).await? else {
+                return Err(DataFusionError::Internal("rows in place of a count".to_owned()));
+            };
+            ensure_all_written(written, count)?;
         }
         let places =
             target.columns.iter().map(|c| given_rows.schema.index_of(&c.name)).collect::<Result<Vec<_>, _>>()?;
@@ -408,7 +417,7 @@ impl N6kDatabase {
         let written = self.parts(transaction, target, slices, count, write.more).await?;
         if written != count {
             if write.returning {
-                return Err(RemoteError::unexpected(format!("{written} rows written of {count}")).into());
+                ensure_all_written(written, count)?;
             }
             return Ok(Output::Count(written));
         }
@@ -452,9 +461,7 @@ impl N6kDatabase {
         match self.run(transaction, target, ready, None).await? {
             Output::Count(written) if written == before + count => Ok(count),
             // What was said of those before cannot be taken back.
-            Output::Count(written) if before > 0 => {
-                Err(RemoteError::unexpected(format!("{written} rows written of {}", before + count)).into())
-            }
+            Output::Count(written) if before > 0 => ensure_all_written(written, before + count).map(|()| count),
             Output::Count(written) => Ok(written),
             Output::Rows(_) => Err(DataFusionError::Internal("rows in place of a count".to_owned())),
         }
@@ -485,9 +492,15 @@ impl N6kDatabase {
                         let batch = served(&batch, &schema)?;
                         kept.add(&batch)?;
                         batches.push(batch);
-                    } else if batch.num_columns() == 1 {
-                        let counts = cast(batch.column(0), &DataType::Int64)?;
-                        count += counts.as_primitive::<Int64Type>().iter().flatten().sum::<i64>();
+                    } else {
+                        let [counts] = batch.columns() else {
+                            return Err(RemoteError::unexpected("a count that is not one column").into());
+                        };
+                        let counts = cast(counts, &DataType::Int64)?;
+                        if counts.null_count() > 0 {
+                            return Err(RemoteError::unexpected("a count that is null").into());
+                        }
+                        count += counts.as_primitive::<Int64Type>().values().iter().sum::<i64>();
                     }
                 }
             }
@@ -495,9 +508,18 @@ impl N6kDatabase {
         link.finish().await?;
         Ok(match returns {
             Some(_) => output(Rows::new(schema, batches, kept)),
-            None => Output::Count(usize::try_from(count).unwrap_or(0)),
+            None => Output::Count(
+                usize::try_from(count).map_err(|_| RemoteError::unexpected(format!("{count} rows written")))?,
+            ),
         })
     }
+}
+
+fn ensure_all_written(written: usize, of: usize) -> Result<()> {
+    if written != of {
+        return Err(RemoteError::unexpected(format!("{written} rows written of {of}")).into());
+    }
+    Ok(())
 }
 
 /// A statement that writes, and the rows each of its slices is sent.

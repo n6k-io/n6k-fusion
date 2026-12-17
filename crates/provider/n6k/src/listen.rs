@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use log::debug;
+use log::{debug, warn};
 use n6k_fusion_crossing::frame::{OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -62,6 +62,29 @@ async fn open(socket: &Socket, open: &mut Open, catalog: &str) -> Result<(), Rem
     Ok(())
 }
 
+/// Whether changes of `catalog`, which the remote may serve, would not be heard on this socket.
+fn is_deaf(id: u64, catalog: &str, opened: &Result<(), RemoteError>) -> bool {
+    match opened {
+        Ok(()) | Err(RemoteError::NotServed(_)) => false,
+        Err(error) => {
+            warn!(target: LOG, "remote {id}: cannot listen to {catalog:?}, and will try again: {error}");
+            true
+        }
+    }
+}
+
+/// Waits, longer each time, or until something is asked. `false` once no one can ask.
+async fn paused(wait: &mut Duration, asked: &mut UnboundedReceiver<Asked>, waiting: &mut Vec<Asked>) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(*wait) => *wait = (*wait * 2).min(LONGEST_WAIT),
+        ask = asked.recv() => match ask {
+            Some(ask) => waiting.push(ask),
+            None => return false,
+        },
+    }
+    true
+}
+
 async fn listen(remote: Arc<Remote>, asked: UnboundedReceiver<Asked>, changed: UnboundedSender<String>) {
     let id = remote.id();
     debug!(target: LOG, "remote {id}: listening");
@@ -88,25 +111,29 @@ async fn heard(remote: Arc<Remote>, mut asked: UnboundedReceiver<Asked>, changed
                 for (_, answer) in waiting.drain(..) {
                     let _ = answer.send(Err(error.clone()));
                 }
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => wait = (wait * 2).min(LONGEST_WAIT),
-                    ask = asked.recv() => match ask {
-                        Some(ask) => waiting.push(ask),
-                        None => return,
-                    },
+                if !paused(&mut wait, &mut asked, &mut waiting).await {
+                    return;
                 }
                 continue;
             }
         };
-        wait = FIRST_WAIT;
         let mut pushes = socket.pushes();
         let mut opened = Open::new();
         // It may have changed while no one listened.
+        let mut deaf = false;
         for catalog in &catalogs {
             let done = open(&socket, &mut opened, catalog).await;
             debug!(target: LOG, "remote {id}: {catalog:?} may have changed while unheard; open {}", outcome(&done));
+            deaf |= is_deaf(id, catalog, &done);
             let _ = changed.send(catalog.clone());
         }
+        if deaf {
+            if !paused(&mut wait, &mut asked, &mut waiting).await {
+                return;
+            }
+            continue;
+        }
+        wait = FIRST_WAIT;
         loop {
             for (catalog, answer) in waiting.drain(..) {
                 let done = open(&socket, &mut opened, &catalog).await;
@@ -150,9 +177,13 @@ async fn heard(remote: Arc<Remote>, mut asked: UnboundedReceiver<Asked>, changed
                         }
                         opened.retain(|_, c| c != catalog);
                         if there {
-                            let _ = open(&socket, &mut opened, catalog).await;
+                            let done = open(&socket, &mut opened, catalog).await;
+                            deaf |= is_deaf(id, catalog, &done);
                         }
                         let _ = changed.send(catalog.clone());
+                    }
+                    if deaf {
+                        break;
                     }
                 }
                 _ => {}

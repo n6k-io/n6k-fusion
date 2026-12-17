@@ -118,7 +118,7 @@ struct Undeclared<'a, F> {
 
 impl<F: Fn(&str, &[String]) -> bool> Undeclared<'_, F> {
     /// The call `expr` is, if `has` does not know it.
-    fn call(&self, expr: &Expr) -> Option<String> {
+    fn call(&self, expr: &Expr) -> Result<Option<String>> {
         let (name, args): (&str, Vec<&Expr>) = match expr {
             Expr::Alias(_)
             | Expr::Column(_)
@@ -135,7 +135,7 @@ impl<F: Fn(&str, &[String]) -> bool> Undeclared<'_, F> {
             | Expr::Exists(_)
             | Expr::ScalarSubquery(_)
             | Expr::SetComparison(_)
-            | Expr::GroupingSet(_) => return None,
+            | Expr::GroupingSet(_) => return Ok(None),
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 let name = match op {
                     Operator::And
@@ -147,12 +147,12 @@ impl<F: Fn(&str, &[String]) -> bool> Undeclared<'_, F> {
                     | Operator::Gt
                     | Operator::GtEq
                     | Operator::IsDistinctFrom
-                    | Operator::IsNotDistinctFrom => return None,
+                    | Operator::IsNotDistinctFrom => return Ok(None),
                     Operator::Plus => "+",
                     Operator::Minus => "-",
                     Operator::Multiply => "*",
                     Operator::Divide => "/",
-                    other => return Some(other.to_string()),
+                    other => return Ok(Some(other.to_string())),
                 };
                 (name, vec![left, right])
             }
@@ -165,21 +165,17 @@ impl<F: Fn(&str, &[String]) -> bool> Undeclared<'_, F> {
                 };
                 (name, vec![&like.expr, &like.pattern])
             }
-            Expr::ScalarFunction(call) if call.name() == "coalesce" => return None,
+            Expr::ScalarFunction(call) if call.name() == "coalesce" => return Ok(None),
             Expr::ScalarFunction(call) => (call.name(), call.args.iter().collect()),
             Expr::AggregateFunction(call) => (call.func.name(), call.params.args.iter().collect()),
             Expr::WindowFunction(call) => match &call.fun {
-                WindowFunctionDefinition::WindowUDF(function) if WINDOWS.contains(&function.name()) => return None,
+                WindowFunctionDefinition::WindowUDF(function) if WINDOWS.contains(&function.name()) => return Ok(None),
                 function => (function.name(), call.params.args.iter().collect()),
             },
-            other => return Some(other.variant_name().to_owned()),
+            other => return Ok(Some(other.variant_name().to_owned())),
         };
-        let types: Result<Vec<String>> = args.iter().map(|a| Ok(type_name(&a.get_type(self.schema)?))).collect();
-        match types {
-            Ok(types) if (self.has)(name, &types) => None,
-            Ok(types) => Some(format!("{name}({})", types.join(", "))),
-            Err(_) => Some(name.to_owned()),
-        }
+        let types = args.iter().map(|a| Ok(type_name(&a.get_type(self.schema)?))).collect::<Result<Vec<_>>>()?;
+        Ok((!(self.has)(name, &types)).then(|| format!("{name}({})", types.join(", "))))
     }
 }
 
@@ -187,7 +183,7 @@ impl<'n, F: Fn(&str, &[String]) -> bool> TreeNodeVisitor<'n> for Undeclared<'_, 
     type Node = Expr;
 
     fn f_up(&mut self, expr: &'n Expr) -> Result<TreeNodeRecursion, DataFusionError> {
-        self.found = self.call(expr);
+        self.found = self.call(expr)?;
         Ok(if self.found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     }
 }

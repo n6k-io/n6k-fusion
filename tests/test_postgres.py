@@ -34,3 +34,10 @@ def test_unreachable_server_fails_at_opening(server: Server) -> None:
     with pytest.raises(ValueError, match="pg"):
         server.add("pg", bad, grants={})
         finalize(server)
+
+
+def test_why_a_connection_fails_is_told(pg_tables: None, server: Server) -> None:
+    bad = Postgres(host=PG["host"], user=PG["user"], database="n6k_nowhere", sslmode="disable", grants={})
+    with pytest.raises(ValueError, match='database "n6k_nowhere" does not exist'):
+        server.add("pg", bad, grants={})
+        finalize(server)

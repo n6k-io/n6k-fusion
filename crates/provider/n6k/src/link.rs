@@ -47,6 +47,8 @@ pub struct Link {
     first: i64,
     next: i64,
     running: bool,
+    /// The statement that runs is all of its transaction: the link's end is its own.
+    alone: bool,
     over: bool,
     /// Why a statement failed, which no one may have waited to hear.
     failure: Option<Arc<DataFusionError>>,
@@ -69,6 +71,7 @@ impl Link {
             first: 0,
             next: 0,
             running: false,
+            alone: false,
             over: false,
             failure: None,
         };
@@ -92,6 +95,7 @@ impl Link {
     pub fn run(&mut self, statement: &Statement, alone: bool) -> Result<()> {
         self.ensure_idle()?;
         (self.running, self.arrow, self.stashed, self.ended) = (true, HashMap::new(), VecDeque::new(), HashSet::new());
+        self.alone = alone;
         (self.first, self.next) = (self.next, self.next + statement.slices() as i64);
         let frame = PlanFrame {
             ends_transaction: alone,
@@ -138,7 +142,7 @@ impl Link {
                 return Err(self.lent.lost().into());
             };
             let stream = header.int("stream").unwrap_or(CONTROL_STREAM);
-            let failed = header.str("exception_message").is_some();
+            let failed = ["exception_type", "exception_message"].iter().any(|key| header.str(key).is_some());
             match header.frame_type() {
                 FT_LINK_END => {
                     self.over = true;
@@ -211,8 +215,7 @@ impl Link {
                     }
                 }
                 Said::Over => {
-                    self.running = false;
-                    return Ok(None);
+                    return Err(RemoteError::unexpected("the end of a statement before the end of its rows").into());
                 }
                 Said::Done => return Err(RemoteError::unexpected("the end of a statement before its rows").into()),
             }
@@ -225,7 +228,11 @@ impl Link {
             match self.said().await? {
                 Said::Rows(of, _) => self.lent.send(stream_credit(self.ns, self.id, of, 1))?,
                 Said::Ended(_) => {}
-                Said::Done | Said::Over => self.running = false,
+                Said::Done => self.running = false,
+                Said::Over if self.alone => self.running = false,
+                Said::Over => {
+                    return Err(RemoteError::unexpected("the end of a transaction before it was done").into());
+                }
             }
         }
         Ok(())
@@ -267,7 +274,7 @@ impl Link {
 
     pub async fn commit(&mut self) -> Result<()> {
         self.ensure_idle()?;
-        self.running = true;
+        (self.running, self.alone) = (true, false);
         self.control(CROSSING_COMMIT)?;
         self.finish().await.map_err(|error| match self.lent.is_lost() {
             true => DataFusionError::from(RemoteError::Said {

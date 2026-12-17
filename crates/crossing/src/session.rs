@@ -30,10 +30,16 @@ pub const SEAMS: (&str, &str) = ("n6k seams", "main");
 pub struct Session {
     pub context: SessionContext,
     parts: Vec<Arc<Part>>,
+    /// The databases open on its socket that are not there any more, and why.
+    gone: Vec<(String, String)>,
 }
 
 impl Session {
-    pub fn new(databases: Vec<(String, Arc<dyn Database>)>, transactions: Option<&Arc<Transactions>>) -> Result<Self> {
+    pub fn new(
+        databases: Vec<(String, Arc<dyn Database>)>,
+        gone: Vec<(String, String)>,
+        transactions: Option<&Arc<Transactions>>,
+    ) -> Result<Self> {
         let config =
             SessionConfig::new().with_batch_size(MAX_FRAME_ROWS).with_option_extension(FederationOptions::default());
         // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
@@ -54,7 +60,11 @@ impl Session {
             Arc::new(Part { name, database, transactions, scope: context::current().unwrap_or_default() })
         };
         let parts = databases.into_iter().map(part).collect();
-        Ok(Self { context: SessionContext::new_with_state(state), parts })
+        Ok(Self { context: SessionContext::new_with_state(state), parts, gone })
+    }
+
+    pub fn why_gone(&self, catalog: &str) -> Option<&str> {
+        self.gone.iter().find(|(name, _)| name == catalog).map(|(_, why)| why.as_str())
     }
 
     /// A table the client may name: without a catalog, one of the link's own database.

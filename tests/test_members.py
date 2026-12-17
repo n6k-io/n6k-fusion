@@ -172,3 +172,10 @@ def test_describe_before_it_is_served(pg_tables: None) -> None:
     assert Computed(grants=EVERYTHING).describe().tables == {"main.t": {"id": "BIGINT"}}
     postgres = Postgres(**PG, sslmode="disable", tables=["public.users"], grants=EVERYTHING)
     assert postgres.describe().tables["public.users"]["name"] == "VARCHAR"
+
+
+def test_describe_with_a_view_that_does_not_fit(database: PythonDatabase) -> None:
+    database.table("items", nothing, returns={"id": int})
+    database.add_view("v", "SELECT nope FROM items")
+    with pytest.raises(ValueError, match="main.v.*nope"):
+        database.describe()

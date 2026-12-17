@@ -1,10 +1,12 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use datafusion::arrow::ipc::writer::StreamWriter;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use rmpv::Value;
 use tokio::sync::Semaphore;
 
+use crate::error::log_panic;
 use crate::event::{Entry, Outcome};
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
@@ -88,7 +90,11 @@ pub struct Call {
 impl Call {
     pub async fn run(self, mut entry: Entry) {
         let (ns, id, outbound) = (self.ns, self.id, self.outbound.clone());
-        let done = self.respond(&mut entry).await;
+        let done = AssertUnwindSafe(self.respond(&mut entry)).catch_unwind().await;
+        let done = done.unwrap_or_else(|panic| {
+            log_panic("an RPC", &*panic);
+            Err(RpcError::invalid_input("n6k-fusion failed on this call"))
+        });
         match &done {
             Ok(()) => entry.end(Outcome::Ok, None),
             Err(error) => entry.end(Outcome::Error, Some(error.message.clone())),

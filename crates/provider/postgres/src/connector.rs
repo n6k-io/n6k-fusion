@@ -1,6 +1,7 @@
 //! Connections to Postgres, and the errors they report.
 
 use std::collections::HashMap;
+use std::error::Error;
 
 use datafusion::error::{DataFusionError, Result};
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection;
@@ -9,9 +10,22 @@ use datafusion_table_providers::util::secrets::to_secret_map;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use tokio_postgres::error::SqlState;
 
-/// `tokio_postgres::Error` displays as "db error"; this says what Postgres said.
+/// With its causes, which neither `tokio_postgres` nor the pool displays.
+fn with_causes(error: &(dyn Error + 'static)) -> String {
+    let mut said = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let why = error.to_string();
+        if !said.contains(&why) {
+            said = format!("{said}: {why}");
+        }
+        cause = error.source();
+    }
+    said
+}
+
 pub fn postgres_error(e: tokio_postgres::Error) -> DataFusionError {
-    let said = e.as_db_error().map_or_else(|| e.to_string(), |db| db.message().to_owned());
+    let said = e.as_db_error().map_or_else(|| with_causes(&e), |db| db.message().to_owned());
     DataFusionError::External(Box::new(ProviderError {
         kind: kind(e.code().map(SqlState::code)),
         message: format!("postgres: {said}"),
@@ -53,8 +67,8 @@ impl Connector {
     }
 }
 
-fn cannot_connect(e: impl std::fmt::Display) -> DataFusionError {
-    DataFusionError::Execution(format!("cannot connect to postgres: {e}"))
+fn cannot_connect(e: impl Error + 'static) -> DataFusionError {
+    DataFusionError::Execution(format!("cannot connect to postgres: {}", with_causes(&e)))
 }
 
 #[cfg(test)]

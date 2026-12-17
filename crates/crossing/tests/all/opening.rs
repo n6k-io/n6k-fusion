@@ -171,3 +171,18 @@ fn statement_on_one_that_is_opened_again() {
         assert_eq!(reads(&mut client, 1).await, Ok(1));
     });
 }
+
+#[test]
+fn table_of_another_database_that_failed_says_why() {
+    run(async {
+        let served = serving([("db", database()), ("other", database())]);
+        let mut client = Client::new(&served, &["db", "other"]).await;
+        served.fail("other", "other: the disk is gone".to_owned()).unwrap();
+        for plan in
+            [plans::all_of(&["other", "main", "items"]), plans::captured("insert", &[("catalog", "other".into())])]
+        {
+            let error = client.alone(1, &plan).await.unwrap_err();
+            assert!(error.contains("the disk is gone"), "{error}");
+        }
+    });
+}

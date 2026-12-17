@@ -2,7 +2,7 @@
 //! Filters are SQL expressions written by the server's owner, never by a client.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::Schema;
@@ -97,22 +97,39 @@ fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
 pub struct Include {
     sql: String,
     expr: Expr,
+    failed: Once,
 }
 
 impl Include {
     pub fn new(sql: &str) -> Result<Self, String> {
         let explain = |e: DataFusionError| format!("include {sql:?}: {e}");
         let expr = SessionContext::new().parse_sql_expr(sql, &DFSchema::empty()).map_err(explain)?;
-        let include = Self { sql: sql.to_owned(), expr };
+        let include = Self { sql: sql.to_owned(), expr, failed: Once::new() };
         if !has_placeholders(&include.expr) {
             include.evaluate(&Context::default()).map_err(explain)?;
         }
         Ok(include)
     }
 
-    /// Not for a client whose context lacks a name, or has a value the condition fails on.
+    /// Not for a client whose context lacks a name, or has a value the condition fails on. The first of those is logged.
     pub fn allows(&self, context: &Context) -> bool {
-        self.evaluate(context).unwrap_or(false)
+        if !self.names_are_in(context) {
+            return false;
+        }
+        self.evaluate(context).unwrap_or_else(|error| {
+            self.failed.call_once(|| {
+                let failure = format!("include {:?} failed for a client, which is not served: {error}", self.sql);
+                // Logging waits for Python's lock, and who has that may wait for one this is called with.
+                std::thread::spawn(move || log::warn!(target: "n6k_fusion", "{failure}"));
+            });
+            false
+        })
+    }
+
+    fn names_are_in(&self, context: &Context) -> bool {
+        let lacks =
+            |e: &Expr| Ok(matches!(e, Expr::Placeholder(p) if !context.contains_key(p.id.trim_start_matches('$'))));
+        !self.expr.exists(lacks).expect("`lacks` does not fail")
     }
 
     fn evaluate(&self, context: &Context) -> Result<bool, DataFusionError> {

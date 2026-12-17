@@ -10,7 +10,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
 
-use crate::convert::{Expected, call, call_for_batches, call_for_scan};
+use crate::convert::{Expected, call, call_for_batches, call_for_scan, logged};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
 use crate::rows::PyRows;
 use crate::rpc::PyRpc;
@@ -24,7 +24,7 @@ struct PyTableFunction {
 
 impl TableFunction for PyTableFunction {
     fn batches(&self) -> Result<Scan, String> {
-        Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| e.to_string())
+        Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| logged(&e))
     }
 }
 
@@ -39,7 +39,7 @@ impl Inserter for PyInserter {
             call(py, &self.function, (rows_for_python(py, schema, batches)?,))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -54,7 +54,7 @@ impl Updater for PyWriteFunction {
             call(py, &self.function, (rows_for_python(py, rows, batches)?, columns))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -64,7 +64,7 @@ impl Deleter for PyWriteFunction {
             call(py, &self.function, (rows_for_python(py, keys, batches)?,))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -76,7 +76,7 @@ impl Merger for PyWriteFunction {
             call(py, &self.function, (given(inserts)?, given(updates)?, columns, given(deletes)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 
@@ -123,7 +123,7 @@ impl Scanner for PyScanner {
                 .collect::<PyResult<Vec<_>>>()?;
             call_for_batches(py, &self.scan, (schema, table, columns, hints), &expected)
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
@@ -132,7 +132,7 @@ impl Scanner for PyScanner {
             call(py, insert, (schema, table, rows_for_python(py, rows, batches)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn update(
@@ -148,7 +148,7 @@ impl Scanner for PyScanner {
             call(py, update, (schema, table, rows_for_python(py, rows, batches)?, columns))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn delete(&self, schema: &str, table: &str, keys: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {
@@ -157,7 +157,7 @@ impl Scanner for PyScanner {
             call(py, delete, (schema, table, rows_for_python(py, keys, batches)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 
     fn merge(
@@ -175,7 +175,7 @@ impl Scanner for PyScanner {
             call(py, merge, (schema, table, given(inserts)?, given(updates)?, columns, given(deletes)?))?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| logged(&e))
     }
 }
 

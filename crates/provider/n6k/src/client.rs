@@ -73,7 +73,8 @@ impl From<RemoteError> for DataFusionError {
 /// Frames to and from a remote. It is gone once either end is dropped.
 pub struct Wire {
     pub send: UnboundedSender<Vec<u8>>,
-    pub receive: UnboundedReceiver<Vec<u8>>,
+    /// An error is the last, and why it is gone.
+    pub receive: UnboundedReceiver<Result<Vec<u8>, String>>,
 }
 
 #[async_trait]
@@ -123,15 +124,22 @@ impl Dial for WebSocket {
                     message = stream.next() => message,
                     () = inbound.closed() => return,
                 };
-                match message {
+                let why = match message {
+                    Some(Ok(Message::Close(Some(close)))) => {
+                        format!("the remote closed the connection: {} ({})", close.reason, close.code)
+                    }
                     Some(Ok(Message::Binary(frame))) => {
-                        if inbound.send(frame.into()).is_err() {
+                        if inbound.send(Ok(frame.into())).is_err() {
                             return;
                         }
+                        continue;
                     }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-                    Some(Ok(_)) => {}
-                }
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => error.to_string(),
+                    None => "the connection was closed".to_owned(),
+                };
+                let _ = inbound.send(Err(why));
+                return;
             }
         });
         Ok(Wire { send, receive })
@@ -195,6 +203,7 @@ impl Socket {
             let raw =
                 timeout(STALL, receive.recv()).await.map_err(|_| RemoteError::Lost("it does not greet".into()))?;
             let raw = raw.ok_or_else(|| RemoteError::Lost("it closed the connection".into()))?;
+            let raw = raw.map_err(RemoteError::Lost)?;
             let header = Frame::read(&raw)?.header;
             match header.frame_type() {
                 FT_HELLO_PENDING => {}
@@ -390,7 +399,7 @@ pub fn outcome<T>(result: &Result<T, RemoteError>) -> String {
 /// Gives each frame to what waits for it, until the socket is lost or let go of.
 async fn route(
     id: u64,
-    mut receive: UnboundedReceiver<Vec<u8>>,
+    mut receive: UnboundedReceiver<Result<Vec<u8>, String>>,
     send: tokio::sync::mpsc::WeakUnboundedSender<Vec<u8>>,
     waiting: Arc<Mutex<Waiting>>,
 ) {
@@ -404,7 +413,8 @@ async fn route(
     let lost = loop {
         let raw = tokio::select! {
             raw = receive.recv() => match raw {
-                Some(raw) => raw,
+                Some(Ok(raw)) => raw,
+                Some(Err(why)) => break why,
                 None => break "the connection was closed".to_owned(),
             },
             _ = quiet.tick() => {

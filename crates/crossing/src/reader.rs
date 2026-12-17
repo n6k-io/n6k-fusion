@@ -229,6 +229,10 @@ impl SubstraitConsumer for Reader<'_> {
     async fn resolve_table_ref(&self, name: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
         let found = self.session.and_then(|session| session.find(name.catalog(), name.schema()?, name.table()));
         let Some((part, table)) = found else {
+            let gone = self.session.and_then(|session| session.why_gone(name.catalog()?));
+            if let Some(why) = gone {
+                return Err(invalid(why));
+            }
             let names: Vec<&str> = name.catalog().into_iter().chain(name.schema()).chain([name.table()]).collect();
             return Err(refused(format!("the table {names:?}")));
         };

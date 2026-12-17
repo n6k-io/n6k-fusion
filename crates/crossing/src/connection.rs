@@ -66,6 +66,8 @@ pub enum ProtocolError {
     NoCredit { link: i64, stream: i64 },
     #[error("more than {MAX_KNOWN_LINKS} links that were not closed")]
     TooManyLinks,
+    #[error("a cancel with no id")]
+    CancelOfNothing,
     #[error("the client does not read what it is sent")]
     NotReading,
     #[error("link frame on ns {0}, which is not open")]
@@ -287,9 +289,10 @@ impl Connection {
             }
             FT_CANCEL => {
                 let ns = header.int("ns").unwrap_or(0);
-                match header.int("id").unwrap_or(0) {
-                    0 => self.close_session(ns),
-                    id => self.cancel_request((ns, id)),
+                match header.int("id") {
+                    Some(0) => self.close_session(ns),
+                    Some(id) => self.cancel_request((ns, id)),
+                    None => return Err((Vec::new(), ProtocolError::CancelOfNothing)),
                 }
                 Vec::new()
             }

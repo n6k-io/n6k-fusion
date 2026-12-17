@@ -1,7 +1,7 @@
 //! A link that is closed, cancelled or spoken to while its transaction commits, or just after a statement.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,6 +31,7 @@ const ITEMS: &[&str] = &["db", "main", "items"];
 struct Commit {
     begun: Notify,
     may_end: Notify,
+    panics: AtomicBool,
     ended: AtomicUsize,
 }
 
@@ -42,6 +43,7 @@ impl Transaction for SlowToCommit {
     async fn commit(&self) -> Result<()> {
         self.0.begun.notify_one();
         self.0.may_end.notified().await;
+        assert!(!self.0.panics.load(Ordering::SeqCst), "a bug");
         self.0.ended.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -199,6 +201,18 @@ fn statement_sent_while_its_link_commits_closes_the_socket() {
         drop(client);
         host.commit.may_end.notify_one();
         assert_eq!(host.transaction().await, (Some("commit"), Outcome::Ok));
+    });
+}
+
+#[test]
+fn commit_that_panics_is_an_error() {
+    run(async {
+        let (mut host, mut client) = Host::start(None).await;
+        host.commit.panics.store(true, Ordering::SeqCst);
+        let link = host.committing(&mut client).await;
+        host.commit.may_end.notify_one();
+        assert!(client.reply(link).await.unwrap_err().contains("may or may not be saved"));
+        assert_eq!(host.transaction().await, (Some("commit"), Outcome::Error));
     });
 }
 

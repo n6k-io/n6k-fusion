@@ -45,6 +45,7 @@ pub use crate::listen::Listener;
 use crate::plan::{Calls, Does, Root, Statement, Tables, Writer};
 use crate::transaction::Transaction;
 use crate::types::Column;
+use rmpv::Value;
 
 const VERBS: [&str; 4] = ["select", "insert", "update", "delete"];
 
@@ -207,13 +208,18 @@ struct Listed {
 async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
     let free = |_: usize| Ok(());
     let (answers, _) = socket.request(opened.ns, OP_TABLES_LIST, vec![("table_functions", true.into())], free).await?;
-    let rows = |key: &str| -> Vec<Header> {
-        let rows = answers.iter().filter_map(|h| h.get(key)?.as_array()).flatten();
-        rows.filter_map(|row| Some(Header::of(row.as_map()?.clone()))).collect()
+    let rows = |key: &str| -> Result<Vec<Header>, RemoteError> {
+        let lists: Vec<_> = answers.iter().filter_map(|h| h.get(key)?.as_array()).collect();
+        if lists.is_empty() {
+            return Err(RemoteError::unexpected(format!("no {key}")));
+        }
+        let row = |row: &Value| row.as_map().map(|row| Header::of(row.clone()));
+        let rows = lists.into_iter().flatten().map(|given| row(given).ok_or(key));
+        rows.collect::<Result<_, _>>().map_err(|key| RemoteError::unexpected(format!("a row of {key} that is no map")))
     };
     let (mut tables, mut columns, mut problems) = (Vec::new(), HashMap::new(), Problems::new());
     let mut asked = VecDeque::new();
-    for row in rows("tables") {
+    for row in rows("tables")? {
         let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a table without a name"))?.to_owned();
         asked.push_back((row.str("schema").unwrap_or("main").to_owned(), name, row));
     }
@@ -240,16 +246,17 @@ async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
             served.iter().map(|c| Field::new(&c.name, c.data_type.clone(), true)).collect::<Vec<_>>(),
         ));
         let verbs = row.strings("verbs");
-        let unique =
-            row.get("unique_keys").and_then(|k| k.as_array()).into_iter().flatten().filter_map(|k| k.as_array());
-        let unique = unique.map(|key| key.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect());
+        let unique = row.get("unique_keys").and_then(|k| k.as_array()).into_iter().flatten();
+        let names = |key: &Value| key.as_array()?.iter().map(|c| c.as_str().map(str::to_owned)).collect();
+        let unique = unique.map(names).collect::<Option<Vec<Vec<String>>>>();
+        let unique_keys = unique.ok_or_else(|| RemoteError::unexpected("a unique key that is not names"))?;
         tables.push(TableInfo {
             schema: schema.clone(),
             name: name.clone(),
             schema_ipc: std::mem::take(StreamWriter::try_new(Vec::new(), &arrow_schema)?.get_mut()),
             arrow_schema,
             primary_keys: row.strings("primary_keys"),
-            unique_keys: unique.collect(),
+            unique_keys,
             row_ids: row.bool("row_ids").unwrap_or(true)
                 && !served.iter().any(|c| c.name.eq_ignore_ascii_case("rowid")),
             verbs: VERBS.into_iter().filter(|verb| verbs.iter().any(|v| v == verb)).collect(),
@@ -268,7 +275,7 @@ async fn listed(socket: &Socket, opened: &Opened) -> Result<Listed> {
     }
     let mut rpcs = Vec::new();
     if opened.capabilities.iter().any(|c| c == "rpc_signatures") {
-        for row in rows("table_functions") {
+        for row in rows("table_functions")? {
             let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a function without a name"))?.to_owned();
             let schema = row.str("schema").unwrap_or("main").to_owned();
             match rpc::params(&row) {

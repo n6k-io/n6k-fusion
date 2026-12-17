@@ -11,7 +11,7 @@ use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Answer, RpcFunction, TableInfo};
 use n6k_fusion_core::held::{Scan, Store};
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_testing::client::{CONTROL, Client, payload};
+use n6k_fusion_testing::client::{CONTROL, Client, ROWS, payload};
 use n6k_fusion_testing::memory::{Memory, info, items};
 use n6k_fusion_testing::{plans, run, serving};
 use rmpv::Value;
@@ -262,5 +262,88 @@ fn nothing_follows_the_end_of_a_link() {
             client.still_answers().await;
             assert!(client.answered().is_none(), "link {i}");
         }
+    });
+}
+
+struct Panics;
+
+#[async_trait]
+impl RpcFunction for Panics {
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        panic!("a bug")
+    }
+}
+
+async fn with_rpc(function: impl RpcFunction + 'static) -> Client {
+    let database = Memory::new(&[]).with_rpc("f", Arc::new(function));
+    Client::new(&serving([("db", Arc::new(database))]), &["db"]).await
+}
+
+#[test]
+fn rpc_that_panics_is_an_error() {
+    run(async {
+        let mut client = with_rpc(Panics).await;
+        client.send([request(5, OP_RPC_SCALAR), vec![("function", "f".into())]].concat(), &[]);
+        let (answer, _) = client.recv().await;
+        assert_eq!((answer.frame_type(), answer.int("id")), (FT_ERR, Some(5)));
+        assert!(answer.str("exception_message").unwrap().contains("failed on this call"));
+    });
+}
+
+#[test]
+fn malformed_requests_are_refused() {
+    let call =
+        |field: (&'static str, Value)| [request(1, OP_RPC_SCALAR), vec![("function", "f".into()), field]].concat();
+    let has = [request(1, OP_HAS_FUNCTION), vec![("name", "sum".into()), ("args", Value::Array(vec![1.into()]))]];
+    run(async {
+        for malformed in [call(("args", "a".into())), call(("named", "a".into())), has.concat()] {
+            let mut client = with_rpc(Waits).await;
+            client.send(malformed, &[]);
+            let (answer, _) = client.recv().await;
+            assert_eq!(
+                (answer.frame_type(), answer.str("exception_type")),
+                (FT_ERR, Some("InvalidInputException")),
+                "{:?}",
+                answer.str("exception_message")
+            );
+        }
+    });
+}
+
+#[test]
+fn cancel_of_nothing_closes_the_socket() {
+    run(async {
+        let cancel = encode(vec![("t", FT_CANCEL.into()), ("ns", 1.into())], &[]);
+        assert!(client().await.raw(&cancel).unwrap_err().to_string().contains("no id"));
+    });
+}
+
+#[test]
+fn stream_that_ends_within_a_frame_is_an_error() {
+    run(async {
+        let mut client = client().await;
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n0\n1\n0\n{}", plans::captured("insert", &[])));
+        client.data(link, ROWS, false, &[0; 10]);
+        client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
+        assert!(client.reply(link).await.unwrap_err().contains("within a frame"));
+    });
+}
+
+#[test]
+fn plan_frame_that_may_or_may_not_end_its_transaction_is_refused() {
+    run(async {
+        let mut client = client().await;
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n2\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
+        assert!(client.reply(link).await.unwrap_err().contains("malformed PLAN frame"));
+    });
+}
+
+#[test]
+fn unknown_write_is_refused_as_such() {
+    run(async {
+        let error = client().await.alone(1, &plans::captured("insert", &[("verb", 7.into())])).await.unwrap_err();
+        assert!(error.contains("7 is no verb"), "{error}");
     });
 }

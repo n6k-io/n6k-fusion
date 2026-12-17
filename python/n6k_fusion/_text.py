@@ -34,8 +34,6 @@ class TextSession:
 
     def _take(self, message: str) -> bool:
         """``False`` if too many wait already."""
-        if self._over:
-            return True
         try:
             self._messages.put_nowait(message)
         except asyncio.QueueFull:

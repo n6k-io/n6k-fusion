@@ -9,7 +9,7 @@ use datafusion::arrow::array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
+use datafusion::arrow::compute::{CastOptions, can_cast_types, cast, cast_with_options};
 use datafusion::arrow::datatypes::{
     DataType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
@@ -24,6 +24,8 @@ use pyo3::types::{PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PyString
 
 use crate::schema::{DECIMAL, TIME, TIMESTAMP, list_of, timestamp_tz};
 
+/// Of all that a `DECIMAL(38, s)` holds, whatever `s` is.
+const FINEST_DECIMAL: DataType = DataType::Decimal256(76, 38);
 const DAY_US: i64 = 86_400_000_000;
 /// `date(1970, 1, 1).toordinal()`
 const EPOCH: i64 = 719_163;
@@ -42,6 +44,10 @@ pub fn fitted(values: &ArrayRef, to: &DataType) -> PyResult<ArrayRef> {
     if from == to {
         return Ok(Arc::clone(values));
     }
+    if let DataType::Dictionary(_, held) = from {
+        let held = cast(values, held).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        return fitted(&held, to);
+    }
     if matches!((from, to), (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None))) {
         return wrong(format!("a {} is not a {}: it has a timezone", sql_type(from), sql_type(to)));
     }
@@ -52,15 +58,19 @@ pub fn fitted(values: &ArrayRef, to: &DataType) -> PyResult<ArrayRef> {
     let Ok(cast) = cast_with_options(values, to, &strict) else {
         return does_not_fit(to);
     };
-    let rounds = !matches!(
-        (from, to),
-        (_, DataType::Float32 | DataType::Float64 | DataType::Utf8)
-            | (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Dictionary(..), _)
-    );
-    if rounds && !cast_with_options(&cast, from, &strict).is_ok_and(|back| &back == values) {
-        return does_not_fit(to);
-    }
-    Ok(cast)
+    let same_as = |as_type: &DataType| {
+        let (given, made) = (cast_with_options(values, as_type, &strict), cast_with_options(&cast, as_type, &strict));
+        given.is_ok_and(|given| made.is_ok_and(|made| made == given))
+    };
+    let is_text = matches!(from, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let fits = match to {
+        DataType::Utf8 => true,
+        _ if from.is_floating() && to.is_floating() => true,
+        // As text, 1.5 and 1.50 are not the same.
+        DataType::Decimal128(..) if is_text => same_as(&FINEST_DECIMAL),
+        _ => is_text || same_as(from),
+    };
+    if fits { Ok(cast) } else { does_not_fit(to) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +257,10 @@ fn of_cells(cells: &[Cell<'_>], to: &DataType) -> PyResult<ArrayRef> {
     let values: ArrayRef = match to {
         DataType::Boolean => Arc::new(BooleanArray::from(each(cells, to, &[Kind::Bool], |_, v| v.extract::<bool>())?)),
         DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-            let float = |_, v: &Bound<'_, PyAny>| v.extract::<f64>().or_else(|_| does_not_fit(to));
+            let float = |kind, v: &Bound<'_, PyAny>| match v.extract::<f64>() {
+                Ok(float) if kind != Kind::Int || v.eq(float)? => Ok(float),
+                _ => does_not_fit(to),
+            };
             Arc::new(Float64Array::from(each(cells, to, &[Kind::Float, Kind::Int], float)?))
         }
         to if to.is_integer() => {

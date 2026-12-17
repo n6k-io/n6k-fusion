@@ -229,7 +229,9 @@ class Server:
         if any(handler != handlers[0] for handler in handlers):
             raise ValueError("text has one handler: a frame does not say whether it is for 'mcp' or 'jsonrpc'")
         self._loop = asyncio.get_running_loop()
-        if self._on_event is not None and (self._telling is None or self._telling.get_loop() is not self._loop):
+        if self._on_event is not None and (
+            self._telling is None or self._telling.done() or self._telling.get_loop() is not self._loop
+        ):
             self._telling = self._loop.create_task(_tell(self._core, self._on_event))
         address = "{}:{}".format(*(websocket.client or ("?", "?")))
         client = Client(
@@ -245,9 +247,9 @@ class Server:
 
 async def _tell(core: _core.Server, on_event: OnEvent) -> None:
     while True:
-        event = event_of(await core.next_event())
+        fields = await core.next_event()
         try:
-            told = on_event(event)
+            told = on_event(event_of(fields))
             if inspect.isawaitable(told):
                 await told
         except Exception:

@@ -272,9 +272,9 @@ impl Provided {
         servings.find(|serving| Arc::ptr_eq(&serving.entry, entry)).map(|serving| Arc::clone(&serving.governed))
     }
 
-    /// `database` with the views of this.
-    pub fn viewed(&self, database: &Arc<dyn Database>) -> Result<Arc<dyn Database>, String> {
-        Ok(self.family().provisions[&self.id].viewed(database)?.0)
+    /// `database` with the views of this, but those that do not fit it.
+    pub fn viewed(&self, database: &Arc<dyn Database>) -> Result<(Arc<dyn Database>, Problems), String> {
+        self.family().provisions[&self.id].viewed(database)
     }
 
     pub fn failure(&self) -> Option<String> {

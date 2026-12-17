@@ -110,7 +110,7 @@ mod empty_is_none {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "i64", into = "i64")]
+#[serde(try_from = "i64", into = "i64")]
 pub enum Verb {
     #[default]
     Create,
@@ -119,13 +119,16 @@ pub enum Verb {
     Delete,
 }
 
-impl From<i64> for Verb {
-    fn from(number: i64) -> Self {
+impl TryFrom<i64> for Verb {
+    type Error = String;
+
+    fn try_from(number: i64) -> Result<Self, String> {
         match number {
-            1 => Self::Insert,
-            2 => Self::Update,
-            3 => Self::Delete,
-            _ => Self::Create,
+            0 => Ok(Self::Create),
+            1 => Ok(Self::Insert),
+            2 => Ok(Self::Update),
+            3 => Ok(Self::Delete),
+            _ => Err(format!("{number} is no verb")),
         }
     }
 }

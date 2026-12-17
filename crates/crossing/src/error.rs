@@ -1,3 +1,5 @@
+use std::any::Any;
+
 use datafusion::error::DataFusionError;
 
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
@@ -8,6 +10,12 @@ use n6k_fusion_core::transaction::NotAllowed;
 pub struct LinkError {
     pub exception_type: &'static str,
     pub message: String,
+}
+
+/// Logs what a task panicked with, which is for the host alone.
+pub fn log_panic(what: &str, panic: &(dyn Any + Send)) {
+    let said = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+    log::error!(target: "n6k_fusion", "{what} panicked: {}", said.unwrap_or("with no message"));
 }
 
 impl LinkError {

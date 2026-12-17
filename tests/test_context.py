@@ -2,6 +2,7 @@
 `n6k_fusion.context()` inside Python callbacks."""
 
 from collections.abc import Callable
+from decimal import Decimal
 
 import duckdb
 import n6k_fusion
@@ -10,7 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from helpers import EVERYTHING, PG, PG_DATABASE, add_postgres, connect, run_within
-from n6k_fusion import CustomProvider, PythonDatabase, Server
+from n6k_fusion import CustomProvider, PythonDatabase, Server, _core
 from n6k_fusion.grants import Grants
 
 DOCS = pa.table(
@@ -91,3 +92,9 @@ def test_postgres_grant_matches_only_the_exact_user(pg_tables: None, server: Ser
 def test_context_outside_a_callback_is_an_error() -> None:
     with pytest.raises(LookupError):
         n6k_fusion.context()
+
+
+@pytest.mark.parametrize("value", [2**63, Decimal(1)], ids=["large", "decimal"])
+def test_context_value_that_does_not_fit(value: object) -> None:
+    with pytest.raises(ValueError, match="context value 'id'"):
+        _core.Connection(_core.Server(1 << 20, 1 << 20, None, False), {"id": value}, [], {})

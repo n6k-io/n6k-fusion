@@ -1,6 +1,7 @@
 """One server, several named databases: each ATTACH reaches only the one it names."""
 
 import asyncio
+import time
 
 import duckdb
 import pyarrow as pa
@@ -199,3 +200,14 @@ async def test_include_conditions(server: Server, host: str, include: str, there
     server.add("d", PythonDatabase(), grants={}, include=include)
     names, _ = await listed(host, "ann/4/ws")
     assert names == (["d", "db"] if there else ["db"])
+
+
+@pytest.mark.parametrize("include, told", [("$missing = 1", False), ("$sub", True)], ids=["missing", "no condition"])
+def test_include_that_fails_is_logged(
+    server: Server, host: str, caplog: pytest.LogCaptureFixture, include: str, told: bool
+) -> None:
+    server.add("d", PythonDatabase(), grants={}, include=include)
+    with pytest.raises(duckdb.Error, match="no database named d"):
+        connect(host, "ann/1")
+    time.sleep(0.2)
+    assert ("not a condition" in caplog.text) is told

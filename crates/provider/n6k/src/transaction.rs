@@ -1,5 +1,6 @@
 //! A client transaction's part on the remote, and the reads it runs.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,9 +9,10 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use futures::stream::BoxStream;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use n6k_fusion_core::memory::{self, Kept};
 use n6k_fusion_core::transaction;
+use n6k_fusion_crossing::error::log_panic;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, mpsc};
 use tokio::task::AbortHandle;
 
@@ -133,7 +135,12 @@ impl Transaction {
         let (sender, receiver) = mpsc::channel(1);
         let pump = pumped(link, Arc::clone(&self.queue), sender.clone(), Kept::default());
         let pump = tokio::spawn(async move {
-            if let Err(error) = pump.await {
+            let pumped = AssertUnwindSafe(pump).catch_unwind().await;
+            let pumped = pumped.unwrap_or_else(|panic| {
+                log_panic("a read of a remote", &*panic);
+                Err(DataFusionError::Internal("n6k-fusion failed on the rows of a remote".to_owned()))
+            });
+            if let Err(error) = pumped {
                 let _ = sender.send(Err(error)).await;
             }
         });

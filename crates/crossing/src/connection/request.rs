@@ -116,11 +116,13 @@ impl Connection {
         let schema = header.str("schema").unwrap_or("main");
         let args = match header.get("args") {
             Some(Value::Array(args)) => args.as_slice(),
-            _ => &[],
+            None | Some(Value::Nil) => &[],
+            Some(_) => return vec![err(id, ns, "InvalidInputException", "the args of RPC_SCALAR are not a list")],
         };
         let named = match header.get("named") {
             Some(Value::Map(named)) => named.as_slice(),
-            _ => &[],
+            None | Some(Value::Nil) => &[],
+            Some(_) => return vec![err(id, ns, "InvalidInputException", "the named of RPC_SCALAR are not a map")],
         };
         let call = {
             let Some(rpc) = self.sessions[&ns].database.rpc(schema, function_name) else {
@@ -286,15 +288,26 @@ impl Connection {
                 }
             }
             Some(OP_HAS_FUNCTION) => match header.str("name") {
-                Some(name) if !name.is_empty() => vec![encode(
-                    vec![
-                        ("t", FT_RESP_END.into()),
-                        ("id", id.into()),
-                        ("ns", ns.into()),
-                        ("exists", catalog.has_function(name, &header.strings("args")).into()),
-                    ],
-                    &[],
-                )],
+                Some(name) if !name.is_empty() => {
+                    let args = header.strings("args");
+                    if header.get("args").and_then(Value::as_array).is_some_and(|given| given.len() != args.len()) {
+                        return vec![err(
+                            id,
+                            ns,
+                            "InvalidInputException",
+                            "the args of HAS_FUNCTION are not all types",
+                        )];
+                    }
+                    vec![encode(
+                        vec![
+                            ("t", FT_RESP_END.into()),
+                            ("id", id.into()),
+                            ("ns", ns.into()),
+                            ("exists", catalog.has_function(name, &args).into()),
+                        ],
+                        &[],
+                    )]
+                }
                 _ => vec![err(id, ns, "InvalidInputException", "HAS_FUNCTION needs a function name")],
             },
             op => vec![err(

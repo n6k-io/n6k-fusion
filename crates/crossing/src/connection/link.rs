@@ -146,6 +146,11 @@ impl Connection {
                 }
             }
             FT_STREAM_END => {
+                if state.partial.lock().expect("partial lock poisoned").contains_key(&stream) {
+                    let refusal = format!("stream {stream} ended within a frame");
+                    state.fail(&LinkError::invalid_input(refusal));
+                    return Ok(());
+                }
                 if into_far(stream)
                     && let Some(incoming) = &state.incoming
                 {
@@ -256,8 +261,11 @@ impl Connection {
         }
         let (catalog, database) = (session.name.clone(), Arc::clone(&session.database));
         let mut others: Vec<(String, Arc<dyn Database>)> = Vec::new();
+        let mut gone: Vec<(String, String)> = Vec::new();
         for other in self.sessions.values() {
-            if other.gone.is_none() && other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
+            if let Some(why) = &other.gone {
+                gone.push((other.name.clone(), why.clone()));
+            } else if other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
                 others.push((other.name.clone(), Arc::clone(&other.database)));
             }
         }
@@ -287,6 +295,7 @@ impl Connection {
             catalog,
             database,
             others,
+            gone,
             frame,
             credits,
             incoming: incoming_rx,

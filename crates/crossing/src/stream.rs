@@ -252,7 +252,11 @@ pub fn parse_plan_frame(header: &str) -> Result<Option<PlanFrame>, LinkError> {
     };
     let mut parts = body.splitn(4, '\n');
     let bad = || LinkError::invalid_input("malformed PLAN frame");
-    let ends_transaction = parts.next().ok_or_else(bad)? == "1";
+    let ends_transaction = match parts.next() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => return Err(bad()),
+    };
     let streams = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
     let slices: Vec<i64> =
         parts.next().ok_or_else(bad)?.split(',').map(|s| s.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;

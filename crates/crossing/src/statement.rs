@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::error::LinkError;
+use crate::error::{LinkError, log_panic};
 use crate::event::{Ending, Entry, Facts, Outcome};
 use crate::idle::{Busy, ClientTransaction};
 use crate::plan::{self, ClientPlan};
@@ -50,7 +50,13 @@ fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
 /// A transaction some link has rolled back cannot commit: what others did is gone.
 pub async fn commit(transactions: &Transactions) -> Result<(), LinkError> {
     transactions.check()?;
-    Ok(transactions.commit().await?)
+    match AssertUnwindSafe(transactions.commit()).catch_unwind().await {
+        Ok(done) => Ok(done?),
+        Err(panic) => {
+            log_panic("a COMMIT", &*panic);
+            Err(LinkError::invalid_input("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
+        }
+    }
 }
 
 /// What the client has sent on a statement's streams into here.
@@ -141,6 +147,8 @@ pub struct Statement {
     pub database: Arc<dyn Database>,
     /// The other databases open on the socket, which a plan may also name (`catalog_plans`).
     pub others: Vec<(String, Arc<dyn Database>)>,
+    /// Those that are not there any more, and why.
+    pub gone: Vec<(String, String)>,
     /// One per slice, for its first result stream: the only one that carries rows.
     pub credits: Vec<Arc<Semaphore>>,
     pub incoming: UnboundedReceiver<Incoming>,
@@ -192,7 +200,10 @@ impl Statement {
         let outbound = self.outbound.clone();
         // A plan DataFusion panics on would otherwise leave the client waiting.
         let executed = AssertUnwindSafe(self.execute()).catch_unwind().await;
-        let executed = executed.unwrap_or_else(|_| Err(LinkError::invalid_input("n6k-fusion failed on this plan")));
+        let executed = executed.unwrap_or_else(|panic| {
+            log_panic("a statement", &*panic);
+            Err(LinkError::invalid_input("n6k-fusion failed on this plan"))
+        });
         match &executed {
             Ok(()) => logged.end(Outcome::Ok, None),
             Err(error) => {
@@ -239,6 +250,9 @@ impl Statement {
     /// The database a write names, of those open on the socket.
     fn written(&self, write: &plan::Write) -> Result<(String, Arc<dyn Database>), LinkError> {
         let catalog = write.catalog.as_ref().unwrap_or(&self.catalog);
+        if let Some((_, why)) = self.gone.iter().find(|(name, _)| name == catalog) {
+            return Err(LinkError::invalid_input(why.clone()));
+        }
         self.databases()
             .into_iter()
             .find(|(name, _)| name == catalog)
@@ -289,7 +303,8 @@ impl Statement {
         let mut plan = ClientPlan::parse(&self.frame.plan)?;
         // One that is all of its client's transaction, and only reads, needs no part in it.
         let alone = self.frame.ends_transaction && self.transactions.is_empty() && plan.writes().next().is_none();
-        let session = Session::new(self.databases(), (!alone).then_some(&self.transactions))?;
+        let transactions = (!alone).then_some(&self.transactions);
+        let session = Session::new(self.databases(), self.gone.clone(), transactions)?;
         let slices = self.slices(&mut plan, &session).await?;
         let (plan, session) = (&plan, &session);
         let ids: Vec<i64> = slices.iter().map(|s| s.id).collect();
