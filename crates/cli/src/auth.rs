@@ -29,6 +29,10 @@ const ANSWERS: Duration = Duration::from_secs(10);
 /// How soon keys are asked for again, for a token that names one there is not.
 const KEYS_LAST: Duration = Duration::from_secs(10);
 const KEYS_ARE_OLD: Duration = Duration::from_secs(3600);
+/// How soon old keys are asked for again, after that has failed.
+const KEYS_RETRY: Duration = Duration::from_secs(60);
+/// One that the issuer has revoked is trusted for no longer.
+const KEYS_EXPIRE: Duration = Duration::from_secs(24 * 3600);
 
 pub enum Auth {
     None,
@@ -57,7 +61,10 @@ impl Auth {
         match self {
             Self::None | Self::ApiKey(_) => Ok(()),
             Self::Oidc(oidc) => {
-                let keys = oidc.keys(None).await.map_err(|e| format!("the issuer's keys could not be read: {e}"))?;
+                let keys = oidc
+                    .keys(None, Instant::now())
+                    .await
+                    .map_err(|e| format!("the issuer's keys could not be read: {e}"))?;
                 if keys.keys.is_empty() { Err("the issuer has no keys".to_owned()) } else { Ok(()) }
             }
         }
@@ -74,11 +81,27 @@ impl Auth {
     }
 }
 
+struct Held {
+    keys: Arc<JwkSet>,
+    read: Instant,
+    /// When they were last asked for, whether or not they could be read.
+    tried: Instant,
+}
+
+impl Held {
+    fn usable(&self, now: Instant) -> Result<Arc<JwkSet>, String> {
+        if now.duration_since(self.read) < KEYS_EXPIRE {
+            return Ok(Arc::clone(&self.keys));
+        }
+        Err(format!("those it has were last read over {}h ago", KEYS_EXPIRE.as_secs() / 3600))
+    }
+}
+
 pub struct Oidc {
     issuer: String,
     audience: String,
     http: reqwest::Client,
-    keys: Mutex<Option<(Arc<JwkSet>, Instant)>>,
+    keys: Mutex<Option<Held>>,
 }
 
 #[derive(Deserialize)]
@@ -108,24 +131,25 @@ impl Oidc {
     }
 
     /// The issuer's keys: with `kid`, if it has that one.
-    async fn keys(&self, kid: Option<&str>) -> Result<Arc<JwkSet>, String> {
+    async fn keys(&self, kid: Option<&str>, now: Instant) -> Result<Arc<JwkSet>, String> {
         let mut held = self.keys.lock().await;
-        if let Some((keys, since)) = &*held {
-            let has = kid.is_none_or(|kid| keys.find(kid).is_some());
-            if since.elapsed() < if has { KEYS_ARE_OLD } else { KEYS_LAST } {
-                return Ok(Arc::clone(keys));
+        if let Some(held) = &*held {
+            let has = kid.is_none_or(|kid| held.keys.find(kid).is_some());
+            let is_fresh = has && now.duration_since(held.read) < KEYS_ARE_OLD;
+            if is_fresh || now.duration_since(held.tried) < if has { KEYS_RETRY } else { KEYS_LAST } {
+                return held.usable(now);
             }
         }
         match (self.fetched().await, &mut *held) {
             (Ok(keys), held) => {
                 let keys = Arc::new(keys);
-                *held = Some((Arc::clone(&keys), Instant::now()));
+                *held = Some(Held { keys: Arc::clone(&keys), read: now, tried: now });
                 Ok(keys)
             }
-            (Err(why), Some((keys, since))) => {
+            (Err(why), Some(held)) => {
                 warn!("the issuer's keys could not be read again: {why}");
-                *since = Instant::now();
-                Ok(Arc::clone(keys))
+                held.tried = now;
+                held.usable(now)
             }
             (Err(why), None) => Err(why),
         }
@@ -140,7 +164,7 @@ impl Oidc {
         if !ALGORITHMS.contains(&header.alg) {
             return Err(unauthorized(&"its algorithm is not allowed"));
         }
-        let keys = self.keys(header.kid.as_deref()).await.map_err(|why| {
+        let keys = self.keys(header.kid.as_deref(), Instant::now()).await.map_err(|why| {
             warn!("no client can sign in: the issuer's keys could not be read: {why}");
             Refused::Broken
         })?;
@@ -198,6 +222,32 @@ mod tests {
             ("x", ScalarValue::Float64(Some(1.5))),
         ];
         assert_eq!(scalars(claims), expected.map(|(name, value)| (name.to_owned(), value)).into());
+    }
+
+    #[tokio::test]
+    async fn keys_that_cannot_be_read_again() {
+        let oidc = Oidc::new("http://127.0.0.1:1".to_owned(), "us".to_owned()).unwrap();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        assert!(oidc.keys(None, start).await.is_err());
+        let keys = Arc::new(JwkSet { keys: Vec::new() });
+        *oidc.keys.lock().await = Some(Held { keys, read: start, tried: start });
+        let tried = async |now| {
+            let answer = oidc.keys(None, now).await;
+            (answer.is_ok(), oidc.keys.lock().await.as_ref().unwrap().tried)
+        };
+        const HOUR: u64 = 3600;
+        for (now, usable, asked) in [
+            (HOUR - 1, true, 0),
+            (HOUR, true, HOUR),
+            (HOUR + 59, true, HOUR),
+            (HOUR + 60, true, HOUR + 60),
+            (24 * HOUR - 1, true, 24 * HOUR - 1),
+            (24 * HOUR, false, 24 * HOUR - 1),
+            (25 * HOUR, false, 25 * HOUR),
+        ] {
+            assert_eq!(tried(after(now)).await, (usable, after(asked)), "{now}");
+        }
     }
 
     #[tokio::test]

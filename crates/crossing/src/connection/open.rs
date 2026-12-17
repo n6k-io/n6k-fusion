@@ -1,5 +1,7 @@
 //! `OPEN`: the databases a connection has, and those it waits for.
 
+use n6k_fusion_core::grants::warn_aside;
+
 use super::*;
 
 /// An `OPEN` that waits for its database.
@@ -41,7 +43,10 @@ impl Asked {
         };
         Some(match database {
             Ok(database) => Ok(Session { name: name.clone(), source, database, gone: None }),
-            Err(e) => Err(format!("{name}: {e}")),
+            Err(e) => {
+                warn_aside(format!("a client may not open {name}: {e}"));
+                Err(format!("{name}: {e}"))
+            }
         })
     }
 

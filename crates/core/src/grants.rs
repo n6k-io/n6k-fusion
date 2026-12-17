@@ -2,12 +2,12 @@
 //! Filters are SQL expressions written by the server's owner, never by a client.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
@@ -82,6 +82,15 @@ fn has_placeholders(expr: &Expr) -> bool {
     expr.exists(|e| Ok(matches!(e, Expr::Placeholder(_)))).unwrap_or(true)
 }
 
+fn lacks(name: &str) -> String {
+    format!("the connection's context has no {name:?} that is text, a number or a boolean")
+}
+
+/// Logging waits for Python's lock, and who has that may wait for one the caller has: it is done on a thread of its own.
+pub fn warn_aside(said: String) {
+    std::thread::spawn(move || log::warn!(target: "n6k_fusion", "{said}"));
+}
+
 /// `expr` with each `$name` replaced by the context's value for `name`, as a literal of the
 /// placeholder's type: a value, never SQL text.
 fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
@@ -91,9 +100,7 @@ fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
                 return Ok(Transformed::no(e));
             };
             let name = placeholder.id.trim_start_matches('$');
-            let value = context
-                .get(name)
-                .ok_or_else(|| DataFusionError::Plan(format!("the connection's context has no {name:?}")))?;
+            let value = context.get(name).ok_or_else(|| DataFusionError::Plan(lacks(name)))?;
             let value = match &placeholder.field {
                 Some(field) if !value.is_null() => {
                     let fitted = Type::try_from(field.as_ref())?.fit(&value.to_array()?)?;
@@ -107,43 +114,61 @@ fn bind(expr: &Expr, context: &Context) -> Result<Expr, DataFusionError> {
         .map(|t| t.data)
 }
 
+/// Failures an `Include` logs: a client's values can be in them, and so make ever more.
+const MOST_LOGGED: usize = 16;
+
 /// Which clients a database is there for: a condition on the context alone.
 pub struct Include {
     sql: String,
     expr: Expr,
-    failed: Once,
+    logged: Mutex<BTreeSet<String>>,
 }
 
 impl Include {
     pub fn new(sql: &str) -> Result<Self, String> {
         let explain = |e: DataFusionError| format!("include {sql:?}: {e}");
         let expr = SessionContext::new().parse_sql_expr(sql, &DFSchema::empty()).map_err(explain)?;
-        let include = Self { sql: sql.to_owned(), expr, failed: Once::new() };
+        let include = Self { sql: sql.to_owned(), expr, logged: Mutex::default() };
         if !has_placeholders(&include.expr) {
             include.evaluate(&Context::default()).map_err(explain)?;
         }
         Ok(include)
     }
 
-    /// Not for a client whose context lacks a name, or has a value the condition fails on. The first of those is logged.
+    /// Not for a client whose context lacks a name, or has a value the condition fails on. Each reason is logged once.
     pub fn allows(&self, context: &Context) -> bool {
-        if !self.names_are_in(context) {
+        let missing = self.missing(context);
+        if !missing.is_empty() {
+            missing.iter().for_each(|name| self.log(lacks(name)));
             return false;
         }
         self.evaluate(context).unwrap_or_else(|error| {
-            self.failed.call_once(|| {
-                let failure = format!("include {:?} failed for a client, which is not served: {error}", self.sql);
-                // Logging waits for Python's lock, and who has that may wait for one this is called with.
-                std::thread::spawn(move || log::warn!(target: "n6k_fusion", "{failure}"));
-            });
+            self.log(error.to_string());
             false
         })
     }
 
-    fn names_are_in(&self, context: &Context) -> bool {
-        let lacks =
-            |e: &Expr| Ok(matches!(e, Expr::Placeholder(p) if !context.contains_key(p.id.trim_start_matches('$'))));
-        !self.expr.exists(lacks).expect("`lacks` does not fail")
+    fn log(&self, why: String) {
+        let mut logged = self.logged.lock().expect("logged lock poisoned");
+        if logged.len() < MOST_LOGGED && !logged.contains(&why) {
+            warn_aside(format!("include {:?} failed for a client, which is not served: {why}", self.sql));
+            logged.insert(why);
+        }
+    }
+
+    fn missing(&self, context: &Context) -> BTreeSet<String> {
+        let mut missing = BTreeSet::new();
+        let visit = |e: &Expr| {
+            if let Expr::Placeholder(placeholder) = e {
+                let name = placeholder.id.trim_start_matches('$');
+                if !context.contains_key(name) {
+                    missing.insert(name.to_owned());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        };
+        self.expr.apply(visit).expect("`visit` does not fail");
+        missing
     }
 
     fn evaluate(&self, context: &Context) -> Result<bool, DataFusionError> {
