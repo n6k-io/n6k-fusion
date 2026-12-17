@@ -248,7 +248,8 @@ mod tests {
             panic!("not files")
         };
         let of = |s: &str, t: &str, p: &str| (s.to_owned(), t.to_owned(), p.to_owned());
-        assert_eq!(files, [of("main", "t", "/etc/n6k/data/t.parquet"), of("s", "u", "/u.parquet")]);
+        let beside = Path::new("/etc/n6k").join("data/t.parquet");
+        assert_eq!(files, [of("main", "t", beside.to_str().unwrap()), of("s", "u", "/u.parquet")]);
     }
 
     #[test]
