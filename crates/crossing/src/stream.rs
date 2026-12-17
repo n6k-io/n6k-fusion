@@ -186,6 +186,33 @@ impl LinkOut {
         frames.into_iter().try_for_each(|frame| self.send(frame))
     }
 
+    /// From now on it can no longer be cancelled. An error if it has ended.
+    pub fn enter_ending(&self) -> Result<(), LinkError> {
+        let mut stage = self.locked();
+        if *stage == Stage::Ended {
+            return Err(LinkError::invalid_input("link ended"));
+        }
+        *stage = Stage::Ending;
+        Ok(())
+    }
+
+    /// `frame` is a `LINK_END`, sent once `before` has run. `false`, and neither, if it is ending or has ended.
+    pub fn end_unless_ending(&self, frame: Vec<u8>, before: impl FnOnce()) -> bool {
+        let mut stage = self.locked();
+        if matches!(*stage, Stage::Ending | Stage::Ended) {
+            return false;
+        }
+        before();
+        *stage = Stage::Ended;
+        let _ = self.outbound.send(frame);
+        true
+    }
+
+    /// Nothing more is sent. Gives the stage it was in.
+    pub fn silence(&self) -> Stage {
+        std::mem::replace(&mut *self.locked(), Stage::Ended)
+    }
+
     /// `LINK_END`, unless it has been sent.
     pub fn end(&self, frame: Vec<u8>) {
         let mut stage = self.locked();

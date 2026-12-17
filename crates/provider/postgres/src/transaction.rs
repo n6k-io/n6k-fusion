@@ -131,8 +131,10 @@ impl Begun {
         }
     }
 
+    /// Postgres answers the `COMMIT` of an aborted transaction with `ROLLBACK`, and no error. Any other statement in it
+    /// is one.
     async fn commit(&self) -> Result<()> {
-        self.run(async |client| client.batch_execute("COMMIT").await).await
+        self.run(async |client| client.batch_execute("SELECT 1; COMMIT").await).await
     }
 }
 

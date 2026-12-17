@@ -1,6 +1,7 @@
 //! A link: one transaction on the remote, and the statements it runs, one at a time.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::ipc::reader::StreamDecoder;
@@ -47,6 +48,8 @@ pub struct Link {
     next: i64,
     running: bool,
     over: bool,
+    /// Why a statement failed, which no one may have waited to hear.
+    failure: Option<Arc<DataFusionError>>,
 }
 
 impl Link {
@@ -67,6 +70,7 @@ impl Link {
             next: 0,
             running: false,
             over: false,
+            failure: None,
         };
         link.tell(FT_LINK_OPEN)?;
         Ok(link)
@@ -85,7 +89,8 @@ impl Link {
 
     /// Runs a statement whose slices are numbered from 0, as they are to what calls this. `alone`: it is all of its
     /// transaction.
-    pub fn run(&mut self, statement: &Statement, alone: bool) -> Result<(), RemoteError> {
+    pub fn run(&mut self, statement: &Statement, alone: bool) -> Result<()> {
+        self.ensure_idle()?;
         (self.running, self.arrow, self.stashed, self.ended) = (true, HashMap::new(), VecDeque::new(), HashSet::new());
         (self.first, self.next) = (self.next, self.next + statement.slices() as i64);
         let frame = PlanFrame {
@@ -94,7 +99,21 @@ impl Link {
             slices: (self.first..self.next).collect(),
             plan: statement.plan(self.first).to_string(),
         };
-        self.control(&frame.text())
+        Ok(self.control(&frame.text())?)
+    }
+
+    /// The remote ignores what is sent on a link that has ended, so an answer would never come.
+    fn ensure_idle(&self) -> Result<()> {
+        if let Some(failure) = &self.failure {
+            return Err(DataFusionError::Shared(Arc::clone(failure)));
+        }
+        if self.over {
+            return Err(RemoteError::unexpected("the end of a transaction that goes on").into());
+        }
+        if self.running {
+            return Err(DataFusionError::Internal("a statement on a link that still runs one".to_owned()));
+        }
+        Ok(())
     }
 
     async fn said(&mut self) -> Result<Said> {
@@ -105,6 +124,14 @@ impl Link {
     }
 
     async fn heard(&mut self) -> Result<Said> {
+        self.received().await.map_err(|error| {
+            let failure = Arc::new(error);
+            self.failure = Some(Arc::clone(&failure));
+            DataFusionError::Shared(failure)
+        })
+    }
+
+    async fn received(&mut self) -> Result<Said> {
         loop {
             let Some(Frame { header, body }) = self.frames.recv().await else {
                 self.over = true;
@@ -239,6 +266,7 @@ impl Link {
     }
 
     pub async fn commit(&mut self) -> Result<()> {
+        self.ensure_idle()?;
         self.running = true;
         self.control(CROSSING_COMMIT)?;
         self.finish().await.map_err(|error| match self.lent.is_lost() {

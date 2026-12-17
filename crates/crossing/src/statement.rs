@@ -190,19 +190,18 @@ impl Statement {
         let (ns, link) = (self.ns, self.link);
         let transaction = Arc::clone(&self.transaction);
         let outbound = self.outbound.clone();
-        let transactions = Arc::clone(&self.transactions);
         // A plan DataFusion panics on would otherwise leave the client waiting.
         let executed = AssertUnwindSafe(self.execute()).catch_unwind().await;
         let executed = executed.unwrap_or_else(|_| Err(LinkError::invalid_input("n6k-fusion failed on this plan")));
         match &executed {
             Ok(()) => logged.end(Outcome::Ok, None),
             Err(error) => {
-                transaction.log.end(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
+                let ending = Ending::rolled_back(Outcome::Error, Some(error.message.clone()));
+                transaction.roll_back_unless_committing(ending);
                 drop(logged);
             }
         }
         if let Err(error) = executed {
-            transactions.roll_back();
             outbound.end(link_end(ns, link, Some(&error)));
         }
     }
@@ -522,14 +521,16 @@ impl Statement {
             return self.outbound.done(stream_data_frames(self.ns, self.link, CONTROL_STREAM, &done));
         }
         // Otherwise any transaction open is another link's, which commits it.
+        self.outbound.enter_ending()?;
         if self.continues || self.wrote.load(Ordering::SeqCst) {
+            let _committing = self.transaction.begin_commit();
             commit(&self.transactions).await?;
         }
         if self.transactions.is_empty() {
             self.transaction.log.end(Ending::committed());
         }
-        self.outbound.enter(Stage::Ending);
-        self.send(stream_end(self.ns, self.link, CONTROL_STREAM))?;
+        // The client may have closed the link meanwhile, which does not undo the commit.
+        let _ = self.send(stream_end(self.ns, self.link, CONTROL_STREAM));
         self.outbound.end(link_end(self.ns, self.link, None));
         Ok(())
     }

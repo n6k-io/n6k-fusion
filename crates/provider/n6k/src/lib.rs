@@ -315,7 +315,7 @@ impl Database for N6kDatabase {
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
         match Self::open(&self.remote, &self.catalog).await {
             Ok((opened, problems)) => Ok(Some((Arc::new(opened), problems))),
-            Err(RemoteError::Said { message, .. }) => {
+            Err(RemoteError::NotServed(message)) => {
                 let gone = self.tables.iter().map(|t| (format!("{}.{}", t.schema, t.name), message.clone())).collect();
                 let (remote, catalog) = (Arc::clone(&self.remote), self.catalog.clone());
                 let (columns, calls) = (HashMap::new(), Calls::new());

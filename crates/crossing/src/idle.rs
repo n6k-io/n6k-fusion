@@ -37,6 +37,8 @@ pub struct ClientTransaction {
     pub transactions: Arc<Transactions>,
     pub log: Transacting,
     activity: Mutex<Activity>,
+    /// How many of its links commit.
+    commits: Mutex<usize>,
     links: Mutex<HashMap<(i64, i64), OpenLink>>,
 }
 
@@ -46,6 +48,7 @@ impl Default for ClientTransaction {
             transactions: Arc::default(),
             log: Transacting::default(),
             activity: Mutex::new(Activity { busy: 0, since: Instant::now(), over: false }),
+            commits: Mutex::default(),
             links: Mutex::default(),
         }
     }
@@ -57,6 +60,15 @@ pub struct Busy(Arc<ClientTransaction>);
 impl Drop for Busy {
     fn drop(&mut self) {
         self.0.rest();
+    }
+}
+
+/// While it lives, the transaction cannot be rolled back from elsewhere.
+pub struct Committing(Arc<ClientTransaction>);
+
+impl Drop for Committing {
+    fn drop(&mut self) {
+        *self.0.commits() -= 1;
     }
 }
 
@@ -75,6 +87,23 @@ impl ClientTransaction {
 
     pub fn links(&self) -> MutexGuard<'_, HashMap<(i64, i64), OpenLink>> {
         self.links.lock().expect("links lock poisoned")
+    }
+
+    fn commits(&self) -> MutexGuard<'_, usize> {
+        self.commits.lock().expect("commits lock poisoned")
+    }
+
+    pub fn begin_commit(self: &Arc<Self>) -> Committing {
+        *self.commits() += 1;
+        Committing(Arc::clone(self))
+    }
+
+    pub fn roll_back_unless_committing(&self, ending: Ending) {
+        let commits = self.commits();
+        if *commits == 0 {
+            self.log.end(ending);
+            self.transactions.roll_back();
+        }
     }
 
     /// An error once the transaction has been ended for being idle.

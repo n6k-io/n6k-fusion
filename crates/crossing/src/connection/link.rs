@@ -44,33 +44,38 @@ impl Link {
         stage
     }
 
-    pub(super) fn stop(&self) {
+    fn abort(&self) {
         if let Some(task) = &self.task {
             task.abort();
         }
     }
 
+    /// Stops what it runs, but for the end of its transaction: a `COMMIT` that has begun may be saved whatever is done.
+    /// Gives the stage it was in.
+    pub(super) fn stop(&self) -> Stage {
+        let stage = self.out.silence();
+        if matches!(stage, Stage::Open | Stage::Running) {
+            self.abort();
+        }
+        stage
+    }
+
     /// The client is done with the link: if its transaction was not, that rolls back.
     pub(super) fn close(&mut self) {
-        let stage = self.stage();
-        self.stop();
-        if matches!(stage, Stage::Open | Stage::Running) {
-            self.transaction.log.end(Ending::rolled_back(Outcome::Cancelled, None));
-            self.transaction.transactions.roll_back();
+        if matches!(self.stop(), Stage::Open | Stage::Running) {
+            self.transaction.roll_back_unless_committing(Ending::rolled_back(Outcome::Cancelled, None));
         }
         self.transaction.links().remove(&self.key);
     }
 
-    /// Ends it, whatever it runs, and rolls its transaction back.
+    /// Ends it, whatever statement it runs, and rolls its transaction back. Not while that ends by itself.
     fn end(&mut self, outcome: Outcome, error: &LinkError) {
-        if self.stage() == Stage::Ended {
+        let why = (outcome == Outcome::Error).then(|| error.message.clone());
+        let roll_back = || self.transaction.roll_back_unless_committing(Ending::rolled_back(outcome, why));
+        if !self.out.end_unless_ending(link_end(self.key.0, self.key.1, Some(error)), roll_back) {
             return;
         }
-        let why = (outcome == Outcome::Error).then(|| error.message.clone());
-        self.transaction.log.end(Ending::rolled_back(outcome, why));
-        self.stop();
-        self.transaction.transactions.roll_back();
-        self.out.end(link_end(self.key.0, self.key.1, Some(error)));
+        self.abort();
         self.partial.lock().expect("partial lock poisoned").clear();
         self.incoming = None;
     }
@@ -87,6 +92,7 @@ impl Link {
         self.task = Some(runtime.spawn(context::scope(scope, async move {
             let _busy = busy;
             let transactions = &transaction.transactions;
+            let committing = commits.then(|| transaction.begin_commit());
             let done = if commits { commit(transactions).await } else { Ok(()) };
             if !commits || done.is_err() {
                 transactions.roll_back();
@@ -96,6 +102,7 @@ impl Link {
                 Ok(()) => Ending::rolled_back(Outcome::Ok, None),
                 Err(error) => Ending { verb: "commit", outcome: Outcome::Error, error: Some(error.message.clone()) },
             });
+            drop(committing);
             let reply = match done {
                 Ok(()) => CROSSING_DONE.to_owned(),
                 Err(error) => control_error(&error),
@@ -170,6 +177,7 @@ impl Connection {
                     return Ok(());
                 }
                 let done = match stage {
+                    Stage::Ending => return Err(ProtocolError::Ending { link }),
                     Stage::Open => self.control(key, &payload),
                     _ => Err(LinkError::invalid_input("control frame while a statement runs")),
                 };

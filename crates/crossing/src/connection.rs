@@ -60,6 +60,8 @@ pub enum ProtocolError {
     UnknownLink { ns: i64, link: i64 },
     #[error("link {link} on ns {ns} is already open")]
     DuplicateLink { ns: i64, link: i64 },
+    #[error("a control frame on link {link} while its transaction ends")]
+    Ending { link: i64 },
     #[error("more than {DEFAULT_BATCH_CREDITS} frames without credit on stream {stream} of link {link}")]
     NoCredit { link: i64, stream: i64 },
     #[error("more than {MAX_KNOWN_LINKS} links that were not closed")]

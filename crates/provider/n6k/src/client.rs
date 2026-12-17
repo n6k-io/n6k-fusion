@@ -33,6 +33,9 @@ pub enum RemoteError {
     /// What the remote said, under its name for the kind of error.
     #[error("{message}")]
     Said { kind: String, message: String },
+    /// It refused to open a catalog.
+    #[error("{0}")]
+    NotServed(String),
     #[error("the remote n6k server cannot be reached: {0}")]
     Lost(String),
 }
@@ -61,7 +64,7 @@ impl From<RemoteError> for DataFusionError {
                 "Not implemented" | "NotImplemented" => ErrorKind::NotImplemented,
                 _ => ErrorKind::Other,
             },
-            RemoteError::Lost(_) => ErrorKind::Other,
+            RemoteError::NotServed(_) | RemoteError::Lost(_) => ErrorKind::Other,
         };
         ProviderError::of(kind, error.to_string())
     }
@@ -282,7 +285,7 @@ impl Socket {
             match header.frame_type() {
                 FT_OPEN_PENDING => {}
                 FT_OPEN_ACK => break Ok(Opened { ns, capabilities: header.strings("capabilities") }),
-                _ => break Err(RemoteError::said(&header)),
+                _ => break Err(RemoteError::NotServed(RemoteError::said(&header).to_string())),
             }
         };
         self.forget(Of::Open(ns));

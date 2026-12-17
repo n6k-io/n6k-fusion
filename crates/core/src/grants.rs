@@ -191,7 +191,11 @@ fn granted(ctx: &SessionContext, table: &TableInfo, specs: &[VerbSpec]) -> Resul
 }
 
 fn known(specs: &[VerbSpec]) -> Result<(), String> {
+    let mut granted = HashSet::new();
     for VerbSpec { verb, filter, check } in specs {
+        if !granted.insert(verb) {
+            return Err(format!("{verb} is granted twice"));
+        }
         if verb == CALL && (filter.is_some() || check.is_some()) {
             return Err(format!("{CALL} is granted or not: it has no rows to filter"));
         }
