@@ -28,8 +28,8 @@ impl InPostgres for Float {
         decoded().transpose()
     }
 
-    fn sendable(&self) -> Type {
-        Type::Float(*self)
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Float(*self))
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

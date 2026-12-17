@@ -22,8 +22,8 @@ impl InPostgres for Decimal {
         (*sent == PgType::NUMERIC).then(|| decode_numerics(wanted, values))
     }
 
-    fn sendable(&self) -> Type {
-        Type::Decimal(*self)
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Decimal(*self))
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

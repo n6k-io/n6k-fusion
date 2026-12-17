@@ -25,7 +25,7 @@ use tokio_postgres::types::{Kind, Type as PgType};
 pub use codec::{Encoded, decode_rows, encode};
 pub use describe::{Column, Described, Tables, describe, served};
 
-use codec::{CodecResult, Items};
+use codec::{CodecResult, Items, not_written};
 
 type Decoded = CodecResult<ArrayRef>;
 type Decode = fn(&PgType, &DataType, &[Option<&[u8]>]) -> Option<Decoded>;
@@ -45,22 +45,33 @@ impl Base {
     }
 }
 
+/// Postgres has none for a type that says nothing here.
 trait InPostgres {
     /// That of `base`, a name in `pg_type`, if it is read as this.
-    fn from_base(base: &str, modifier: i32) -> Option<Base>
+    fn from_base(_base: &str, _modifier: i32) -> Option<Base>
     where
-        Self: Sized;
+        Self: Sized,
+    {
+        None
+    }
 
     /// `values` as Postgres sends those of type `sent`, if that is read as this. Only of a numeric does `wanted` decide
     /// how it is held.
-    fn decode(sent: &PgType, wanted: &DataType, values: &[Option<&[u8]>]) -> Option<Decoded>
+    fn decode(_sent: &PgType, _wanted: &DataType, _values: &[Option<&[u8]>]) -> Option<Decoded>
     where
-        Self: Sized;
+        Self: Sized,
+    {
+        None
+    }
 
     /// The type `encode` takes that is nearest. A timestamp finer than Postgres's may then not fit.
-    fn sendable(&self) -> Type;
+    fn sendable(&self) -> Option<Type> {
+        None
+    }
 
-    fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>>;
+    fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {
+        not_written(values.data_type())
+    }
 }
 
 fn in_postgres(of: &Type) -> &dyn InPostgres {
@@ -132,13 +143,13 @@ pub fn sent_as(data_type: &DataType) -> CodecResult<String> {
     }
 }
 
-pub fn sendable(of: &Type) -> Type {
+pub fn sendable(of: &Type) -> Option<Type> {
     in_postgres(of).sendable()
 }
 
 /// Whether Postgres has the type, as far as that is known: it takes `TIMESTAMP_NS` for its own, and rounds.
 pub fn has(data_type: &DataType) -> bool {
-    type_of(data_type).map_or(true, |of| sendable(&of) == of)
+    type_of(data_type).map_or(true, |of| sendable(&of) == Some(of))
 }
 
 /// `value` as a type Postgres has, if one holds it.
@@ -146,7 +157,7 @@ pub fn exactly(value: &ScalarValue) -> Result<Option<ScalarValue>> {
     let held = value.to_array()?;
     let nearest = sendable(&type_of(held.data_type())?);
     let fitted = Type::Int(Int::I64).fit(&held).ok().filter(|_| held.data_type().is_integer());
-    let fitted = fitted.or_else(|| nearest.fit(&held).ok());
+    let fitted = fitted.or_else(|| nearest?.fit(&held).ok());
     fitted.map(|fitted| ScalarValue::try_from_array(&fitted, 0)).transpose()
 }
 
@@ -162,7 +173,7 @@ mod tests {
     fn sent_exactly_or_not_at_all() {
         let sent = |values: ArrayRef| {
             let of = type_of(values.data_type()).unwrap();
-            sendable(&of).fit(&values).map(|values| encode(&values).unwrap().data_type)
+            sendable(&of).unwrap().fit(&values).map(|values| encode(&values).unwrap().data_type)
         };
         assert_eq!(sent(Arc::new(UInt64Array::from(vec![u64::MAX]))), Ok(PgType::NUMERIC_ARRAY));
         assert_eq!(sent(Arc::new(TimestampNanosecondArray::from(vec![1000]))), Ok(PgType::TIMESTAMP_ARRAY));

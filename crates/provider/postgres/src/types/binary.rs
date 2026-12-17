@@ -19,8 +19,8 @@ impl InPostgres for Binary {
         (*sent == PgType::BYTEA).then(|| Ok(Arc::new(BinaryArray::from_iter(values.iter().copied())) as _))
     }
 
-    fn sendable(&self) -> Type {
-        Type::Binary
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Binary)
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

@@ -25,8 +25,8 @@ impl InPostgres for Text {
         }
     }
 
-    fn sendable(&self) -> Type {
-        Type::Text
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Text)
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

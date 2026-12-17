@@ -24,8 +24,8 @@ impl InPostgres for Date {
         (*sent == PgType::DATE).then(decoded)
     }
 
-    fn sendable(&self) -> Type {
-        Type::Date
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Date)
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

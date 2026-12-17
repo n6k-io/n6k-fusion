@@ -28,8 +28,8 @@ impl InPostgres for Box<Type> {
         Some(decode_lists(element, wanted, values))
     }
 
-    fn sendable(&self) -> Type {
-        Type::List(Self::new(sendable(self)))
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::List(Self::new(sendable(self)?)))
     }
 
     /// They go as their items, and the rows those are of (`write::Arrays`).

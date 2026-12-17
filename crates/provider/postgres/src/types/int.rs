@@ -30,13 +30,13 @@ impl InPostgres for Int {
         decoded().transpose()
     }
 
-    fn sendable(&self) -> Type {
-        match self {
+    fn sendable(&self) -> Option<Type> {
+        Some(match self {
             Self::I8 | Self::U8 | Self::I16 => Type::Int(Self::I16),
             Self::U16 | Self::I32 => Type::Int(Self::I32),
             Self::U32 | Self::I64 => Type::Int(Self::I64),
             Self::U64 => Type::Decimal(Decimal::new(20, 0).expect("a size there is")),
-        }
+        })
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

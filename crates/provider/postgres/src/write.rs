@@ -107,7 +107,10 @@ impl<'a> Writer<'a> {
                         None => {
                             let to = match values.data_type() {
                                 DataType::Null => types::Type::Text,
-                                _ => sendable(&types::Type::try_from(rows.schema.field(i))?),
+                                _ => {
+                                    let of = types::Type::try_from(rows.schema.field(i))?;
+                                    sendable(&of).ok_or_else(|| refused(format!("postgres has no {of}")))?
+                                }
                             };
                             (format!("c{i}"), sent_as(&(&to).into()).map_err(refused)?, to)
                         }

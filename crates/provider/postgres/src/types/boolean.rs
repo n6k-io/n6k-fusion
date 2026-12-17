@@ -20,8 +20,8 @@ impl InPostgres for Boolean {
         (*sent == PgType::BOOL).then(decoded)
     }
 
-    fn sendable(&self) -> Type {
-        Type::Boolean
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Boolean)
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

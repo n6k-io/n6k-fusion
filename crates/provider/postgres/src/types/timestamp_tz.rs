@@ -24,8 +24,8 @@ impl InPostgres for TimestampTz {
         (*sent == PgType::TIMESTAMPTZ).then(decoded)
     }
 
-    fn sendable(&self) -> Type {
-        Type::TimestampTz
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::TimestampTz)
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

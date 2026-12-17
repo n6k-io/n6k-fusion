@@ -22,8 +22,8 @@ impl InPostgres for TimeUnit {
         (*sent == PgType::TIMESTAMP).then(decoded)
     }
 
-    fn sendable(&self) -> Type {
-        Type::Timestamp(Self::Microsecond)
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Timestamp(Self::Microsecond))
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

@@ -23,8 +23,8 @@ impl InPostgres for Time {
         (*sent == PgType::TIME).then(decoded)
     }
 
-    fn sendable(&self) -> Type {
-        Type::Time
+    fn sendable(&self) -> Option<Type> {
+        Some(Type::Time)
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {
