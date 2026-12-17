@@ -1,29 +1,24 @@
 import asyncio
-import contextlib
 import inspect
 import itertools
 import logging
 import threading
-import traceback
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
-from typing import Any
 
-from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocket
 
-from n6k_fusion import _context, _core
-from n6k_fusion._core import Connection
+from n6k_fusion import _core
 from n6k_fusion._event import OnEvent, event_of
-from n6k_fusion._text import TextHandler, TextSession
+from n6k_fusion._text import TextHandler
+from n6k_fusion.client import Authenticate, Client
 from n6k_fusion.grants import Grants, Specs, specs_of
-from n6k_fusion.provider import Problems, Provider, apply, warn
+from n6k_fusion.provider import Problems, Provider, apply, warn, why_of
 
 _log = logging.getLogger(__name__)
 _ids = itertools.count(1)
-
-Authenticate = Callable[[str], Awaitable[dict[str, object]] | dict[str, object]]
 
 
 @dataclass
@@ -65,6 +60,9 @@ class _Again(Provider):
             raise ValueError(f"the server it is of no longer serves {self._name}")
         return self._of.governed
 
+    def raise_if_failed(self) -> None:
+        self._of.provider.raise_if_failed()
+
     def _includes(self) -> list[str]:
         return self._of.includes
 
@@ -75,10 +73,6 @@ class _Again(Provider):
     def _add_opening(self, opening: Future[str | None]) -> None:
         super()._add_opening(opening)
         self._of.provider._add_opening(opening)
-
-
-def _why(exc: BaseException) -> str:
-    return str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
 
 
 def _governed(name: str, provider: Provider, database: _core.Database, grants: Specs | None) -> _core.Database:
@@ -161,17 +155,16 @@ class Server:
                 try:
                     database = provider._current() or provider._open()
                 except Exception as exc:
-                    raise ValueError(f"{name}: {_why(exc)}") from exc
+                    raise ValueError(f"{name}: {why_of(exc)}") from exc
                 governed = _governed(name, provider, database, served.grants)
-                here = weakref.ref(self)
                 # Before a client can reach it: what is async asks for a server's loop.
-                provider._add_server(here)
+                provider._add_server(weakref.ref(self))
                 with self._lock:
                     if self._core.opened(name, entry, governed):
                         served.database, served.governed, served.is_open = database, governed, True
-                        provider._serving.append((here, name))
+                        provider.start_serving(self, name)
         except BaseException as exc:
-            why = _why(exc)
+            why = why_of(exc)
             _log.debug("server %d: %s failed to open: %s", self._id, name, why)
             if self._core.failed(name, entry, why):
                 _log.error("a database is not served: %s", why, exc_info=exc)
@@ -210,6 +203,7 @@ class Server:
             served = self._entry(name)
             if (why := served.opening.result()) is not None:
                 raise ValueError(why)
+            served.provider.raise_if_failed()
             governed, problems = served.provider._govern(served.database)[0].governed(specs)
             for of, why in problems:
                 raise ValueError(f"{name}: {of}: {why}")
@@ -239,7 +233,14 @@ class Server:
             with self._lock:
                 self._core.remove(name)
                 del self._databases[name]
-            provider._serving = [(ref, n) for ref, n in provider._serving if (ref(), n) != (self, name)]
+            provider.stop_serving(self, name)
+
+    def fail(self, name: str, why: str) -> None:
+        """Refuses statements on ``name``, and on what serves it again, with ``why``. With its provider's lock."""
+        self._core.fail(name, f"{name}: {why}")
+        if (again := self._entry(name).again()) is not None:
+            for server, as_name in again._served():
+                server.fail(as_name, why)
 
     def _entry(self, name: str) -> _Served:
         if name not in self._databases:
@@ -272,174 +273,22 @@ class Server:
             raise ValueError("handle takes a context or authenticate, not both")
         if text is not None and not (text and text.keys() <= {"mcp", "jsonrpc"}):
             raise ValueError(f"text has a handler for 'mcp', 'jsonrpc' or both, not {sorted(text)}")
-        names, handlers = list(text or {}), list((text or {}).values())
+        handlers = list((text or {}).values())
         if any(handler != handlers[0] for handler in handlers):
             raise ValueError("text has one handler: a frame does not say whether it is for 'mcp' or 'jsonrpc'")
         self._loop = asyncio.get_running_loop()
         if self._on_event is not None and (self._telling is None or self._telling.get_loop() is not self._loop):
             self._telling = self._loop.create_task(_tell(self._core, self._on_event))
-        client = "{}:{}".format(*(websocket.client or ("?", "?")))
-        _log.debug("server %d: client %s: accepting", self._id, client)
-        await websocket.accept()
-        tasks: list[asyncio.Task[Any]] = []
-        connection: Connection | None = None
-        kept: dict[str, Any] = {}
-        sending = asyncio.Lock()
-
-        async def send(frame: bytes | str) -> None:
-            async with sending:
-                if isinstance(frame, str):
-                    await websocket.send_text(frame)
-                else:
-                    await websocket.send_bytes(frame)
-
-        async def forward_link_frames(connection: Connection) -> None:
-            while (frame := await connection.next_frame()) is not None:
-                await send(frame)
-
-        def receiving() -> asyncio.Task[bytes | str]:
-            tasks.append(asyncio.create_task(_receive(websocket)))
-            return tasks[-1]
-
-        session: TextSession | None = None
-        try:
-            try:
-                first = await asyncio.wait_for(_receive(websocket), _core.HELLO_TIMEOUT_MS / 1000)
-            except TimeoutError:
-                raise _Refused("IOException", f"no FT_HELLO within {_core.HELLO_TIMEOUT_MS}ms", 1002) from None
-            hello = first if isinstance(first, bytes) else b""
-            following = receiving()
-            if authenticate is not None and (token := _core.token_of(hello)) is not None:
-                context = await _authenticated(authenticate, token, following, send)
-                try:
-                    connection = Connection(self._core, context, names, kept)
-                except Exception as exc:
-                    raise _broken(exc, token) from None
-            else:
-                connection = Connection(self._core, context or {}, names, kept)
-            tasks.append(asyncio.create_task(forward_link_frames(connection)))
-            message: bytes | str = hello
-            while True:
-                if isinstance(message, bytes):
-                    frames, close = connection.receive(message)
-                    for frame in frames:
-                        await send(frame)
-                    if close:
-                        await websocket.close(code=1002)
-                        return
-                    if session is None and (granted := connection.text()):
-                        session = TextSession(dict(context or {}), frozenset(granted), _unless_gone(send))
-                        tasks.append(asyncio.create_task(_converse(handlers[0], session, kept)))
-                elif session is not None and not session._take(message):
-                    await websocket.close(code=1008)
-                    return
-                message = await following
-                tasks.remove(following)
-                following = receiving()
-        except _Refused as refused:
-            self._core.refused(refused.message)
-            with contextlib.suppress(WebSocketDisconnect):
-                await send(_core.hello_err(refused.exception_type, refused.message))
-                await websocket.close(code=refused.code)
-        except WebSocketDisconnect as gone:
-            _log.debug("server %d: client %s: disconnected (%s)", self._id, client, gone.code)
-        finally:
-            _log.debug("server %d: client %s: over", self._id, client)
-            if session is not None:
-                session._over = True
-            if connection is not None:
-                connection.close()
-            for task in tasks:
-                task.cancel()
-
-
-class _Refused(Exception):
-    def __init__(self, exception_type: str, message: str, code: int) -> None:
-        self.exception_type, self.message, self.code = exception_type, message, code
-
-
-async def _receive(websocket: WebSocket) -> bytes | str:
-    message = await websocket.receive()
-    if message["type"] == "websocket.disconnect":
-        raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
-    received: bytes | str = message["bytes"] if message.get("bytes") is not None else message["text"]
-    return received
-
-
-def _without(token: str, text: str) -> str:
-    """``text``, which is the host's and may quote the token."""
-    for spelled in {token, repr(token)[1:-1]} - {""}:
-        text = text.replace(spelled, "<token>")
-    return text
-
-
-def _broken(exc: BaseException, token: str) -> _Refused:
-    said = _without(token, "".join(traceback.format_exception(exc)))
-    _log.error("a client was refused, because authenticate failed\n%s", said)
-    return _Refused("InvalidInputException", "internal error", 1011)
-
-
-async def _authenticated(
-    authenticate: Authenticate,
-    token: str,
-    following: asyncio.Task[bytes | str],
-    send: Callable[[bytes], Awaitable[None]],
-) -> dict[str, object]:
-    """What ``authenticate`` says, for as long as the client waits. It sends nothing meanwhile, so ``following`` ends
-    only if it leaves, or does not keep to the protocol: that is for later."""
-
-    async def asked() -> dict[str, object]:
-        said = authenticate(token)
-        context = await said if inspect.isawaitable(said) else said
-        if not isinstance(context, dict):
-            raise TypeError(f"authenticate returned {type(context).__name__}, not a dict")
-        return context
-
-    asking = asyncio.create_task(asked())
-    try:
-        waiting: set[asyncio.Task[Any]] = {asking, following}
-        while not asking.done():
-            done, _ = await asyncio.wait(
-                waiting, timeout=_core.PENDING_INTERVAL_MS / 1000, return_when=asyncio.FIRST_COMPLETED
-            )
-            if following in done:
-                if isinstance(gone := following.exception(), WebSocketDisconnect):
-                    raise gone
-                waiting.discard(following)
-            elif not done:
-                await send(_core.hello_pending())
-        try:
-            return asking.result()
-        except PermissionError as refused:
-            raise _Refused("PermissionException", _without(token, str(refused)) or "unauthorized", 1008) from None
-        except Exception as exc:
-            raise _broken(exc, token) from None
-    finally:
-        asking.cancel()
-
-
-def _unless_gone(send: Callable[[str], Awaitable[None]]) -> Callable[[str], Awaitable[None]]:
-    async def unless_gone(message: str) -> None:
-        try:
-            await send(message)
-        except (WebSocketDisconnect, RuntimeError) as exc:
-            raise ConnectionError("the client has left") from exc
-
-    return unless_gone
-
-
-async def _converse(handler: TextHandler, session: TextSession, kept: dict[str, Any]) -> None:
-    # For its task, which is all this is.
-    _context.enter(dict(session.context), kept)
-    try:
-        await handler(session)
-    except ConnectionError:
-        if not session._over:
-            _log.exception("a text handler raised")
-    except Exception:
-        _log.exception("a text handler raised")
-    finally:
-        session._over = True
+        address = "{}:{}".format(*(websocket.client or ("?", "?")))
+        client = Client(
+            self._core,
+            websocket,
+            f"server {self._id}: client {address}",
+            context=context or {},
+            authenticate=authenticate,
+            text=text or {},
+        )
+        await client.run()
 
 
 async def _tell(core: _core.Server, on_event: OnEvent) -> None:

@@ -278,6 +278,11 @@ impl PyServer {
         self.served.replace(name, Arc::clone(&database.inner)).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    /// Refuses statements on `name` with `why`, until it is replaced.
+    fn fail(&self, name: &str, why: String) -> PyResult<()> {
+        self.served.fail(name, why).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     fn remove(&self, name: &str) -> PyResult<()> {
         self.served.remove(name).map_err(|e| PyValueError::new_err(e.to_string()))
     }

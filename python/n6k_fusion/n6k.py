@@ -59,10 +59,8 @@ class ConnectN6k:
         for provider in providers:
             try:
                 provider.sync()
-            except ValueError as exc:
-                _log.warning("%s: not brought up to date: %s", catalog, exc)
             except Exception:
-                _log.exception("%s: not brought up to date", catalog)
+                _log.exception("%s: refused to clients, because it could not be brought up to date", catalog)
 
 
 def _let_go(core: _core.Remote) -> None:
@@ -95,7 +93,8 @@ class N6k(Provider):
         return self._remote._open(self._catalog)
 
     def sync(self) -> None:
-        """Takes up changes at once, wherever it is served, as happens by itself soon after. Blocks: from async code, use
+        """Takes up changes at once, wherever it is served, as happens by itself soon after. If that fails it raises, and
+        clients are refused with the reason until a later one succeeds. Blocks: from async code, use
         ``asyncio.to_thread``."""
         began = time.monotonic()
 
@@ -113,14 +112,21 @@ class N6k(Provider):
             pass
         at("waits for another sync")
         with self._syncing:
-            if (before := self._current()) is None:
+            if (before := self._last()) is None:
                 at("not served")
                 return
             at("asks the remote")
-            # The remote may take its time, and a host's event loop may wait for the lock.
-            database, gone = before.reopened()
-            at("waits for the provider's lock")
-            with self._lock:
-                at("replaces what is served")
-                warn(self._replace(database), gone)
+            try:
+                # The remote may take its time, and a host's event loop may wait for the lock.
+                database, gone = before.reopened()
+                at("waits for the provider's lock")
+                with self._lock:
+                    at("replaces what is served")
+                    changes = self._replace(database)
+                    self._failure = None
+            except Exception as exc:
+                at("failed")
+                self.fail(exc)
+                raise
+            warn(changes, gone)
             at("done")

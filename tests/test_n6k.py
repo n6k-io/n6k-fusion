@@ -844,6 +844,33 @@ def test_changes_while_the_remote_is_not_there(
     soon(lambda: tables(client), [], 15)
 
 
+def test_failed_sync_refuses_clients_until_one_succeeds(
+    server: Server, host: str, hosts: Callable[[Server], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    functions, remote = Kept().functions, Server()
+    remote.add("src", functions, grants=EVERYTHING)
+    provider = ConnectN6k(hosts(remote)).provider("src", grants=EVERYTHING)
+    server.add("d", provider, grants=EVERYTHING)
+    count = "SELECT count(*) FROM d.items"
+    client = connect(host, "ann/1")
+    assert run_within(client, count) == [(5,)]
+
+    def broken(*_: object) -> None:
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "_replace", broken)
+        with pytest.raises(RuntimeError, match="broken"):
+            provider.sync()  # type: ignore[attr-defined]
+    with pytest.raises(duckdb.Error, match="d: RuntimeError: broken"):
+        run_within(client, count)
+    with pytest.raises(ValueError, match="broken"):
+        server.set_grants("d", EVERYTHING)
+    functions.table("main.more", lambda: DATA["items"])
+    soon(lambda: tables(client), ["items", "more", "orders"])
+    assert run_within(client, count) == [(5,)]
+
+
 def test_sync_that_waits_holds_up_no_one(url: str, server: Server, host: str, through: Callable[[str], Cut]) -> None:
     cut = through(url)
     provider = ConnectN6k(cut.url).provider("src", grants=EVERYTHING)
