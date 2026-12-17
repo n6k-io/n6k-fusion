@@ -12,6 +12,7 @@ futures.workspace = true
 n6k-fusion-core.workspace = true
 tokio.workspace = true
 tokio-postgres = "0.7.19"
+n6k-fusion-workspace-hack.workspace = true
 
 [dev-dependencies]
 n6k-fusion-crossing.workspace = true

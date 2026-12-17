@@ -797,14 +797,17 @@ def cut_until_noticed(cut: Cut, caplog: pytest.LogCaptureFixture) -> None:
 def test_lost_connection(
     url: str, server: Server, host: str, through: Callable[[str], Cut], caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.DEBUG, "n6k_fusion.remote")
+    caplog.set_level(logging.DEBUG, "n6k_fusion")
     cut = through(url)
     server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     client = connect(host, "ann/1")
     count = "SELECT count(*) FROM d.items"
     assert run_within(client, count) == [(5,)]
+    assert "sync of src: done" not in caplog.text
     cut_until_noticed(cut, caplog)
     assert run_within(client, count) == [(5,)]
+    # A cut during the sync has clients refused until the next.
+    assert_eventually_equals(lambda: "sync of src: done" in caplog.text, True)
     client.execute("BEGIN")
     run_within(client, "INSERT INTO d.items (id) VALUES (6)")
     cut_until_noticed(cut, caplog)

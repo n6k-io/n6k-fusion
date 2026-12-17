@@ -13,3 +13,4 @@ log.workspace = true
 rmpv.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+n6k-fusion-workspace-hack.workspace = true
