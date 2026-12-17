@@ -216,7 +216,7 @@ fn others_are_refused_by_name() {
         "nullability": "NULLABILITY_NULLABLE", "precision": 50, "scale": 0, "typeVariationReference": 1
     } });
     let others = [
-        (named("HUGEINT"), "HUGEINT"),
+        (named("UHUGEINT"), "UHUGEINT"),
         (named("STRUCT(a INTEGER)"), "STRUCT(a INTEGER)"),
         (list_of(named("BIT")), "BIT"),
         (structure, "STRUCT"),

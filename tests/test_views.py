@@ -394,8 +394,8 @@ def test_demo2(database: PythonDatabase, server: Server, host: str, name: str) -
 
 
 EXPRESSIONS: list[tuple[str, str | None, object]] = [
-    ("row_number() OVER (ORDER BY id)", "BIGINT", 1),
-    ("rank() OVER (ORDER BY id)", "BIGINT", 1),
+    ("row_number() OVER (ORDER BY id)", "UBIGINT", 1),
+    ("rank() OVER (ORDER BY id)", "UBIGINT", 1),
     ("NULL", "INTEGER", None),
     ("now() > TIMESTAMP '2020-01-01'", "BOOLEAN", True),
     ("CAST('2024-02-03' AS DATE)", "DATE", date(2024, 2, 3)),

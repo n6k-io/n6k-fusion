@@ -58,6 +58,9 @@ impl Decimal {
     /// Of one whose size is not said: 29 digits before the point, and 9 after.
     pub const DEFAULT: Self = Self { precision: 38, scale: 9 };
 
+    /// The widest whole number.
+    pub const WHOLE: Self = Self { precision: 38, scale: 0 };
+
     /// `None` for a size that Arrow's 128 bits cannot hold.
     pub fn new(precision: u8, scale: u8) -> Option<Self> {
         ((1..=38).contains(&precision) && scale <= precision).then_some(Self { precision, scale })
@@ -235,6 +238,8 @@ impl FromStr for Type {
             "FLOAT" => Self::Float(Float::F32),
             "DOUBLE" => Self::Float(Float::F64),
             "DECIMAL" => Self::Decimal(Decimal::DEFAULT),
+            // Arrow has no whole number of 128 bits. One of more digits does not fit, and is an error.
+            "HUGEINT" => Self::Decimal(Decimal::WHOLE),
             "VARCHAR" => Self::Text,
             "BLOB" => Self::Binary,
             "DATE" => Self::Date,
@@ -309,6 +314,7 @@ mod tests {
             (" bigint ", Type::Int(Int::I64)),
             ("timestamptz", Type::TimestampTz),
             ("DECIMAL", decimal(38, 9)),
+            ("HUGEINT", decimal(38, 0)),
             ("DECIMAL(5)", decimal(5, 0)),
             ("decimal (5, 2)[]", Type::List(Box::new(decimal(5, 2)))),
         ] {

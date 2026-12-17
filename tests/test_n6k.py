@@ -346,8 +346,8 @@ TYPES = {
 
 def as_served(column: str) -> str:
     """Its value as the type it is served as: the client names a number this large by a type of its own."""
-    value = TYPES[column][1].removesuffix("::UUID").replace("TIMESTAMP_NS ", "")
-    return {"u8": f"'{value}'::DECIMAL(20,0)", "h": f"'{value}'::DECIMAL(38,0)"}.get(column, value)
+    value = TYPES[column][1].removesuffix("::UUID")
+    return {"u8": f"'{value}'::UBIGINT", "h": f"'{value}'::DECIMAL(38,0)"}.get(column, value)
 
 
 def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
@@ -356,7 +356,7 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     con.execute(f"CREATE TABLE src.types (n INTEGER, {', '.join(f'{c} {t}' for c, (t, _) in TYPES.items())})")
     con.execute(f"INSERT INTO src.types VALUES (1, {', '.join(v for _, v in TYPES.values())})")
     con.execute(f"INSERT INTO src.types VALUES (2{', NULL' * len(TYPES)})")
-    as_text = ", ".join(f"{column}::VARCHAR AS {column}" for column in ("u", "e", "tn"))
+    as_text = ", ".join(f"{column}::VARCHAR AS {column}" for column in ("u", "e"))
     stored = con.execute(f"SELECT * REPLACE ({as_text}, epoch_us(tz) AS tz) FROM src.types ORDER BY n").fetchall()
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     client = connect(host, "ann/1")
@@ -367,6 +367,7 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     for column in TYPES:
         sql = f"SELECT n FROM d.types WHERE {column} = {as_served(column)}"
         assert run_within(client, sql) == [(1,)], column
+    assert run_within(client, "SELECT n FROM d.types WHERE u8 > n") == [(1,)]
 
 
 def test_table_of_a_type_not_served(

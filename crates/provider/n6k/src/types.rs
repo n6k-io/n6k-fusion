@@ -67,7 +67,7 @@ impl Column {
             Some("arrow.uuid") => Some((nullable("uuid"), Type::Text)),
             // Too large a number is an error there, and not another number.
             Some("arrow.opaque") if metadata.contains("\"hugeint\"") => {
-                Some((named("HUGEINT"), Type::Decimal(Decimal::new(38, 0).expect("a size there is"))))
+                Some((named("HUGEINT"), Type::Decimal(Decimal::WHOLE)))
             }
             Some("n6k.duckdb_type") => enumeration(metadata).map(|of| (named(&of), Type::Text)),
             _ => None,

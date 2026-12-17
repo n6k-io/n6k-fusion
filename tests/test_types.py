@@ -5,8 +5,8 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import run_within
-from n6k_fusion import PythonDatabase
+from helpers import connect, run_within
+from n6k_fusion import PythonDatabase, Server
 
 NAMED: dict[str, tuple[pa.DataType, Any, str]] = {
     "UTINYINT": (pa.uint8(), 2**8 - 1, "255"),
@@ -38,3 +38,33 @@ def test_read_filtered_and_inserted(
     run_within(client, f"INSERT INTO db.t SELECT 3, '{text}'::{name}")
     assert inserted[0]["v"].type == of
     assert inserted[0]["v"].combine_chunks().equals(held["v"].combine_chunks().slice(0, 1))
+
+
+def test_unsupported_column_is_refused_when_declared(database: PythonDatabase) -> None:
+    schema = pa.schema({"id": pa.int64(), "took": pa.duration("s")})
+    with pytest.raises(ValueError, match=r"took: Duration\(s\) is not a type n6k-fusion supports"):
+        database.table("t", dict, returns=schema)
+
+
+WIDER = {
+    "n = id": [1, 2],
+    "n = 1::BIGINT": [1],
+    "n = -1": [],
+    "n > id - 1": [1, 2],
+}
+
+
+@pytest.mark.parametrize("where", WIDER)
+def test_signed_beside_unsigned(database: PythonDatabase, server: Server, host: str, where: str) -> None:
+    """No type of 64 bits holds both: the client compares them as a `HUGEINT`."""
+    database.table("t", lambda: pa.table({"id": [1, 2], "n": pa.array([1, 2], pa.uint64())}))
+    server.add("d", database)
+    found = run_within(connect(host, "ann/1"), f"SELECT id FROM d.t WHERE {where} ORDER BY id")
+    assert found == [(id,) for id in WIDER[where]]
+
+
+def test_hugeint_is_returned(database: PythonDatabase, server: Server, host: str) -> None:
+    database.table("t", lambda: pa.table({"n": pa.array([2**64 - 1, None], pa.uint64())}))
+    server.add("d", database)
+    found = run_within(connect(host, "ann/1"), "SELECT n::HUGEINT, typeof(n::HUGEINT) FROM d.t")
+    assert found == [(2**64 - 1, "HUGEINT"), (None, "HUGEINT")]

@@ -84,5 +84,5 @@ fn update_that_fits_its_column_is_handed_over() {
 fn update_that_does_not_fit_its_column_is_an_error() {
     let (outcome, told) = run(set_small("300"));
     assert!(told.is_empty(), "{told:?}");
-    assert!(outcome.unwrap_err().contains("300"));
+    assert_eq!(outcome.unwrap_err(), "column \"small\": a value does not fit exactly in a TINYINT");
 }

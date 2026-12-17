@@ -619,6 +619,8 @@ fn postgres_numeric(value: i128, scale: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::array::{TimestampNanosecondArray, UInt64Array};
+
     use super::*;
 
     fn wire(negative: bool, weight: i16, digits: &[i16]) -> Vec<u8> {
@@ -661,6 +663,17 @@ mod tests {
         for micros in [0, -1, EPOCH_MICROS, i64::MAX, -i64::MAX] {
             assert_eq!(postgres_timestamp(micros).and_then(timestamp), Ok(micros));
         }
+    }
+
+    #[test]
+    fn sent_exactly_or_not_at_all() {
+        let sent = |values: ArrayRef| {
+            let of = types::Type::try_from(&Field::new("", values.data_type().clone(), true)).unwrap();
+            sendable(&of).fit(&values).map(|values| encode(&values).unwrap().data_type)
+        };
+        assert_eq!(sent(Arc::new(UInt64Array::from(vec![u64::MAX]))), Ok(Type::NUMERIC_ARRAY));
+        assert_eq!(sent(Arc::new(TimestampNanosecondArray::from(vec![1000]))), Ok(Type::TIMESTAMP_ARRAY));
+        assert!(sent(Arc::new(TimestampNanosecondArray::from(vec![1]))).is_err());
     }
 
     #[test]

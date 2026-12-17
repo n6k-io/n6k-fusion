@@ -28,7 +28,7 @@ use crate::error::{ErrorKind, ProviderError};
 use crate::memory::{self, RowReservation};
 use crate::split;
 use crate::transaction::Transaction;
-use crate::types::{Columns, Type};
+use crate::types::{ColumnError, Columns, Type};
 use crate::write::{Action, Matched, Output, Plan, ROW_ID, Rows, Source, Then, When, Write, typed};
 
 /// What a `Store` reads.
@@ -529,7 +529,10 @@ fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option
     };
     let whole = |batch: RecordBatch| {
         let values = table.columns.iter().map(|column| match columns.iter().position(|c| *c == column.name) {
-            Some(i) => Ok(column.data_type.fit(batch.column(i))?),
+            Some(i) => {
+                let fitted = column.data_type.fit(batch.column(i));
+                Ok(fitted.map_err(|error| ColumnError { column: column.name.clone(), error })?)
+            }
             None => Ok(new_null_array(&(&column.data_type).into(), batch.num_rows())),
         });
         let values = values.collect::<Result<Vec<_>>>()?;
