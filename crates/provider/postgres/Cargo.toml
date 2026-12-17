@@ -10,6 +10,9 @@ datafusion.workspace = true
 datafusion-table-providers = { version = "0.16", features = ["postgres"] }
 futures.workspace = true
 n6k-fusion-core.workspace = true
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres = "0.7.19"
 
