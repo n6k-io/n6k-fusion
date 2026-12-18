@@ -13,7 +13,7 @@ use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::provided::{ProblemsByServedName, Provided};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
-use n6k_fusion_provider_files::FilesDatabase;
+use n6k_fusion_provider_files::{FilesDatabase, TableSpec};
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::PostgresDatabase;
 use n6k_fusion_provider_python::{
@@ -112,9 +112,10 @@ impl PyDatabase {
     }
 
     /// One of `open_files`, with one table more.
-    fn with_file(&self, py: Python<'_>, table: (String, String, String)) -> PyResult<Self> {
+    fn with_file(&self, py: Python<'_>, table: FileTable) -> PyResult<Self> {
         let files: Arc<dyn Any + Send + Sync> = Arc::clone(&self.inner) as _;
         let files = files.downcast::<FilesDatabase>().map_err(|_| PyValueError::new_err("not a database of files"))?;
+        let table = table_spec(table)?;
         block_on_open(py, files.with_table(table)).map(Self::of)
     }
 
@@ -322,9 +323,21 @@ impl PyRemote {
     }
 }
 
-/// `tables`: `(schema, table, path)`s.
+/// `(schema, table, path, sheet, [(column, SQL type)])`.
+type FileTable = (String, String, String, Option<String>, Vec<(String, String)>);
+
+fn table_spec((schema, name, path, sheet, columns): FileTable) -> PyResult<TableSpec> {
+    let columns = columns.into_iter().map(|(column, of)| {
+        let of = of.parse().map_err(|e| PyValueError::new_err(format!("{schema}.{name}: column {column:?}: {e}")))?;
+        Ok((column, of))
+    });
+    let columns = columns.collect::<PyResult<_>>()?;
+    Ok(TableSpec { columns, sheet, ..TableSpec::new(schema, name, path) })
+}
+
 #[pyfunction]
-fn open_files(py: Python<'_>, tables: Vec<(String, String, String)>) -> PyResult<PyDatabase> {
+fn open_files(py: Python<'_>, tables: Vec<FileTable>) -> PyResult<PyDatabase> {
+    let tables = tables.into_iter().map(table_spec).collect::<PyResult<_>>()?;
     block_on_open(py, FilesDatabase::open(tables)).map(PyDatabase::of)
 }
 

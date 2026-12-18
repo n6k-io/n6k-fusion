@@ -2,6 +2,7 @@
 
 mod read;
 mod table;
+mod xlsx;
 
 use std::sync::Arc;
 
@@ -20,8 +21,23 @@ use n6k_fusion_core::write::{Output, Plan};
 
 use crate::table::Table;
 
-/// `(schema, name, path)`: a path is a file, a directory, or a directory's files by a glob.
-pub type TableSpec = (String, String, String);
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSpec {
+    pub schema: String,
+    pub name: String,
+    /// A file, a directory, or a directory's files by a glob.
+    pub path: String,
+    /// Of an xlsx file; without, its first.
+    pub sheet: Option<String>,
+    /// Columns served as another type than their files hold.
+    pub columns: Vec<(String, Type)>,
+}
+
+impl TableSpec {
+    pub fn new(schema: impl Into<String>, name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self { schema: schema.into(), name: name.into(), path: path.into(), sheet: None, columns: Vec::new() }
+    }
+}
 
 pub struct FilesDatabase {
     asked: Vec<TableSpec>,
@@ -40,12 +56,12 @@ impl FilesDatabase {
         let mut tables = Vec::new();
         let mut problems = Problems::new();
         let mut unservable = Vec::new();
-        for (schema, name, path) in &asked {
-            match Table::open(&state, schema, name, path).await {
+        for spec in &asked {
+            match Table::open(&state, spec).await {
                 Ok(table) => tables.push(Arc::new(table)),
                 Err(why) => {
-                    problems.push((format!("{schema}.{name}"), why.clone()));
-                    let (schema, name) = (schema.clone(), name.clone());
+                    problems.push((format!("{}.{}", spec.schema, spec.name), why.clone()));
+                    let (schema, name) = (spec.schema.clone(), spec.name.clone());
                     unservable.push(Unservable { schema, name, is_rpc: false, why, told: "its files cannot be read" });
                 }
             }
@@ -55,8 +71,8 @@ impl FilesDatabase {
 
     /// This database with one table more.
     pub async fn with_table(&self, table: TableSpec) -> Result<Self, String> {
-        if self.asked.iter().any(|(schema, name, _)| (schema, name) == (&table.0, &table.1)) {
-            return Err(DatabaseError::Duplicate { schema: table.0, name: table.1 }.to_string());
+        if self.asked.iter().any(|asked| (&asked.schema, &asked.name) == (&table.schema, &table.name)) {
+            return Err(DatabaseError::Duplicate { schema: table.schema, name: table.name }.to_string());
         }
         let mut one = Self::open(vec![table]).await?;
         one.asked.splice(..0, self.asked.iter().cloned());
