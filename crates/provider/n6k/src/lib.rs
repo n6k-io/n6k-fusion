@@ -31,7 +31,6 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::checked::with_overflow_errors;
 use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo, Unservable};
-use n6k_fusion_core::functions;
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
@@ -39,6 +38,7 @@ use n6k_fusion_core::types::{ColumnError, Columns, Float, Type};
 use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::*;
+use n6k_fusion_executor_datafusion::functions;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
 use crate::client::{Opened, Socket};
@@ -46,6 +46,7 @@ pub use crate::listen::Listener;
 use crate::plan::{Calls, Operation, Root, Statement, Tables, Writer};
 use crate::transaction::Transaction;
 use crate::types::Column;
+use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
 use rmpv::Value;
 
 const VERBS: [&str; 4] = ["select", "insert", "update", "delete"];
@@ -56,6 +57,8 @@ pub struct N6kDatabase {
     tables: Vec<TableInfo>,
     columns: Tables,
     calls: Calls,
+    /// Whether the remote reads a LIKE's `compat_escape`.
+    escapes: bool,
     rpcs: Vec<(String, String, Arc<Rpc>)>,
     unservable: Vec<Unservable>,
 }
@@ -83,7 +86,9 @@ impl N6kDatabase {
             (schema, name, Arc::new(Rpc { params, function: Arc::new(function) }))
         });
         let rpcs = rpcs.collect();
-        Ok(Self { remote: Arc::clone(remote), catalog: catalog.to_owned(), tables, columns, calls, rpcs, unservable })
+        let escapes = opened.capabilities.iter().any(|c| c == COMPAT_ESCAPE);
+        let (remote, catalog) = (Arc::clone(remote), catalog.to_owned());
+        Ok(Self { remote, catalog, tables, columns, calls, escapes, rpcs, unservable })
     }
 
     pub fn outage(&self) -> Arc<Outage> {
@@ -92,7 +97,7 @@ impl N6kDatabase {
 
     async fn read(&self, transaction: Arc<Transaction>, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let schema = Arc::new(plan.schema().as_arrow().clone());
-        let rows = match (plan::read_statement(&plan, &self.columns, &self.calls), split::scan(&plan)) {
+        let rows = match (plan::read_statement(&plan, &self.columns, &self.calls, self.escapes), split::scan(&plan)) {
             (Ok(written), _) => answer(transaction.read(written).await?, &schema)?,
             (Err(_), Some((scan, visible))) => self.scan(transaction, scan, visible).await?,
             (Err(error), _) => return Err(error),
@@ -121,7 +126,7 @@ impl N6kDatabase {
         let readable = table.readable();
         let visible = visible.map(|v| typed(v, &readable)).transpose()?;
         let sent = |names: &[String], visible: Option<&Expr>| {
-            let mut writer = Writer::new(&self.columns, &self.calls);
+            let mut writer = Writer::new(&self.columns, &self.calls, self.escapes);
             let relation = writer.read(name, columns, names, visible)?;
             writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
         };
@@ -314,7 +319,7 @@ impl Database for N6kDatabase {
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
-        split::scan(read).is_some() || plan::read_statement(read, &self.columns, &self.calls).is_ok()
+        split::scan(read).is_some() || plan::read_statement(read, &self.columns, &self.calls, self.escapes).is_ok()
     }
 
     /// One that has none refuses what would need them itself: the protocol does not say which do.

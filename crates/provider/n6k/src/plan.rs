@@ -15,14 +15,15 @@ use datafusion::logical_expr::{
     BinaryExpr, Distinct, Expr, ExprSchemable, FetchType, Join, LogicalPlan, Operator, SkipType, SortExpr, TableScan,
     WindowFrameBound, WindowFrameUnits,
 };
-use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::split;
 use n6k_fusion_core::types::{Column as ServedColumn, Columns, Float, Int, Type, cast_call};
 use n6k_fusion_core::unsupported;
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
+use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
 use n6k_fusion_crossing::types::{cast, constant, said};
+use n6k_fusion_executor_datafusion::functions::undeclared;
 use serde_json::{Value as Json, json};
 
 use crate::types::{self, nullable, substrait};
@@ -173,13 +174,15 @@ pub struct Scope<'a> {
 pub struct Writer<'a> {
     pub tables: &'a Tables,
     pub calls: &'a Calls,
+    /// Whether the remote reads a LIKE's `compat_escape`.
+    escapes: bool,
     /// Those the plan calls: each is declared, and then called by its number.
     functions: Vec<String>,
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(tables: &'a Tables, calls: &'a Calls) -> Self {
-        Self { tables, calls, functions: Vec::new() }
+    pub fn new(tables: &'a Tables, calls: &'a Calls, escapes: bool) -> Self {
+        Self { tables, calls, escapes, functions: Vec::new() }
     }
 
     fn table(&self, scan: &TableScan) -> Result<&'a [types::Column]> {
@@ -659,16 +662,24 @@ impl<'a> Writer<'a> {
                 self.call(name, &of(expr)?, sides)
             }
             Expr::Like(like) => {
-                // Whether `\` escapes is not the same everywhere.
-                let plain = matches!(&*like.pattern, Expr::Literal(v, _) if v.try_as_str().flatten().is_some_and(|p| !p.contains('\\')));
-                if like.negated || like.case_insensitive || like.escape_char.is_some() || !plain {
+                let pattern = match &*like.pattern {
+                    Expr::Literal(v, _) => v.try_as_str().flatten(),
+                    _ => None,
+                };
+                let escape = like.escape_char.filter(|c| pattern.is_some_and(|p| p.contains(*c)));
+                if like.negated || like.case_insensitive || pattern.is_none() || escape.is_some() && !self.escapes {
                     return unsupported("this LIKE");
                 }
                 let sides = vec![
                     self.expression_unchecked(&like.expr, scope)?,
                     self.expression_unchecked(&like.pattern, scope)?,
                 ];
-                self.boolean_call("like", sides)
+                let mut call = self.boolean_call("like", sides)?;
+                if let Some(escape) = escape {
+                    call["scalarFunction"]["options"] =
+                        json!([{ "name": COMPAT_ESCAPE, "preference": [escape.to_string()] }]);
+                }
+                Ok(call)
             }
             Expr::InList(InList { expr: value, list, negated }) => {
                 let kind = of(value)?;
@@ -841,9 +852,36 @@ pub fn refuse_if_errors_could_reveal_hidden_rows(plan: &LogicalPlan, beside: &[&
 }
 
 /// A read, whole; an error if any part of it is not for the remote.
-pub fn read_statement(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Statement> {
+pub fn read_statement(plan: &LogicalPlan, tables: &Tables, calls: &Calls, escapes: bool) -> Result<Statement> {
     refuse_if_errors_could_reveal_hidden_rows(plan, &[])?;
-    let mut writer = Writer::new(tables, calls);
+    let mut writer = Writer::new(tables, calls, escapes);
     let relation = writer.served_relation(plan)?;
     writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::logical_expr::expr::Like;
+    use datafusion::logical_expr::logical_plan::builder::table_source;
+    use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
+
+    use super::*;
+
+    fn read(pattern: &str, escapes: bool) -> Result<Statement> {
+        let schema = Schema::new(vec![Field::new("name", DataType::Utf8, true)]);
+        let columns = schema.fields().iter().map(|f| types::Column::of(f).unwrap()).collect();
+        let tables = Tables::from([(("main".to_owned(), "items".to_owned()), columns)]);
+        let calls = Calls::from([("~~".to_owned(), vec![Type::Text, Type::Text])]);
+        let like = Expr::Like(Like::new(false, Box::new(col("name")), Box::new(lit(pattern)), Some('\\'), false));
+        let plan = LogicalPlanBuilder::scan("main.items", table_source(&schema), None)?.filter(like)?.build()?;
+        read_statement(&plan, &tables, &calls, escapes)
+    }
+
+    #[test]
+    fn like_that_escapes_is_sent_only_where_its_escape_is_understood() {
+        assert!(read("a%", false).is_ok());
+        assert!(read("%\\\\%", false).is_err());
+        assert!(read("%\\\\%", true).is_ok());
+    }
 }

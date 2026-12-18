@@ -11,11 +11,11 @@ use datafusion::logical_expr::logical_plan::table_scan;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use futures::StreamExt;
 use n6k_fusion_core::database::{Answer, Deleter, Grant, Inserter, Rpc, RpcFunction, TableInfo, Updater};
-use n6k_fusion_core::functions;
 use n6k_fusion_core::memory::RowReservation;
 use n6k_fusion_core::store::{ScannedRows, Store};
 use n6k_fusion_core::types::{Columns, Type};
 use n6k_fusion_core::write::{self, Action, Plan, Source, Write};
+use n6k_fusion_executor_datafusion::functions;
 
 /// `(id, name, price, cat)`
 pub type Row = (i64, Option<String>, Option<f64>, Option<String>);
