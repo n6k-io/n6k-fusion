@@ -23,7 +23,7 @@ use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
 use crate::align::aligned;
 use crate::context::Context;
-use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, Unservable};
+use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, Unbound, Unservable};
 use crate::fence::{Fence, plan_can_fail};
 use crate::split::{self, Part};
 use crate::transaction::Transaction;
@@ -317,7 +317,7 @@ impl Database for Viewed {
         self.inner.rpcs()
     }
 
-    fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, String> {
+    fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, Unbound> {
         let bound = self.inner.bind(context)?;
         let unfit = || self.unfit.clone();
         Ok(bound

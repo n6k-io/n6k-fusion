@@ -153,7 +153,10 @@ fn both_read_the_context() {
             let mut client = Client::with_context(&served, being(&[(has, "ann")]), &[]).await;
             let refused = client.open(1, "d").await;
             assert_eq!(refused.frame_type(), FT_OPEN_ERR);
-            assert!(refused.str("exception_message").unwrap().contains(lacks));
+            assert_eq!(refused.str("exception_type"), Some("PermissionException"));
+            let said = refused.str("exception_message").unwrap();
+            assert!(said.contains(lacks), "{said}");
+            assert!(!said.contains(" = $") && !said.contains("Error during planning"), "{said}");
         }
     });
 }

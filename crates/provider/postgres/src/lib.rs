@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::TryStreamExt;
 
 use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
@@ -160,7 +161,10 @@ impl Database for PostgresDatabase {
             Plan::Read(plan) => {
                 let schema = Arc::new(plan.schema().as_arrow().clone());
                 let sql = to_sql(&plan, &self.described)?;
-                let rows = stream(transaction, sql, Arc::clone(&schema), Arc::clone(&self.described));
+                let rows = stream(transaction, sql.clone(), Arc::clone(&schema), Arc::clone(&self.described));
+                let rows = rows.inspect_err(move |error| {
+                    log::info!(target: "n6k_fusion", "a read from Postgres failed: {error}; its SQL: {sql}");
+                });
                 Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, rows))))
             }
             Plan::Write(mut write) => {

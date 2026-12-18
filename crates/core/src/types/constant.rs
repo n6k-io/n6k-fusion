@@ -15,8 +15,8 @@ impl Type {
         if *self != Self::Text && !self.definition().takes(&Self::Text) {
             return Err(TypeError::NoConstant(self.clone()));
         }
-        let text: ArrayRef = Arc::new(StringArray::from(vec![text]));
-        self.definition().read_constant(&text).ok_or_else(|| TypeError::DoesNotFit(self.clone()))
+        let array: ArrayRef = Arc::new(StringArray::from(vec![text]));
+        self.definition().read_constant(&array).ok_or_else(|| TypeError::no_conversion(text, self.clone()))
     }
 }
 
@@ -46,8 +46,21 @@ mod tests {
         let made = Type::Binary.read_constant("a\\x00\\xFf\\x5Cb").unwrap();
         assert_eq!(made.as_ref(), &BinaryArray::from(vec![&b"a\x00\xff\\b"[..]]) as &dyn Array);
         for bad in ["\\", "\\x", "\\x0", "\\n", "\\x+1", "\\x0é"] {
-            assert_eq!(Type::Binary.read_constant(bad).unwrap_err(), TypeError::DoesNotFit(Type::Binary), "{bad}");
+            assert_eq!(
+                Type::Binary.read_constant(bad).unwrap_err(),
+                TypeError::no_conversion(bad, Type::Binary),
+                "{bad}"
+            );
         }
+    }
+
+    #[test]
+    fn says_what_it_could_not_convert() {
+        let bigint: Type = "BIGINT".parse().unwrap();
+        let error = bigint.read_constant("it's").unwrap_err();
+        assert_eq!(error.to_string(), "could not convert 'it''s' to BIGINT");
+        let error = bigint.read_constant(&"x".repeat(100)).unwrap_err();
+        assert_eq!(error.to_string(), format!("could not convert '{}…' to BIGINT", "x".repeat(64)));
     }
 
     #[test]
