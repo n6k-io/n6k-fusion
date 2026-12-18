@@ -25,6 +25,12 @@ FILTERS = [
     ("priority > 'low'", [2]),
     ("email = 'ann@x'", [2]),
     ("email = 'Ann@x'", [1]),
+    # `\` is DuckDB's own character in a pattern, and Postgres's escape.
+    ("email LIKE 'ann\\@x'", []),
+    ("email NOT LIKE 'ann\\@x'", [1, 2, 3]),
+    ("email LIKE '%\\%'", []),
+    ("email ILIKE 'ANN\\@X'", []),
+    ("email LIKE 'ann!@x' ESCAPE '!'", [2]),
     ("due = TIMESTAMPTZ '2024-01-01 00:00:00+00'", [1]),
     ("due > TIMESTAMPTZ '2024-01-01 00:00:00+00'", [2, 3]),
     ("due = TIMESTAMPTZ '2024-12-31 19:00:00+00'", [3]),

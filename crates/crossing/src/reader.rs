@@ -19,9 +19,10 @@ use datafusion::logical_expr::{
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_substrait_rel, from_substrait_rex,
-    from_substrait_rex_vec, from_substrait_sorts, from_substrait_type,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_scalar_function, from_substrait_rel,
+    from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts, from_substrait_type,
 };
+use datafusion_substrait::substrait::proto::expression::ScalarFunction;
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
 use datafusion_substrait::substrait::proto::rel::RelType;
@@ -32,6 +33,7 @@ use datafusion_substrait::substrait::proto::{
 
 use crate::error::LinkError;
 use crate::extension;
+use crate::like;
 use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
@@ -125,6 +127,7 @@ impl<'a> Reader<'a> {
         };
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
+        let logical = like::plan_backslashed(logical)?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
 
@@ -132,6 +135,7 @@ impl<'a> Reader<'a> {
     pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
         let expr = self.consume_expression(expression, schema).await?;
         check_calls(&expr, schema, self.database)?;
+        let expr = like::expr_backslashed(expr)?.data;
         Ok(aligned_expr(expr.unalias(), schema)?.data)
     }
 
@@ -298,6 +302,18 @@ impl SubstraitConsumer for Reader<'_> {
         let read = from_substrait_rel(self, relation).await;
         self.progress().size.depth -= 1;
         read
+    }
+
+    async fn consume_scalar_function(&self, call: &ScalarFunction, schema: &DFSchema) -> Result<Expr> {
+        let name = self.get_extensions().functions.get(&call.function_reference).cloned().unwrap_or_default();
+        let escape = like::escape_of(&name, call)?;
+        Ok(match from_scalar_function(self, call, schema).await? {
+            Expr::Like(mut like) if escape.is_some() => {
+                like.escape_char = escape;
+                Expr::Like(like)
+            }
+            expr => expr,
+        })
     }
 
     async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {
