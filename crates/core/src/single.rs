@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::UInt64Type;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -137,9 +137,10 @@ impl ExecutionPlan for OneEach {
         let (row, seen) = (self.row, Arc::clone(&self.seen));
         let rows = self.input.execute(partition, task)?.map(move |batch| {
             let batch = batch?;
-            let numbers = batch.column(row).as_primitive_opt::<UInt64Type>().ok_or_else(|| {
-                DataFusionError::Internal("AtMostOne numbers rows as UInt64".to_owned())
-            })?;
+            let numbers = batch
+                .column(row)
+                .as_primitive_opt::<UInt64Type>()
+                .ok_or_else(|| DataFusionError::Internal("AtMostOne numbers rows as UInt64".to_owned()))?;
             let mut seen = seen.lock().expect("seen lock poisoned");
             if numbers.iter().flatten().any(|number| !seen.insert(number)) {
                 return Err(ProviderError::of(ErrorKind::Other, MANY));

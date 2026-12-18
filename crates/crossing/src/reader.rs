@@ -8,13 +8,13 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue, TableReference};
+use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{FunctionRegistry, SessionState};
+use datafusion::functions_window::expr_fn::row_number;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionParams};
-use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::requalify_sides_if_needed;
 use datafusion::logical_expr::{
     Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound, WindowFrameUnits,
@@ -46,8 +46,8 @@ use crate::session::{SEAMS, Seam, Session};
 use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
-use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::types::{self, Column, Columns, TypeError};
 use n6k_fusion_core::unsupported;
 use n6k_fusion_core::view;
@@ -112,9 +112,11 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
     /// DuckDB's single join, as a left join whose left rows are numbered, and may each be met once at most.
     async fn single(&self, join: &JoinRel) -> Result<LogicalPlan> {
-        let side = |rel: &Option<Box<Rel>>| rel.as_deref().ok_or_else(|| invalid("a join without both its inputs"));
-        let left = LogicalPlanBuilder::from(self.consume_rel(side(&join.left)?).await?);
-        let right = LogicalPlanBuilder::from(self.consume_rel(side(&join.right)?).await?);
+        let (Some(left), Some(right)) = (&join.left, &join.right) else {
+            return Err(invalid("a join without both its inputs"));
+        };
+        let left = LogicalPlanBuilder::from(self.consume_rel(left).await?);
+        let right = LogicalPlanBuilder::from(self.consume_rel(right).await?);
         let (left, right, _) = requalify_sides_if_needed(left, right)?;
         let condition = match &join.expression {
             Some(on) => self.consume_expression(on, &left.schema().join(right.schema())?).await?,
@@ -124,7 +126,7 @@ impl<'a> Reader<'a> {
         let joined = numbered.join_on(right.build()?, JoinType::Left, vec![condition])?.build()?;
         let kept: Vec<Expr> =
             joined.schema().columns().into_iter().filter(|c| c.name != SINGLE_ROW).map(Expr::Column).collect();
-        let checked = AtMostOne::over(joined, Column::from_name(SINGLE_ROW));
+        let checked = AtMostOne::over(joined, datafusion::common::Column::from_name(SINGLE_ROW));
         LogicalPlanBuilder::from(checked).project(kept)?.build()
     }
 
