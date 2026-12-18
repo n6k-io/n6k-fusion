@@ -156,42 +156,61 @@ impl Oidc {
     }
 
     async fn context(&self, token: &str) -> Result<Context, Refused> {
-        let unauthorized = |why: &dyn std::fmt::Display| {
-            debug!("a token was refused: {why}");
-            Refused::Unauthorized
-        };
-        let header = decode_header(token).map_err(|e| unauthorized(&e))?;
-        if !ALGORITHMS.contains(&header.alg) {
-            return Err(unauthorized(&"its algorithm is not allowed"));
+        match self.verified(token, true).await {
+            Ok(claims) => Ok(Arc::new(scalars(claims))),
+            Err(Rejected::Token(why)) => {
+                debug!("a token was refused: {why}");
+                Err(Refused::Unauthorized)
+            }
+            Err(Rejected::Keys(why)) => {
+                warn!("no client can sign in: the issuer's keys could not be read: {why}");
+                Err(Refused::Broken)
+            }
         }
-        let keys = self.keys(header.kid.as_deref(), Instant::now()).await.map_err(|why| {
-            warn!("no client can sign in: the issuer's keys could not be read: {why}");
-            Refused::Broken
-        })?;
+    }
+
+    /// The claims of `token`, if the issuer signed it, and it is for the audience unless `of_audience` is false.
+    pub async fn verified(&self, token: &str, of_audience: bool) -> Result<Map<String, Value>, Rejected> {
+        let header = decode_header(token).map_err(|e| Rejected::Token(e.to_string()))?;
+        if !ALGORITHMS.contains(&header.alg) {
+            return Err(Rejected::Token("its algorithm is not allowed".to_owned()));
+        }
+        let keys = self.keys(header.kid.as_deref(), Instant::now()).await.map_err(Rejected::Keys)?;
         let mut validation = Validation::new(header.alg);
-        validation.set_audience(&[&self.audience]);
         validation.set_issuer(&[&self.issuer]);
-        validation.set_required_spec_claims(&["exp", "aud", "iss"]);
+        if of_audience {
+            validation.set_audience(&[&self.audience]);
+            validation.set_required_spec_claims(&["exp", "aud", "iss"]);
+        } else {
+            validation.validate_aud = false;
+            validation.set_required_spec_claims(&["exp", "iss"]);
+        }
         validation.validate_nbf = true;
         let signs = keys.keys.iter().filter(|key| {
             let named = header.kid.is_none() || key.common.key_id == header.kid;
             named && key.common.public_key_use != Some(PublicKeyUse::Encryption)
         });
-        let mut refused = unauthorized(&"the issuer has no such key");
+        let mut refused = Rejected::Token("the issuer has no such key".to_owned());
         for key in signs {
             let decoded =
                 DecodingKey::from_jwk(key).and_then(|key| decode::<Map<String, Value>>(token, &key, &validation));
             match decoded {
-                Ok(decoded) => return Ok(Arc::new(scalars(decoded.claims))),
-                Err(why) => refused = unauthorized(&why),
+                Ok(decoded) => return Ok(decoded.claims),
+                Err(why) => refused = Rejected::Token(why.to_string()),
             }
         }
         Err(refused)
     }
 }
 
+pub enum Rejected {
+    Token(String),
+    /// The issuer's keys could not be read.
+    Keys(String),
+}
+
 /// The claims that a grant can read.
-fn scalars(claims: Map<String, Value>) -> BTreeMap<String, ScalarValue> {
+pub fn scalars(claims: Map<String, Value>) -> BTreeMap<String, ScalarValue> {
     let scalars = claims.into_iter().filter_map(|(name, value)| {
         let value = match value {
             Value::String(text) => ScalarValue::Utf8(Some(text)),

@@ -123,6 +123,10 @@ enum Command {
         /// The OIDC issuer's URL
         #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
         oidc_issuer_url: String,
+
+        /// A public client of the issuer: with it, sign in and print the token's claims
+        #[arg(long, value_name = "ID", env = "N6K_FUSION_OIDC_CLIENT_ID")]
+        oidc_client_id: Option<String>,
     },
 }
 
@@ -154,7 +158,9 @@ fn main() -> ExitCode {
     let done = runtime.block_on(async {
         match flags.command {
             Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
-            Some(Command::Oidc { oidc_issuer_url }) => tokio::spawn(oidc(oidc_issuer_url)).await,
+            Some(Command::Oidc { oidc_issuer_url, oidc_client_id }) => {
+                tokio::spawn(oidc(oidc_issuer_url, oidc_client_id)).await
+            }
             _ => tokio::spawn(run(flags)).await,
         }
     });
@@ -240,8 +246,12 @@ async fn inspect(connections: PathBuf) -> Result<(), String> {
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
 
-async fn oidc(issuer: String) -> Result<(), String> {
-    print!("{}", login::report(&issuer).await?);
+async fn oidc(issuer: String, client: Option<String>) -> Result<(), String> {
+    let told = match client {
+        None => login::report(&issuer).await?,
+        Some(client) => login::signed_in(&issuer, &client).await?,
+    };
+    print!("{told}");
     Ok(())
 }
 

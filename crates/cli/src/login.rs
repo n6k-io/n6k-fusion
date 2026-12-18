@@ -1,19 +1,34 @@
 use std::fmt::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use tokio::time::sleep;
+
+use crate::auth::{Oidc, Rejected, scalars};
 
 const ANSWERS: Duration = Duration::from_secs(10);
 const AUTHORIZATION_CODE: &str = "authorization_code";
 const REDIRECT: &str = "http://127.0.0.1";
 const WIDTH: usize = 80;
+const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+const SCOPES: [&str; 2] = ["openid", "email"];
+/// How much longer to wait between polls when told to slow down, as RFC 8628 says.
+const SLOWER: u64 = 5;
 
 #[derive(Deserialize)]
 struct Discovered {
     issuer: String,
     authorization_endpoint: Option<String>,
     device_authorization_endpoint: Option<String>,
+    token_endpoint: Option<String>,
     registration_endpoint: Option<String>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
     #[serde(default)]
     grant_types_supported: Vec<String>,
     #[serde(default)]
@@ -22,8 +37,12 @@ struct Discovered {
     claims_supported: Vec<String>,
 }
 
+fn http() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder().timeout(ANSWERS).build().map_err(|e| e.to_string())
+}
+
 async fn discovered(issuer: &str) -> Result<Discovered, String> {
-    let http = reqwest::Client::builder().timeout(ANSWERS).build().map_err(|e| e.to_string())?;
+    let http = http()?;
     let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
     let answer = http.get(&url).send().await.and_then(reqwest::Response::error_for_status);
     let found: Discovered =
@@ -92,4 +111,159 @@ fn wrapped(words: &[String], width: usize) -> Vec<String> {
         }
     }
     lines
+}
+
+#[derive(Deserialize)]
+struct Started {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    interval: Option<u64>,
+    expires_in: u64,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+    error_description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Tokens {
+    access_token: String,
+}
+
+/// The answer to a form posted to `url`, or the OAuth error it answered with.
+async fn posted<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    form: &[(&str, &str)],
+) -> Result<Result<T, Refusal>, String> {
+    let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+    let answer = http
+        .post(url)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    let status = answer.status();
+    let text = answer.text().await.map_err(|e| format!("{url}: {e}"))?;
+    if status.is_success() {
+        return serde_json::from_str(&text).map(Ok).map_err(|e| format!("{url}: {e}"));
+    }
+    serde_json::from_str(&text).map(Err).map_err(|_| format!("{url}: {status}"))
+}
+
+fn refused(client: &str, refusal: &Refusal) -> String {
+    let why = match refusal.error.as_str() {
+        "invalid_client" => format!("the issuer has no public client {client:?}"),
+        "unauthorized_client" => {
+            format!("the client {client:?} may not use device sign-in: allow it in the issuer's settings of the client")
+        }
+        "access_denied" => "sign-in was refused".to_owned(),
+        "expired_token" => "the code expired before sign-in: run again".to_owned(),
+        _ => "the issuer refused".to_owned(),
+    };
+    match &refusal.error_description {
+        Some(description) => format!("{}: {why} ({description})", refusal.error),
+        None => format!("{}: {why}", refusal.error),
+    }
+}
+
+fn random() -> Result<String, String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Signs in by the device flow, with PKCE where the issuer takes it, and tells what the token's claims are.
+pub async fn signed_in(issuer: &str, client: &str) -> Result<String, String> {
+    let found = discovered(issuer).await?;
+    let device = found.device_authorization_endpoint.as_deref().ok_or("this issuer has no device sign-in")?;
+    let token_endpoint = found.token_endpoint.as_deref().ok_or("this issuer names no token_endpoint")?;
+    let scopes = SCOPES
+        .iter()
+        .filter(|scope| found.scopes_supported.is_empty() || found.scopes_supported.iter().any(|s| s == *scope));
+    let scope = scopes.copied().collect::<Vec<_>>().join(" ");
+    let verifier = random()?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+    let pkce = found.code_challenge_methods_supported.iter().any(|method| method == "S256");
+    let mut form = vec![("client_id", client), ("scope", &scope)];
+    if pkce {
+        form.extend([("code_challenge", challenge.as_str()), ("code_challenge_method", "S256")]);
+    }
+    let http = http()?;
+    let started: Started = posted(&http, device, &form).await?.map_err(|refusal| refused(client, &refusal))?;
+    let at = started.verification_uri_complete.as_deref().unwrap_or(&started.verification_uri);
+    eprintln!("Sign in at {at} (code: {})", started.user_code);
+    let until = Instant::now() + Duration::from_secs(started.expires_in);
+    let mut every = Duration::from_secs(started.interval.unwrap_or(SLOWER));
+    let mut form = vec![("grant_type", DEVICE_CODE), ("device_code", &started.device_code), ("client_id", client)];
+    if pkce {
+        form.push(("code_verifier", &verifier));
+    }
+    let token = loop {
+        if Instant::now() > until {
+            return Err("the code expired before sign-in: run again".to_owned());
+        }
+        sleep(every).await;
+        match posted::<Tokens>(&http, token_endpoint, &form).await? {
+            Ok(tokens) => break tokens.access_token,
+            Err(refusal) if refusal.error == "authorization_pending" => {}
+            Err(refusal) if refusal.error == "slow_down" => every += Duration::from_secs(SLOWER),
+            Err(refusal) => return Err(refused(client, &refusal)),
+        }
+    };
+    let claims =
+        Oidc::new(issuer.to_owned(), String::new())?.verified(&token, false).await.map_err(
+            |rejected| match rejected {
+                Rejected::Token(why) => format!("the issuer's token is not one the server would take: {why}"),
+                Rejected::Keys(why) => format!("the issuer's keys could not be read: {why}"),
+            },
+        )?;
+    Ok(told(claims))
+}
+
+fn told(claims: Map<String, Value>) -> String {
+    let usable = scalars(claims.clone());
+    let widest = usable.keys().map(String::len).max().unwrap_or(0);
+    let mut out = String::new();
+    let _ = writeln!(out, "Signed in\n\nClaims perms can use, as $name");
+    for name in usable.keys() {
+        let value = match &claims[name] {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        let _ = writeln!(out, "  {name:<widest$} = {value}");
+    }
+    let unusable: Vec<String> = claims.keys().filter(|name| !usable.contains_key(*name)).cloned().collect();
+    let _ = writeln!(out, "\nClaims perms cannot use (not text, a number or a boolean)");
+    if unusable.is_empty() {
+        let _ = writeln!(out, "  none");
+    }
+    for line in wrapped(&unusable, WIDTH - 2) {
+        let _ = writeln!(out, "  {line}");
+    }
+    let audiences: Vec<String> = match claims.get("aud") {
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(all)) => all.iter().filter_map(|aud| aud.as_str().map(str::to_owned)).collect(),
+        _ => Vec::new(),
+    };
+    let _ = writeln!(out, "\nAudience (aud)");
+    if audiences.is_empty() {
+        let _ = writeln!(out, "  none\n\nNext");
+        let _ = writeln!(out, "  1. The token has no aud, which the server requires: have the issuer add one for this");
+        let _ = writeln!(out, "     client, then run again with --oidc-audience <aud>.");
+        return out;
+    }
+    for line in wrapped(&audiences, WIDTH - 2) {
+        let _ = writeln!(out, "  {line}");
+    }
+    let _ = writeln!(out, "\nNext");
+    let _ = writeln!(out, "  1. Run again with --oidc-audience <aud>, one of those above; the server takes the same.");
+    let _ =
+        writeln!(out, "     If none is the audience the server should have, have the issuer add it for this client.");
+    out
 }

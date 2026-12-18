@@ -9,8 +9,11 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Form, Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use datafusion::parquet::arrow::ArrowWriter;
 use futures::{SinkExt, StreamExt};
 use jsonwebtoken::jwk::Jwk;
@@ -23,6 +26,7 @@ use n6k_fusion_testing::memory::{batch, row, rows};
 use n6k_fusion_testing::plans::all_of;
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -408,7 +412,8 @@ fn key(pem: &[u8]) -> EncodingKey {
     EncodingKey::from_ec_pem(pem).unwrap()
 }
 
-/// An OIDC issuer of one key, named `one`.
+/// An OIDC issuer of one key, named `one`. Its device sign-in is of the client `cli`, whom it tells to wait once, then
+/// signs `ann` in.
 async fn issuer() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -420,13 +425,58 @@ async fn issuer() -> String {
         "jwks_uri": format!("{url}/keys"),
         "authorization_endpoint": format!("{url}/authorize"),
         "device_authorization_endpoint": format!("{url}/device"),
+        "token_endpoint": format!("{url}/token"),
         "grant_types_supported": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"],
         "code_challenge_methods_supported": ["S256"],
         "claims_supported": ["sub", "tenant"],
     });
+    let challenge: Arc<Mutex<Option<String>>> = Arc::default();
+    let polled = Arc::new(Mutex::new(0));
+    let refused = |error: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": error })));
+    let device = {
+        let (url, challenge) = (url.clone(), Arc::clone(&challenge));
+        move |Form(asked): Form<Value>| async move {
+            if asked["client_id"] != "cli" {
+                return refused("invalid_client");
+            }
+            *challenge.lock().unwrap() = asked["code_challenge"].as_str().map(str::to_owned);
+            let started = json!({
+                "device_code": "dc",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": format!("{url}/verify"),
+                "interval": 0,
+                "expires_in": 60,
+            });
+            (StatusCode::OK, Json(started))
+        }
+    };
+    let token = {
+        let url = url.clone();
+        move |Form(asked): Form<Value>| async move {
+            *polled.lock().unwrap() += 1;
+            if *polled.lock().unwrap() == 1 {
+                return refused("authorization_pending");
+            }
+            let verifier = asked["code_verifier"].as_str().unwrap_or_default();
+            let expected = challenge.lock().unwrap().clone();
+            if Some(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))) != expected {
+                return refused("invalid_grant");
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let claims = json!({
+                "iss": url, "aud": ["us", "account"], "exp": now + 600, "sub": "ann", "tenant": "x", "n": 7,
+                "roles": ["a"],
+            });
+            let header = Header { kid: Some("one".to_owned()), ..Header::new(Algorithm::ES256) };
+            let signed = encode(&header, &claims, &key(include_bytes!("keys/issuer.pem"))).unwrap();
+            (StatusCode::OK, Json(json!({ "access_token": signed, "token_type": "Bearer" })))
+        }
+    };
     let router = Router::new()
         .route("/.well-known/openid-configuration", get(move || async { Json(found) }))
-        .route("/keys", get(move || async { Json(keys) }));
+        .route("/keys", get(move || async { Json(keys) }))
+        .route("/device", post(device))
+        .route("/token", post(token));
     tokio::spawn(async move { axum::serve(listener, router).await });
     url
 }
@@ -509,6 +559,29 @@ fn oidc_tells_what_the_issuer_offers() {
         assert!(!fine && said.contains("is of the issuer"), "{said}");
         let (fine, _, said) = oidc_said(&["--oidc-issuer-url", "http://127.0.0.1:1"]);
         assert!(!fine && said.contains("http://127.0.0.1:1/.well-known/openid-configuration"), "{said}");
+    });
+}
+
+#[test]
+fn oidc_signs_in_and_tells_the_claims() {
+    run(async {
+        let issuer = issuer().await;
+        let (fine, printed, said) = oidc_said(&["--oidc-issuer-url", &issuer, "--oidc-client-id", "cli"]);
+        assert!(fine, "{said}");
+        assert!(said.contains(&format!("Sign in at {issuer}/verify (code: ABCD-EFGH)")), "{said}");
+        for line in [
+            "Claims perms can use, as $name\n",
+            "  n      = 7\n",
+            "  sub    = ann\n",
+            "  tenant = x\n",
+            "Claims perms cannot use (not text, a number or a boolean)\n  aud  roles\n",
+            "Audience (aud)\n  us  account\n",
+            "  1. Run again with --oidc-audience <aud>",
+        ] {
+            assert!(printed.contains(line), "{line}\n{printed}");
+        }
+        let (fine, _, said) = oidc_said(&["--oidc-issuer-url", &issuer, "--oidc-client-id", "other"]);
+        assert!(!fine && said.contains("invalid_client"), "{said}");
     });
 }
 
