@@ -12,6 +12,7 @@ mod opening;
 mod provided;
 mod scan_only_database;
 mod security;
+mod single;
 mod types;
 mod update_casts;
 mod wire;
