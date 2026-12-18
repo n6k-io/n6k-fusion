@@ -29,7 +29,7 @@ use futures::TryStreamExt;
 
 use crate::context::{self, Scope};
 use crate::database::Database;
-use crate::error::unavailable;
+use crate::error::of_database;
 use crate::transaction::Transactions;
 use crate::write::{Output, Plan};
 
@@ -52,9 +52,10 @@ impl fmt::Debug for Part {
 
 impl Part {
     async fn read(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
-        let rows = self.rows(plan).await.map_err(|error| unavailable(&self.name, error))?;
+        let tables = scanned(&plan);
+        let rows = self.rows(plan).await.map_err(|error| of_database(&self.name, &tables, error))?;
         let (schema, name) = (rows.schema(), self.name.clone());
-        let rows = rows.map_err(move |error| unavailable(&name, error));
+        let rows = rows.map_err(move |error| of_database(&name, &tables, error));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
     }
 
@@ -68,6 +69,31 @@ impl Part {
             Output::Count(_) => Err(DataFusionError::Internal(format!("{} answered a read with a count", self.name))),
         }
     }
+}
+
+/// The tables `plan` reads, as `schema.table`.
+fn scanned(plan: &LogicalPlan) -> Vec<String> {
+    let mut tables = Vec::new();
+    let mut note = |scan: &TableScan| {
+        let name = &scan.table_name;
+        let name = name.schema().map_or_else(|| name.table().to_owned(), |schema| format!("{schema}.{}", name.table()));
+        if !tables.contains(&name) {
+            tables.push(name);
+        }
+    };
+    let _ = plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::TableScan(scan) => note(scan),
+            LogicalPlan::Extension(extension) => {
+                if let Some(granted) = Granted::of(extension) {
+                    note(&granted.scan);
+                }
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    tables
 }
 
 #[derive(Debug)]

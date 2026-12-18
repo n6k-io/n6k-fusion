@@ -232,7 +232,7 @@ fn governed(base: &Base, grants: &[GrantSpec], knows_clients: bool) -> Result<Ar
     if !knows_clients {
         governed
             .bind(&Context::default())
-            .map_err(|e| format!("{e}: only clients that sign in by OIDC have values"))?;
+            .map_err(|e| format!("{}: only clients that sign in by OIDC have values", e.logged))?;
     }
     if governed.tables().is_empty() && governed.rpcs().is_empty() {
         return Err("nothing of it is granted, or there is nothing in it".to_owned());

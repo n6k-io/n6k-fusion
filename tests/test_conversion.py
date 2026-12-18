@@ -366,3 +366,15 @@ def test_error_of_the_hosts_is_logged_with_its_traceback(
     with pytest.raises(duckdb.Error, match="KeyError"):
         run_within(db, "INSERT INTO db.t VALUES (1)")
     assert "deep_in_the_host" in caplog.text
+
+
+def test_text_that_is_not_a_number(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
+    database.table("t", lambda: pa.table({"id": pa.array([1], pa.int64())}))
+    with pytest.raises(duckdb.ConversionException, match="could not convert 'abc' to BIGINT"):
+        run_within(db, "SELECT id + 'abc' FROM db.t")
+
+
+def test_a_value_its_cast_cannot_hold(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
+    database.table("t", lambda: pa.table({"v": pa.array([1 << 40], pa.int64())}))
+    with pytest.raises(duckdb.ConversionException, match="1099511627776"):
+        run_within(db, "SELECT CAST(v AS INTEGER) FROM db.t")

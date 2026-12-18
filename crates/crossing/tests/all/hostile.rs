@@ -385,14 +385,25 @@ fn ctes_that_double_are_refused() {
     });
 }
 
-/// Each is 20 filters on the one before it: no part of the text is deep, but the last stands for 300.
+#[test]
+fn relations_nearly_as_deep_as_the_limit_are_read() {
+    run(async {
+        let served = served();
+        let filters =
+            (0..990).fold(plans::table(ITEMS), |input, _| plans::filter(input, plans::literal("boolean", true)));
+        Client::new(&served, &["db"]).await.alone(1, &plans::query(filters, 4)).await.unwrap();
+        still_serves(&served).await;
+    });
+}
+
+/// Each is 20 filters on the one before it: no part of the text is deep, but the last stands for 1200.
 #[test]
 fn ctes_that_deepen_are_refused() {
     run(async {
         let served = served();
         let filters =
             |cte| (0..20).fold(cte_ref(cte), |input, _| plans::filter(input, plans::literal("boolean", true)));
-        let body = (1..16).rev().fold(cte_ref(15), |body, cte| with_cte(cte, filters(cte - 1), body));
+        let body = (1..61).rev().fold(cte_ref(60), |body, cte| with_cte(cte, filters(cte - 1), body));
         let plan = plans::query(with_cte(0, plans::table(ITEMS), body), 4);
         let error = Client::new(&served, &["db"]).await.alone(1, &plan).await.unwrap_err();
         assert!(error.contains("too deep"), "{error}");

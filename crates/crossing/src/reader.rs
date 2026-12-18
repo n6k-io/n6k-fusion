@@ -54,8 +54,8 @@ use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
 /// How deep relations may be once a plan's CTEs stand where they are read: more could overflow the stack, which kills the
-/// process. Text holds no more: it may be 128 deep, and each takes two of those.
-const DEEPEST: usize = 64;
+/// process.
+const DEEPEST: usize = crate::plan::MAX_LEVELS;
 /// How many relations and expressions the CTEs may then stand for: one that reads another twice, and so on, doubles with
 /// each.
 const MOST_OF_CTES: usize = 100_000;

@@ -31,6 +31,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use n6k_fusion_core::context::Scope;
 use n6k_fusion_core::context::{self, Context};
 use n6k_fusion_core::database::{Database, Rpc};
+use n6k_fusion_core::grants::warn_aside;
 use n6k_fusion_core::memory::ClientMemory;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -346,7 +347,10 @@ impl Connection {
                 State::Opening => Some(format!("{name} is not open yet")),
                 State::Failed(why) => Some(why.clone()),
                 State::Open(database) => {
-                    session.database = bound(database, &self.context).map_err(|e| format!("{name}: {e}"))?;
+                    session.database = bound(database, &self.context).map_err(|e| {
+                        warn_aside(format!("a client may no longer use {name}: {}", e.logged));
+                        format!("{name}: {}", e.told)
+                    })?;
                     session.source = source;
                     None
                 }

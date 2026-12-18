@@ -226,7 +226,7 @@ pub trait Database: Any + Send + Sync {
     /// This database for one connection, given its `context`: `None` when the context changes
     /// nothing. An error refuses the connection's `OPEN` or, where this replaces a database it has open,
     /// its later statements and requests.
-    fn bind(&self, _context: &Context) -> Result<Option<Arc<dyn Database>>, String> {
+    fn bind(&self, _context: &Context) -> Result<Option<Arc<dyn Database>>, Unbound> {
         Ok(None)
     }
 
@@ -263,5 +263,25 @@ mod tests {
     fn filter_of_nothing_granted_keeps_no_row() {
         assert_eq!(Grant::All.filter(), None);
         assert_eq!(Grant::No.filter(), Some(&lit(false)));
+    }
+}
+
+/// Why a database is not for a connection: what the client is told, and the host's log, which may say more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unbound {
+    pub told: String,
+    pub logged: String,
+}
+
+impl From<String> for Unbound {
+    fn from(said: String) -> Self {
+        Self { told: said.clone(), logged: said }
+    }
+}
+
+impl Unbound {
+    /// As said of `what`: `what`, then this.
+    pub fn of(self, what: &str) -> Self {
+        Self { told: format!("{what} {}", self.told), logged: format!("{what} {}", self.logged) }
     }
 }
