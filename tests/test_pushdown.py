@@ -76,6 +76,8 @@ EDGE_QUERIES = [
     "SELECT s FROM {t} WHERE s NOT LIKE '%a%'",
     "SELECT x * 2, x + x, x - 1, x / 0 FROM {t}",
     "SELECT count(*), count(s), count(x), sum(x), avg(x), min(x), max(x), min(s), max(s) FROM {t}",
+    # DuckDB sends this as a LEFT join with no condition.
+    "SELECT s, (SELECT count(*) FROM {t} b WHERE b.s = a.s) FROM {t} a",
 ]
 
 # Accepted differences (docs/differences.md): (query, n6k-fusion's rows, DuckDB's rows).

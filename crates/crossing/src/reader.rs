@@ -20,17 +20,20 @@ use datafusion::logical_expr::{
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_read_rel, from_scalar_function,
-    from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_join_rel, from_read_rel,
+    from_scalar_function, from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
 use datafusion_substrait::substrait::proto::expression::ScalarFunction;
+use datafusion_substrait::substrait::proto::expression::literal::LiteralType;
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
+use datafusion_substrait::substrait::proto::expression::{Literal, RexType};
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
 use datafusion_substrait::substrait::proto::rel::RelType;
 use datafusion_substrait::substrait::proto::r#type::{I64, Kind, Nullability, UserDefined};
 use datafusion_substrait::substrait::proto::{
     Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, ReadRel, Rel, RelRoot, Type,
 };
+use datafusion_substrait::substrait::proto::{JoinRel, join_rel};
 
 use crate::error::LinkError;
 use crate::extension;
@@ -337,6 +340,17 @@ impl SubstraitConsumer for Reader<'_> {
         let read = from_substrait_rel(self, relation).await;
         self.progress().size.depth -= 1;
         read
+    }
+
+    /// DuckDB pairs every row of one side with every row of the other by a join with no condition, of any type; DataFusion
+    /// takes one only as an inner join.
+    async fn consume_join(&self, join: &JoinRel) -> Result<LogicalPlan> {
+        if join.expression.is_some() || join.r#type() == join_rel::JoinType::Inner {
+            return from_join_rel(self, join).await;
+        }
+        let always = Literal { literal_type: Some(LiteralType::Boolean(true)), ..Literal::default() };
+        let always = Expression { rex_type: Some(RexType::Literal(always)) };
+        from_join_rel(self, &JoinRel { expression: Some(Box::new(always)), ..join.clone() }).await
     }
 
     async fn consume_scalar_function(&self, call: &ScalarFunction, schema: &DFSchema) -> Result<Expr> {
