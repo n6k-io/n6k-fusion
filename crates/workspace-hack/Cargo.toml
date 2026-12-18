@@ -21,8 +21,13 @@ arrow = { version = "60", features = ["canonical_extension_types", "chrono-tz", 
 arrow-array = { version = "60", default-features = false, features = ["chrono-tz", "ffi"] }
 arrow-data = { version = "60", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "60", default-features = false, features = ["canonical_extension_types", "ffi", "serde"] }
+block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 bytes = { version = "1" }
-chrono = { version = "0.4" }
+chrono = { version = "0.4", features = ["serde"] }
+constant_time_eq = { version = "0.6" }
+crc32fast = { version = "1" }
+crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
+ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
 data-encoding = { version = "2" }
 datafusion = { version = "56" }
 datafusion-common = { version = "56", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql"] }
@@ -35,10 +40,15 @@ datafusion-optimizer = { version = "56", default-features = false, features = ["
 datafusion-physical-expr = { version = "56", default-features = false, features = ["recursive_protection"] }
 datafusion-physical-optimizer = { version = "56", default-features = false, features = ["recursive_protection"] }
 datafusion-sql = { version = "56", features = ["recursive_protection"] }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 either = { version = "1", features = ["use_std"] }
 foldhash = { version = "0.2" }
+form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", features = ["sink"] }
+getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown = { version = "0.17" }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+hybrid-array = { version = "0.4", default-features = false, features = ["alloc", "subtle", "zeroize"] }
 indexmap = { version = "2", features = ["serde"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
@@ -50,14 +60,23 @@ portable-atomic = { version = "1" }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
+simd-adler32 = { version = "0.3", default-features = false, features = ["std"] }
+smallvec = { version = "1", default-features = false, features = ["const_new"] }
 sqlparser = { version = "0.63", default-features = false, features = ["recursive-protection", "visitor"] }
+subtle = { version = "2", features = ["const-generics"] }
 tempfile = { version = "3" }
 thiserror = { version = "2" }
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "sync", "time"] }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
+tracing = { version = "0.1", features = ["log"] }
+tracing-core = { version = "0.1" }
 twox-hash = { version = "2", default-features = false, features = ["xxhash32", "xxhash64"] }
+zeroize = { version = "1", features = ["derive"] }
 
 [build-dependencies]
 bytes = { version = "1" }
@@ -74,43 +93,53 @@ regex = { version = "1" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
 semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit-mut"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 tempfile = { version = "3" }
 thiserror = { version = "2" }
+time-macros = { version = "0.2", default-features = false, features = ["formatting", "parsing"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
+openssl = { version = "0.10", features = ["vendored"] }
+openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
+simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
+openssl = { version = "0.10", features = ["vendored"] }
+openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
+simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 
 [target.aarch64-apple-darwin.dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+errno = { version = "0.3" }
 libc = { version = "0.2", features = ["extra_traits"] }
+nix = { version = "0.32", default-features = false, features = ["fs"] }
+simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
+errno = { version = "0.3" }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
-windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
+windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
-windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 ### END HAKARI SECTION

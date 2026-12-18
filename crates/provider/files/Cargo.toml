@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+calamine = { version = "0.40.0", features = ["dates"] }
+chrono = { version = "0.4.46", default-features = false }
 datafusion.workspace = true
 futures.workspace = true
 n6k-fusion-core.workspace = true
@@ -13,4 +15,5 @@ n6k-fusion-workspace-hack.workspace = true
 
 [dev-dependencies]
 n6k-fusion-testing.workspace = true
+rust_xlsxwriter = "0.106.0"
 tempfile = "3"

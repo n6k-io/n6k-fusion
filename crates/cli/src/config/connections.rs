@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
+use n6k_fusion_core::types::Type;
+use n6k_fusion_provider_files::TableSpec;
 use percent_encoding::percent_decode_str;
 use serde_yaml_ng::Value;
 use url::Url;
@@ -26,8 +28,7 @@ pub enum Connection {
         params: HashMap<String, String>,
         refresh: Refresh,
     },
-    /// `(schema, name, path)`s.
-    Files(Vec<(String, String, String)>),
+    Files(Vec<TableSpec>),
     N6k {
         url: String,
         token: String,
@@ -179,17 +180,41 @@ fn params(given: Vec<(&str, String)>) -> Result<HashMap<String, String>, String>
     Ok(params)
 }
 
-fn files_of(at: &str, fields: Fields, base: &Path) -> Result<Vec<(String, String, String)>, String> {
-    let files = fields.rest()?.into_iter().map(|(table, path)| {
+fn files_of(at: &str, fields: Fields, base: &Path) -> Result<Vec<TableSpec>, String> {
+    let files = fields.rest()?.into_iter().map(|(table, value)| {
         let (schema, name) = split_name(&table).map_err(|e| format!("{at}: {e}"))?;
-        let Value::String(path) = path else {
-            return Err(format!("{at}.{table} must be a path"));
+        let at = format!("{at}.{table}");
+        let mut spec = match value {
+            Value::String(path) => TableSpec::new(schema, name, path),
+            Value::Mapping(_) => {
+                let mut fields = Fields::new(&at, value)?;
+                let path = fields.required("path")?;
+                let mut spec = TableSpec::new(schema, name, path);
+                spec.sheet = fields.text("sheet")?;
+                if let Some(columns) = fields.take("columns") {
+                    spec.columns = columns_of(&fields.at("columns"), Fields::new(fields.at("columns"), columns)?)?;
+                }
+                fields.finish("path, sheet, columns")?;
+                spec
+            }
+            _ => return Err(format!("{at} must be a path, or a mapping of path, sheet and columns")),
         };
-        let path = base.join(path).to_string_lossy().into_owned();
-        Ok((schema, name, path))
+        spec.path = base.join(&spec.path).to_string_lossy().into_owned();
+        Ok(spec)
     });
     let files: Vec<_> = files.collect::<Result<_, _>>()?;
     if files.is_empty() { Err(format!("{at} has no tables")) } else { Ok(files) }
+}
+
+fn columns_of(at: &str, fields: Fields) -> Result<Vec<(String, Type)>, String> {
+    let columns = fields.rest()?.into_iter().map(|(column, of)| {
+        let Value::String(of) = of else {
+            return Err(format!("{at}.{column} must be a type, such as BIGINT"));
+        };
+        let of = of.parse().map_err(|e| format!("{at}.{column}: {e}"))?;
+        Ok((column, of))
+    });
+    columns.collect()
 }
 
 fn n6k_of(name: &str, at: &str, value: Value) -> Result<Connection, String> {
@@ -288,11 +313,34 @@ mod tests {
     }
 
     #[test]
+    fn a_file_may_have_a_sheet_and_column_types() {
+        let text = "a: { files: { t: { path: t.xlsx, sheet: S, columns: { year: INTEGER } } } }";
+        let Connection::Files(files) = one(text).unwrap() else { panic!("not files") };
+        let beside = Path::new("/etc/n6k").join("t.xlsx");
+        let t = TableSpec {
+            sheet: Some("S".to_owned()),
+            columns: vec![("year".to_owned(), "INTEGER".parse().unwrap())],
+            ..TableSpec::new("main", "t", beside.to_str().unwrap())
+        };
+        assert_eq!(files[0], t);
+        for (text, error) in [
+            ("a: { files: { t: { sheet: S } } }", "a.files.t.path is missing"),
+            ("a: { files: { t: { path: t, columns: { y: NOPE } } } }", "a.files.t.columns.y: "),
+            ("a: { files: { t: { path: t, columns: { y: 1 } } } }", "a.files.t.columns.y must be a type"),
+            ("a: { files: { t: { path: t, other: 1 } } }", "\"other\" is not one of path, sheet, columns"),
+            ("a: { files: { t: 1 } }", "a.files.t must be a path"),
+        ] {
+            let found = one(text).err().unwrap_or_else(|| panic!("{text} was taken"));
+            assert!(found.contains(error), "{text}: {found}");
+        }
+    }
+
+    #[test]
     fn files_are_beside_the_config() {
         let Connection::Files(files) = one("a: { files: { t: data/t.parquet, s.u: /u.parquet } }").unwrap() else {
             panic!("not files")
         };
-        let of = |s: &str, t: &str, p: &str| (s.to_owned(), t.to_owned(), p.to_owned());
+        let of = |s: &str, t: &str, p: &str| TableSpec::new(s, t, p);
         let beside = Path::new("/etc/n6k").join("data/t.parquet");
         assert_eq!(files, [of("main", "t", beside.to_str().unwrap()), of("s", "u", "/u.parquet")]);
     }

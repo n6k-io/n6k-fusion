@@ -6,7 +6,8 @@ use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::ArrowWriter;
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
-use n6k_fusion_provider_files::FilesDatabase;
+use n6k_fusion_core::types::Type;
+use n6k_fusion_provider_files::{FilesDatabase, TableSpec};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, batch, row, rows};
@@ -21,7 +22,7 @@ fn write(path: &Path, rows: &[Row]) {
 }
 
 async fn opened(name: &str, path: String) -> Result<FilesDatabase, String> {
-    FilesDatabase::open(vec![("main".to_owned(), name.to_owned(), path)]).await
+    FilesDatabase::open(vec![TableSpec::new("main", name, path)]).await
 }
 
 struct Files {
@@ -39,7 +40,7 @@ impl Provider for Files {
             write(&at(&format!("items/{n}.parquet")), half);
         }
         write(&at("hidden.parquet"), &[row(1, SECRET, 1.0, "x")]);
-        let table = |name: &str, path: &str| ("main".to_owned(), name.to_owned(), at(path).display().to_string());
+        let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
         let tables = vec![table("items", "items/*.parquet"), table("hidden", "hidden.parquet")];
         let database = Arc::new(FilesDatabase::open(tables).await.unwrap());
         Self { _directory: directory, database, rows: rows.to_vec() }
@@ -144,7 +145,7 @@ fn added_table_is_there_beside_the_rest() {
     run(async {
         let files = Files::make(&[row(1, "ann", 1.0, "x")]).await;
         let path = files._directory.path().join("hidden.parquet").display().to_string();
-        let add = |name: &str, path: &str| ("main".to_owned(), name.to_owned(), path.to_owned());
+        let add = |name: &str, path: &str| TableSpec::new("main", name, path);
         let more = files.database.with_table(add("more", &path)).await.unwrap();
         assert_eq!(names(&more), ["items", "hidden", "more"]);
         let (again, _) = more.reopened().await.unwrap().unwrap();
@@ -152,6 +153,255 @@ fn added_table_is_there_beside_the_rest() {
         for (bad, why) in [(add("more", &path), "already"), (add("none", "/none/*.parquet"), "no files")] {
             let error = more.with_table(bad).await.err().expect(why);
             assert!(error.contains(why), "{error}");
+        }
+    });
+}
+
+fn write_csv(path: &Path, rows: &[Row]) {
+    let mut writer = datafusion::arrow::csv::Writer::new(File::create(path).unwrap());
+    writer.write(&batch(rows)).unwrap();
+}
+
+/// Each of `sheets`, `(name, rows)`, has a first row of names; `None` is an empty cell.
+fn write_xlsx(path: &Path, sheets: &[(&str, Vec<Vec<Option<Cell>>>)]) {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    for (name, rows) in sheets {
+        let sheet = book.add_worksheet().set_name(*name).unwrap();
+        for (r, cells) in rows.iter().enumerate() {
+            for (c, cell) in cells.iter().enumerate() {
+                let (r, c) = (u32::try_from(r).unwrap(), u16::try_from(c).unwrap());
+                match cell {
+                    None => {}
+                    Some(Cell::Text(text)) => {
+                        sheet.write_string(r, c, text).unwrap();
+                    }
+                    Some(Cell::Number(number)) => {
+                        sheet.write_number(r, c, *number).unwrap();
+                    }
+                    Some(Cell::Bool(value)) => {
+                        sheet.write_boolean(r, c, *value).unwrap();
+                    }
+                    Some(Cell::Date(y, m, d, h)) => {
+                        let at = rust_xlsxwriter::ExcelDateTime::from_ymd(*y, *m, *d).unwrap();
+                        let at = at.and_hms(*h, 0, 0).unwrap();
+                        let format = rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd hh:mm");
+                        sheet.write_datetime_with_format(r, c, &at, &format).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    book.save(path).unwrap();
+}
+
+#[derive(Clone)]
+enum Cell {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Date(u16, u8, u8, u16),
+}
+
+fn text(value: &str) -> Option<Cell> {
+    Some(Cell::Text(value.to_owned()))
+}
+
+fn number(value: f64) -> Option<Cell> {
+    Some(Cell::Number(value))
+}
+
+fn items_sheet(rows: &[Row]) -> Vec<Vec<Option<Cell>>> {
+    let header = ["id", "name", "price", "cat"].into_iter().map(text).collect();
+    let cells = rows.iter().map(|(id, name, price, cat)| {
+        #[allow(clippy::cast_precision_loss)]
+        let id = number(*id as f64);
+        vec![id, name.as_deref().and_then(text), price.and_then(number), cat.as_deref().and_then(text)]
+    });
+    std::iter::once(header).chain(cells).collect()
+}
+
+struct Csv(Files);
+
+impl Provider for Csv {
+    async fn make(rows: &[Row]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let at = |name: &str| directory.path().join(name);
+        std::fs::create_dir(at("items")).unwrap();
+        for (n, half) in rows.chunks(rows.len().div_ceil(2).max(1)).enumerate() {
+            write_csv(&at(&format!("items/{n}.csv")), half);
+        }
+        write_csv(&at("hidden.csv"), &[row(1, SECRET, 1.0, "x")]);
+        let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
+        let tables = vec![table("items", "items/*.csv"), table("hidden", "hidden.csv")];
+        let database = Arc::new(FilesDatabase::open(tables).await.unwrap());
+        Self(Files { _directory: directory, database, rows: rows.to_vec() })
+    }
+
+    fn database(&self) -> Arc<dyn Database> {
+        self.0.database()
+    }
+
+    async fn stored(&self) -> Vec<Row> {
+        self.0.rows.clone()
+    }
+}
+
+struct Xlsx(Files);
+
+impl Provider for Xlsx {
+    async fn make(rows: &[Row]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let at = |name: &str| directory.path().join(name);
+        write_xlsx(&at("book.xlsx"), &[("other", vec![]), ("items", items_sheet(rows))]);
+        write_xlsx(&at("hidden.xlsx"), &[("hidden", items_sheet(&[row(1, SECRET, 1.0, "x")]))]);
+        let table = |name: &str, path: &str| TableSpec {
+            columns: vec![("price".to_owned(), "DOUBLE".parse().unwrap())],
+            ..TableSpec::new("main", name, at(path).display().to_string())
+        };
+        let items = TableSpec { sheet: Some("items".to_owned()), ..table("items", "book.xlsx") };
+        let database = Arc::new(FilesDatabase::open(vec![items, table("hidden", "hidden.xlsx")]).await.unwrap());
+        Self(Files { _directory: directory, database, rows: rows.to_vec() })
+    }
+
+    fn database(&self) -> Arc<dyn Database> {
+        self.0.database()
+    }
+
+    async fn stored(&self) -> Vec<Row> {
+        self.0.rows.clone()
+    }
+}
+
+mod csv {
+    use super::Csv;
+
+    n6k_fusion_testing::provider_contract!(Csv:
+        reads, select_filter_hides_rows, errors_of_a_read_do_not_tell_of_hidden_rows,
+        ungranted_table_is_unreachable, missing_context_refuses_the_open, clients_at_the_same_time_stay_apart,
+    );
+}
+
+mod xlsx {
+    use super::Xlsx;
+
+    n6k_fusion_testing::provider_contract!(Xlsx:
+        reads, select_filter_hides_rows, errors_of_a_read_do_not_tell_of_hidden_rows,
+        ungranted_table_is_unreachable, missing_context_refuses_the_open, clients_at_the_same_time_stay_apart,
+    );
+}
+
+fn types_of(database: &dyn Database, name: &str) -> Vec<(String, String)> {
+    let table = database.table("main", name).unwrap();
+    table.columns.iter().map(|c| (c.name.clone(), c.data_type.to_string())).collect()
+}
+
+fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+    of.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect()
+}
+
+#[test]
+fn types_of_a_sheet_are_of_its_values() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.xlsx");
+        let date = |d| Some(Cell::Date(2026, 1, d, 0));
+        let header = ["ints", "floats", "mixed", "bools", "dates", "moments", "blank"].map(text).to_vec();
+        let rows = vec![
+            header,
+            vec![
+                number(1.0),
+                number(1.5),
+                number(1.0),
+                Some(Cell::Bool(true)),
+                date(1),
+                Some(Cell::Date(2026, 1, 1, 9)),
+                None,
+            ],
+            vec![None, number(2.0), text("x"), Some(Cell::Bool(false)), None, date(2), None],
+        ];
+        write_xlsx(&path, &[("s", rows)]);
+        let database = opened("t", path.display().to_string()).await.unwrap();
+        let expected = [
+            ("ints", "BIGINT"),
+            ("floats", "DOUBLE"),
+            ("mixed", "VARCHAR"),
+            ("bools", "BOOLEAN"),
+            ("dates", "DATE"),
+            ("moments", "TIMESTAMP"),
+            ("blank", "VARCHAR"),
+        ];
+        assert_eq!(types_of(&database, "t"), pairs(&expected));
+    });
+}
+
+#[test]
+fn types_of_a_csv_file_are_of_its_values() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.csv");
+        std::fs::write(&path, "ints,floats,mixed,blank\n1,1.5,1,\n,2,x,\n").unwrap();
+        let database = opened("t", path.display().to_string()).await.unwrap();
+        let expected = [("ints", "BIGINT"), ("floats", "DOUBLE"), ("mixed", "VARCHAR"), ("blank", "VARCHAR")];
+        assert_eq!(types_of(&database, "t"), pairs(&expected));
+    });
+}
+
+#[test]
+fn columns_are_served_as_the_types_given() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let at = |name: &str| directory.path().join(name).display().to_string();
+        std::fs::write(at("t.csv"), "year,target,note\n2026,100,x\n").unwrap();
+        std::fs::write(at("bad.csv"), "id,name,price,cat\n1,a,1.5,c\n2,b,x,c\n").unwrap();
+        let typed = |path: &str, columns: &[(&str, &str)]| TableSpec {
+            columns: columns.iter().map(|(name, of)| ((*name).to_owned(), of.parse::<Type>().unwrap())).collect(),
+            ..TableSpec::new("main", "t", at(path))
+        };
+        let database = FilesDatabase::open(vec![typed("t.csv", &[("year", "INTEGER"), ("target", "BIGINT")])]);
+        let database = database.await.unwrap();
+        assert_eq!(types_of(&database, "t"), pairs(&[("year", "INTEGER"), ("target", "BIGINT"), ("note", "VARCHAR")]));
+
+        let error = FilesDatabase::open(vec![typed("t.csv", &[("none", "INTEGER")])]).await.err().unwrap();
+        assert!(error.contains("no column \"none\""), "{error}");
+
+        let bad = Arc::new(FilesDatabase::open(vec![typed("bad.csv", &[("price", "DOUBLE")])]).await.unwrap());
+        let served = serving([(
+            "d",
+            Arc::new(Governed::new(bad, vec![GrantSpec::new("main", "t", "select", None)]).unwrap()) as _,
+        )]);
+        let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
+        let error = client.alone(1, &plans::all_of(&["d", "main", "t"])).await.expect_err("x is not a DOUBLE");
+        assert!(error.to_string().contains("DOUBLE"), "{error}");
+    });
+}
+
+#[test]
+fn what_cannot_be_served_of_a_sheet_is_refused() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let at = |name: &str| directory.path().join(name).display().to_string();
+        write_xlsx(
+            Path::new(&at("t.xlsx")),
+            &[("s", vec![vec![text("a"), None, text("a")], vec![number(1.0), number(2.0), number(3.0)]])],
+        );
+        write_xlsx(Path::new(&at("dup.xlsx")), &[("s", vec![vec![text("a"), text("a")]])]);
+        write_xlsx(Path::new(&at("empty.xlsx")), &[("s", vec![])]);
+        std::fs::write(at("t.csv"), "a\n1\n").unwrap();
+        let sheet = |path: &str, sheet: &str| TableSpec {
+            sheet: Some(sheet.to_owned()),
+            ..TableSpec::new("main", "t", at(path))
+        };
+        for (spec, why) in [
+            (TableSpec::new("main", "t", at("*.xlsx")), "one file"),
+            (sheet("t.xlsx", "none"), "no sheet \"none\""),
+            (TableSpec::new("main", "t", at("t.xlsx")), "no name"),
+            (TableSpec::new("main", "t", at("dup.xlsx")), "two columns"),
+            (TableSpec::new("main", "t", at("empty.xlsx")), "empty"),
+            (sheet("t.csv", "s"), "only an xlsx file has sheets"),
+        ] {
+            let path = spec.path.clone();
+            let error = FilesDatabase::open(vec![spec]).await.err().unwrap_or_else(|| panic!("{path} was served"));
+            assert!(error.contains(why), "{path}: {error}");
         }
     });
 }

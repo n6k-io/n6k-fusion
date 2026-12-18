@@ -8,6 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 from helpers import EVERYTHING, connect, run_within, wait_until_open
 from n6k_fusion import Files, Server
+from n6k_fusion.files import FileTable
 
 MB = 1 << 20
 OWN = {"main.events": {"select": "tenant = $tenant"}}
@@ -23,7 +24,7 @@ def write(path: Path, **columns: Any) -> None:
 def serve(server: Server, host: str) -> Serve:
     """Serves ``main.events`` as ``d``, and gives a function that queries it as a tenant."""
 
-    def serve(path: Path | str, grants: dict[str, dict[str, Any]] = EVERYTHING) -> Callable[..., Any]:
+    def serve(path: Path | str | FileTable, grants: dict[str, dict[str, Any]] = EVERYTHING) -> Callable[..., Any]:
         server.add("d", Files({"main.events": path}, grants=grants))
 
         def ask(sql: str, tenant: int = 1) -> list[tuple[object, ...]]:
@@ -57,6 +58,13 @@ def test_partition_of_another_tenant_is_not_opened(tmp_path: Path, serve: Serve,
     assert ask("SELECT * FROM d.main.events ORDER BY id", 1) == [(1, "1"), (2, "1")]
     with pytest.raises(duckdb.Error):
         ask("SELECT * FROM d.main.events", 2)
+
+
+def test_csv_columns_are_served_as_the_types_given(tmp_path: Path, serve: Serve) -> None:
+    (tmp_path / "a.csv").write_text("year,target,tenant\n2026,100,1\n")
+    ask = serve({"path": tmp_path / "a.csv", "columns": {"year": "INTEGER"}})
+    assert ask("SELECT typeof(year), typeof(target) FROM d.main.events") == [("INTEGER", "BIGINT")]
+    assert ask("SELECT year, target FROM d.main.events") == [(2026, 100)]
 
 
 def test_new_file_is_read(tmp_path: Path, serve: Serve) -> None:
