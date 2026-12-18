@@ -8,7 +8,7 @@ use n6k_fusion_core::types::{Duration, Type};
 use pyo3::prelude::*;
 
 use super::InPython;
-use crate::column::{self, Cell, counted, does_not_fit, fitted, unit_of, wrong};
+use crate::column::{self, Cell, counted, does_not_fit, unit_of, wrong, wrong_value};
 use crate::kind::{Class, Kind};
 use crate::rows::{self, Values};
 
@@ -49,7 +49,7 @@ impl InPython for Duration {
     }
 
     fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {
-        let values = fitted(values, &MICROS)?;
+        let values = MICROS.fit_from(&Type::Duration(*self), values).map_err(wrong_value)?;
         let values = values.as_primitive::<DurationMicrosecondType>();
         let delta = py.import("datetime")?.getattr("timedelta")?;
         rows::each(py, values, |at| delta.call1((0, 0, values.value(at))))

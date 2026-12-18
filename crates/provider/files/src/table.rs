@@ -8,7 +8,7 @@ use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTable
 use datafusion::execution::SessionState;
 use futures::TryStreamExt;
 use n6k_fusion_core::database::TableInfo;
-use n6k_fusion_core::types::Columns;
+use n6k_fusion_core::types::{Columns, Type};
 
 const PARQUET: &str = "parquet";
 
@@ -70,7 +70,8 @@ impl Table {
     /// Whether a value may not fit the type its column is served as.
     pub fn reading_can_fail(&self) -> bool {
         self.files.schema().fields().iter().zip(self.info.columns.arrow().fields()).any(|(held, served)| {
-            held.data_type() != served.data_type() && !matches!(served.data_type(), DataType::Utf8 | DataType::Binary)
+            let lossless = matches!(Type::try_from(served.as_ref()), Ok(Type::Text | Type::Binary));
+            held.data_type() != served.data_type() && !lossless
         })
     }
 }

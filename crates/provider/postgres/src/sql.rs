@@ -509,7 +509,7 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
                 unsupported("a subquery here")
             }
             Expr::Literal(value, metadata) if !value.is_null() => literal(value, metadata),
-            Expr::Cast(cast) if !types::has(cast.field.data_type()) => {
+            Expr::Cast(cast) if Type::try_from(cast.field.as_ref()).is_ok_and(|of| !types::has(&of)) => {
                 unsupported(format!("the type {}", cast.field.data_type()))
             }
             Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported(format!("the expression {e}")),
@@ -536,10 +536,13 @@ fn literal(value: ScalarValue, metadata: Option<FieldMetadata>) -> Result<Transf
         Some(Constant::Text(text)) => return Ok(Transformed::yes(Expr::Literal(ScalarValue::Utf8(Some(text)), None))),
         None => {}
     }
-    if types::has(&value.data_type()) {
+    let Ok(of) = of else {
+        return Ok(Transformed::no(literal(value)));
+    };
+    if types::has(&of) {
         return Ok(Transformed::no(literal(value)));
     }
-    match types::exactly(&value)? {
+    match types::exactly(&value, &of)? {
         Some(same) => self::literal(same, None).map(|made| Transformed::yes(made.data)),
         None => unsupported(format!("the value {value}")),
     }

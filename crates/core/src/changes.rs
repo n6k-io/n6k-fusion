@@ -12,7 +12,7 @@ use datafusion::catalog::memory::MemTable;
 use datafusion::common::{DFSchema, JoinType};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::{Expr, lit};
+use datafusion::logical_expr::{Expr, ExprSchemable, lit};
 use datafusion::optimizer::Optimizer;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
@@ -289,7 +289,8 @@ impl Pairs {
                     schema.fields().iter().enumerate().map(|(i, field)| match values.get(field.name().as_str()) {
                         Some(value) => {
                             let values = self.evaluate(value, &pairs)?;
-                            let fitted = Type::try_from(field.as_ref()).and_then(|of| of.fit(&values));
+                            let (_, given) = value.to_field(&self.schema)?;
+                            let fitted = Type::try_from(field.as_ref()).and_then(|of| of.fit_of(&given, &values));
                             Ok(fitted.map_err(|error| ColumnError { column: field.name().clone(), error })?)
                         }
                         None => Ok(otherwise(i)),

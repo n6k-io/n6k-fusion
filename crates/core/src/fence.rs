@@ -4,7 +4,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, ScalarValue};
@@ -181,7 +180,6 @@ pub fn plan_can_fail(plan: &LogicalPlan, scan_fails: &dyn Fn(&TableScan) -> Resu
 
 /// Unless everything in `expr` is known not to fail on any row.
 pub fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
-    let is_text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
     let safe = |e: &Expr| match e {
         Expr::Column(_)
         | Expr::Literal(..)
@@ -221,20 +219,15 @@ pub fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
                 && matches!(&*like.pattern, Expr::Literal(ScalarValue::Utf8(Some(p)), _) if !p.contains('\\'))
         }
         Expr::ScalarFunction(call) => ["upper", "lower"].contains(&call.name()),
-        Expr::Cast(cast) => match cast.expr.get_type(schema) {
-            Ok(from) => {
-                let to = cast.field.data_type();
-                let of = |held: &DataType| Type::try_from(&Field::new("", held.clone(), true));
-                let widens = match (of(&from), of(to)) {
-                    // The nearest there is.
-                    (Ok(Type::Int(_)), Ok(Type::Float(Float::F64))) => true,
-                    (Ok(from), Ok(to)) => from.widens_to(&to),
-                    _ => false,
-                };
-                from == *to || is_text(to) || widens
+        Expr::Cast(cast) => {
+            let from = cast.expr.to_field(schema).map(|(_, from)| Type::try_from(from.as_ref()));
+            match (from, Type::try_from(cast.field.as_ref())) {
+                // The nearest there is.
+                (Ok(Ok(Type::Int(_))), Ok(Type::Float(Float::F64))) => true,
+                (Ok(Ok(from)), Ok(to)) => from == to || to == Type::Text || from.widens_to(&to),
+                _ => false,
             }
-            Err(_) => false,
-        },
+        }
         _ => false,
     };
     expr.exists(|e| Ok(!safe(e))).unwrap_or(true)

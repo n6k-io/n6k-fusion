@@ -171,9 +171,9 @@ pub fn sendable(of: &Type) -> Option<Type> {
     in_postgres(of).sendable()
 }
 
-/// Whether Postgres has the type, as far as that is known: it takes `TIMESTAMP_NS` for its own, and rounds.
-pub fn has(data_type: &DataType) -> bool {
-    type_of(data_type).map_or(true, |of| sendable(&of) == Some(of))
+/// Whether Postgres has the type: it takes `TIMESTAMP_NS` for its own, and rounds.
+pub fn has(of: &Type) -> bool {
+    sendable(of).as_ref() == Some(of)
 }
 
 /// How a constant is written for Postgres where DataFusion's own would not do.
@@ -196,12 +196,11 @@ pub fn constant(value: &ScalarValue, of: &Type) -> Result<Option<Constant>> {
     Ok(of.constant(value.as_ref()).map_err(DataFusionError::Plan)?.map(Constant::Cast))
 }
 
-/// `value` as a type Postgres has, if one holds it.
-pub fn exactly(value: &ScalarValue) -> Result<Option<ScalarValue>> {
+/// `value`, of type `of`, as a type Postgres has, if one holds it.
+pub fn exactly(value: &ScalarValue, of: &Type) -> Result<Option<ScalarValue>> {
     let held = value.to_array()?;
-    let nearest = sendable(&type_of(held.data_type())?);
-    let fitted = Type::Int(Int::I64).fit(&held).ok().filter(|_| held.data_type().is_integer());
-    let fitted = fitted.or_else(|| nearest?.fit(&held).ok());
+    let fitted = Type::Int(Int::I64).fit_from(of, &held).ok().filter(|_| matches!(of, Type::Int(_)));
+    let fitted = fitted.or_else(|| sendable(of)?.fit_from(of, &held).ok());
     fitted.map(|fitted| ScalarValue::try_from_array(&fitted, 0)).transpose()
 }
 

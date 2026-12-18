@@ -557,7 +557,7 @@ fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option
                 if batch.column(i).logical_null_count() < batch.num_rows() {
                     column.writable()?;
                 }
-                let fitted = column.data_type.fit(batch.column(i));
+                let fitted = column.data_type.fit_of(batch.schema_ref().field(i), batch.column(i));
                 Ok(fitted.map_err(|error| ColumnError { column: column.name.clone(), error })?)
             }
             None => Ok(new_null_array(&column.data_type.storage(), batch.num_rows())),

@@ -108,7 +108,9 @@ impl<'a> Writer<'a> {
                             (format!("c{i}"), sent_as(&to).map_err(refused)?, to)
                         }
                     };
-                    let values = to.fit(values).map_err(|error| ColumnError { column: name.clone(), error })?;
+                    let values = to
+                        .fit_of(rows.schema.field(i), values)
+                        .map_err(|error| ColumnError { column: name.clone(), error })?;
                     types.push(to.field("", true));
                     arrays.push_column(&pg_type, values.as_ref(), &to).map_err(|e| e.of_column(&name))?;
                 }

@@ -11,8 +11,8 @@ const NAMED: &[(&str, &[&str])] = &[
     ("core/src/align.rs", &["Decimal", "Int", "Text"]),
     // Which calls DuckDB and DataFusion answer alike, by the types of their arguments.
     ("core/src/functions.rs", &["Date", "Float", "Int", "Text"]),
-    // Whole numbers beside doubles fail in ways the fence must know.
-    ("core/src/fence.rs", &["Float", "Int"]),
+    // Whole numbers beside doubles fail in ways the fence must know, and a cast to text fails on none.
+    ("core/src/fence.rs", &["Float", "Int", "Text"]),
     // A column read as text is cast to text.
     ("core/src/unsupported.rs", &["Text"]),
     ("crossing/src/connection/request.rs", &["Text"]),
@@ -20,8 +20,10 @@ const NAMED: &[(&str, &[&str])] = &[
     ("provider/n6k/src/write.rs", &["Text"]),
     // A remote's double may not hold all a numeric's digits.
     ("provider/n6k/src/lib.rs", &["Float"]),
-    // A remote counts in 64 bits.
-    ("provider/n6k/src/plan.rs", &["Int"]),
+    // A remote counts in 64 bits, and casts numbers to doubles and text as this server does.
+    ("provider/n6k/src/plan.rs", &["Float", "Int", "Text"]),
+    // Any value read from a file is held exactly as text or bytes.
+    ("provider/files/src/table.rs", &["Binary", "Text"]),
     // Postgres is sent a list column as its elements, and the rows they are of.
     ("provider/postgres/src/write.rs", &["List"]),
     // Python's `list[...]` names a list type.
@@ -85,4 +87,22 @@ fn shared_files_name_only_the_types_they_must() {
         }
     }
     assert!(wrong.is_empty(), "say these in the type's own files:\n{}", wrong.join("\n"));
+}
+
+/// A field made from an Arrow type alone does not say a labelled type.
+#[test]
+fn shared_files_take_types_from_fields() {
+    let root = crates().canonicalize().unwrap();
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let mut wrong = Vec::new();
+    for file in files {
+        let relative = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let text = fs::read_to_string(&file).unwrap();
+        let text = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        if text.contains("try_from(&Field::new(") {
+            wrong.push(relative);
+        }
+    }
+    assert!(wrong.is_empty(), "take the type from the values' own field:\n{}", wrong.join("\n"));
 }

@@ -23,13 +23,9 @@ pub fn nullable(kind: &str) -> Json {
     json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } })
 }
 
-pub fn is_text(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
-}
-
 /// In a plan.
-pub fn substrait(data_type: &DataType) -> Result<Json, TypeError> {
-    Type::try_from(&Field::new("", data_type.clone(), true)).map(|of| said(&of))
+pub fn substrait(field: &Field) -> Result<Json, TypeError> {
+    Type::try_from(field).map(|of| said(&of))
 }
 
 /// An `ENUM` from how DuckDB writes a type in a field's metadata; `None` for any other.

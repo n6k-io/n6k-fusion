@@ -31,7 +31,11 @@ pub fn does_not_fit<T>(to: &Type) -> PyResult<T> {
 }
 
 pub fn fitted(values: &ArrayRef, to: &Type) -> PyResult<ArrayRef> {
-    to.fit(values).map_err(|e| PyValueError::new_err(e.to_string()))
+    to.fit(values).map_err(wrong_value)
+}
+
+pub fn wrong_value(error: TypeError) -> PyErr {
+    PyValueError::new_err(error.to_string())
 }
 
 fn kind(value: &Bound<'_, PyAny>) -> PyResult<&'static Kind> {

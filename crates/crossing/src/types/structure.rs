@@ -2,7 +2,7 @@ use datafusion::arrow::array::{ArrayRef, AsArray};
 use n6k_fusion_core::types::{Fields, Type, TypeError};
 use serde_json::Value as Json;
 
-use super::{InPlan, named, sent, to_client};
+use super::{InPlan, body, named, sent, to_client};
 
 impl InPlan for Fields {
     /// Substrait's own has no names for its fields.
@@ -22,4 +22,11 @@ impl InPlan for Fields {
             Type::Struct(fields.into_iter().map(called).collect())
         })
     }
+}
+
+/// With names, it is a table's columns.
+pub(super) fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
+    body(node, "struct")
+        .filter(|_| node.get("names").is_none())
+        .map(|_| Err(TypeError::Unsupported("a STRUCT without names".to_owned())))
 }

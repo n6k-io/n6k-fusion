@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
@@ -16,14 +17,14 @@ use datafusion::logical_expr::{
 };
 use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::split;
-use n6k_fusion_core::types::{Column as ServedColumn, Columns, Int, Type};
+use n6k_fusion_core::types::{Column as ServedColumn, Columns, Float, Int, Type};
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
 use n6k_fusion_crossing::types::{cast, constant, said};
 use serde_json::{Value as Json, json};
 
-use crate::types::{self, is_text, nullable, substrait};
+use crate::types::{self, nullable, substrait};
 
 /// The calls a remote has, as `(name, argument types)`. Names are in DuckDB's spelling.
 pub type Calls = HashSet<(String, Vec<Type>)>;
@@ -199,7 +200,7 @@ impl<'a> Writer<'a> {
         })
     }
 
-    pub fn call(&mut self, name: &str, returns: &DataType, arguments: Vec<Json>) -> Result<Json> {
+    pub fn call(&mut self, name: &str, returns: &Field, arguments: Vec<Json>) -> Result<Json> {
         let arguments: Vec<Json> = arguments.into_iter().map(|a| json!({ "value": a })).collect();
         let reference = self.declare_function(name);
         Ok(json!({ "scalarFunction": {
@@ -208,7 +209,7 @@ impl<'a> Writer<'a> {
     }
 
     fn boolean_call(&mut self, name: &str, arguments: Vec<Json>) -> Result<Json> {
-        self.call(name, &DataType::Boolean, arguments)
+        self.call(name, &Field::new("", DataType::Boolean, true), arguments)
     }
 
     pub fn all_of(&mut self, mut conditions: Vec<Json>) -> Result<Json> {
@@ -420,7 +421,7 @@ impl<'a> Writer<'a> {
             NullEquality::NullEqualsNull => "is_not_distinct_from",
         };
         for (l, r) in &join.on {
-            require_same_type(&l.get_type(join.left.schema())?, &r.get_type(join.right.schema())?)?;
+            require_same_type(&l.to_field(join.left.schema())?.1, &r.to_field(join.right.schema())?.1)?;
             let l = self.over(std::slice::from_ref(l), &join.left)?.remove(0);
             let r = self.over(std::slice::from_ref(r), &join.right)?.remove(0);
             let (near, mut far) = if swapped { (r, l) } else { (l, r) };
@@ -476,7 +477,7 @@ impl<'a> Writer<'a> {
         } else {
             params.args.iter().map(|a| self.expression(a, scope)).collect::<Result<Vec<_>>>()?
         };
-        let returns = Expr::AggregateFunction(call.clone()).get_type(scope.schema)?;
+        let (_, returns) = Expr::AggregateFunction(call.clone()).to_field(scope.schema)?;
         let reference = self.declare_function(name);
         Ok(json!({
             "functionReference": reference,
@@ -573,14 +574,14 @@ impl<'a> Writer<'a> {
     }
 
     fn expression_unchecked(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
-        let of = |e: &Expr| e.get_type(scope.schema);
+        let of = |e: &Expr| e.to_field(scope.schema).map(|(_, field)| field.as_ref().clone());
         match expr {
             Expr::Alias(alias) => self.expression_unchecked(&alias.expr, scope),
             Expr::Column(column) => match scope.place {
                 Some(place) => place(column),
                 None => Ok(field(scope.schema.index_of_column(column)?)),
             },
-            Expr::Literal(value, _) => literal(value),
+            Expr::Literal(value, metadata) => literal(value, metadata.as_ref()),
             Expr::Not(e) => {
                 let e = self.expression_unchecked(e, scope)?;
                 self.boolean_call("not", vec![e])
@@ -657,13 +658,17 @@ impl<'a> Writer<'a> {
                 Ok(json!({ "ifThen": whole }))
             }
             Expr::Cast(c) => {
-                let (from, to) = (of(&c.expr)?, c.field.data_type());
+                let (from, to) = (of(&c.expr)?, &c.field);
                 let input = self.expression_unchecked(&c.expr, scope)?;
-                if from == *to || is_text(&from) && is_text(to) {
+                let (from_type, to_type) = (Type::try_from(&from), Type::try_from(to.as_ref()));
+                let (Ok(from_type), Ok(to_type)) = (from_type, to_type) else {
+                    return unsupported(format!("a cast of {} to {}", from.data_type(), to.data_type()));
+                };
+                if from_type == to_type {
                     return Ok(input);
                 }
-                if !casts_alike_everywhere(&from, to) {
-                    return unsupported(format!("a cast of {from} to {to}"));
+                if !casts_alike_everywhere(&from_type, &to_type) {
+                    return unsupported(format!("a cast of {from_type} to {to_type}"));
                 }
                 Ok(cast(input, &type_of(to)?))
             }
@@ -678,8 +683,8 @@ impl<'a> Writer<'a> {
     }
 }
 
-fn type_of(data_type: &DataType) -> Result<Json> {
-    substrait(data_type).or_else(|_| unsupported(format!("the type {data_type}")))
+fn type_of(field: &Field) -> Result<Json> {
+    substrait(field).or_else(|_| unsupported(format!("the type {}", field.data_type())))
 }
 
 fn place_of(names: &[String], name: &str) -> Result<Json> {
@@ -691,21 +696,24 @@ fn scope_of(input: &LogicalPlan) -> Scope<'_> {
     Scope { place: None, schema: input.schema() }
 }
 
-fn require_same_type(left: &DataType, right: &DataType) -> Result<()> {
-    if left == right || is_text(left) && is_text(right) {
-        return Ok(());
+fn require_same_type(left: &Field, right: &Field) -> Result<()> {
+    match (Type::try_from(left), Type::try_from(right)) {
+        (Ok(left), Ok(right)) if left == right => Ok(()),
+        _ => unsupported(format!("{} beside {}", left.data_type(), right.data_type())),
     }
-    unsupported(format!("{left} beside {right}"))
 }
 
 /// A cast that fails on no value, and gives the same one everywhere.
-fn casts_alike_everywhere(from: &DataType, to: &DataType) -> bool {
-    use DataType::{Float32, Float64, Int8, Int16, Int32, Int64};
-    let whole = |t: &DataType| [Int8, Int16, Int32, Int64].iter().position(|i| i == t);
+fn casts_alike_everywhere(from: &Type, to: &Type) -> bool {
+    let signed = [Int::I8, Int::I16, Int::I32, Int::I64];
+    let whole = |of: &Type| match of {
+        Type::Int(int) => signed.iter().position(|i| i == int),
+        _ => None,
+    };
     match (whole(from), whole(to)) {
         (Some(from), Some(to)) => from < to,
-        (Some(_), None) => *to == Float64 || is_text(to),
-        _ => *from == Float32 && *to == Float64,
+        (Some(_), None) => *to == Type::Float(Float::F64) || *to == Type::Text,
+        _ => *from == Type::Float(Float::F32) && *to == Type::Float(Float::F64),
     }
 }
 
@@ -734,12 +742,18 @@ fn shift(node: &mut Json, offset: usize) {
     }
 }
 
-fn literal(value: &ScalarValue) -> Result<Json> {
+/// `metadata` labels it as its type, where its Arrow type alone does not tell it.
+fn literal(value: &ScalarValue, metadata: Option<&FieldMetadata>) -> Result<Json> {
     let data_type = value.data_type();
+    let field = Field::new("", data_type.clone(), true);
+    let field = match metadata {
+        Some(metadata) => field.with_metadata(metadata.to_hashmap()),
+        None => field,
+    };
     if value.is_null() {
-        return Ok(json!({ "literal": { "null": type_of(&data_type)? } }));
+        return Ok(json!({ "literal": { "null": type_of(&field)? } }));
     }
-    let of = Type::try_from(&Field::new("", data_type.clone(), true)).ok();
+    let of = Type::try_from(&field).ok();
     match of.map(|of| Ok::<_, DataFusionError>(constant(&of, &value.to_array()?))).transpose()?.flatten() {
         Some(constant) => Ok(constant),
         None => unsupported(format!("a {data_type} literal")),

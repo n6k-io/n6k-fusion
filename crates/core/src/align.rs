@@ -66,9 +66,9 @@ fn same_value(value: &ScalarValue, of: &Type, to: &Type) -> Option<ScalarValue> 
         return Some(value.clone());
     }
     let held = value.to_array().ok().filter(|_| to.takes_constant(of))?;
-    let made = to.fit(&held).ok()?;
-    // `fit` gives the nearest float.
-    if of.rounds() && of.fit(&made).ok()? != held {
+    let made = to.fit_from(of, &held).ok()?;
+    // `fit_from` gives the nearest float.
+    if of.rounds() && of.fit_from(to, &made).ok()? != held {
         return None;
     }
     ScalarValue::try_from_array(&made, 0).ok()

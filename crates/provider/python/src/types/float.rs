@@ -8,7 +8,7 @@ use pyo3::types::PyFloat;
 
 use super::InPython;
 use super::int::INT;
-use crate::column::{self, Cell, does_not_fit, fitted};
+use crate::column::{self, Cell, does_not_fit, wrong_value};
 use crate::kind::Kind;
 use crate::rows::{self, Values};
 
@@ -31,7 +31,7 @@ impl InPython for Float {
     }
 
     fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {
-        let values = fitted(values, &Type::Float(Self::F64))?;
+        let values = Type::Float(Self::F64).fit_from(&Type::Float(*self), values).map_err(wrong_value)?;
         let values = values.as_primitive::<Float64Type>();
         rows::each(py, values, |at| Ok(values.value(at).into_pyobject(py)?.into_any()))
     }

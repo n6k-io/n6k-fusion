@@ -29,6 +29,11 @@ impl Cast {
 }
 
 impl Type {
+    /// `values`, of type `from`, as this.
+    pub fn fit_from(&self, from: &Type, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
+        Cast::new(from, self)?.apply(values)
+    }
+
     /// `values` as this, or an error if that would change one.
     /// Values held as this holds its own are taken for it: their Arrow type alone may not say what they are.
     pub fn fit(&self, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
@@ -39,7 +44,7 @@ impl Type {
     }
 
     /// `fit`, of values whose field may say more than how they are held.
-    pub(super) fn fit_of(&self, field: &Field, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
+    pub fn fit_of(&self, field: &Field, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
         Cast::new(&Type::try_from(field)?, self)?.apply(values)
     }
 

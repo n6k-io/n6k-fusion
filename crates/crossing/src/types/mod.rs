@@ -18,7 +18,6 @@ mod timestamp_tz;
 mod uuid;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
-use datafusion::arrow::datatypes::TimeUnit;
 use datafusion_substrait::substrait::proto::r#type::{UserDefined, parameter::Parameter};
 use serde_json::{Value as Json, json};
 
@@ -111,27 +110,21 @@ fn literal(kind: &str, value: Json) -> Json {
 }
 
 /// What `node` is, if it is a type that DataFusion does not read as a client means it: one Substrait has none for, which
-/// is given by name, or a `time`, `timestamp` or `timestampTz`, deprecated and all in microseconds, of which it refuses
-/// the first and last and takes `timestamp` for seconds.
+/// is given by name, or one in `UNREAD`.
 pub fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
     if let Some(name) = node.pointer("/userDefined/typeParameters/0/string") {
         return Some(name.as_str()?.parse());
     }
-    let is = |kind: &str| node.get(kind).is_some_and(|body| body.get("nullability").is_some());
-    if is("time") {
-        Some(Ok(Type::Time))
-    } else if is("timestamp") {
-        Some(Ok(Type::Timestamp(TimeUnit::Microsecond)))
-    } else if is("timestampTz") {
-        Some(Ok(Type::TimestampTz))
-    } else if is("uuid") {
-        Some(Ok(Type::Uuid))
-    } else if is("struct") && node.get("names").is_none() {
-        // Its fields have no names. With names, it is a table's columns.
-        Some(Err(TypeError::Unsupported("a STRUCT without names".to_owned())))
-    } else {
-        None
-    }
+    UNREAD.iter().find_map(|unread| unread(node))
+}
+
+type Unread = fn(&Json) -> Option<Result<Type, TypeError>>;
+
+const UNREAD: &[Unread] = &[time::unread, timestamp::unread, timestamp_tz::unread, uuid::unread, structure::unread];
+
+/// `node`'s body if it is a `kind`.
+fn body<'a>(node: &'a Json, kind: &str) -> Option<&'a Json> {
+    node.get(kind).filter(|body| body.get("nullability").is_some())
 }
 
 /// One Substrait has, with what else it says of it.

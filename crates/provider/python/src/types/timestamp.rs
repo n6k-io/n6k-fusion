@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 
 use super::InPython;
 use super::moments::{datetimes, moment};
-use crate::column::{self, Cell, DECLARE, fitted, wrong};
+use crate::column::{self, Cell, DECLARE, wrong, wrong_value};
 use crate::kind::{Class, Kind};
 use crate::rows::Values;
 
@@ -41,7 +41,9 @@ impl InPython for TimeUnit {
     }
 
     fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {
-        datetimes(py, &fitted(values, &Type::Timestamp(Self::Microsecond))?, false)
+        let values =
+            Type::Timestamp(Self::Microsecond).fit_from(&Type::Timestamp(*self), values).map_err(wrong_value)?;
+        datetimes(py, &values, false)
     }
 
     fn takes_numpy(&self, kind: char) -> bool {

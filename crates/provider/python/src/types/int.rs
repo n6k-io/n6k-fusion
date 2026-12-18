@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyInt;
 
 use super::InPython;
-use crate::column::{self, Cell, does_not_fit, fitted};
+use crate::column::{self, Cell, does_not_fit, wrong_value};
 use crate::kind::Kind;
 use crate::rows::{self, Values};
 
@@ -35,7 +35,7 @@ impl InPython for Int {
             let values = values.as_primitive::<UInt64Type>();
             return rows::each(py, values, |at| Ok(values.value(at).into_pyobject(py)?.into_any()));
         }
-        let values = fitted(values, &Type::Int(Self::I64))?;
+        let values = Type::Int(Self::I64).fit_from(&Type::Int(*self), values).map_err(wrong_value)?;
         let values = values.as_primitive::<Int64Type>();
         rows::each(py, values, |at| Ok(values.value(at).into_pyobject(py)?.into_any()))
     }

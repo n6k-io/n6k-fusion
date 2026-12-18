@@ -4,7 +4,7 @@
 //!
 //! Names are DuckDB's spelling (`*`, `~~`, `count_star`).
 
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::Field;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::error::{DataFusionError, Result};
@@ -76,9 +76,8 @@ const WINDOWS: &[&str] = &[
 ];
 
 /// The name of a type, whether it is supported or not.
-fn sql_type(data_type: &DataType) -> String {
-    let of = Type::try_from(&Field::new("", data_type.clone(), true));
-    of.map_or_else(|_| data_type.to_string(), |of| of.to_string())
+fn sql_type(field: &Field) -> String {
+    Type::try_from(field).map_or_else(|_| field.data_type().to_string(), |of| of.to_string())
 }
 
 struct Undeclared<'a, F> {
@@ -145,11 +144,10 @@ impl<F: Fn(&str, &[Type]) -> bool> Undeclared<'_, F> {
             },
             other => return Ok(Some(other.variant_name().to_owned())),
         };
-        let args = args.iter().map(|a| a.get_type(self.schema)).collect::<Result<Vec<_>>>()?;
-        let types =
-            args.iter().map(|a| Type::try_from(&Field::new("", a.clone(), true))).collect::<Result<Vec<_>, _>>();
+        let args = args.iter().map(|a| Ok(a.to_field(self.schema)?.1)).collect::<Result<Vec<_>>>()?;
+        let types = args.iter().map(|a| Type::try_from(a.as_ref())).collect::<Result<Vec<_>, _>>();
         let known = types.is_ok_and(|types| (self.has)(name, &types));
-        Ok((!known).then(|| format!("{name}({})", args.iter().map(sql_type).collect::<Vec<_>>().join(", "))))
+        Ok((!known).then(|| format!("{name}({})", args.iter().map(|a| sql_type(a)).collect::<Vec<_>>().join(", "))))
     }
 }
 
