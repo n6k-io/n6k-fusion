@@ -1,5 +1,5 @@
 //! A client's LIKE has no escape character unless `compat_escape` names one (IMPLEMENTING.md, Function options).
-//! DataFusion and Postgres both read `\` as one, so each pattern is written again for them.
+//! Each is written again with `\` as its stated escape character, which DataFusion reads before any provider does.
 
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -15,7 +15,7 @@ fn invalid(message: impl Into<String>) -> DataFusionError {
     ProviderError::of(ErrorKind::Other, message)
 }
 
-pub const ESCAPE: &str = "compat_escape";
+pub use crate::connection::COMPAT_ESCAPE as ESCAPE;
 
 /// The escape character `call` states, of the function `name`.
 pub fn escape_of(name: &str, call: &ScalarFunction) -> Result<Option<char>> {
@@ -84,6 +84,7 @@ pub fn expr_backslashed(expr: Expr) -> Result<Transformed<Expr>> {
                 return Err(ProviderError::of(ErrorKind::NotImplemented, said));
             }
         };
+        like.escape_char = Some('\\');
         Ok(Transformed::yes(Expr::Like(like)))
     })
 }
@@ -131,5 +132,23 @@ mod tests {
         }
         assert!(backslashed("a!", Some('!')).is_err());
         assert!(backslashed("a\\", Some('\\')).is_err());
+    }
+
+    #[test]
+    fn every_like_states_its_escape() {
+        use datafusion::logical_expr::{col, expr::Like};
+        let like = |pattern: Expr, escape_char| {
+            Expr::Like(Like::new(false, Box::new(col("s")), Box::new(pattern), escape_char, false))
+        };
+        for (given, escape, written) in [
+            (lit("%\\%"), None, lit("%\\\\%")),
+            (lit("a!%"), Some('!'), lit("a\\%")),
+            (col("p"), None, replace(col("p"), lit("\\"), lit("\\\\"))),
+            (col("p"), Some('\\'), col("p")),
+        ] {
+            let done = expr_backslashed(like(given.clone(), escape)).unwrap().data;
+            assert_eq!(done, like(written, Some('\\')), "{given} {escape:?}");
+        }
+        assert!(expr_backslashed(like(col("p"), Some('!'))).is_err());
     }
 }

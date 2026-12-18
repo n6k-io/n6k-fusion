@@ -5,19 +5,13 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::memory::MemTable;
 use datafusion::catalog::{Session as DataFusionSession, TableProvider};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::{Expr, TableType};
-use datafusion::optimizer::Optimizer;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_federation::{FederationOptimizerRule, FederationOptions};
+use datafusion::prelude::SessionContext;
 
 use crate::stream::MAX_FRAME_ROWS;
-use n6k_fusion_core::checked::Checked;
 use n6k_fusion_core::context;
 use n6k_fusion_core::database::{Database, TableInfo};
-use n6k_fusion_core::fence;
-use n6k_fusion_core::memory::{self, CountWindows};
 use n6k_fusion_core::split::{self, Part};
 use n6k_fusion_core::transaction::Transactions;
 use n6k_fusion_core::types::Columns;
@@ -46,21 +40,7 @@ impl Session {
         gone: Vec<(String, String)>,
         transactions: Option<&Arc<Transactions>>,
     ) -> Result<Self> {
-        let config =
-            SessionConfig::new().with_batch_size(MAX_FRAME_ROWS).with_option_extension(FederationOptions::default());
-        // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
-        // It runs after DataFusion's own, so upstreams are given plans already optimised.
-        let mut rules = Optimizer::new().rules;
-        rules.push(Arc::new(FederationOptimizerRule::new()));
-        rules.push(Arc::new(Checked));
-        let state = SessionStateBuilder::new()
-            .with_config(config)
-            .with_optimizer_rules(rules)
-            .with_query_planner(Arc::new(fence::Planner))
-            .with_default_features()
-            .with_runtime_env(memory::runtime()?)
-            .with_physical_optimizer_rule(Arc::new(CountWindows))
-            .build();
+        let state = n6k_fusion_executor_datafusion::state(MAX_FRAME_ROWS)?;
         let part = |(name, database)| {
             let transactions = transactions.cloned();
             Arc::new(Part { name, database, transactions, scope: context::current().unwrap_or_default() })

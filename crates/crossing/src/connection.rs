@@ -46,7 +46,9 @@ const MAX_KNOWN_LINKS: usize = 4096;
 const MAX_OPENING: usize = 64;
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
-const SERVER_OPEN_CAPS: &[&str] = &["catalog_plans", "has_function", "rpc_signatures"];
+/// The function option, and capability, of a LIKE's escape character.
+pub const COMPAT_ESCAPE: &str = "compat_escape";
+const SERVER_OPEN_CAPS: &[&str] = &["catalog_plans", "has_function", "rpc_signatures", COMPAT_ESCAPE];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
