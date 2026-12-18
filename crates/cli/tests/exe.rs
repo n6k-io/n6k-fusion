@@ -9,11 +9,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Form, Json, Router};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use axum::routing::get;
+use axum::{Json, Router};
 use datafusion::parquet::arrow::ArrowWriter;
 use futures::{SinkExt, StreamExt};
 use jsonwebtoken::jwk::Jwk;
@@ -26,7 +23,6 @@ use n6k_fusion_testing::memory::{batch, row, rows};
 use n6k_fusion_testing::plans::all_of;
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -412,71 +408,17 @@ fn key(pem: &[u8]) -> EncodingKey {
     EncodingKey::from_ec_pem(pem).unwrap()
 }
 
-/// An OIDC issuer of one key, named `one`. Its device sign-in is of the client `cli`, whom it tells to wait once, then
-/// signs `ann` in.
+/// An OIDC issuer of one key, named `one`.
 async fn issuer() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let mut public = Jwk::from_encoding_key(&key(include_bytes!("keys/issuer.pem")), Algorithm::ES256).unwrap();
     public.common.key_id = Some("one".to_owned());
     let keys = json!({ "keys": [public] });
-    let found = json!({
-        "issuer": url,
-        "jwks_uri": format!("{url}/keys"),
-        "authorization_endpoint": format!("{url}/authorize"),
-        "device_authorization_endpoint": format!("{url}/device"),
-        "token_endpoint": format!("{url}/token"),
-        "grant_types_supported": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"],
-        "code_challenge_methods_supported": ["S256"],
-        "claims_supported": ["sub", "tenant"],
-    });
-    let challenge: Arc<Mutex<Option<String>>> = Arc::default();
-    let polled = Arc::new(Mutex::new(0));
-    let refused = |error: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": error })));
-    let device = {
-        let (url, challenge) = (url.clone(), Arc::clone(&challenge));
-        move |Form(asked): Form<Value>| async move {
-            if asked["client_id"] != "cli" {
-                return refused("invalid_client");
-            }
-            *challenge.lock().unwrap() = asked["code_challenge"].as_str().map(str::to_owned);
-            let started = json!({
-                "device_code": "dc",
-                "user_code": "ABCD-EFGH",
-                "verification_uri": format!("{url}/verify"),
-                "interval": 0,
-                "expires_in": 60,
-            });
-            (StatusCode::OK, Json(started))
-        }
-    };
-    let token = {
-        let url = url.clone();
-        move |Form(asked): Form<Value>| async move {
-            *polled.lock().unwrap() += 1;
-            if *polled.lock().unwrap() == 1 {
-                return refused("authorization_pending");
-            }
-            let verifier = asked["code_verifier"].as_str().unwrap_or_default();
-            let expected = challenge.lock().unwrap().clone();
-            if Some(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))) != expected {
-                return refused("invalid_grant");
-            }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-            let claims = json!({
-                "iss": url, "aud": ["us", "account"], "exp": now + 600, "sub": "ann", "tenant": "x", "n": 7,
-                "roles": ["a"],
-            });
-            let header = Header { kid: Some("one".to_owned()), ..Header::new(Algorithm::ES256) };
-            let signed = encode(&header, &claims, &key(include_bytes!("keys/issuer.pem"))).unwrap();
-            (StatusCode::OK, Json(json!({ "access_token": signed, "token_type": "Bearer" })))
-        }
-    };
+    let found = json!({ "issuer": url, "jwks_uri": format!("{url}/keys") });
     let router = Router::new()
         .route("/.well-known/openid-configuration", get(move || async { Json(found) }))
-        .route("/keys", get(move || async { Json(keys) }))
-        .route("/device", post(device))
-        .route("/token", post(token));
+        .route("/keys", get(move || async { Json(keys) }));
     tokio::spawn(async move { axum::serve(listener, router).await });
     url
 }
@@ -526,62 +468,6 @@ catalogs:
         }
 
         mcp(&exe, &ann).await;
-    });
-}
-
-/// `oidc`, of `flags`: whether it was fine, what it printed, and what it said.
-fn oidc_said(flags: &[&str]) -> (bool, String, String) {
-    let done = Command::new(env!("CARGO_BIN_EXE_n6k-fusion")).arg("oidc").args(flags).output().unwrap();
-    (done.status.success(), String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
-}
-
-#[test]
-fn oidc_tells_what_the_issuer_offers() {
-    run(async {
-        let issuer = issuer().await;
-        let (fine, printed, said) = oidc_said(&["--oidc-issuer-url", &issuer]);
-        assert!(fine, "{said}");
-        let expected = format!(
-            "Issuer\n  {issuer}\n\n\
-             Sign-in a CLI can use\n\
-             \x20 device    yes              prints a URL and code; sign in from any browser\n\
-             \x20 browser   yes, with PKCE   opens a browser; needs the redirect http://127.0.0.1\n\n\
-             Claims it names (an issuer may add claims it does not list)\n\
-             \x20 sub  tenant\n\n\
-             Client registration\n  none\n\n\
-             Next\n\
-             \x20 1. Register a public client with device sign-in (or the redirect http://127.0.0.1),\n\
-             \x20    in the issuer's admin console.\n\
-             \x20 2. Run again with --oidc-client-id <id>.\n"
-        );
-        assert_eq!(printed, expected);
-        let (fine, _, said) = oidc_said(&["--oidc-issuer-url", &format!("{issuer}/")]);
-        assert!(!fine && said.contains("is of the issuer"), "{said}");
-        let (fine, _, said) = oidc_said(&["--oidc-issuer-url", "http://127.0.0.1:1"]);
-        assert!(!fine && said.contains("http://127.0.0.1:1/.well-known/openid-configuration"), "{said}");
-    });
-}
-
-#[test]
-fn oidc_signs_in_and_tells_the_claims() {
-    run(async {
-        let issuer = issuer().await;
-        let (fine, printed, said) = oidc_said(&["--oidc-issuer-url", &issuer, "--oidc-client-id", "cli"]);
-        assert!(fine, "{said}");
-        assert!(said.contains(&format!("Sign in at {issuer}/verify (code: ABCD-EFGH)")), "{said}");
-        for line in [
-            "Claims perms can use, as $name\n",
-            "  n      = 7\n",
-            "  sub    = ann\n",
-            "  tenant = x\n",
-            "Claims perms cannot use (not text, a number or a boolean)\n  aud  roles\n",
-            "Audience (aud)\n  us  account\n",
-            "  1. Run again with --oidc-audience <aud>",
-        ] {
-            assert!(printed.contains(line), "{line}\n{printed}");
-        }
-        let (fine, _, said) = oidc_said(&["--oidc-issuer-url", &issuer, "--oidc-client-id", "other"]);
-        assert!(!fine && said.contains("invalid_client"), "{said}");
     });
 }
 

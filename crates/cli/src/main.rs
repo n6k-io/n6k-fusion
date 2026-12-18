@@ -127,6 +127,10 @@ enum Command {
         /// A public client of the issuer: with it, sign in and print the token's claims
         #[arg(long, value_name = "ID", env = "N6K_FUSION_OIDC_CLIENT_ID")]
         oidc_client_id: Option<String>,
+
+        /// Sign in in a browser, with the redirect http://127.0.0.1/_n6k/callback, rather than by a device code
+        #[arg(long, requires = "oidc_client_id")]
+        browser: bool,
     },
 }
 
@@ -158,8 +162,8 @@ fn main() -> ExitCode {
     let done = runtime.block_on(async {
         match flags.command {
             Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
-            Some(Command::Oidc { oidc_issuer_url, oidc_client_id }) => {
-                tokio::spawn(oidc(oidc_issuer_url, oidc_client_id)).await
+            Some(Command::Oidc { oidc_issuer_url, oidc_client_id, browser }) => {
+                tokio::spawn(oidc(oidc_issuer_url, oidc_client_id, browser)).await
             }
             _ => tokio::spawn(run(flags)).await,
         }
@@ -246,10 +250,10 @@ async fn inspect(connections: PathBuf) -> Result<(), String> {
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
 
-async fn oidc(issuer: String, client: Option<String>) -> Result<(), String> {
+async fn oidc(issuer: String, client: Option<String>, browser: bool) -> Result<(), String> {
     let told = match client {
         None => login::report(&issuer).await?,
-        Some(client) => login::signed_in(&issuer, &client).await?,
+        Some(client) => login::signed_in(&issuer, &client, browser).await?,
     };
     print!("{told}");
     Ok(())
