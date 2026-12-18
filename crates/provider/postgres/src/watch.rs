@@ -67,6 +67,8 @@ struct Listening {
 pub struct Changes {
     connector: Arc<Connector>,
     listening: Option<Listening>,
+    /// How often the trigger is looked for while listening: it can go without a word.
+    checks: Duration,
 }
 
 async fn listen(connector: &Connector) -> Result<Listening, WatchError> {
@@ -115,7 +117,12 @@ impl Changes {
         if !timeout(TEST_ARRIVES, arrives).await.unwrap_or(false) {
             return Err(WatchError::NotHeard("a test was sent, and not received".to_owned()));
         }
-        Ok(Self { connector, listening: Some(listening) })
+        Ok(Self { connector, listening: Some(listening), checks: LONGEST_WAIT })
+    }
+
+    #[must_use]
+    pub fn checking_every(self, checks: Duration) -> Self {
+        Self { checks, ..self }
     }
 
     /// Waits until the schema has changed, or may have while no one listened. An error says why no one does; the next
@@ -149,18 +156,28 @@ impl Changes {
             }
         };
         let mut why = "it was closed".to_owned();
-        while let Some(payload) = listening.payloads.recv().await {
+        let deaf = loop {
+            let payload = tokio::select! {
+                payload = listening.payloads.recv() => payload,
+                () = sleep(self.checks) => match listening.ensure_trigger().await {
+                    Ok(()) => continue,
+                    Err(error) => break error,
+                },
+            };
             match payload {
-                Ok(payload) if payload.starts_with(TEST) => {}
-                Ok(_) => {
+                None => {
+                    break WatchError::Lost(format!("the connection that listens for schema changes was lost: {why}"));
+                }
+                Some(Ok(payload)) if payload.starts_with(TEST) => {}
+                Some(Ok(_)) => {
                     sleep(SETTLES).await;
                     while let Ok(Ok(_)) = listening.payloads.try_recv() {}
                     return Ok(());
                 }
-                Err(error) => why = error,
+                Some(Err(error)) => why = error,
             }
-        }
+        };
         self.listening = None;
-        Err(WatchError::Lost(format!("the connection that listens for schema changes was lost: {why}")))
+        Err(deaf)
     }
 }

@@ -211,7 +211,7 @@ async fn run(flags: Flags) -> Result<(), String> {
 
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
     let served = Arc::new(Served::within(memory, flags.idle_transaction_timeout, Events::default()));
-    let (catalogs, mut failures) = Catalogs::start(Arc::clone(&served), knows_clients, opened).await?;
+    let (catalogs, mut failures) = Catalogs::start(Arc::clone(&served), opened)?;
     if matches!(auth, Auth::None) {
         warn!("--no-auth: anyone who can reach {at} is served");
     }
@@ -236,7 +236,7 @@ async fn run(flags: Flags) -> Result<(), String> {
     }
 
     let stopped_by = tokio::select! {
-        signalled = signalled(&flags, &catalogs) => signalled,
+        signalled = signalled() => signalled,
         Some(why) = failures.recv() => Err(why),
         served = &mut serving => {
             return Err(match served {
@@ -264,32 +264,18 @@ fn dialable(at: SocketAddr) -> String {
     if at.ip().is_unspecified() { format!("localhost:{}", at.port()) } else { at.to_string() }
 }
 
-/// Reloads when told to, until told to stop.
 #[cfg(unix)]
-async fn signalled(flags: &Flags, catalogs: &Catalogs) -> Result<(), String> {
+async fn signalled() -> Result<(), String> {
     use tokio::signal::unix::{SignalKind, signal};
     let on = |kind| signal(kind).map_err(|e| e.to_string());
     let (mut stop, mut interrupt) = (on(SignalKind::terminate())?, on(SignalKind::interrupt())?);
-    let mut hangup = on(SignalKind::hangup())?;
-    loop {
-        tokio::select! {
-            _ = stop.recv() => return Ok(()),
-            _ = interrupt.recv() => return Ok(()),
-            _ = hangup.recv() => {}
-        }
-        let reloaded = async { catalogs.reload(config::load(&flags.connections, &flags.perms)?).await };
-        tokio::select! {
-            _ = stop.recv() => return Ok(()),
-            _ = interrupt.recv() => return Ok(()),
-            reloaded = reloaded => match reloaded {
-                Ok(()) => info!("reloaded"),
-                Err(why) => error!("not reloaded, and serving as before: {why}"),
-            },
-        }
+    tokio::select! {
+        _ = stop.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
     }
 }
 
 #[cfg(not(unix))]
-async fn signalled(_: &Flags, _: &Catalogs) -> Result<(), String> {
+async fn signalled() -> Result<(), String> {
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())
 }

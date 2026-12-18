@@ -170,6 +170,24 @@ fn table_that_breaks_keeps_the_columns_it_had() {
 }
 
 #[test]
+fn table_granted_by_name_that_is_gone_is_there_and_broken() {
+    let grants = || vec![of("hidden", "select"), of("items", "select")];
+    let (before, _) = Governed::of_those_that_fit(&database(), grants(), None);
+    let gone: Arc<dyn Database> = Arc::new(HasOdd(database(), "odd"));
+    let (now, problems) = Governed::of_those_that_fit(&gone, grants(), Some(&before));
+    let of: Vec<&str> = problems.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(of, ["main.hidden"]);
+    assert!(now.table("main", "hidden").is_some());
+    run(async {
+        let mut client = Client::new(&serving([("d", Arc::new(now))]), &["d"]).await;
+        assert!(client.alone(1, &all_of(&["main", "items"])).await.is_ok());
+        let error = client.alone(1, &all_of(&["main", "hidden"])).await.unwrap_err();
+        let told = "\"d.main.hidden\" cannot be served: it no longer exists in its source database";
+        assert!(error.contains(told), "{error}");
+    });
+}
+
+#[test]
 fn rpc_that_is_not_granted_is_not_there() {
     run(async {
         let governed = Governed::new(database(), vec![of("one", "call")]).unwrap();

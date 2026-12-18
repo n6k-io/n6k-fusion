@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -16,8 +16,8 @@ use n6k_fusion_crossing::served::Served;
 use n6k_fusion_provider_files::FilesDatabase;
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::{CHANNEL, Changes, PostgresDatabase, TRIGGER, WatchError};
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
@@ -62,23 +62,45 @@ enum Source {
     Still,
     Polled(Duration),
     Postgres(Changes),
-    N6k(Listener),
+    /// `listener` is `None` while it is started again.
+    N6k {
+        remote: Arc<Remote>,
+        catalog: String,
+        listener: Option<Arc<Listener>>,
+    },
 }
 
 impl Source {
-    /// Waits until it may have changed.
-    async fn changed(&mut self, name: &str) {
+    /// Waits until it may have changed. An error says why a change would now go unheard; the next call waits until it
+    /// would be heard again.
+    async fn changed(&mut self, name: &str) -> Result<(), String> {
         match self {
             Self::Still => std::future::pending().await,
-            Self::Polled(every) => sleep(*every).await,
-            Self::Postgres(changes) => {
-                while let Err(why) = changes.next().await {
-                    warn!("{name}: {why}");
-                }
+            Self::Polled(every) => {
+                sleep(*every).await;
+                Ok(())
             }
-            Self::N6k(listener) => {
-                if listener.next().await.is_none() {
-                    std::future::pending().await
+            Self::Postgres(changes) => changes.next().await.map_err(|why| cannot_watch(name, &why)),
+            Self::N6k { remote, catalog, listener } => {
+                if let Some(heard) = listener {
+                    if heard.next().await.is_some() {
+                        return Ok(());
+                    }
+                    *listener = None;
+                    return Err("what listens for its schema changes has stopped, and is started again".to_owned());
+                }
+                let mut wait = FIRST_WAIT;
+                loop {
+                    let again = Arc::new(Listener::new(remote));
+                    match again.add(catalog).await {
+                        Ok(()) => {
+                            *listener = Some(again);
+                            return Ok(());
+                        }
+                        Err(why) => debug!("{name}: what listens for its schema changes cannot start again: {why}"),
+                    }
+                    sleep(wait).await;
+                    wait = (wait * 2).min(LONGEST_WAIT);
                 }
             }
         }
@@ -98,6 +120,20 @@ fn cannot_watch(name: &str, why: &WatchError) -> String {
         WatchError::NotHeard(_) => format!("{why}.\n\nPoll for schema changes instead, {poll}"),
         WatchError::Lost(_) => why.to_string(),
     }
+}
+
+fn unreadable(name: &str) -> String {
+    format!(
+        "{name} is not available: its schema cannot be read from the source database. It is retried, and {name} is \
+         available again once it can be read."
+    )
+}
+
+fn unheard(name: &str) -> String {
+    format!(
+        "{name} is not available: schema changes in its source database can no longer be detected, so what is served \
+         may be out of date."
+    )
 }
 
 /// What it has to be reached at, if anything, tells whether it can be.
@@ -133,7 +169,8 @@ async fn open(name: &str, connection: &Connection) -> Result<(Base, Source, Reac
                 listener.add(catalog).await.map_err(|e| e.to_string())?;
                 let database = N6kDatabase::open(&remote, catalog).await.map_err(|e| e.to_string())?;
                 let outage = database.outage();
-                Ok((Base::Other(Arc::new(database)), Source::N6k(listener), Some(outage)))
+                let source = Source::N6k { remote, catalog: catalog.clone(), listener: Some(Arc::new(listener)) };
+                Ok((Base::Other(Arc::new(database)), source, Some(outage)))
             }
         }
     };
@@ -236,8 +273,8 @@ struct State {
 struct One {
     name: String,
     served: Arc<Served>,
-    state: Arc<Mutex<State>>,
-    max_downtime: RwLock<Option<Duration>>,
+    state: Mutex<State>,
+    max_downtime: Option<Duration>,
     /// Told why the server cannot go on.
     failures: UnboundedSender<String>,
 }
@@ -245,28 +282,44 @@ struct One {
 impl One {
     fn publish(&self, state: &mut State, base: Base, database: Arc<dyn Database>) {
         (state.base, state.database) = (base, Arc::clone(&database));
-        // It is not there once a reload has removed it, and this is then about to be stopped.
-        let _ = self.served.replace(&self.name, database);
+        self.served.replace(&self.name, database).expect("a catalog is served until the server stops");
     }
 
-    async fn refresh(&self) -> Result<(), String> {
+    /// `failed`: it is not served now, and is served again even if its schema is as it was.
+    async fn refresh(&self, failed: bool) -> Result<(), String> {
         let mut state = self.state.lock().await;
-        if let Some((base, mut problems)) = state.base.refreshed().await? {
-            let before = Arc::clone(&state.database);
-            let (governed, unfit) = Governed::of_those_that_fit(&base.database(), state.grants.clone(), Some(&*before));
-            problems.extend(unfit);
-            log_changes(&self.name, &*before, &governed, &problems);
-            for wrong in misdocumented(&base, &state.docs) {
-                warn!("{}: {wrong}", self.name);
+        match state.base.refreshed().await? {
+            Some((base, mut problems)) => {
+                let before = Arc::clone(&state.database);
+                let (governed, unfit) =
+                    Governed::of_those_that_fit(&base.database(), state.grants.clone(), Some(&*before));
+                problems.extend(unfit);
+                log_changes(&self.name, &*before, &governed, &problems);
+                for wrong in misdocumented(&base, &state.docs) {
+                    warn!("{}: {wrong}", self.name);
+                }
+                self.publish(&mut state, base, Arc::new(governed));
+                info!("{}: its schema was read again", self.name);
             }
-            self.publish(&mut state, base, Arc::new(governed));
-            info!("{}: its schema was read again", self.name);
+            None if failed => {
+                let (base, database) = (state.base.clone(), Arc::clone(&state.database));
+                self.publish(&mut state, base, database);
+            }
+            None => {}
+        }
+        if failed {
+            info!("{}: served again", self.name);
         }
         Ok(())
     }
 
-    fn set_max_downtime(&self, max: Option<Duration>) {
-        *self.max_downtime.write().expect("max_downtime lock poisoned") = max;
+    /// Until `refresh` succeeds, clients are told `why` in place of an outage's own error.
+    fn fail(&self, outage: &Reached, why: String) -> bool {
+        if outage.as_ref().is_some_and(|outage| outage.down().is_some()) {
+            return false;
+        }
+        self.served.fail(&self.name, why).expect("a catalog is served until the server stops");
+        true
     }
 
     /// Waits until it has been down for too long, and says so.
@@ -276,8 +329,7 @@ impl One {
         };
         loop {
             sleep(LOOKS).await;
-            let max = *self.max_downtime.read().expect("max_downtime lock poisoned");
-            if let (Some(max), Some(down)) = (max, outage.down())
+            if let (Some(max), Some(down)) = (self.max_downtime, outage.down())
                 && down.since.elapsed() > max
             {
                 let max = humantime::format_duration(max);
@@ -300,11 +352,30 @@ impl One {
     }
 
     async fn follow(&self, mut source: Source, outage: Reached) {
+        let mut failed = false;
         loop {
-            source.changed(&self.name).await;
+            if let Err(why) = source.changed(&self.name).await {
+                if !failed {
+                    failed = self.fail(&outage, unheard(&self.name));
+                }
+                // An outage is logged as such.
+                if failed {
+                    error!("{}: {why}", self.name)
+                } else {
+                    debug!("{}: {why}", self.name)
+                }
+                continue;
+            }
             let mut wait = FIRST_WAIT;
             let mut said = String::new();
-            while let Err(why) = self.refresh().await {
+            loop {
+                let Err(why) = self.refresh(failed).await else {
+                    failed = false;
+                    break;
+                };
+                if !failed {
+                    failed = self.fail(&outage, unreadable(&self.name));
+                }
                 // An outage is logged as such.
                 if why == said || outage.as_ref().is_some_and(|outage| outage.down().is_some()) {
                     debug!("{}: its schema could still not be read again: {why}", self.name);
@@ -319,39 +390,20 @@ impl One {
     }
 }
 
-struct Running {
-    connection: Connection,
-    one: Arc<One>,
-    task: JoinHandle<()>,
-}
+/// Its task stops when this is dropped.
+struct Running(JoinHandle<()>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
-}
-
-impl Running {
-    fn new(one: Arc<One>, connection: Connection, source: Source, outage: Reached) -> Self {
-        let task = tokio::spawn(Arc::clone(&one).run(source, outage));
-        Self { connection, one, task }
-    }
-}
-
-/// A reload that can no longer fail.
-enum Change {
-    Governed(OwnedMutexGuard<State>, Base, Arc<dyn Database>),
-    Connection(Option<OwnedMutexGuard<State>>, Opened),
 }
 
 pub type AllDocs = Arc<BTreeMap<String, Docs>>;
 
 pub struct Catalogs {
-    served: Arc<Served>,
-    knows_clients: bool,
-    running: Mutex<BTreeMap<String, Running>>,
-    docs: RwLock<AllDocs>,
-    failures: UnboundedSender<String>,
+    _running: Vec<Running>,
+    docs: AllDocs,
 }
 
 fn docs_of<'a>(catalogs: impl Iterator<Item = (&'a String, &'a Catalog)>) -> AllDocs {
@@ -360,110 +412,207 @@ fn docs_of<'a>(catalogs: impl Iterator<Item = (&'a String, &'a Catalog)>) -> All
 
 impl Catalogs {
     /// And what tells why the server cannot go on.
-    pub async fn start(
+    pub fn start(
         served: Arc<Served>,
-        knows_clients: bool,
         AllOpened(opened): AllOpened,
     ) -> Result<(Arc<Self>, UnboundedReceiver<String>), String> {
-        let docs = RwLock::new(docs_of(opened.iter().map(|(name, catalog, _)| (name, catalog))));
+        let docs = docs_of(opened.iter().map(|(name, catalog, _)| (name, catalog)));
         let (failures, failed) = unbounded_channel();
-        let catalogs = Self { served, knows_clients, running: Mutex::default(), docs, failures };
-        let mut running = catalogs.running.lock().await;
+        let mut running = Vec::new();
         for (name, catalog, opened) in opened {
-            let one = catalogs.serve(&name, catalog, opened)?;
-            running.insert(name, one);
+            running.push(serve(&served, &failures, &name, catalog, opened)?);
         }
-        drop(running);
-        Ok((Arc::new(catalogs), failed))
-    }
-
-    fn serve(&self, name: &str, catalog: Catalog, opened: Opened) -> Result<Running, String> {
-        let Opened { base, source, outage, database } = opened;
-        let entry = self.served.add(name, Vec::new()).map_err(|e| e.to_string())?;
-        self.served.finish_opening(name, &entry, Arc::clone(&database));
-        let state = State { grants: catalog.grants, docs: catalog.docs, base, database };
-        let one = Arc::new(One {
-            name: name.to_owned(),
-            served: Arc::clone(&self.served),
-            state: Arc::new(Mutex::new(state)),
-            max_downtime: RwLock::new(catalog.max_downtime),
-            failures: self.failures.clone(),
-        });
-        Ok(Running::new(one, catalog.connection, source, outage))
+        Ok((Arc::new(Self { _running: running, docs }), failed))
     }
 
     pub fn docs(&self) -> AllDocs {
-        Arc::clone(&self.docs.read().expect("docs lock poisoned"))
+        Arc::clone(&self.docs)
+    }
+}
+
+fn serve(
+    served: &Arc<Served>,
+    failures: &UnboundedSender<String>,
+    name: &str,
+    catalog: Catalog,
+    opened: Opened,
+) -> Result<Running, String> {
+    let Opened { base, source, outage, database } = opened;
+    let entry = served.add(name, Vec::new()).map_err(|e| e.to_string())?;
+    served.finish_opening(name, &entry, Arc::clone(&database));
+    let state = State { grants: catalog.grants, docs: catalog.docs, base, database };
+    let one = Arc::new(One {
+        name: name.to_owned(),
+        served: Arc::clone(served),
+        state: Mutex::new(state),
+        max_downtime: catalog.max_downtime,
+        failures: failures.clone(),
+    });
+    Ok(Running(tokio::spawn(one.run(source, outage))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use datafusion::error::DataFusionError;
+    use datafusion::logical_expr::LogicalPlan;
+    use n6k_fusion_core::database::{Commits, TableInfo};
+    use n6k_fusion_core::transaction::Transaction;
+    use n6k_fusion_core::write::{Output, Plan};
+    use n6k_fusion_crossing::frame::OP_CATALOG_INVALIDATED;
+    use n6k_fusion_provider_n6k::{Dial, Wire};
+    use n6k_fusion_testing::client::Client;
+    use n6k_fusion_testing::memory::Memory;
+    use n6k_fusion_testing::plans::all_of;
+    use n6k_fusion_testing::{run, serving};
+
+    use super::*;
+    use crate::config::perms;
+
+    /// `Memory`, whose schema cannot be read again while `fails`.
+    struct Flaky {
+        inner: Arc<dyn Database>,
+        fails: Arc<AtomicBool>,
     }
 
-    /// Serves `config` instead, or goes on as before if any of it cannot be.
-    pub async fn reload(&self, config: Config) -> Result<(), String> {
-        let mut running = self.running.lock().await;
-        let docs = docs_of(config.iter());
-        let mut changes = Vec::new();
-        for (name, catalog) in config {
-            let change = self.change(&name, running.get(&name), &catalog);
-            changes.push((change.await.map_err(|why| format!("{name}: {why}"))?, name, catalog));
+    #[async_trait]
+    impl Database for Flaky {
+        fn tables(&self) -> Vec<TableInfo> {
+            self.inner.tables()
         }
-        let gone: Vec<_> = running.keys().filter(|name| !docs.contains_key(*name)).cloned().collect();
-        for name in gone {
-            running.remove(&name);
-            let _ = self.served.remove(&name);
+
+        fn can_run(&self, read: &LogicalPlan) -> bool {
+            self.inner.can_run(read)
         }
-        for (change, name, catalog) in changes {
-            match change {
-                Change::Governed(mut state, base, database) => {
-                    (state.grants, state.docs) = (catalog.grants, catalog.docs);
-                    running[&name].one.set_max_downtime(catalog.max_downtime);
-                    running[&name].one.publish(&mut state, base, database);
-                }
-                Change::Connection(state, opened) => {
-                    let now = match (running.remove(&name), state) {
-                        (Some(before), Some(mut state)) => {
-                            let one = Arc::clone(&before.one);
-                            (state.grants, state.docs) = (catalog.grants, catalog.docs);
-                            one.set_max_downtime(catalog.max_downtime);
-                            one.publish(&mut state, opened.base, opened.database);
-                            drop(state);
-                            Running::new(one, catalog.connection, opened.source, opened.outage)
-                        }
-                        _ => self.serve(&name, catalog, opened)?,
+
+        fn commits(&self) -> Commits {
+            self.inner.commits()
+        }
+
+        async fn begin(&self, single_read: bool) -> Result<Arc<dyn Transaction>, DataFusionError> {
+            self.inner.begin(single_read).await
+        }
+
+        async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output, DataFusionError> {
+            self.inner.execute(transaction, plan).await
+        }
+
+        async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
+            if self.fails.load(Ordering::SeqCst) {
+                Err("permission denied for pg_catalog".to_owned())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    fn catalog() -> Catalog {
+        let perms::Catalog { grants, docs } =
+            perms::parse("catalogs: { shop: { tables: { '*': { select: true } } } }").unwrap().remove("shop").unwrap();
+        Catalog { connection: Connection::Files(Vec::new()), max_downtime: None, grants, docs }
+    }
+
+    #[test]
+    fn a_schema_that_cannot_be_read_again_is_not_served_until_it_can() {
+        run(async {
+            let fails = Arc::new(AtomicBool::new(false));
+            let flaky = Flaky { inner: Arc::new(Memory::new(&[])), fails: Arc::clone(&fails) };
+            let base = Base::Other(Arc::new(flaky));
+            let catalog = catalog();
+            let database = governed(&base, &catalog.grants, false).unwrap();
+            let opened = Opened { base, source: Source::Polled(Duration::from_millis(10)), outage: None, database };
+            let served = serving([]);
+            let (failures, _failed) = unbounded_channel();
+            let _running = serve(&served, &failures, "shop", catalog, opened).unwrap();
+            let mut client = Client::new(&served, &["shop"]).await;
+            let items = all_of(&["main", "items"]);
+            assert!(client.alone(1, &items).await.is_ok());
+
+            fails.store(true, Ordering::SeqCst);
+            assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
+            let error = client.alone(1, &items).await.unwrap_err();
+            let told = "shop is not available: its schema cannot be read from the source database. It is retried, and \
+                        shop is available again once it can be read.";
+            assert!(error.contains(told) && !error.contains("pg_catalog"), "{error}");
+
+            fails.store(false, Ordering::SeqCst);
+            assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
+            assert!(client.alone(1, &items).await.is_ok());
+        });
+    }
+
+    /// A server in this process, which refuses to be reached while `refuses`.
+    struct Here(Arc<Served>, Arc<AtomicBool>);
+
+    #[async_trait]
+    impl Dial for Here {
+        async fn dial(&self) -> Result<Wire, String> {
+            if self.1.load(Ordering::SeqCst) {
+                return Err("refused".to_owned());
+            }
+            let (send, mut inbound) = unbounded_channel::<Vec<u8>>();
+            let (replies, receive) = unbounded_channel();
+            let (outbound, mut later) = unbounded_channel();
+            let mut connection = n6k_fusion_crossing::connection::Connection::new(
+                Arc::clone(&self.0),
+                Context::default(),
+                tokio::runtime::Handle::current(),
+                outbound,
+            );
+            tokio::spawn(async move {
+                loop {
+                    let frames = tokio::select! {
+                        frame = inbound.recv() => match frame.map(|frame| connection.receive(&frame)) {
+                            Some(Ok(frames)) => frames,
+                            Some(Err(_)) | None => return,
+                        },
+                        Some(sent) = later.recv() => vec![sent.bytes.clone()],
                     };
-                    running.insert(name, now);
+                    for frame in frames {
+                        let _ = replies.send(Ok(frame));
+                    }
                 }
-            }
+            });
+            Ok(Wire { send, receive })
         }
-        *self.docs.write().expect("docs lock poisoned") = docs;
-        Ok(())
     }
 
-    async fn change(&self, name: &str, running: Option<&Running>, catalog: &Catalog) -> Result<Change, String> {
-        let Catalog { connection, grants, docs, .. } = catalog;
-        match running {
-            Some(running) if running.connection == *connection => {
-                let state = Arc::clone(&running.one.state).lock_owned().await;
-                let base = match state.base.refreshed().await? {
-                    None => state.base.clone(),
-                    Some((now, problems)) => {
-                        if !problems.is_empty() {
-                            let problems: Vec<_> = problems.iter().map(|(of, why)| format!("{of}: {why}")).collect();
-                            return Err(problems.join("; "));
-                        }
-                        now
-                    }
-                };
-                let database = governed(&base, grants, self.knows_clients)?;
-                documented(&base, docs)?;
-                Ok(Change::Governed(state, base, database))
-            }
-            running => {
-                let opened = open_governed(name, catalog, self.knows_clients).await?;
-                let state = match running {
-                    Some(running) => Some(Arc::clone(&running.one.state).lock_owned().await),
-                    None => None,
-                };
-                Ok(Change::Connection(state, opened))
-            }
-        }
+    #[test]
+    fn what_listens_for_changes_is_started_again() {
+        run(async {
+            let refuses = Arc::new(AtomicBool::new(false));
+            let upstream = serving([("lake", Arc::new(Memory::new(&[])) as Arc<dyn Database>)]);
+            let remote = Remote::new(Here(upstream, Arc::clone(&refuses)), "");
+            let listener = Arc::new(Listener::new(&remote));
+            listener.add("lake").await.unwrap();
+            let database = N6kDatabase::open(&remote, "lake").await.unwrap();
+            let outage = Some(database.outage());
+            let base = Base::Other(Arc::new(database));
+            let catalog = catalog();
+            let database = governed(&base, &catalog.grants, false).unwrap();
+            let source = Source::N6k { remote, catalog: "lake".to_owned(), listener: Some(Arc::clone(&listener)) };
+            let opened = Opened { base, source, outage, database };
+            let served = serving([]);
+            let (failures, _failed) = unbounded_channel();
+            let _running = serve(&served, &failures, "shop", catalog, opened).unwrap();
+            let mut client = Client::new(&served, &["shop"]).await;
+            let items = all_of(&["main", "items"]);
+            assert!(client.alone(1, &items).await.is_ok());
+
+            refuses.store(true, Ordering::SeqCst);
+            listener.close();
+            assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
+            let error = client.alone(1, &items).await.unwrap_err();
+            let told = "shop is not available: schema changes in its source database can no longer be detected, so \
+                        what is served may be out of date.";
+            assert!(error.contains(told), "{error}");
+
+            refuses.store(false, Ordering::SeqCst);
+            client.with_patience(10);
+            assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
+            assert!(client.alone(1, &items).await.is_ok());
+        });
     }
 }

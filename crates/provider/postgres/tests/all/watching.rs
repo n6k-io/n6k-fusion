@@ -72,3 +72,19 @@ fn changes_are_heard() {
         postgres.admin.batch_execute(DROP).await.unwrap();
     });
 }
+
+#[test]
+fn a_trigger_gone_while_listening_is_noticed() {
+    run(async {
+        let postgres = InPostgres::make(&[]).await;
+        postgres.admin.batch_execute(DROP).await.unwrap();
+        postgres.admin.batch_execute(TRIGGER).await.unwrap();
+        let mut changes = postgres.served.changes().await.unwrap().checking_every(Duration::from_millis(100));
+
+        postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl DISABLE").await.unwrap();
+        assert!(matches!(timeout(SOON, changes.next()).await.unwrap(), Err(WatchError::NoTrigger)));
+        postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl ENABLE").await.unwrap();
+        timeout(SOON, changes.next()).await.unwrap().unwrap();
+        postgres.admin.batch_execute(DROP).await.unwrap();
+    });
+}
