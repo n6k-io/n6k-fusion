@@ -1,10 +1,14 @@
 """Every Postgres column type is served, and reads as Postgres has it."""
 
+from collections.abc import Callable
+from decimal import Decimal
+
 import duckdb
 import psycopg
 import pytest
-from helpers import TYPES, PgAttach, Verbs, add_postgres, quote_identifier, rows, run_within
-from n6k_fusion import Server
+from conftest import Web
+from helpers import EVERYTHING, TYPES, PgAttach, Verbs, add_postgres, quote_identifier, rows, run_within
+from n6k_fusion import N6kRemote, Server
 
 
 def in_postgres(name: str) -> str:
@@ -208,3 +212,43 @@ def test_numeric_that_does_not_fit_under_an_odd_name(amounts: psycopg.Connection
         with pytest.raises(duckdb.Error) as error:
             run_within(client, sql)
         assert 'odd "na\\me' in str(error.value)
+
+
+@pytest.mark.parametrize("through", ["postgres", "remote"])
+def test_column_not_supported_is_cast_from_its_own_type(
+    tasks: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    web: Web,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+    through: str,
+) -> None:
+    """A money's text has its currency sign: only Postgres's cast of the money itself is a number. A remote that serves
+    it sends the cast on."""
+    tasks.execute("DROP TABLE IF EXISTS public.paid")
+    tasks.execute("CREATE TABLE public.paid (n integer, m money)")
+    tasks.execute("INSERT INTO public.paid VALUES (1, 12.34), (2, -1.5), (3, NULL)")
+    add_postgres(server, "paid", public__paid={"select": True})
+    url = server_url
+    if through == "remote":
+        remote = Server()
+        remote.add("paid", N6kRemote(f"n6k://{server_url}").provider("paid", grants=EVERYTHING), grants=EVERYTHING)
+        number = next(web.numbers)
+        web.servers[number] = remote
+        url = f"127.0.0.1:{web.port}/{number}"
+    client.execute(f"ATTACH 'n6k://{url}' AS paid (TYPE n6k)")
+    sql = "SELECT n, m::DECIMAL(10,2) FROM paid.public.paid ORDER BY n"
+    assert run_within(client, sql) == [(1, Decimal("12.34")), (2, Decimal("-1.50")), (3, None)]
+    before = len(statements())
+    assert run_within(client, "SELECT n FROM paid.public.paid WHERE m::DECIMAL(10,2) > 0") == [(1,)]
+    assert any("WHERE ((CAST(" in s and "AS NUMERIC) > " in s for s in statements()[before:]), statements()[before:]
+    assert run_within(client, "SELECT m::VARCHAR FROM paid.public.paid ORDER BY n") == [
+        ("$12.34",),
+        ("-$1.50",),
+        (None,),
+    ]
+    with pytest.raises(duckdb.Error, match="cannot cast type money to integer"):
+        run_within(client, "SELECT m::INTEGER FROM paid.public.paid")
+    with pytest.raises(duckdb.Error, match="cast the column to another type to read it"):
+        run_within(client, "SELECT m FROM paid.public.paid")
