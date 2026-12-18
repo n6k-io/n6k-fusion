@@ -89,6 +89,9 @@ struct Undeclared<'a, F> {
 impl<F: Fn(&str, &[Type]) -> bool> Undeclared<'_, F> {
     /// The call `expr` is, if `has` does not know it.
     fn call(&self, expr: &Expr) -> Result<Option<String>> {
+        if crate::types::cast_call(expr).is_some() {
+            return Ok(None);
+        }
         let (name, args): (&str, Vec<&Expr>) = match expr {
             Expr::Alias(_)
             | Expr::Column(_)

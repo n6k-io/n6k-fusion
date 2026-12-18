@@ -1,5 +1,5 @@
 //! Columns of a type that is not supported. Each is held as its text, and labelled so (`Columns::new`); a query may read
-//! one only where it casts it to that text, tests it for NULL or counts it. Compared, sorted or shown as it is, it would
+//! one only where it casts it to another type, tests it for NULL or counts it. Compared, sorted or shown as it is, it would
 //! be taken for a text. DataFusion keeps a column's label wherever it is passed on as it is.
 
 use std::collections::HashMap;
@@ -111,13 +111,18 @@ fn bare(expr: &Expr, schema: &DFSchema) -> Option<ColumnError> {
     }
 }
 
+/// Whether `expr` is a column held as its text.
+pub(crate) fn held_as_text(expr: &Expr, schema: &DFSchema) -> bool {
+    matches!(bare(expr, schema), Some(ColumnError { error: TypeError::OnlyAsText(_), .. }))
+}
+
 /// An error if `expr`, over the columns of `schema`, reads one held as text otherwise than as text.
 pub fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         let allowed = match e {
-            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
-                let is_text = Type::try_from(field.as_ref()) == Ok(Type::Text);
-                is_text && matches!(bare(expr, schema), Some(ColumnError { error: TypeError::OnlyAsText(_), .. }))
+            Expr::Cast(Cast { expr, field }) => Type::try_from(field.as_ref()).is_ok() && held_as_text(expr, schema),
+            Expr::TryCast(TryCast { expr, field }) => {
+                Type::try_from(field.as_ref()) == Ok(Type::Text) && held_as_text(expr, schema)
             }
             Expr::IsNull(expr) | Expr::IsNotNull(expr) => bare(expr, schema).is_some(),
             Expr::AggregateFunction(call) if call.func.name() == "count" && !call.params.distinct => {
@@ -179,6 +184,7 @@ mod tests {
             ("SELECT id FROM t", vec![false]),
             ("SELECT m FROM t", vec![true]),
             ("SELECT m::VARCHAR, id FROM t", vec![false, false]),
+            ("SELECT m::INTEGER AS i, m::UUID AS u FROM t WHERE m::DOUBLE > 1", vec![false, false]),
             ("SELECT x.m::VARCHAR FROM (SELECT m, id FROM t ORDER BY id LIMIT 1) x", vec![false]),
             ("SELECT id FROM t WHERE m::VARCHAR = '1' AND m IS NOT NULL", vec![false]),
             ("SELECT m::VARCHAR, count(*), count(m) FROM t GROUP BY m::VARCHAR", vec![false, false, false]),
@@ -211,7 +217,45 @@ mod tests {
             let error = given(sql).expect_err(sql).to_string();
             assert!(error.contains("column \"m\": Float16 is not a type"), "{sql}: {error}");
         }
-        let error = given("SELECT s::VARCHAR FROM t").unwrap_err().to_string();
-        assert!(error.contains("column \"s\": Struct"), "{error}");
+        for sql in ["SELECT s::VARCHAR FROM t", "SELECT s::INTEGER FROM t", "SELECT TRY_CAST(m AS INTEGER) FROM t"] {
+            let error = given(sql).expect_err(sql).to_string();
+            assert!(error.contains("is not a type"), "{sql}: {error}");
+        }
+    }
+
+    /// `m`, held as the text in `held`, cast by `sql`.
+    fn cast(held: &str, sql: &str) -> Result<String> {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion::arrow::util::display::array_value_to_string;
+        use datafusion::datasource::MemTable;
+
+        let columns = Columns::new(vec![crate::types::Column::only_as_text("m", "money", true)]);
+        let batch = RecordBatch::try_new(Arc::clone(columns.arrow()), vec![Arc::new(StringArray::from(vec![held]))])?;
+        let context = SessionContext::new();
+        context.register_table("t", Arc::new(MemTable::try_new(Arc::clone(columns.arrow()), vec![vec![batch]])?))?;
+        let plan = futures::executor::block_on(context.state().create_logical_plan(&format!("SELECT {sql} FROM t")))?;
+        check(&plan)?;
+        let plan = crate::align::aligned(plan)?;
+        let batches = futures::executor::block_on(async { context.execute_logical_plan(plan).await?.collect().await })?;
+        Ok(array_value_to_string(batches[0].column(0), 0)?)
+    }
+
+    #[test]
+    fn casts_are_of_the_text_and_exact() {
+        let uuid = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        for (held, sql, expected) in [
+            ("7", "m::INTEGER", "7"),
+            ("1.5", "m::DECIMAL(10,2)", "1.50"),
+            ("1.5", "m::DOUBLE", "1.5"),
+            (uuid, "m::UUID::VARCHAR", uuid),
+            ("$1.00", "m::VARCHAR", "$1.00"),
+        ] {
+            assert_eq!(cast(held, sql).unwrap_or_else(|e| panic!("{sql}: {e}")), expected, "{sql}");
+        }
+        for (held, sql) in
+            [("abc", "m::INTEGER"), ("1.5", "m::INTEGER"), ("1.234", "m::DECIMAL(10,2)"), ("x", "m::UUID")]
+        {
+            assert!(cast(held, sql).is_err(), "{held} {sql}");
+        }
     }
 }

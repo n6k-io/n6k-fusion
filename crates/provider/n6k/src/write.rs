@@ -221,7 +221,7 @@ impl N6kDatabase {
         let source = match write.source {
             Some(Source::Plan(plan)) if !checked && refuse_if_errors_could_reveal_hidden_rows(&plan, &[]).is_ok() => {
                 let mut writer = Writer::new(&self.columns, &self.calls);
-                let relation = writer.relation(&plan)?;
+                let relation = writer.served_relation(&plan)?;
                 // An INSERT's source has a column for each it sets, and no more.
                 if relation.width == given.len() {
                     let source = (RowsFrom::Relation(relation.json), relation.width);
@@ -296,7 +296,7 @@ impl N6kDatabase {
             None => ((RowsFrom::Nowhere, 0), None, None),
             Some(Source::Plan(plan)) => {
                 refuse_if_errors_could_reveal_hidden_rows(plan, &expressions(write))?;
-                let relation = writer.relation(plan)?;
+                let relation = writer.served_relation(plan)?;
                 let fields = plan.schema().as_arrow().clone();
                 if relation.width != fields.fields().len() {
                     return refuse("a source of no columns".to_owned());

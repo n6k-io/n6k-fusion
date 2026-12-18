@@ -17,7 +17,8 @@ use datafusion::logical_expr::{
 };
 use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::split;
-use n6k_fusion_core::types::{Column as ServedColumn, Columns, Float, Int, Type};
+use n6k_fusion_core::types::{Column as ServedColumn, Columns, Float, Int, Type, cast_call};
+use n6k_fusion_core::unsupported;
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
@@ -220,7 +221,21 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+    /// `plan`'s rows, each column as it is served.
+    pub fn served_relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+        let relation = self.relation(plan)?;
+        let held = |field: &Field| unsupported::reason(field).is_some();
+        if !plan.schema().fields().iter().any(|f| held(f)) {
+            return Ok(relation);
+        }
+        let items = (plan.schema().fields().iter().enumerate())
+            .map(|(i, f)| if held(f) { cast(field(i), &said(&Type::Text)) } else { field(i) })
+            .collect();
+        Ok(project(relation, items))
+    }
+
+    /// Its columns of a type the remote does not support are as the remote has them, not their text.
+    fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
         if let Some((scan, visible)) = split::scan(plan) {
             return self.scan(scan, visible);
         }
@@ -297,7 +312,7 @@ impl<'a> Writer<'a> {
             }
         }
         let table = self.table(scan)?;
-        let mut read = self.read(&scan.table_name, table, &names, visible)?;
+        let mut read = self.read_as(&scan.table_name, table, &names, visible, false)?;
         if !scan.filters.is_empty() {
             let schema = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?;
             let place = |c: &Column| place_of(&names, &c.name);
@@ -323,6 +338,18 @@ impl<'a> Writer<'a> {
         names: &[String],
         visible: Option<&Expr>,
     ) -> Result<Relation> {
+        self.read_as(name, table, names, visible, true)
+    }
+
+    /// `read`, with a column of a type the remote does not support as its text only `as_text`.
+    fn read_as(
+        &mut self,
+        name: &datafusion::common::TableReference,
+        table: &[types::Column],
+        names: &[String],
+        visible: Option<&Expr>,
+        as_text: bool,
+    ) -> Result<Relation> {
         let columns = served(table);
         let visible = visible.map(|v| typed(v, columns.arrow())).transpose()?;
         let mut read: Vec<String> = names.to_vec();
@@ -339,10 +366,14 @@ impl<'a> Writer<'a> {
         let mut items = Vec::new();
         for (i, column) in read.iter().enumerate() {
             match table.iter().position(|c| c.name == *column) {
-                Some(place) => {
+                Some(place) if as_text || table[place].unsupported.is_none() => {
                     places.push(json!({ "field": place }));
                     casts |= table[place].cast;
                     items.push(field_as(i, Some(&table[place])));
+                }
+                Some(place) => {
+                    places.push(json!({ "field": place }));
+                    items.push(field(i));
                 }
                 None if column == ROW_ID => {
                     places.push(json!({ "field": table.len() }));
@@ -577,10 +608,11 @@ impl<'a> Writer<'a> {
         let of = |e: &Expr| e.to_field(scope.schema).map(|(_, field)| field.as_ref().clone());
         match expr {
             Expr::Alias(alias) => self.expression_unchecked(&alias.expr, scope),
-            Expr::Column(column) => match scope.place {
-                Some(place) => place(column),
-                None => Ok(field(scope.schema.index_of_column(column)?)),
-            },
+            Expr::Column(column) => {
+                let at = place_in(column, scope)?;
+                let held = of(expr).is_ok_and(|field| unsupported::reason(&field).is_some());
+                Ok(if held { cast(at, &said(&Type::Text)) } else { at })
+            }
             Expr::Literal(value, metadata) => literal(value, metadata.as_ref()),
             Expr::Not(e) => {
                 let e = self.expression_unchecked(e, scope)?;
@@ -657,6 +689,14 @@ impl<'a> Writer<'a> {
                 };
                 Ok(json!({ "ifThen": whole }))
             }
+            // The remote casts the column from its own type.
+            Expr::ScalarFunction(_)
+                if let Some((Expr::Column(column), _, to)) = cast_call(expr)
+                    && (scope.schema.qualified_field_from_column(column))
+                        .is_ok_and(|(_, f)| unsupported::reason(f).is_some()) =>
+            {
+                Ok(cast(place_in(column, scope)?, &type_of(&to.field("", true))?))
+            }
             Expr::Cast(c) => {
                 let (from, to) = (of(&c.expr)?, &c.field);
                 let input = self.expression_unchecked(&c.expr, scope)?;
@@ -680,6 +720,13 @@ impl<'a> Writer<'a> {
             }
             other => unsupported(format!("the expression {other}")),
         }
+    }
+}
+
+fn place_in(column: &Column, scope: &Scope) -> Result<Json> {
+    match scope.place {
+        Some(place) => place(column),
+        None => Ok(field(scope.schema.index_of_column(column)?)),
     }
 }
 
@@ -787,6 +834,6 @@ pub fn refuse_if_errors_could_reveal_hidden_rows(plan: &LogicalPlan, beside: &[&
 pub fn read_statement(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Statement> {
     refuse_if_errors_could_reveal_hidden_rows(plan, &[])?;
     let mut writer = Writer::new(tables, calls);
-    let relation = writer.relation(plan)?;
+    let relation = writer.served_relation(plan)?;
     writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
 }

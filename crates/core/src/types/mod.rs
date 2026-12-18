@@ -104,6 +104,11 @@ impl Type {
         Expr::Literal(value, metadata)
     }
 
+    /// An expression that casts `expr`, of type `from`, to this by `Cast`.
+    pub fn cast_exactly(&self, from: &Self, expr: Expr) -> Expr {
+        cast::call(from, self, expr)
+    }
+
     /// Whether Arrow's cast from `from` is the same as `Cast`'s: it takes a labelled type's values for any others they
     /// hold.
     pub fn arrow_casts(&self, from: &Self) -> bool {
@@ -113,7 +118,7 @@ impl Type {
     /// An expression that casts `expr`, of type `from`, to this.
     pub fn cast(&self, from: &Self, expr: Expr) -> Expr {
         if !self.arrow_casts(from) {
-            return cast::call(from, self, expr);
+            return self.cast_exactly(from, expr);
         }
         let field = self.field("", true);
         let field = if field.metadata().is_empty() { field } else { field.with_name(self.to_string()) };
@@ -189,7 +194,7 @@ pub enum TypeError {
     NotComparable(Type),
     #[error("n6k-fusion does not serve {0} constants yet")]
     NoConstant(Type),
-    #[error("{0} is not a type n6k-fusion supports yet: cast the column to VARCHAR to read it as text")]
+    #[error("{0} is not a type n6k-fusion supports yet: cast the column to another type to read it")]
     OnlyAsText(String),
     #[error("a value is NULL, which it may not be")]
     Null,

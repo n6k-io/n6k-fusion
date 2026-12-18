@@ -246,6 +246,11 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         Expr::Cast(cast) => {
             let to = Type::try_from(cast.field.as_ref());
             match (type_of(&cast.expr, schema), to) {
+                // Its text is what the source writes: `Cast` reads it as exactly as a value of `to`.
+                (Some(from), Ok(to)) if to != Type::Text && crate::unsupported::held_as_text(&cast.expr, schema) => {
+                    crate::types::Cast::new(&from, &to)?;
+                    Ok(Transformed::yes(to.cast_exactly(&from, *cast.expr)))
+                }
                 (Some(from), Ok(to)) if !to.arrow_casts(&from) => {
                     crate::types::Cast::new(&from, &to)?;
                     Ok(Transformed::yes(to.cast(&from, *cast.expr)))
