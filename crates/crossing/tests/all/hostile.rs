@@ -389,7 +389,8 @@ fn ctes_that_double_are_refused() {
 fn relations_nearly_as_deep_as_the_limit_are_read() {
     run(async {
         let served = served();
-        let filters = (0..990).fold(plans::table(ITEMS), |input, _| plans::filter(input, plans::literal("boolean", true)));
+        let filters =
+            (0..990).fold(plans::table(ITEMS), |input, _| plans::filter(input, plans::literal("boolean", true)));
         Client::new(&served, &["db"]).await.alone(1, &plans::query(filters, 4)).await.unwrap();
         still_serves(&served).await;
     });
