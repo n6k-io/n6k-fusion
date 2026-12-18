@@ -1,5 +1,6 @@
 //! `OPEN`: the databases a connection has, and those it waits for.
 
+use n6k_fusion_core::database::Unbound;
 use n6k_fusion_core::grants::warn_aside;
 
 use super::*;
@@ -29,32 +30,35 @@ struct Asked {
     outbound: Outbound,
 }
 
+/// Why an `OPEN` is refused: the kind of exception, and what it says.
+type Refused = (&'static str, String);
+
 impl Asked {
     /// `None` while it is opening.
-    fn settled(&self) -> Option<Result<Session, String>> {
+    fn settled(&self) -> Option<Result<Session, Refused>> {
         let name = &self.catalog;
         let Some(source) = self.served.get(name, &self.context) else {
-            return Some(Err(not_served(name)));
+            return Some(Err((IO, not_served(name))));
         };
         let database = match &source.state {
             State::Opening => return None,
-            State::Failed(why) => return Some(Err(why.clone())),
+            State::Failed(why) => return Some(Err((IO, why.clone()))),
             State::Open(database) => bound(database, &self.context),
         };
         Some(match database {
             Ok(database) => Ok(Session { name: name.clone(), source, database, gone: None }),
-            Err(e) => {
-                warn_aside(format!("a client may not open {name}: {e}"));
-                Err(format!("{name}: {e}"))
+            Err(Unbound { told, logged }) => {
+                warn_aside(format!("a client may not open {name}: {logged}"));
+                Err(("PermissionException", format!("{name}: {told}")))
             }
         })
     }
 
     /// The session, if there is one, and the frame that says so or why not.
-    fn answer(&self, settled: Result<Session, String>) -> (Option<Session>, Vec<u8>) {
+    fn answer(&self, settled: Result<Session, Refused>) -> (Option<Session>, Vec<u8>) {
         let session = match settled {
             Ok(session) => session,
-            Err(why) => return (None, open_err(self.ns, &why)),
+            Err((exception_type, why)) => return (None, open_err(self.ns, exception_type, &why)),
         };
         let ack = vec![
             ("t", FT_OPEN_ACK.into()),
@@ -99,19 +103,21 @@ fn open_pending(ns: i64, catalog: &str) -> Vec<u8> {
     encode(vec![("t", FT_OPEN_PENDING.into()), ("ns", ns.into()), ("message", message.into())], &[])
 }
 
-fn open_err(ns: i64, message: &str) -> Vec<u8> {
+const IO: &str = "IOException";
+
+fn open_err(ns: i64, exception_type: &str, message: &str) -> Vec<u8> {
     encode(
         vec![
             ("t", FT_OPEN_ERR.into()),
             ("ns", ns.into()),
-            ("exception_type", "IOException".into()),
+            ("exception_type", exception_type.into()),
             ("exception_message", message.into()),
         ],
         &[],
     )
 }
 
-pub(super) fn bound(source: &Arc<dyn Database>, context: &Context) -> Result<Arc<dyn Database>, String> {
+pub(super) fn bound(source: &Arc<dyn Database>, context: &Context) -> Result<Arc<dyn Database>, Unbound> {
     Ok(source.bind(context)?.unwrap_or_else(|| Arc::clone(source)))
 }
 
@@ -135,13 +141,13 @@ impl Connection {
     pub(super) fn open(&mut self, header: &Header) -> Option<Vec<u8>> {
         let ns = header.int("ns").unwrap_or(0);
         if ns == 0 {
-            return Some(open_err(ns, "ns 0 is reserved"));
+            return Some(open_err(ns, IO, "ns 0 is reserved"));
         }
         let Some(catalog) = header.str("catalog") else {
-            return Some(open_err(ns, "FT_OPEN has no catalog"));
+            return Some(open_err(ns, IO, "FT_OPEN has no catalog"));
         };
         if self.sessions.contains_key(&ns) || self.opening.contains_key(&ns) {
-            return Some(open_err(ns, "ns is already open"));
+            return Some(open_err(ns, IO, "ns is already open"));
         }
         let asked = Asked {
             ns,
@@ -163,6 +169,7 @@ impl Connection {
         if self.opening.len() >= MAX_OPENING {
             return Some(open_err(
                 ns,
+                IO,
                 &format!("too many databases to wait for on this connection (limit {MAX_OPENING})"),
             ));
         }

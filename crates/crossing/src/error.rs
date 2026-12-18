@@ -1,5 +1,6 @@
 use std::any::Any;
 
+use datafusion::arrow::error::ArrowError;
 use datafusion::error::DataFusionError;
 
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
@@ -69,15 +70,26 @@ impl From<DataFusionError> for LinkError {
                 };
             }
             DataFusionError::Execution(said) => return Self::invalid_input(said.clone()),
-            DataFusionError::ArrowError(error, _) => return Self::invalid_input(error.to_string()),
+            DataFusionError::ArrowError(error, _) => {
+                let exception_type = match **error {
+                    ArrowError::CastError(_) => "Conversion",
+                    ArrowError::DivideByZero | ArrowError::ArithmeticOverflow(_) => "Out of Range",
+                    _ => "Invalid Input",
+                };
+                return Self { exception_type, message: error.to_string() };
+            }
             _ => return Self::invalid_input(e.to_string()),
         };
+        if let Some(error @ TypeError::NoConversion { .. }) = source.downcast_ref::<TypeError>() {
+            return Self { exception_type: "Conversion", message: error.to_string() };
+        }
         let exception_type = match source.downcast_ref::<ProviderError>().map(|e| e.kind) {
             Some(ErrorKind::Constraint) => "Constraint",
             Some(ErrorKind::Transaction) => "TransactionContext",
             Some(ErrorKind::Permission) => "Permission",
             Some(ErrorKind::NotImplemented) => "Not implemented",
             Some(ErrorKind::Down | ErrorKind::Unavailable) => "IO",
+            Some(ErrorKind::Upstream) => "Executor",
             Some(ErrorKind::Other) | None => "Invalid Input",
         };
         Self { exception_type, message: source.to_string() }
@@ -88,6 +100,7 @@ impl From<TypeError> for LinkError {
     fn from(e: TypeError) -> Self {
         match e {
             TypeError::Unsupported(_) => Self::not_implemented(e.to_string()),
+            TypeError::NoConversion { .. } => Self { exception_type: "Conversion", message: e.to_string() },
             _ => Self::invalid_input(e.to_string()),
         }
     }
@@ -117,6 +130,7 @@ mod tests {
             (ErrorKind::Permission, "Permission"),
             (ErrorKind::NotImplemented, "Not implemented"),
             (ErrorKind::Unavailable, "IO"),
+            (ErrorKind::Upstream, "Executor"),
             (ErrorKind::Other, "Invalid Input"),
         ] {
             let error = ProviderError { kind, message: "said".to_owned() };
@@ -129,8 +143,6 @@ mod tests {
 
 #[cfg(test)]
 mod datafusion_errors {
-    use datafusion::arrow::error::ArrowError;
-
     use super::*;
 
     fn told(error: DataFusionError) -> (&'static str, String) {
@@ -158,6 +170,21 @@ mod datafusion_errors {
         assert_eq!((kind, said.as_str()), ("Invalid Input", "Cast error: 'x' is not an integer"));
 
         let (kind, said) = told(DataFusionError::ArrowError(Box::new(ArrowError::DivideByZero), None));
-        assert_eq!((kind, said.as_str()), ("Invalid Input", "Divide by zero error"));
+        assert_eq!((kind, said.as_str()), ("Out of Range", "Divide by zero error"));
+
+        let overflow = ArrowError::ArithmeticOverflow("Overflow happened on: 9223372036854775807 + 1".to_owned());
+        assert_eq!(told(DataFusionError::ArrowError(Box::new(overflow), None)).0, "Out of Range");
+
+        let cast = ArrowError::CastError("Can't cast value 1099511627776 to type Int32".to_owned());
+        let (kind, said) = told(DataFusionError::ArrowError(Box::new(cast), None));
+        assert_eq!((kind, said.as_str()), ("Conversion", "Cast error: Can't cast value 1099511627776 to type Int32"));
+    }
+
+    #[test]
+    fn a_constant_that_does_not_convert() {
+        let to: n6k_fusion_core::types::Type = "BIGINT".parse().unwrap();
+        let error = DataFusionError::from(TypeError::no_conversion("abc", to)).context("while reading");
+        let (kind, said) = told(error);
+        assert_eq!((kind, said.as_str()), ("Conversion", "could not convert 'abc' to BIGINT"));
     }
 }

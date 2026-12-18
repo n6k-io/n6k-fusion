@@ -134,8 +134,8 @@ async fn converse(host: &Host, sink: &Sink, stream: &mut Stream, peer: &str) -> 
             };
             match known {
                 Ok(context) => context,
-                Err(Refused::Unauthorized) => {
-                    info!("{peer} refused: unauthorized");
+                Err(Refused::Unauthorized(why)) => {
+                    info!("{peer} refused: unauthorized: {why}");
                     sink.frame(hello_err("PermissionException", "unauthorized")).await?;
                     return Some(Close(POLICY, "unauthorized"));
                 }

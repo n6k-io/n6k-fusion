@@ -16,7 +16,7 @@ use n6k_fusion_core::outage::Outage;
 use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::{MakeTlsConnector, TlsStream};
 use tokio::time::timeout;
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, Config, Connection, Socket};
 
 /// With its causes, which neither `tokio_postgres` nor the pool displays.
@@ -63,18 +63,26 @@ pub fn postgres_error(e: tokio_postgres::Error) -> DataFusionError {
         log::warn!(target: "n6k_fusion", "a connection to Postgres was lost: {}", with_causes(&e));
         return ProviderError::of(ErrorKind::Down, UNREACHABLE);
     }
-    let said = e.as_db_error().map_or_else(|| with_causes(&e), |db| db.message().to_owned());
-    DataFusionError::External(Box::new(ProviderError {
-        kind: kind(e.code().map(SqlState::code)),
-        message: format!("postgres: {said}"),
-    }))
+    let Some(db) = e.as_db_error() else {
+        return ProviderError::of(ErrorKind::Other, format!("postgres: {}", with_causes(&e)));
+    };
+    ProviderError::of(kind(db.code().code()), said(db))
 }
 
-fn kind(sqlstate: Option<&str>) -> ErrorKind {
-    match sqlstate.and_then(|code| code.get(..2)) {
+/// What Postgres said, as Postgres said it.
+fn said(db: &DbError) -> String {
+    let mut said = format!("postgres said: {} (SQLSTATE {})", db.message(), db.code().code());
+    if let Some(hint) = db.hint() {
+        said = format!("{said}; hint: {hint}");
+    }
+    said
+}
+
+fn kind(sqlstate: &str) -> ErrorKind {
+    match sqlstate.get(..2) {
         Some("23") => ErrorKind::Constraint,
         Some("40") => ErrorKind::Transaction,
-        _ => ErrorKind::Other,
+        _ => ErrorKind::Upstream,
     }
 }
 
@@ -102,7 +110,8 @@ impl Connector {
                 *value = quoted(value);
             }
         }
-        let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect)?;
+        let sslmode = params.get("sslmode").map_or(SSLMODE, String::as_str);
+        let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect(sslmode))?;
         outage.end();
         Ok(Self { params, pool, outage: Arc::new(outage) })
     }
@@ -159,7 +168,7 @@ impl Connector {
     /// One that its caller drives, and so hears what Postgres notifies it of.
     pub async fn listening(&self, name: &str) -> Result<(Client, Connection<Socket, TlsStream<Socket>>)> {
         let param = |name: &str| self.params.get(name).map(String::as_str);
-        let mode = param("sslmode").unwrap_or("verify-full");
+        let mode = param("sslmode").unwrap_or(SSLMODE);
         let asked = match mode {
             "disable" | "prefer" => mode,
             _ => "require",
@@ -168,23 +177,23 @@ impl Connector {
         for (name, key) in [("host", "host"), ("port", "port"), ("user", "user"), ("db", "dbname")] {
             config.extend(param(name).map(|value| format!(" {key}={value}")));
         }
-        let mut config: Config = config.parse().map_err(cannot_connect)?;
+        let mut config: Config = config.parse().map_err(cannot_connect(mode))?;
         config.keepalives_idle(KEEPALIVE).connect_timeout(CONNECTS).application_name(name);
         if let Some(password) = param("pass") {
             config.password(password);
         }
         let mut tls = TlsConnector::builder();
         if let Some(path) = param("sslrootcert") {
-            let held = tokio::fs::read(path).await.map_err(cannot_connect)?;
+            let held = tokio::fs::read(path).await.map_err(cannot_connect(mode))?;
             let of_pem = Certificate::stack_from_pem(&held).ok().filter(|all| !all.is_empty());
             let all = of_pem.map_or_else(|| Certificate::from_der(&held).map(|one| vec![one]), Ok);
-            for certificate in all.map_err(cannot_connect)? {
+            for certificate in all.map_err(cannot_connect(mode))? {
                 tls.add_root_certificate(certificate);
             }
         }
         tls.danger_accept_invalid_hostnames(mode != "verify-full");
         tls.danger_accept_invalid_certs(!["verify-full", "verify-ca"].contains(&mode));
-        let tls = MakeTlsConnector::new(tls.build().map_err(cannot_connect)?);
+        let tls = MakeTlsConnector::new(tls.build().map_err(cannot_connect(mode))?);
         self.noted(config.connect(tls).await)
     }
 }
@@ -194,8 +203,11 @@ fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-fn cannot_connect(e: impl Error + 'static) -> DataFusionError {
-    DataFusionError::Execution(format!("cannot connect to postgres: {}", with_causes(&e)))
+/// Which a connection is made with when none is given.
+const SSLMODE: &str = "verify-full";
+
+fn cannot_connect<E: Error + 'static>(sslmode: &str) -> impl Fn(E) -> DataFusionError + '_ {
+    move |e| DataFusionError::Execution(format!("cannot connect to postgres (sslmode={sslmode}): {}", with_causes(&e)))
 }
 
 #[cfg(test)]
@@ -204,9 +216,18 @@ mod tests {
 
     #[test]
     fn kinds_of_sqlstates() {
-        assert_eq!(kind(Some("23505")), ErrorKind::Constraint);
-        assert_eq!(kind(Some("40001")), ErrorKind::Transaction);
-        assert_eq!(kind(Some("22012")), ErrorKind::Other);
-        assert_eq!(kind(None), ErrorKind::Other);
+        assert_eq!(kind("23505"), ErrorKind::Constraint);
+        assert_eq!(kind("40001"), ErrorKind::Transaction);
+        assert_eq!(kind("22012"), ErrorKind::Upstream);
+    }
+
+    #[test]
+    fn says_the_sslmode_it_could_not_connect_by() {
+        let refused = std::io::Error::other("server does not support TLS");
+        let said = cannot_connect("verify-full")(refused).to_string();
+        assert!(
+            said.contains("cannot connect to postgres (sslmode=verify-full): server does not support TLS"),
+            "{said}"
+        );
     }
 }

@@ -15,7 +15,7 @@ use datafusion::prelude::SessionContext;
 
 use crate::align::aligned_expr;
 use crate::context::Context;
-use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, Unservable};
+use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, Unbound, Unservable};
 use crate::transaction::Transaction;
 use crate::types::Type;
 use crate::unsupported;
@@ -53,13 +53,18 @@ impl Rows {
         !matches!(self, Self::Where { bound: false, .. })
     }
 
-    /// With each `$name` bound to `context`.
-    fn bound(&self, ctx: &SessionContext, context: &Context) -> Result<Self, String> {
+    /// With each `$name` bound to `context`. The client is not told the filter.
+    fn bound(&self, ctx: &SessionContext, context: &Context) -> Result<Self, Unbound> {
         let Self::Where { sql, expr, schema, bound: false } = self else {
             return Ok(self.clone());
         };
-        let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
-        let expr = bind(expr, context).and_then(|expr| checked(ctx, expr, schema)).map_err(explain)?;
+        if let Some(name) = missing(expr, context).into_iter().next() {
+            return Err(Unbound { told: needs(&name), logged: format!("filter {sql:?}: {}", lacks(&name)) });
+        }
+        let expr = bind(expr, context).and_then(|expr| checked(ctx, expr, schema)).map_err(|e| Unbound {
+            told: "does not fit the connection's context".to_owned(),
+            logged: format!("filter {sql:?}: {e}"),
+        })?;
         Ok(Self::Where { sql: sql.clone(), expr, schema: Arc::clone(schema), bound: true })
     }
 
@@ -82,8 +87,36 @@ fn has_placeholders(expr: &Expr) -> bool {
     expr.exists(|e| Ok(matches!(e, Expr::Placeholder(_)))).unwrap_or(true)
 }
 
+/// `name` as SQL means it, were it quoted.
+fn unquoted(name: &str) -> String {
+    match name.strip_prefix('"').and_then(|name| name.strip_suffix('"')) {
+        Some(name) => name.replace("\"\"", "\""),
+        None => name.to_owned(),
+    }
+}
+
 fn lacks(name: &str) -> String {
     format!("the connection's context has no {name:?} that is text, a number or a boolean")
+}
+
+fn needs(name: &str) -> String {
+    format!("needs a {name:?} in the connection's context that is text, a number or a boolean")
+}
+
+/// The `$name`s of `expr` that `context` has no value for.
+fn missing(expr: &Expr, context: &Context) -> BTreeSet<String> {
+    let mut missing = BTreeSet::new();
+    let visit = |e: &Expr| {
+        if let Expr::Placeholder(placeholder) = e {
+            let name = placeholder.id.trim_start_matches('$');
+            if !context.contains_key(name) {
+                missing.insert(name.to_owned());
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    };
+    expr.apply(visit).expect("`visit` does not fail");
+    missing
 }
 
 /// Logging waits for Python's lock, and who has that may wait for one the caller has: it is done on a thread of its own.
@@ -137,7 +170,7 @@ impl Include {
 
     /// Not for a client whose context lacks a name, or has a value the condition fails on. Each reason is logged once.
     pub fn allows(&self, context: &Context) -> bool {
-        let missing = self.missing(context);
+        let missing = missing(&self.expr, context);
         if !missing.is_empty() {
             missing.iter().for_each(|name| self.log(lacks(name)));
             return false;
@@ -154,21 +187,6 @@ impl Include {
             warn_aside(format!("include {:?} failed for a client, which is not served: {why}", self.sql));
             logged.insert(why);
         }
-    }
-
-    fn missing(&self, context: &Context) -> BTreeSet<String> {
-        let mut missing = BTreeSet::new();
-        let visit = |e: &Expr| {
-            if let Expr::Placeholder(placeholder) = e {
-                let name = placeholder.id.trim_start_matches('$');
-                if !context.contains_key(name) {
-                    missing.insert(name.to_owned());
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        };
-        self.expr.apply(visit).expect("`visit` does not fail");
-        missing
     }
 
     fn evaluate(&self, context: &Context) -> Result<bool, DataFusionError> {
@@ -334,6 +352,13 @@ impl Governed {
                 }
                 let is_there = table.is_some() || rpc || unservable.iter().any(|of| of.is(&name.0, &name.1));
                 if named && (!is_there || reaches && table.is_none()) {
+                    let unquoted = (unquoted(&name.0), unquoted(&name.1));
+                    if unquoted != name && tables.contains_key(&unquoted) {
+                        let (schema, table) = unquoted;
+                        return Err(format!(
+                            "no such table to grant; grants name tables without SQL quotes: write \"{schema}.{table}\""
+                        ));
+                    }
                     return Err("no such table to grant".to_owned());
                 }
                 if named && calls && !rpc {
@@ -375,7 +400,7 @@ impl Governed {
     }
 
     /// These grants, and those beneath, with every `$name` bound to `context`; `None` when no filter names one.
-    fn bound(&self, context: &Context) -> Result<Option<Self>, String> {
+    fn bound(&self, context: &Context) -> Result<Option<Self>, Unbound> {
         let inner = self.inner.bind(context)?;
         let mut all = self.grants.values().flat_map(HashMap::values);
         if inner.is_none() && all.all(|granted| granted.filter.is_bound() && granted.check.is_bound()) {
@@ -387,7 +412,7 @@ impl Governed {
             let mut bound_verbs = HashMap::new();
             for (verb, granted) in verbs {
                 let bound =
-                    |rows: &Rows| rows.bound(&ctx, context).map_err(|e| format!("{schema}.{table}: {verb} {e}"));
+                    |rows: &Rows| rows.bound(&ctx, context).map_err(|e| e.of(&format!("{schema}.{table}: {verb}")));
                 let granted = Granted { filter: bound(&granted.filter)?, check: bound(&granted.check)? };
                 bound_verbs.insert(*verb, granted);
             }
@@ -466,7 +491,7 @@ impl Database for Governed {
         self.inner.has_function(name, args)
     }
 
-    fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, String> {
+    fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, Unbound> {
         Ok(self.bound(context)?.map(|bound| Arc::new(bound) as Arc<dyn Database>))
     }
 
