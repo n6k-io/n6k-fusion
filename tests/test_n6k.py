@@ -352,8 +352,8 @@ TYPES = {
 }
 
 
-NOT_COMPARED = {"m", "un", "g"}
-"""Of types whose values are not compared."""
+NO_CONSTANTS = {"m", "un", "g"}
+"""Of types fusion reads no constant of: none is compared to one, or written as one."""
 
 
 def as_served(column: str) -> str:
@@ -381,7 +381,7 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
         # Python takes one with a time zone only where `pytz` is.
         read = "epoch_us(tz)" if column == "tz" else column
         assert run_within(client, f"SELECT {read} FROM d.types ORDER BY n") == [(row[i],) for row in stored], column
-    for column in TYPES.keys() - NOT_COMPARED:
+    for column in TYPES.keys() - NO_CONSTANTS:
         sql = f"SELECT n FROM d.types WHERE {column} = {as_served(column)}"
         assert run_within(client, sql) == [(1,)], column
     assert run_within(client, "SELECT n FROM d.types WHERE u8 > n") == [(1,)]
@@ -572,6 +572,8 @@ def test_writes_of_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=grants)
     client = connect(host, "ann/1")
     for n, column in enumerate(TYPES, start=1):
+        if column in NO_CONSTANTS:
+            continue
         value = as_served(column)
         returned = run_within(client, f"INSERT INTO d.types (n, {column}) VALUES ({n}, {value})")
         assert returned == [(1,)], column

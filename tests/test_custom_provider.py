@@ -9,6 +9,8 @@ import pytest
 from helpers import EVERYTHING, run_within, wait_until_open
 from n6k_fusion import CustomProvider, Rows, Server
 
+ODD = pa.opaque(pa.int64(), "thing", "vendor")
+
 PEOPLE = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
 ROWS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["ann", "bob", "cy"]}, schema=PEOPLE)
 
@@ -105,13 +107,13 @@ class Odd(ReadOnly):
     is_odd = True
 
     def tables(self) -> dict[str, pa.Schema]:
-        odd = {"main.odd": pa.schema({"id": pa.int64(), "took": pa.float16()})}
+        odd = {"main.odd": pa.schema({"id": pa.int64(), "took": ODD})}
         return {"main.people": PEOPLE, **(odd if self.is_odd else {})}
 
     def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> pa.Table:
         if table == "main.people":
             return super().scan(table, columns, filters)
-        return pa.table({"id": [1], "took": pa.array([1.5], pa.float16())}).select(columns)
+        return pa.table({"id": [1], "took": pa.array([1], pa.int64()).cast(ODD)}).select(columns)
 
 
 @pytest.mark.parametrize("synced", [False, True])
@@ -128,5 +130,5 @@ def test_unsupported_column_is_not_read(
     client.execute(f"ATTACH 'n6k://{server_url}' AS crm (TYPE n6k)")
     assert run_within(client, "SELECT id FROM crm.main.odd WHERE took IS NOT NULL") == [(1,)]
     for sql in ["SELECT took FROM crm.main.odd", "SELECT took::VARCHAR FROM crm.main.odd"]:
-        with pytest.raises(duckdb.Error, match='column "took": Float16 is not a type n6k-fusion supports'):
+        with pytest.raises(duckdb.Error, match='column "took": arrow.opaque is not a type n6k-fusion supports'):
             run_within(client, sql)

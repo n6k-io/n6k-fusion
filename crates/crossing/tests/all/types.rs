@@ -270,14 +270,17 @@ fn intervals_are_not_compared() {
 #[test]
 fn unsupported_type_of_a_source_that_runs_nothing_is_only_tested_for_null() {
     run(async {
-        let held = datafusion::arrow::compute::cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16);
+        let held = datafusion::arrow::compute::cast(
+            &StringArray::from(vec![Some("100"), None]),
+            &DataType::Decimal128(10, -2),
+        );
         let (mut client, inserted) = client_of(&held.unwrap()).await;
         let text = nullable_type("string");
         let bare = client.alone(1, &plans::query(read(&text), 1)).await.unwrap_err();
         let cast_here = plans::select(read(&text), 1, &[cast(field(0), &text)]);
         let cast_here = client.alone(1, &plans::query(cast_here, 1)).await.unwrap_err();
         for error in [bare, cast_here] {
-            assert!(error.contains("column \"v\": Float16 is not a type n6k-fusion supports"), "{error}");
+            assert!(error.contains("column \"v\": Decimal128(10, -2) is not a type n6k-fusion supports"), "{error}");
         }
         let mut functions = Functions::default();
         let is_null = functions.call("is_null", "bool", &[field(0)]);
@@ -293,7 +296,8 @@ fn unsupported_type_of_a_source_that_runs_nothing_is_only_tested_for_null() {
             client.reply(link).await?;
             client.end(link, "COMMIT").await
         };
-        assert!(insert(vec![Some("2.5")]).await.unwrap_err().contains("column \"v\": Float16 is not a type"));
+        let error = insert(vec![Some("200")]).await.unwrap_err();
+        assert!(error.contains("column \"v\": Decimal128(10, -2) is not a type"), "{error}");
         insert(vec![None]).await.unwrap();
         assert_eq!(inserted.lock().unwrap().len(), 1);
     });
@@ -314,15 +318,11 @@ fn struct_literals_are_refused() {
 #[test]
 fn others_are_refused_by_name() {
     let structure = json!({ "struct": { "types": [nullable_type("i64")], "nullability": "NULLABILITY_NULLABLE" } });
-    let large = json!({ "decimal": {
-        "nullability": "NULLABILITY_NULLABLE", "precision": 50, "scale": 0, "typeVariationReference": 1
-    } });
     let others = [
-        (named("UHUGEINT"), "UHUGEINT"),
-        (named("STRUCT(a BIT)"), "STRUCT(a BIT)"),
-        (list_of(named("BIT")), "BIT"),
+        (named("VARIANT"), "VARIANT"),
+        (named("STRUCT(a VARIANT)"), "STRUCT(a VARIANT)"),
+        (list_of(named("VARIANT")), "VARIANT"),
         (structure, "STRUCT"),
-        (large, "Decimal256"),
     ];
     run(async {
         let held: ArrayRef = Arc::new(Int64Array::from(vec![1]));

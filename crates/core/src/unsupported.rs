@@ -210,7 +210,10 @@ mod tests {
             "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1 AND t.m = 'x')",
         ] {
             let error = given(sql).expect_err(sql).to_string();
-            assert!(error.contains("column \"m\": Decimal128(10, -2) is not a type n6k-fusion supports"), "{sql}: {error}");
+            assert!(
+                error.contains("column \"m\": Decimal128(10, -2) is not a type n6k-fusion supports"),
+                "{sql}: {error}"
+            );
         }
         let error = given("SELECT s::VARCHAR FROM t").unwrap_err().to_string();
         assert!(error.contains("column \"s\": Struct"), "{error}");
