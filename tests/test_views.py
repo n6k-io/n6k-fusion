@@ -444,7 +444,9 @@ def test_grants_can_be_taken_back_while_a_view_does_not_fit(reset_postgres: None
     server.set_grants("d", {"main.items": {"select": True}})
     assert_eventually_equals(lambda: tables(client), ["items"])
     made.set_grants({"main.hidden": {"select": True}})
-    assert_eventually_equals(lambda: tables(client), [])
+    assert tables(client) == ["items"]
+    with pytest.raises(duckdb.Error, match='"d.main.items" cannot be served'):
+        ids(client, "d.main.items")
     with pytest.raises(ValueError, match="main.v"):
         made.set_grants({"main.v": {"select": True}})
 

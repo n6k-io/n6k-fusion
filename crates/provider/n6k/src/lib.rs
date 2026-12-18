@@ -66,7 +66,11 @@ impl N6kDatabase {
         let (lent, opened) = remote.lend(catalog).await?;
         let listed = match fetch_listing(&lent, &opened).await {
             Ok(listed) => listed,
-            Err(_) if lent.is_lost() => return Err(lent.lost()),
+            Err(_) if lent.is_lost() => {
+                let lost = Err(lent.lost());
+                remote.note(catalog, &lost);
+                return lost;
+            }
             Err(error) => {
                 // One that was open already may have gone since, which a request does not tell apart from other errors.
                 lent.open_afresh(catalog).await?;

@@ -89,7 +89,9 @@ def test_both_grants_hold(provider: Provider, server: Server, host: str, caplog:
         server.set_grants("d", {"main.hidden": {"select": True}})
     made.set_grants({"main.hidden": {"select": True}})
     assert "main.items" in caplog.text
-    assert_eventually_equals(lambda: tables(client), [])
+    assert tables(client) == ["items"]
+    with pytest.raises(duckdb.Error, match='"d.main.items" cannot be served'):
+        ids(client)
 
 
 def test_misfit_of_the_provider_fails_at_opening(provider: Provider, server: Server) -> None:
@@ -348,7 +350,9 @@ def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture
     changing.names = ("main.b",)
     changing.sync()
     assert "main.items" in caplog.text
-    assert_eventually_equals(lambda: tables(client), ["b"])
+    assert_eventually_equals(lambda: tables(client), ["b", "items"])
+    with pytest.raises(duckdb.Error, match='"d.main.items" cannot be served: it no longer exists in its source database'):
+        ids(client)
     assert ids(client, "d.main.b") == [6]
 
 
