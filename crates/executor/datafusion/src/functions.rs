@@ -11,7 +11,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::WindowFunctionDefinition;
 use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator};
 
-use crate::types::{Float, Int, Type};
+use n6k_fusion_core::types::{Float, Int, Type};
 
 const FLOATS: [Type; 2] = [Type::Float(Float::F64), Type::Float(Float::F32)];
 const INTEGERS: [Type; 4] = [Type::Int(Int::I64), Type::Int(Int::I32), Type::Int(Int::I16), Type::Int(Int::I8)];
@@ -89,7 +89,7 @@ struct Undeclared<'a, F> {
 impl<F: Fn(&str, &[Type]) -> bool> Undeclared<'_, F> {
     /// The call `expr` is, if `has` does not know it.
     fn call(&self, expr: &Expr) -> Result<Option<String>> {
-        if crate::types::cast_call(expr).is_some() {
+        if n6k_fusion_core::types::cast_call(expr).is_some() {
             return Ok(None);
         }
         let (name, args): (&str, Vec<&Expr>) = match expr {

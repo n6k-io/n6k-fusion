@@ -1,28 +1,17 @@
 //! What the server may hold for its clients, and for each. DataFusion counts what it sorts, joins and aggregates here,
 //! and what else keeps rows counts them itself.
 
-use std::any::Any;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::array::{Array, ArrayData};
-use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::windows::WindowAggExec;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties};
-use futures::StreamExt;
 
 use crate::context;
 
@@ -175,6 +164,11 @@ impl RowReservation {
         Self { shared, ..kept }
     }
 
+    /// Counted in `held`.
+    pub fn within(held: MemoryReservation) -> Self {
+        Self { held, ..Self::default() }
+    }
+
     pub fn of<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Self> {
         let mut kept = Self::default();
         batches.into_iter().try_for_each(|batch| kept.add(batch))?;
@@ -206,87 +200,6 @@ impl RowReservation {
             })
             .sum();
         own + data.child_data().iter().map(|child| self.mark_seen_returning_new_bytes(child)).sum::<usize>()
-    }
-}
-
-/// A window over all of its input keeps that input, which DataFusion does not count.
-#[derive(Debug)]
-pub struct CountWindows;
-
-impl PhysicalOptimizerRule for CountWindows {
-    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|node| {
-            if !(node.as_ref() as &dyn Any).is::<WindowAggExec>() {
-                return Ok(Transformed::no(node));
-            }
-            let inputs = node.children().into_iter().map(|input| Arc::new(Counted(Arc::clone(input))) as _).collect();
-            Ok(Transformed::yes(
-                node.replace_children(inputs, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?,
-            ))
-        })
-        .map(|plan| plan.data)
-    }
-
-    fn name(&self) -> &str {
-        "count_windows"
-    }
-
-    fn schema_check(&self) -> bool {
-        true
-    }
-}
-
-/// Its input, counted as kept until all of it has been used.
-#[derive(Debug)]
-struct Counted(Arc<dyn ExecutionPlan>);
-
-impl DisplayAs for Counted {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Counted")
-    }
-}
-
-impl ExecutionPlan for Counted {
-    fn name(&self) -> &str {
-        "Counted"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.0.properties()
-    }
-
-    fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.0]
-    }
-
-    fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        match (children.pop(), children.is_empty()) {
-            (Some(input), true) => Ok(Arc::new(Self(input))),
-            _ => Err(DataFusionError::Internal("Counted has one input".to_owned())),
-        }
-    }
-
-    fn execute(&self, partition: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let held = MemoryConsumer::new("window").register(task.memory_pool());
-        let mut kept = RowReservation { held, ..RowReservation::default() };
-        let schema: SchemaRef = self.schema();
-        let rows = self.0.execute(partition, task)?.map(move |batch| {
-            let batch = batch?;
-            kept.add(&batch)?;
-            Ok(batch)
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
-    }
-
-    fn apply_expressions(
-        &self,
-        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
     }
 }
 

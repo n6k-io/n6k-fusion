@@ -151,6 +151,6 @@ impl Database for FilesDatabase {
     }
 
     fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        n6k_fusion_core::functions::has_function(name, args)
+        n6k_fusion_executor_datafusion::functions::has_function(name, args)
     }
 }

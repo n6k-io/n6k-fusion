@@ -10,7 +10,7 @@ const NAMED: &[(&str, &[&str])] = &[
     // A number written as a float is taken for the decimal it says, beside a whole number or a decimal.
     ("core/src/align.rs", &["Decimal", "Int", "Text"]),
     // Which calls DuckDB and DataFusion answer alike, by the types of their arguments.
-    ("core/src/functions.rs", &["Date", "Float", "Int", "Text"]),
+    ("executor/datafusion/src/functions.rs", &["Date", "Float", "Int", "Text"]),
     // Whole numbers beside doubles fail in ways the fence must know, and a cast to text fails on none.
     ("core/src/fence.rs", &["Float", "Int", "Text"]),
     // A column read as text is cast to text.

@@ -12,8 +12,8 @@ use crate::error::LinkError;
 use crate::reader::Name;
 use crate::session::{SEAMS, Seam};
 use n6k_fusion_core::database::Database;
-use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::types::Type;
+use n6k_fusion_executor_datafusion::functions::undeclared;
 
 /// Only plain relational nodes, scanning only tables the reader has `named` or the rows of its `seams`.
 pub fn check_logical(plan: &LogicalPlan, named: &[Name], seams: &[Arc<Seam>]) -> Result<(), LinkError> {

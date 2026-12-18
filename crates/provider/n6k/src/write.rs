@@ -220,7 +220,7 @@ impl N6kDatabase {
         let width = if write.returning && !here { target.add_returning(&mut written, false) } else { 1 };
         let source = match write.source {
             Some(Source::Plan(plan)) if !checked && refuse_if_errors_could_reveal_hidden_rows(&plan, &[]).is_ok() => {
-                let mut writer = Writer::new(&self.columns, &self.calls);
+                let mut writer = Writer::new(&self.columns, &self.calls, self.escapes);
                 let relation = writer.served_relation(&plan)?;
                 // An INSERT's source has a column for each it sets, and no more.
                 if relation.width == given.len() {
@@ -238,7 +238,7 @@ impl N6kDatabase {
             if part {
                 return refuse("a row of defaults in a statement of several writes".to_owned());
             }
-            let plan = Writer::new(&self.columns, &self.calls).statement(vec![root(
+            let plan = Writer::new(&self.columns, &self.calls, self.escapes).statement(vec![root(
                 written,
                 (RowsFrom::Nowhere, 0),
                 width,
@@ -273,7 +273,7 @@ impl N6kDatabase {
         } else {
             let count = rows.count();
             let root = root(written, sent(&rows.schema)?, width);
-            let plan = Writer::new(&self.columns, &self.calls).statement(vec![root])?;
+            let plan = Writer::new(&self.columns, &self.calls, self.escapes).statement(vec![root])?;
             let ready = Ready { plan, rows: vec![Some(rows)] };
             if !here {
                 return self.run(transaction, target, ready, write.returning.then_some(false)).await;
@@ -291,7 +291,7 @@ impl N6kDatabase {
 
     /// An UPDATE, DELETE or MERGE for the remote to work out, and whether it answers as a MERGE.
     fn pushed_down(&self, target: &Target<'_>, write: &Write) -> Result<(Ready, bool)> {
-        let mut writer = Writer::new(&self.columns, &self.calls);
+        let mut writer = Writer::new(&self.columns, &self.calls, self.escapes);
         let (source, fields, rows) = match &write.source {
             None => ((RowsFrom::Nowhere, 0), None, None),
             Some(Source::Plan(plan)) => {
@@ -462,7 +462,7 @@ impl N6kDatabase {
             Verb::Update => 1,
             _ => 2,
         });
-        let mut writer = Writer::new(&self.columns, &self.calls);
+        let mut writer = Writer::new(&self.columns, &self.calls, self.escapes);
         let roots = all.iter().map(|slice| slice.written(target, &mut writer)).collect::<Result<_>>()?;
         let ready =
             Ready { plan: writer.statement(roots)?, rows: all.into_iter().map(|slice| Some(slice.rows)).collect() };
