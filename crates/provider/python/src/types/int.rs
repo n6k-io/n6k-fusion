@@ -22,6 +22,9 @@ pub static INT: Kind = Kind {
 impl InPython for Int {
     fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
         let to = Type::Int(*self);
+        if matches!(self, Self::I128 | Self::U128) {
+            return super::bignum::of_ints(cells, &to);
+        }
         if *self == Self::U64 {
             let int = |_, v: &Bound<'_, PyAny>| v.extract::<u64>().or_else(|_| does_not_fit(&to));
             return Ok(Arc::new(UInt64Array::from(column::each(cells, &to, &[&INT], int)?)));
@@ -31,6 +34,9 @@ impl InPython for Int {
     }
 
     fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {
+        if matches!(self, Self::I128 | Self::U128) {
+            return super::bignum::to_ints(py, &Type::Int(*self), values);
+        }
         if *self == Self::U64 {
             let values = values.as_primitive::<UInt64Type>();
             return rows::each(py, values, |at| Ok(values.value(at).into_pyobject(py)?.into_any()));
@@ -46,6 +52,7 @@ impl InPython for Int {
 
     fn numpy_type(&self) -> Option<&'static str> {
         Some(match self {
+            Self::I128 | Self::U128 => return None,
             Self::I8 => "i1",
             Self::I16 => "i2",
             Self::I32 => "i4",

@@ -172,8 +172,10 @@ mod tests {
 
     #[test]
     fn unsupported_column_is_named() {
-        let schema =
-            Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("took", DataType::Float16, true)]);
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("took", DataType::Decimal128(10, -2), true),
+        ]);
         let error = Columns::try_from(&schema).unwrap_err();
         assert_eq!(error.column, "took");
         assert!(matches!(error.error, TypeError::Unsupported(_)), "{error}");
@@ -184,11 +186,12 @@ mod tests {
         let marked = Field::new("u", DataType::FixedSizeBinary(1), true).with_metadata(
             std::collections::HashMap::from([("ARROW:extension:name".to_owned(), "arrow.uuid".to_owned())]),
         );
-        let schema = Schema::new(vec![Field::new("half", DataType::Float16, true), marked]);
+        let schema = Schema::new(vec![Field::new("half", DataType::Decimal128(10, -2), true), marked]);
         let columns = Columns::of_table(&schema);
-        let reasons = [TypeError::Unsupported("Float16".to_owned()), TypeError::Unsupported("arrow.uuid".to_owned())];
+        let reasons =
+            [TypeError::Unsupported("Decimal128(10, -2)".to_owned()), TypeError::Unsupported("arrow.uuid".to_owned())];
         assert_eq!(columns.iter().map(|c| c.unsupported.clone().unwrap()).collect::<Vec<_>>(), reasons);
-        let halves = cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16).unwrap();
+        let halves = cast(&StringArray::from(vec![Some("100"), None]), &DataType::Decimal128(10, -2)).unwrap();
         let unreadable =
             FixedSizeBinaryArray::try_from_sparse_iter_with_size([Some([7u8]), None].into_iter(), 1).unwrap();
         let made = columns.fit(&batch(vec![halves, Arc::new(unreadable)])).unwrap();
@@ -196,7 +199,7 @@ mod tests {
         assert_eq!(made.column(1).logical_nulls().unwrap().iter().collect::<Vec<_>>(), [true, false]);
         assert_eq!(
             columns.supported().unwrap_err().to_string(),
-            "column \"half\": Float16 is not a type n6k-fusion supports"
+            "column \"half\": Decimal128(10, -2) is not a type n6k-fusion supports"
         );
     }
 

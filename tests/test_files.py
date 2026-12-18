@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -102,12 +103,30 @@ def test_bad_path_fails_at_opening(tmp_path: Path, server: Server, path: str, me
 
 
 def test_unsupported_column_is_not_read(tmp_path: Path, serve: Serve) -> None:
-    write(tmp_path / "a.parquet", id=[1], tenant=[1], half=pa.array([1.5], pa.float16()))
+    opaque = pa.opaque(pa.int64(), "thing", "vendor")
+    write(tmp_path / "a.parquet", id=[1], tenant=[1], odd=pa.array([1], pa.int64()).cast(opaque))
     ask = serve(tmp_path / "a.parquet", OWN)
-    assert ask("SELECT id FROM d.main.events WHERE half IS NOT NULL") == [(1,)]
-    for sql in ["SELECT half FROM d.main.events", "SELECT half::VARCHAR FROM d.main.events"]:
-        with pytest.raises(duckdb.Error, match='column "half": Float16 is not a type n6k-fusion supports'):
+    assert ask("SELECT id FROM d.main.events WHERE odd IS NOT NULL") == [(1,)]
+    for sql in ["SELECT odd FROM d.main.events", "SELECT odd::VARCHAR FROM d.main.events"]:
+        with pytest.raises(duckdb.Error, match='column "odd": arrow.opaque is not a type n6k-fusion supports'):
             ask(sql)
+
+
+def test_parquet_types(tmp_path: Path, serve: Serve) -> None:
+    write(
+        tmp_path / "a.parquet",
+        id=[1, 2],
+        half=pa.array([1.5, None], pa.float16()),
+        wide=pa.array([Decimal("1" * 45 + ".5"), None], pa.decimal256(50, 1)),
+        pairs=pa.array([[("k", 1)], None], pa.map_(pa.string(), pa.int64())),
+    )
+    ask = serve(tmp_path / "a.parquet")
+    found = ask("SELECT typeof(half), half, typeof(wide), wide, typeof(pairs), pairs FROM d.main.events ORDER BY id")
+    assert found == [
+        ("FLOAT", 1.5, "VARCHAR", "1" * 45 + ".5", "MAP(VARCHAR, BIGINT)", {"k": 1}),
+        ("FLOAT", None, "VARCHAR", None, "MAP(VARCHAR, BIGINT)", None),
+    ]
+    assert ask("SELECT id FROM d.main.events WHERE half = 1.5") == [(1,)]
 
 
 def test_value_that_does_not_fit_is_an_error_only_where_it_is_seen(tmp_path: Path, serve: Serve) -> None:

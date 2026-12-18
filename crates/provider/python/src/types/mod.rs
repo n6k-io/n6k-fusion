@@ -1,16 +1,21 @@
 //! What each type is in Python. Each has a file of its own, as in `n6k_fusion_core::types`.
 
+mod bignum;
 mod binary;
+mod bit;
 mod boolean;
 mod date;
+mod date64;
 mod decimal;
 mod duration;
 mod enumeration;
 mod float;
+mod geometry;
 mod int;
 mod interval;
 mod json;
 mod list;
+mod map;
 mod moments;
 mod null;
 mod structure;
@@ -18,6 +23,8 @@ mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod timetz;
+mod union;
 mod uuid;
 
 pub use float::FLOAT;
@@ -85,12 +92,16 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
+        Type::BigNum => &bignum::BigNum,
         Type::Float(float) => float,
         Type::Decimal(size) => size,
         Type::Text => &text::Text,
         Type::Binary => &binary::Binary,
+        Type::Bit => &bit::Bit,
         Type::Date => &date::Date,
+        Type::Date64 => &date64::Date64,
         Type::Time => &time::Time,
+        Type::TimeTz => &timetz::TimeTz,
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::Duration(duration) => duration,
@@ -98,7 +109,10 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::Uuid => &uuid::Uuid,
         Type::Json => &json::Json,
         Type::Enum(labels) => labels,
+        Type::Geometry => &geometry::Geometry,
         Type::List(item) => item,
+        Type::Map(map) => map,
         Type::Struct(fields) => fields,
+        Type::Union(members) => members,
     }
 }

@@ -163,7 +163,7 @@ mod tests {
     fn given(sql: &str) -> Result<Vec<bool>> {
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int64, true),
-            Field::new("m", DataType::Float16, true),
+            Field::new("m", DataType::Decimal128(10, -2), true),
             Field::new("s", DataType::Struct(Default::default()), true),
         ]);
         let columns = Columns::of_table(&schema);
@@ -210,7 +210,10 @@ mod tests {
             "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1 AND t.m = 'x')",
         ] {
             let error = given(sql).expect_err(sql).to_string();
-            assert!(error.contains("column \"m\": Float16 is not a type n6k-fusion supports"), "{sql}: {error}");
+            assert!(
+                error.contains("column \"m\": Decimal128(10, -2) is not a type n6k-fusion supports"),
+                "{sql}: {error}"
+            );
         }
         let error = given("SELECT s::VARCHAR FROM t").unwrap_err().to_string();
         assert!(error.contains("column \"s\": Struct"), "{error}");

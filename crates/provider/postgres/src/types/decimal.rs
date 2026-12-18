@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float64Array};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type, i256};
 use n6k_fusion_core::types::{Decimal, Float, Type};
 use tokio_postgres::types::Type as PgType;
 
@@ -28,8 +28,19 @@ impl InPostgres for Decimal {
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {
         let scale = u32::from(self.scale());
-        let values = values.as_primitive::<Decimal128Type>().iter();
-        Ok(Items::new((PgType::NUMERIC_ARRAY, PgType::NUMERIC), values, move |v| Ok(postgres_numeric(v, scale))))
+        let kinds = (PgType::NUMERIC_ARRAY, PgType::NUMERIC);
+        Ok(match values.data_type() {
+            DataType::Decimal256(..) => {
+                let values = values.as_primitive::<Decimal256Type>().iter();
+                Items::new(kinds, values, move |v| {
+                    Ok(postgres_numeric(v < i256::ZERO, &v.wrapping_abs().to_string(), scale))
+                })
+            }
+            _ => {
+                let values = values.as_primitive::<Decimal128Type>().iter();
+                Items::new(kinds, values, move |v| Ok(postgres_numeric(v < 0, &v.unsigned_abs().to_string(), scale)))
+            }
+        })
     }
 }
 
@@ -38,21 +49,31 @@ fn decimal(modifier: i32) -> Option<Decimal> {
     let packed = modifier.checked_sub(4).filter(|m| *m >= 0)?;
     let precision = (packed >> 16) & 0xffff;
     let scale = ((packed & 0x7ff) ^ 1024) - 1024;
-    Decimal::new(precision.try_into().ok()?, scale.try_into().ok()?)
+    Decimal::new(precision.try_into().ok()?, scale.try_into().ok()?).filter(|size| size.precision() <= Decimal::DUCKDB)
 }
 
 fn decode_numerics(wanted: &DataType, values: &[Option<&[u8]>]) -> CodecResult<ArrayRef> {
     let (precision, scale) = match wanted {
-        DataType::Decimal128(precision, scale) => (*precision, *scale),
+        DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => (*precision, *scale),
         wanted if wanted.is_integer() => (38, 0),
         _ => return Ok(Arc::new(Float64Array::from(each(values, numeric_to_f64)?))),
     };
     let places = u32::try_from(scale).map_err(|_| format!("a numeric of scale {scale}"))?;
-    let array = Decimal128Array::from(each(values, |v| numeric(v, places))?)
-        .with_precision_and_scale(precision, scale)
-        .map_err(|e| e.to_string())?;
-    array.validate_decimal_precision(precision).map_err(|e| e.to_string())?;
-    Ok(Arc::new(array))
+    let numbers = each(values, |v| numeric(v, places))?;
+    let array: ArrayRef = if let DataType::Decimal256(..) = wanted {
+        let array = Decimal256Array::from(numbers).with_precision_and_scale(precision, scale);
+        let array = array.map_err(|e| e.to_string())?;
+        array.validate_decimal_precision(precision).map_err(|e| e.to_string())?;
+        Arc::new(array)
+    } else {
+        let too_big = || "a numeric of more than 38 digits".to_owned();
+        let numbers = numbers.into_iter().map(|n| n.map(|n| n.to_i128().ok_or_else(too_big)).transpose());
+        let array = Decimal128Array::from(numbers.collect::<CodecResult<Vec<_>>>()?);
+        let array = array.with_precision_and_scale(precision, scale).map_err(|e| e.to_string())?;
+        array.validate_decimal_precision(precision).map_err(|e| e.to_string())?;
+        Arc::new(array)
+    };
+    Ok(array)
 }
 
 struct Numeric {
@@ -78,25 +99,26 @@ fn numeric_parts(raw: &[u8]) -> CodecResult<Numeric> {
     })
 }
 
-fn numeric(raw: &[u8], scale: u32) -> CodecResult<i128> {
-    let too_big = || "a numeric of more than 38 digits".to_owned();
+fn numeric(raw: &[u8], scale: u32) -> CodecResult<i256> {
+    let too_big = || "a numeric of more than 76 digits".to_owned();
     let parts = numeric_parts(raw)?;
-    let mut total: i128 = 0;
+    let ten = i256::from_i128(10);
+    let mut total = i256::ZERO;
     for (i, digit) in parts.digits.iter().enumerate() {
         let exponent = 4 * (parts.weight - i as i32) + scale as i32;
-        let digit = i128::from(*digit);
+        let digit = i256::from_i128(i128::from(*digit));
         let term = if exponent >= 0 {
-            10i128.checked_pow(exponent as u32).and_then(|p| p.checked_mul(digit)).ok_or_else(too_big)?
+            ten.checked_pow(exponent as u32).and_then(|p| p.checked_mul(digit)).ok_or_else(too_big)?
         } else {
-            let divisor = 10i128.checked_pow(exponent.unsigned_abs()).ok_or_else(too_big)?;
-            if digit % divisor != 0 {
+            let divisor = ten.checked_pow(exponent.unsigned_abs()).ok_or_else(too_big)?;
+            if digit.checked_rem(divisor) != Some(i256::ZERO) {
                 return Err(format!("a numeric with more than {scale} decimal places"));
             }
-            digit / divisor
+            digit.checked_div(divisor).ok_or_else(too_big)?
         };
         total = total.checked_add(term).ok_or_else(too_big)?;
     }
-    Ok(if parts.negative { -total } else { total })
+    Ok(if parts.negative { total.wrapping_neg() } else { total })
 }
 
 fn numeric_to_f64(raw: &[u8]) -> CodecResult<f64> {
@@ -107,9 +129,8 @@ fn numeric_to_f64(raw: &[u8]) -> CodecResult<f64> {
     format!("{sign}0{digits}e{exponent}").parse().map_err(|e| format!("{e}"))
 }
 
-/// `value / 10^scale`, in base 10000 around the decimal point.
-fn postgres_numeric(value: i128, scale: u32) -> Vec<u8> {
-    let digits = value.unsigned_abs().to_string();
+/// `digits / 10^scale`, in base 10000 around the decimal point.
+fn postgres_numeric(negative: bool, digits: &str, scale: u32) -> Vec<u8> {
     let places = scale as usize;
     let digits = format!("{digits:0>width$}", width = places + 1);
     let (whole, fraction) = digits.split_at(digits.len() - places);
@@ -127,7 +148,7 @@ fn postgres_numeric(value: i128, scale: u32) -> Vec<u8> {
     let mut raw = Vec::new();
     raw.extend((kept.len() as i16).to_be_bytes());
     raw.extend(if kept.is_empty() { 0 } else { weight }.to_be_bytes());
-    raw.extend(if value < 0 { 0x4000u16 } else { 0 }.to_be_bytes());
+    raw.extend(if negative { 0x4000u16 } else { 0 }.to_be_bytes());
     raw.extend((scale as i16).to_be_bytes());
     kept.iter().for_each(|g| raw.extend(g.to_be_bytes()));
     raw
@@ -149,22 +170,26 @@ mod tests {
 
     #[test]
     fn numerics() {
-        assert_eq!(numeric(&wire(false, 0, &[]), 2), Ok(0));
-        assert_eq!(numeric(&wire(true, 1, &[1, 2345, 6700]), 2), Ok(-1_234_567));
-        assert_eq!(numeric(&wire(false, -1, &[5]), 4), Ok(5));
-        assert_eq!(numeric(&wire(false, 2, &[3]), 0), Ok(300_000_000));
+        let of = |n: i128| Ok(i256::from_i128(n));
+        assert_eq!(numeric(&wire(false, 0, &[]), 2), of(0));
+        assert_eq!(numeric(&wire(true, 1, &[1, 2345, 6700]), 2), of(-1_234_567));
+        assert_eq!(numeric(&wire(false, -1, &[5]), 4), of(5));
+        assert_eq!(numeric(&wire(false, 2, &[3]), 0), of(300_000_000));
         assert!(numeric(&wire(false, -1, &[5]), 2).is_err());
-        assert!(numeric(&wire(false, 10, &[1]), 0).is_err());
+        assert!(numeric(&wire(false, 20, &[1]), 0).is_err());
         assert_eq!(numeric_to_f64(&wire(true, 1, &[1, 2345, 6700])), Ok(-12345.67));
         assert_eq!(numeric_to_f64(&wire(false, 0, &[])), Ok(0.0));
     }
 
     #[test]
     fn numerics_round_trip() {
-        let max = 10i128.pow(38) - 1;
-        for scale in [0, 1, 3, 4, 5, 8, 37] {
-            for value in [0, 1, -1, 9999, 10_000, 10_001, 123_456_789, -100_000_000, max, -max] {
-                assert_eq!(numeric(&postgres_numeric(value, scale), scale), Ok(value), "{value} at {scale}");
+        let wide = i256::from_i128(10).wrapping_pow(76).wrapping_sub(i256::ONE);
+        let narrow = i256::from_i128(10i128.pow(38) - 1);
+        let values = [0, 1, -1, 9999, 10_000, 10_001, 123_456_789, -100_000_000].map(i256::from_i128);
+        for scale in [0, 1, 3, 4, 5, 8, 37, 75] {
+            for value in values.into_iter().chain([narrow, narrow.wrapping_neg(), wide, wide.wrapping_neg()]) {
+                let raw = postgres_numeric(value < i256::ZERO, &value.wrapping_abs().to_string(), scale);
+                assert_eq!(numeric(&raw, scale), Ok(value), "{value} at {scale}");
             }
         }
     }

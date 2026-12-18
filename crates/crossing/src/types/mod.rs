@@ -1,22 +1,29 @@
 //! A `Type` in a plan. Each has a file of its own, as in `n6k_fusion_core::types`.
 
+mod bignum;
 mod binary;
+mod bit;
 mod boolean;
 mod date;
+mod date64;
 mod decimal;
 mod duration;
 mod enumeration;
 mod float;
+mod geometry;
 mod int;
 mod interval;
 mod json;
 mod list;
+mod map;
 mod null;
 mod structure;
 mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod timetz;
+mod union;
 mod uuid;
 
 use std::collections::HashMap;
@@ -70,12 +77,16 @@ fn in_plan(of: &Type) -> &dyn InPlan {
         Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
+        Type::BigNum => &bignum::BigNum,
         Type::Float(float) => float,
         Type::Decimal(size) => size,
         Type::Text => &text::Text,
         Type::Binary => &binary::Binary,
+        Type::Bit => &bit::Bit,
         Type::Date => &date::Date,
+        Type::Date64 => &date64::Date64,
         Type::Time => &time::Time,
+        Type::TimeTz => &timetz::TimeTz,
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::Duration(duration) => duration,
@@ -83,8 +94,11 @@ fn in_plan(of: &Type) -> &dyn InPlan {
         Type::Uuid => &uuid::Uuid,
         Type::Json => &json::JsonText,
         Type::Enum(labels) => labels,
+        Type::Geometry => &geometry::Geometry,
         Type::List(item) => item,
+        Type::Map(map) => map,
         Type::Struct(fields) => fields,
+        Type::Union(members) => members,
     }
 }
 
@@ -127,10 +141,10 @@ pub fn ipc(columns: &Columns) -> Vec<u8> {
             Some(_) => Some(UNSUPPORTED.to_owned()),
             None => in_plan(&column.data_type).duckdb_type(),
         };
-        let Some(told) = told else {
-            return Arc::clone(field);
-        };
         let sent = on_wire(&column.data_type).unwrap_or_else(|| column.data_type.clone());
+        let Some(told) = told else {
+            return Arc::new(sent.duckdb_field(field.name(), field.is_nullable()));
+        };
         Arc::new(Field::new(field.name(), sent.storage(), field.is_nullable()).with_metadata(HashMap::from([
             ("ARROW:extension:name".to_owned(), DUCKDB_TYPE.to_owned()),
             ("ARROW:extension:metadata".to_owned(), told),
@@ -169,23 +183,26 @@ pub fn off_wire_batch(batch: &RecordBatch) -> Result<RecordBatch, String> {
 /// `batch` as it is sent to a client.
 pub fn on_wire_batch(batch: &RecordBatch) -> Result<RecordBatch, String> {
     let schema = batch.schema();
-    if !schema.fields().iter().any(|field| Type::try_from(field.as_ref()).is_ok_and(|of| on_wire(&of).is_some())) {
+    let changed = |of: &Type| on_wire(of).is_some() || of.has_duckdb_layout();
+    if !schema.fields().iter().any(|field| Type::try_from(field.as_ref()).is_ok_and(|of| changed(&of))) {
         return Ok(batch.clone());
     }
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     for (field, values) in schema.fields().iter().zip(batch.columns()) {
         let of = Type::try_from(field.as_ref()).map_err(|e| e.to_string())?;
-        match on_wire(&of) {
-            Some(sent) => {
-                columns.push(sent.fit_from(&of, values).map_err(|e| format!("column {}: {e}", field.name()))?);
-                fields.push(Arc::new(sent.field(field.name(), field.is_nullable())));
-            }
-            None => {
-                columns.push(Arc::clone(values));
-                fields.push(Arc::clone(field));
-            }
+        if !changed(&of) {
+            columns.push(Arc::clone(values));
+            fields.push(Arc::clone(field));
+            continue;
         }
+        let wrong = |e: TypeError| format!("column {}: {e}", field.name());
+        let (sent, values) = match on_wire(&of) {
+            Some(sent) => (sent.clone(), sent.fit_from(&of, values).map_err(wrong)?),
+            None => (of.clone(), of.fit_of(field, values).map_err(wrong)?),
+        };
+        columns.push(sent.to_duckdb(&values).map_err(wrong)?);
+        fields.push(Arc::new(sent.duckdb_field(field.name(), field.is_nullable())));
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(|e| e.to_string())
 }
