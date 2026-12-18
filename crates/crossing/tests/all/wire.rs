@@ -115,7 +115,7 @@ fn has_function_answers() {
         ("count", &["TIMESTAMP_NS"], true),
         ("sum", &["UBIGINT"], false),
         ("count", &["STRUCT(a INTEGER)"], true),
-        ("count", &["STRUCT(a BIT)"], false),
+        ("count", &["STRUCT(a VARIANT)"], false),
     ];
     run(async {
         let mut client = client().await;
