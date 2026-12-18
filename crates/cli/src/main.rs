@@ -110,6 +110,12 @@ struct Flags {
 enum Command {
     /// Print the JSON Schema that connections.yml or perms.yml is checked against
     Schema { which: Which },
+    /// Open each catalog of connections.yml and print what it has: tables, columns and RPCs, before any grant
+    Inspect {
+        /// YAML file of what to serve, and how to reach it
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS")]
+        connections: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -137,7 +143,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let done = runtime.block_on(async { tokio::spawn(run(flags)).await });
+    let done = runtime.block_on(async {
+        match flags.command {
+            Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
+            _ => tokio::spawn(run(flags)).await,
+        }
+    });
     runtime.shutdown_background();
     match done.unwrap_or_else(|why| Err(why.to_string())) {
         Ok(()) => ExitCode::SUCCESS,
@@ -212,6 +223,12 @@ async fn bound(addr: Option<&str>) -> Result<TcpListener, String> {
         None => TcpListener::bind(&addr).await,
     };
     listener.map_err(|e| format!("cannot listen on {addr}: {e}"))
+}
+
+async fn inspect(connections: PathBuf) -> Result<(), String> {
+    let (described, problems) = catalogs::described(&config::load_connections(&connections)?).await;
+    print!("{described}");
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
 
 async fn run(flags: Flags) -> Result<(), String> {

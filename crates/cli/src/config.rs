@@ -28,23 +28,37 @@ pub struct Catalog {
 pub type Config = BTreeMap<String, Catalog>;
 
 pub fn load(connections: &Path, perms: &Path) -> Result<Config, String> {
-    let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
     let (connections_text, perms_text) = (read(connections)?, read(perms)?);
-    let problems: Vec<String> =
-        [(connections, Which::Connections, &connections_text), (perms, Which::Perms, &perms_text)]
-            .into_iter()
-            .flat_map(|(path, which, text)| {
-                schema::problems(which, text).into_iter().map(|p| format!("{}: {p}", path.display()))
-            })
-            .collect();
+    let mut problems = checked(connections, Which::Connections, &connections_text);
+    problems.extend(checked(perms, Which::Perms, &perms_text));
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
-    let base = connections.parent().unwrap_or(Path::new(""));
-    let connected = connections::parse(&connections_text, base, &|name| std::env::var(name).ok());
-    let connected = connected.map_err(|e| format!("{}: {e}", connections.display()))?;
+    let connected = connected(connections, &connections_text)?;
     let granted = perms::parse(&perms_text).map_err(|e| format!("{}: {e}", perms.display()))?;
     joined(connected, granted)
+}
+
+pub fn load_connections(connections: &Path) -> Result<BTreeMap<String, Connected>, String> {
+    let text = read(connections)?;
+    let problems = checked(connections, Which::Connections, &text);
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    connected(connections, &text)
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn checked(path: &Path, which: Which, text: &str) -> Vec<String> {
+    schema::problems(which, text).into_iter().map(|p| format!("{}: {p}", path.display())).collect()
+}
+
+fn connected(path: &Path, text: &str) -> Result<BTreeMap<String, Connected>, String> {
+    let base = path.parent().unwrap_or(Path::new(""));
+    connections::parse(text, base, &|name| std::env::var(name).ok()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn joined(
