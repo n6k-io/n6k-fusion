@@ -4,12 +4,13 @@
 use std::ops::ControlFlow;
 
 use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::sql::sqlparser::ast::{
     DollarQuotedString, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Value, ValueWithSpan,
@@ -75,21 +76,22 @@ impl Dialect for Duck {
         Ok(Transformed::new(call, true, TreeNodeRecursion::Jump))
     }
 
+    /// Text and booleans as they are; any other as the text a client says it by, cast to its type.
     fn literal(value: ScalarValue, metadata: Option<FieldMetadata>) -> Result<Transformed<Expr>> {
         let field = Field::new("", value.data_type(), true);
         let field = match &metadata {
             Some(metadata) => field.with_metadata(metadata.to_hashmap()),
             None => field,
         };
-        let typed = |text: String, as_type: DataType| {
-            let text = Expr::Literal(ScalarValue::Utf8(Some(text)), None);
-            Ok(Transformed::yes(Expr::Cast(Cast::new(Box::new(text), as_type))))
-        };
-        match (Type::try_from(&field), &value) {
-            (Ok(Type::Boolean | Type::Text), _) => Ok(Transformed::no(Expr::Literal(value, metadata))),
-            (Ok(Type::Int(_)), _) => typed(value.to_string(), value.data_type()),
-            (Ok(Type::Float(_)), ScalarValue::Float64(Some(x))) => typed(format!("{x:?}"), DataType::Float64),
-            (Ok(Type::Float(_)), ScalarValue::Float32(Some(x))) => typed(format!("{x:?}"), DataType::Float32),
+        match Type::try_from(&field) {
+            Ok(Type::Boolean | Type::Text) => Ok(Transformed::no(Expr::Literal(value, metadata))),
+            Ok(of) if Self::has(&of) => match constant_text(&of, &value.to_array()?) {
+                Some(text) => {
+                    let call = ScalarUDF::new_from_impl(DuckCast::new()).call(vec![lit(text), lit(of.to_string())]);
+                    Ok(Transformed::new(call, true, TreeNodeRecursion::Jump))
+                }
+                None => unsupported::<Self, _>(format!("the value {value}")),
+            },
             _ => unsupported::<Self, _>(format!("the value {value}")),
         }
     }
@@ -116,6 +118,14 @@ impl Dialect for Duck {
     fn rewritten(expr: &SqlExpr) -> Option<Result<SqlExpr, String>> {
         duck_cast(expr)
     }
+}
+
+/// The text a client says `value` by; for those that core writes none of, Arrow's ISO text, which DuckDB reads.
+fn constant_text(of: &Type, value: &datafusion::arrow::array::ArrayRef) -> Option<String> {
+    of.write_constant(value).or_else(|| match of {
+        Type::Date | Type::Time | Type::TimestampTz => array_value_to_string(value, 0).ok(),
+        _ => None,
+    })
 }
 
 /// `CAST(value AS name)`, by DuckDB's name of the type: the call is rewritten by `Dialect::rewritten`.
@@ -197,9 +207,14 @@ mod tests {
     use super::*;
     use crate::types::{Tables, describe};
 
-    const ITEMS: &str = "CREATE TABLE main.items (id BIGINT PRIMARY KEY, name VARCHAR, price DOUBLE, cat VARCHAR);
-        INSERT INTO main.items VALUES (1, 'it''s', 1.0, 'x'), (2, 'a\\b', 2.0, 'y'), (3, '$n6k0$', 3.0, 'x'),
-            (4, 'plain', 10.0, 'y');";
+    const ITEMS: &str = "CREATE TABLE main.items (id BIGINT PRIMARY KEY, name VARCHAR, price DOUBLE, cat VARCHAR,
+            day DATE, seen TIMESTAMP, cost DECIMAL(10,2), big HUGEINT, noon TIME, seen_tz TIMESTAMPTZ);
+        INSERT INTO main.items VALUES
+            (1, 'it''s', 1.0, 'x', '2026-01-01', '2026-01-01 10:00:00', 1.25, 170141183460469231731687303715884105727,
+                '12:00:00', '2026-01-01 10:00:00+00'),
+            (2, 'a\\b', 2.0, 'y', '2026-01-02', '2026-01-02 10:00:00', 2.50, 2, '12:00:01', '2026-01-02 10:00:00+00'),
+            (3, '$n6k0$', 3.0, 'x', '2026-01-03', '2026-01-03 10:00:00', 3.75, 3, '12:00:02', '2026-01-03 10:00:00+00'),
+            (4, 'plain', 10.0, 'y', '2026-01-04', '2026-01-04 10:00:00', 4.00, 4, '12:00:03', '2026-01-04 10:00:00+00');";
 
     fn opened() -> (Connection, Tables) {
         let connection = Connection::open_in_memory().unwrap();
@@ -213,6 +228,16 @@ mod tests {
         let schema = types::served(&tables[&("main".to_owned(), "items".to_owned())]).arrow().clone();
         let source = Arc::new(LogicalTableSource::new(schema));
         LogicalPlanBuilder::scan(TableReference::partial("main", "items"), source, None).unwrap()
+    }
+
+    /// A constant of the type `column` is served as, as a client says it.
+    fn constant(tables: &Tables, column: &str, text: &str) -> Expr {
+        let columns = types::served(&tables[&("main".to_owned(), "items".to_owned())]);
+        let field = columns.arrow().field_with_name(column).unwrap().clone();
+        let of = Type::try_from(&field).unwrap();
+        let value = ScalarValue::try_from_array(&of.read_constant(text).unwrap(), 0).unwrap();
+        let metadata = (!field.metadata().is_empty()).then(|| FieldMetadata::from(field.metadata().clone()));
+        Expr::Literal(value, metadata)
     }
 
     fn run(connection: &Connection, tables: &Tables, plan: &LogicalPlan) -> Vec<RecordBatch> {
@@ -236,6 +261,19 @@ mod tests {
         for (name, id) in [("it's", 1), ("a\\b", 2), ("$n6k0$", 3)] {
             let plan = items(&tables).filter(col("name").eq(lit(name))).unwrap().project([col("id")]).unwrap();
             assert_eq!(ints(&run(&connection, &tables, &plan.build().unwrap()), 0), [id], "{name}");
+        }
+        for (column, text, id) in [
+            ("day", "2026-01-02", 2),
+            ("seen", "2026-01-03 10:00:00", 3),
+            ("cost", "3.75", 3),
+            ("big", "170141183460469231731687303715884105727", 1),
+            ("price", "10.0", 4),
+            ("noon", "12:00:02", 3),
+            ("seen_tz", "2026-01-02 10:00:00+00", 2),
+        ] {
+            let equal = col(column).eq(constant(&tables, column, text));
+            let plan = items(&tables).filter(equal).unwrap().project([col("id")]).unwrap().build().unwrap();
+            assert_eq!(ints(&run(&connection, &tables, &plan), 0), [id], "{column}");
         }
         let cheap = items(&tables).filter(col("price").lt(lit(5.0))).unwrap();
         let by_cat = cheap.aggregate([col("cat")], [count(col("id")), sum(col("id"))]).unwrap();

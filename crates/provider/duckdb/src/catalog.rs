@@ -118,3 +118,41 @@ impl Database for DuckDbDatabase {
         n6k_fusion_executor_datafusion::functions::has_function(name, args)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use datafusion::common::TableReference;
+    use datafusion::logical_expr::{LogicalPlanBuilder, LogicalTableSource};
+    use futures::{StreamExt, TryStreamExt};
+
+    use super::*;
+    use crate::Settings;
+
+    async fn rows(output: Output) -> usize {
+        let Output::Rows(rows) = output else { panic!("no rows") };
+        let batches: Vec<_> = rows.try_collect().await.unwrap();
+        batches.iter().map(|b| b.num_rows()).sum()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_left_part_way_lets_another_of_its_transaction_run() {
+        let db = DuckDb::open(&Settings::default()).unwrap();
+        db.connection().unwrap().execute_batch("CREATE TABLE main.n AS SELECT range AS i FROM range(1000000)").unwrap();
+        let served = DuckDbDatabase::open(db, None).await.unwrap();
+        let source = Arc::new(LogicalTableSource::new(Arc::clone(served.tables()[0].columns.arrow())));
+        let scan = LogicalPlanBuilder::scan(TableReference::partial("main", "n"), source, None).unwrap();
+        let scan = scan.build().unwrap();
+        let transaction = served.begin(false).await.unwrap();
+        let first = served.execute(Arc::clone(&transaction), Plan::Read(scan.clone())).await.unwrap();
+        let Output::Rows(mut first) = first else { panic!("no rows") };
+        let begun = first.next().await.unwrap().unwrap().num_rows();
+        let second = served.execute(Arc::clone(&transaction), Plan::Read(scan)).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(10), rows(second)).await;
+        assert_eq!(second, Ok(1_000_000));
+        let rest: Vec<_> = first.try_collect().await.unwrap();
+        assert_eq!(begun + rest.iter().map(|b| b.num_rows()).sum::<usize>(), 1_000_000);
+        transaction.commit().await.unwrap();
+    }
+}

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{AsArray, BooleanArray, RecordBatch};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, StringArray};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
@@ -99,6 +99,8 @@ impl<'a> Writer<'a> {
                 let mut columns = Vec::new();
                 let mut fields = Vec::new();
                 let mut names = Vec::new();
+                let mut items = Vec::new();
+                let mut served = Vec::new();
                 for i in 0..rows.schema.fields().len() {
                     let given = rows.schema.field(i);
                     let (name, duck_type, to) = match of_insert {
@@ -113,15 +115,31 @@ impl<'a> Writer<'a> {
                     };
                     let values =
                         to.fit_of(given, batch.column(i)).map_err(|e| refused(format!("column {name:?}: {e}")))?;
+                    served.push(to.field("", true));
+                    if to.has_duckdb_layout() {
+                        // Appended, DuckDB's own layouts are misread: these go as text, cast there.
+                        let texts = (0..values.len()).map(|at| match values.is_null(at) {
+                            true => Ok(None),
+                            false => to.write_constant(&values.slice(at, 1)).map(Some).ok_or_else(|| {
+                                refused(format!("column {name:?}: a value of {to} cannot be sent to duckdb"))
+                            }),
+                        });
+                        let texts: StringArray = texts.collect::<Result<_>>()?;
+                        fields.push(Field::new(format!("c{i}"), DataType::Utf8, true));
+                        columns.push(Arc::new(texts) as ArrayRef);
+                        items.push(format!("CAST(c{i} AS {duck_type}) AS c{i}"));
+                        names.push("VARCHAR".to_owned());
+                        continue;
+                    }
                     let values = to.to_duckdb(&values).map_err(|e| refused(format!("column {name:?}: {e}")))?;
                     fields.push(to.duckdb_field(&format!("c{i}"), true));
                     columns.push(values);
+                    items.push(format!("c{i}"));
                     names.push(duck_type);
                 }
-                let held = RecordBatch::try_new(Arc::new(Schema::new(fields.clone())), columns)?;
-                let schema = numbered(fields.into_iter());
-                let sql =
-                    format!("SELECT * EXCLUDE (n6k_n) FROM (SELECT rowid AS n6k_n, * FROM {GIVEN}) ORDER BY n6k_n");
+                let held = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+                let schema = numbered(served.into_iter());
+                let sql = format!("SELECT {} FROM {GIVEN} ORDER BY rowid", items.join(", "));
                 Some(Given { sql, schema, rows: Some((held, names)) })
             }
         })
