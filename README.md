@@ -65,20 +65,35 @@ curl -fsSL https://n6k-io.github.io/n6k-fusion/get.sh | sh
 n6k-fusion --connections connections.yml --perms perms.yml --api-key secret
 ```
 
-`connections.yml` says what to serve, each under the name a client attaches. `${NAME}` is an environment variable:
+`connections.yml` says what to serve: each of `catalogs` under the name a client attaches. `${NAME}` is an environment
+variable:
 
 ```yaml
-shop:
-  postgres: "postgres://n6k:${SHOP_PASSWORD}@db:5432/shop"
-  schema_refresh: listen
-crm:
-  postgres: { host: db, database: crm, user: n6k, password: "${CRM_PASSWORD}" }
-  schema_refresh: 30s
-lake:
-  files: { events: ./events.parquet }
-partner:
-  n6k: { url: "n6ks://partner.example.com", token: "${PARTNER_TOKEN}", catalog: app }
+auth:
+  s3: { region: us-east-1, access_key_id: "${S3_KEY}", secret_access_key: "${S3_SECRET}" }
+  dropbox: { app_key: "${DBX_KEY}", app_secret: "${DBX_SECRET}", refresh_token: "${DBX_REFRESH}" }
+
+sources:
+  pg:
+    postgres: "postgres://n6k:${PG_PASSWORD}@db:5432"
+    schema_refresh: listen
+  partner:
+    n6k: { url: "n6ks://partner.example.com", token: "${PARTNER_TOKEN}" }
+
+catalogs:
+  shop: pg.shop
+  crm: pg.crm
+  app: partner.app
+  lake:
+    files: { events: ./events.parquet, deals: "s3://bucket/deals.parquet" }
+  billing:
+    postgres: { host: billing, database: billing, user: n6k, password: "${BILLING_PASSWORD}" }
+    schema_refresh: 30s
 ```
+
+A catalog is written in place, or names a source and its catalog there: a Postgres database, or a catalog of an n6k
+server. A source that names one itself, such as `postgres://…/shop`, may be named alone. Files read `s3://` and
+`dropbox://` with the credentials in `auth`.
 
 `perms.yml` says what clients may do with it, and names the same catalogs:
 

@@ -28,7 +28,8 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-const FILES: &str = "lake: { files: { items: items.parquet, hidden: items.parquet } }";
+const LAKE: &str = "lake: { files: { items: items.parquet, hidden: items.parquet } }";
+const FILES: &str = "catalogs: { lake: { files: { items: items.parquet, hidden: items.parquet } } }";
 const ALL: &str = "catalogs: { lake: { tables: { items: { select: true } } } }";
 const MISDOCUMENTED: &str =
     "catalogs: { lake: { tables: { items: { select: true, columns: { id: key, nmae: who } } } } }";
@@ -214,7 +215,8 @@ fn serves_what_is_granted() {
 #[test]
 fn does_not_start_unless_all_of_it_opens() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let connections = format!("{FILES}\nup: {{ n6k: 'n6k://{free}' }}\nbad: {{ files: {{ t: gone.parquet }} }}");
+    let connections =
+        format!("catalogs: {{ {LAKE}, up: {{ n6k: 'n6k://{free}' }}, bad: {{ files: {{ t: gone.parquet }} }} }}");
     let all = "{ tables: { '*': { select: true } } }";
     let folder = Folder::new(&connections, &format!("catalogs: {{ lake: {all}, up: {all}, bad: {all} }}"));
     let (fine, said) = folder.ended(&["--no-auth"]);
@@ -234,7 +236,7 @@ fn upstream_that_is_down_or_refuses() {
     let upstream = Folder::new(FILES, ALL);
     let mut first = upstream.start(&["--no-auth"]);
     let at = first.at.clone();
-    let up = |more: &str| format!("up: {{ n6k: {{ url: 'n6k://{at}', catalog: lake }}{more} }}");
+    let up = |more: &str| format!("catalogs: {{ up: {{ n6k: {{ url: 'n6k://{at}', catalog: lake }}{more} }} }}");
     let perms = "catalogs: { up: { tables: { '*': { select: true } } } }";
     let (stays, stops) = (Folder::new(&up(""), perms), Folder::new(&up(", max_downtime: 2s"), perms));
     let (mut stays, mut stops) = (stays.start(&["--no-auth"]), stops.start(&["--no-auth"]));
@@ -245,7 +247,7 @@ fn upstream_that_is_down_or_refuses() {
         assert!(client.alone(1, &items).await.is_ok());
 
         drop(first);
-        upstream.write("connections.yml", "pond: { files: { items: items.parquet } }");
+        upstream.write("connections.yml", "catalogs: { pond: { files: { items: items.parquet } } }");
         upstream.write("perms.yml", "catalogs: { pond: { tables: { items: { select: true } } } }");
         first = upstream.start_at(&at, &["--no-auth"]);
         let expected = "\"up\" is unavailable: its remote n6k server says: this server has no database named lake";
@@ -277,6 +279,23 @@ fn upstream_that_is_down_or_refuses() {
     assert!(said.contains("ERROR"), "{said}");
     assert!(!stops.child.wait().unwrap().success());
     assert!(stays.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn catalogs_of_one_source_are_served() {
+    let upstream = Folder::new(FILES, ALL);
+    let first = upstream.start(&["--no-auth"]);
+    let connections =
+        format!("sources: {{ up: {{ n6k: 'n6k://{}' }} }}\ncatalogs: {{ a: up.lake, b: up.lake }}", first.at);
+    let all = "{ tables: { '*': { select: true } } }";
+    let folder = Folder::new(&connections, &format!("catalogs: {{ a: {all}, b: {all} }}"));
+    let exe = folder.start(&["--no-auth"]);
+    run(async {
+        for name in ["a", "b"] {
+            assert_eq!(exe.open("", name).await.unwrap().tables().len(), 1, "{name}");
+        }
+    });
+    drop(first);
 }
 
 #[test]
@@ -323,8 +342,8 @@ fn checks() {
             "\"selct\" is not one of",
         ),
         (FILES, "catalogs: { lake: { tables: { gone: { select: true } } } }", &["--no-auth"], "no such table to grant"),
-        ("lake: { files: { items: '${N6K_GONE}' } }", ALL, &["--no-auth"], "N6K_GONE is not set"),
-        ("lake: { files: { items: gone.parquet } }", ALL, &["--no-auth"], "gone.parquet"),
+        ("catalogs: { lake: { files: { items: '${N6K_GONE}' } } }", ALL, &["--no-auth"], "N6K_GONE is not set"),
+        ("catalogs: { lake: { files: { items: gone.parquet } } }", ALL, &["--no-auth"], "gone.parquet"),
         (FILES, ALL, &["--oidc-issuer-url", "http://127.0.0.1:1", "--oidc-audience", "us"], "the issuer's keys"),
         (
             FILES,
