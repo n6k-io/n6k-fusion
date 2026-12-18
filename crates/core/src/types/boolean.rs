@@ -11,7 +11,7 @@ impl Definition for Boolean {
         (*held == DataType::Boolean).then_some(Ok(Type::Boolean))
     }
 
-    fn from_extension(name: &str, held: &DataType) -> Option<Type> {
+    fn from_extension(name: &str, _: Option<&str>, held: &DataType) -> Option<Type> {
         (name == "arrow.bool8" && *held == DataType::Int8).then_some(Type::Boolean)
     }
 

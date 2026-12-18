@@ -281,7 +281,7 @@ impl Connection {
                     Some(table) => vec![
                         encode(
                             vec![("t", FT_RESP_SCHEMA.into()), ("id", id.into()), ("ns", ns.into())],
-                            &table.columns.ipc(),
+                            &crate::types::ipc(&table.columns),
                         ),
                         resp_end(id, ns),
                     ],

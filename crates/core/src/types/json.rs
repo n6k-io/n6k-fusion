@@ -16,7 +16,7 @@ impl Definition for Json {
     }
 
     /// Without the label, it is any text.
-    fn from_extension(name: &str, held: &DataType) -> Option<Type> {
+    fn from_extension(name: &str, _: Option<&str>, held: &DataType) -> Option<Type> {
         (name == EXTENSION && *held == DataType::Utf8).then_some(Type::Json)
     }
 

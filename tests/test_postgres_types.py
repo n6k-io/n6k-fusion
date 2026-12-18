@@ -301,3 +301,42 @@ def test_json_compares_as_duckdb_does(
     with pytest.raises(duckdb.Error):
         run_within(client, "INSERT INTO docs.public.docs VALUES (6, '{nope', NULL)")
     assert tasks.execute("SELECT count(*) FROM public.docs WHERE n = 6").fetchall() == [(0,)]
+
+
+ENUM_FILTERS = ["p > 'low'", "p = 'nope'", "p > q", "p = q", "p IN ('high', 'nope')", "p::VARCHAR < 'm'"]
+
+
+def test_enum_compares_as_duckdb_does(
+    tasks: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+    subtests: pytest.Subtests,
+) -> None:
+    """By its labels' order, or as text beside a text, which Postgres alone would not."""
+    tasks.execute("DROP TABLE IF EXISTS public.levels; DROP TYPE IF EXISTS public.n6k_size")
+    tasks.execute("CREATE TYPE public.n6k_size AS ENUM ('small', 'large', 'high', 'low')")
+    tasks.execute("CREATE TABLE public.levels (n integer, p public.n6k_size, q public.n6k_size)")
+    tasks.execute(
+        "INSERT INTO public.levels VALUES (1, 'low', 'small'), (2, 'high', 'large'), (3, 'small', 'low'), (4, NULL, 'high')"
+    )
+    add_postgres(server, "levels", public__levels={"select": True, "insert": True})
+    client.execute(f"ATTACH 'n6k://{server_url}' AS levels (TYPE n6k)")
+    kind = "ENUM('small', 'large', 'high', 'low')"
+    assert client.execute("SELECT typeof(p) FROM levels.public.levels LIMIT 1").fetchall() == [(kind,)]
+    client.execute("CREATE TEMP TABLE copied AS SELECT * FROM levels.public.levels")
+    for where in ENUM_FILTERS:
+        with subtests.test(where):
+            expected = run_within(client, f"SELECT n FROM copied WHERE {where} ORDER BY n")
+            before = len(statements())
+            assert run_within(client, f"SELECT n FROM levels.public.levels WHERE {where} ORDER BY n") == expected
+            assert any("WHERE" in s for s in statements()[before:]), statements()[before:]
+    for sql in ["SELECT n FROM {} ORDER BY p NULLS LAST", "SELECT max(p), min(q) FROM {}"]:
+        with subtests.test(sql):
+            assert run_within(client, sql.format("levels.public.levels")) == run_within(client, sql.format("copied"))
+    run_within(client, "INSERT INTO levels.public.levels VALUES (5, 'large', NULL)")
+    assert tasks.execute("SELECT p::text FROM public.levels WHERE n = 5").fetchall() == [("large",)]
+    with pytest.raises(duckdb.Error):
+        run_within(client, "INSERT INTO levels.public.levels VALUES (6, 'nope', NULL)")
+    tasks.execute("DROP TABLE public.levels; DROP TYPE public.n6k_size")

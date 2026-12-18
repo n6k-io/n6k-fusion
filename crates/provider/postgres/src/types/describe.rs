@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use n6k_fusion_core::types::{self, Columns, Float, Type};
 use tokio_postgres::{Client, Row};
 
-use super::{Base, of_base};
+use super::{Base, of_base, of_labels};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
@@ -86,7 +86,10 @@ SELECT a.attname::text,
        CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END,
        a.attrelid,
        a.attnum,
-       pg_catalog.format_type(a.atttypid, -1)
+       pg_catalog.format_type(a.atttypid, -1),
+       CASE WHEN b.typtype = 'e' THEN ARRAY(
+         SELECT e.enumlabel::text FROM pg_catalog.pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder
+       ) END
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
@@ -105,7 +108,8 @@ ORDER BY i.indexrelid";
 
 fn column(row: &Row) -> Column {
     let base: String = row.get(3);
-    let known = of_base(&base, row.get(4));
+    let labels: Option<Vec<String>> = row.get(8);
+    let known = of_base(&base, row.get(4)).or_else(|| labels.as_deref().and_then(of_labels));
     let is_supported = known.is_some();
     let Base { of, cast, name } = match known {
         Some(known) => known,

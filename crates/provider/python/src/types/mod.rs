@@ -5,6 +5,7 @@ mod boolean;
 mod date;
 mod decimal;
 mod duration;
+mod enumeration;
 mod float;
 mod int;
 mod interval;
@@ -96,6 +97,7 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::Interval => &interval::Interval,
         Type::Uuid => &uuid::Uuid,
         Type::Json => &json::Json,
+        Type::Enum(labels) => labels,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }

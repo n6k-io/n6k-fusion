@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-base64 = "0.22"
 datafusion.workspace = true
 futures.workspace = true
 log.workspace = true

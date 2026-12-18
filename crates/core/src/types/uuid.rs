@@ -17,7 +17,7 @@ impl Definition for Uuid {
     }
 
     /// Without the label, 16 bytes are any 16 bytes.
-    fn from_extension(name: &str, held: &DataType) -> Option<Type> {
+    fn from_extension(name: &str, _: Option<&str>, held: &DataType) -> Option<Type> {
         (name == EXTENSION && *held == HELD).then_some(Type::Uuid)
     }
 

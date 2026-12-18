@@ -5,6 +5,7 @@ mod boolean;
 mod date;
 mod decimal;
 mod duration;
+mod enumeration;
 mod float;
 mod int;
 mod interval;
@@ -18,11 +19,16 @@ mod timestamp;
 mod timestamp_tz;
 mod uuid;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
+use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion_substrait::substrait::proto::r#type::{UserDefined, parameter::Parameter};
 use serde_json::{Value as Json, json};
 
-use n6k_fusion_core::types::{Type, TypeError};
+use n6k_fusion_core::types::{Columns, Type, TypeError, UNSUPPORTED};
 
 trait InPlan {
     /// As a client says it.
@@ -35,6 +41,16 @@ trait InPlan {
 
     /// What a client that has no such type calls it; `None` if every client has it.
     fn to_client(&self) -> Option<Type> {
+        None
+    }
+
+    /// What its values are sent to a client and from it as; `None` if as they are.
+    fn on_wire(&self) -> Option<Type> {
+        None
+    }
+
+    /// DuckDB's serialization of it, in base64, where a client is told the type in a field's metadata.
+    fn duckdb_type(&self) -> Option<String> {
         None
     }
 
@@ -66,6 +82,7 @@ fn in_plan(of: &Type) -> &dyn InPlan {
         Type::Interval => &interval::Interval,
         Type::Uuid => &uuid::Uuid,
         Type::Json => &json::JsonText,
+        Type::Enum(labels) => labels,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }
@@ -95,6 +112,82 @@ fn sent(of: &Type, values: &ArrayRef) -> Result<(), TypeError> {
 
 pub fn to_client(of: &Type) -> Option<Type> {
     in_plan(of).to_client()
+}
+
+pub fn on_wire(of: &Type) -> Option<Type> {
+    in_plan(of).on_wire()
+}
+
+pub use enumeration::of_duckdb_type;
+
+/// A table's columns as a client reads them, as an Arrow stream begins.
+pub fn ipc(columns: &Columns) -> Vec<u8> {
+    let fields = columns.arrow().fields().iter().zip(columns.iter()).map(|(field, column)| {
+        let told = match column.unsupported {
+            Some(_) => Some(UNSUPPORTED.to_owned()),
+            None => in_plan(&column.data_type).duckdb_type(),
+        };
+        let Some(told) = told else {
+            return Arc::clone(field);
+        };
+        let sent = on_wire(&column.data_type).unwrap_or_else(|| column.data_type.clone());
+        Arc::new(Field::new(field.name(), sent.storage(), field.is_nullable()).with_metadata(HashMap::from([
+            ("ARROW:extension:name".to_owned(), DUCKDB_TYPE.to_owned()),
+            ("ARROW:extension:metadata".to_owned(), told),
+        ])))
+    });
+    let schema = Schema::new(fields.collect::<Vec<_>>());
+    let mut writer = StreamWriter::try_new(Vec::new(), &schema).expect("every type has an Arrow form");
+    std::mem::take(writer.get_mut())
+}
+
+/// How a client is told a type in a field's metadata.
+const DUCKDB_TYPE: &str = "n6k.duckdb_type";
+
+/// `batch`, as a client sent it, with each column DuckDB labels with its type as the values it sent: those are of the
+/// type `on_wire` gives it.
+pub fn off_wire_batch(batch: &RecordBatch) -> Result<RecordBatch, String> {
+    let schema = batch.schema();
+    if !schema.fields().iter().any(|field| field.extension_type_name() == Some(DUCKDB_TYPE)) {
+        return Ok(batch.clone());
+    }
+    let field = |field: &Arc<Field>| {
+        if field.extension_type_name() != Some(DUCKDB_TYPE) {
+            return Ok(Arc::clone(field));
+        }
+        let told = field.extension_type_metadata().and_then(of_duckdb_type);
+        let sent = told
+            .as_ref()
+            .and_then(on_wire)
+            .ok_or_else(|| format!("column {}: a type it does not know", field.name()))?;
+        Ok(Arc::new(sent.field(field.name(), field.is_nullable())))
+    };
+    let fields = schema.fields().iter().map(field).collect::<Result<Vec<_>, String>>()?;
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec()).map_err(|e| e.to_string())
+}
+
+/// `batch` as it is sent to a client.
+pub fn on_wire_batch(batch: &RecordBatch) -> Result<RecordBatch, String> {
+    let schema = batch.schema();
+    if !schema.fields().iter().any(|field| Type::try_from(field.as_ref()).is_ok_and(|of| on_wire(&of).is_some())) {
+        return Ok(batch.clone());
+    }
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for (field, values) in schema.fields().iter().zip(batch.columns()) {
+        let of = Type::try_from(field.as_ref()).map_err(|e| e.to_string())?;
+        match on_wire(&of) {
+            Some(sent) => {
+                columns.push(sent.fit_from(&of, values).map_err(|e| format!("column {}: {e}", field.name()))?);
+                fields.push(Arc::new(sent.field(field.name(), field.is_nullable())));
+            }
+            None => {
+                columns.push(Arc::clone(values));
+                fields.push(Arc::clone(field));
+            }
+        }
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(|e| e.to_string())
 }
 
 /// `value`, an array of one, as a client says it; `None` if it has no way to.

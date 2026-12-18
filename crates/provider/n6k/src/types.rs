@@ -1,11 +1,10 @@
 //! A remote table's columns: what the remote has them as, and what they are served as.
 
-use base64::Engine;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
 use n6k_fusion_core::types::{Decimal, Type, TypeError, UNSUPPORTED};
-use n6k_fusion_crossing::types::{named, said};
+use n6k_fusion_crossing::types::{named, of_duckdb_type, said};
 use serde_json::{Value as Json, json};
 
 pub struct Column {
@@ -26,38 +25,6 @@ pub fn nullable(kind: &str) -> Json {
 /// In a plan.
 pub fn substrait(field: &Field) -> Result<Json, TypeError> {
     Type::try_from(field).map(|of| said(&of))
-}
-
-/// An `ENUM` from how DuckDB writes a type in a field's metadata; `None` for any other.
-fn enumeration(metadata: &str) -> Option<String> {
-    const BEFORE: &[u8] = &[100, 0, 104, 101, 0, 1, 100, 0, 6, 200, 0];
-    let bytes = base64::engine::general_purpose::STANDARD.decode(metadata).ok()?;
-    let mut rest = bytes.strip_prefix(BEFORE)?;
-    let number = |rest: &mut &[u8]| -> Option<usize> {
-        let mut found = 0;
-        for shift in (0..35).step_by(7) {
-            let (byte, after) = rest.split_first()?;
-            *rest = after;
-            found |= ((byte & 127) as usize) << shift;
-            if byte & 128 == 0 {
-                return Some(found);
-            }
-        }
-        None
-    };
-    let count = number(&mut rest)?;
-    rest = rest.strip_prefix(&[201, 0])?;
-    if number(&mut rest)? != count {
-        return None;
-    }
-    let mut values = Vec::new();
-    for _ in 0..count {
-        let length = number(&mut rest)?;
-        let (value, after) = rest.split_at_checked(length)?;
-        values.push(format!("'{}'", std::str::from_utf8(value).ok()?.replace('\'', "''")));
-        rest = after;
-    }
-    (rest == [255, 255, 255, 255]).then(|| format!("ENUM({})", values.join(", ")))
 }
 
 /// What DuckDB calls a type that Arrow has none for.
@@ -114,8 +81,8 @@ impl Column {
                 return as_text(name, nullable("string"), "n6k_unsupported");
             }
             Some("n6k.duckdb_type") => {
-                if let Some(called) = enumeration(metadata) {
-                    return as_text(name, named(&called), &called);
+                if let Some(data_type) = of_duckdb_type(metadata) {
+                    return Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None });
                 }
             }
             _ => {}
@@ -127,17 +94,5 @@ impl Column {
                 None => Err(error),
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_an_enum() {
-        assert_eq!(enumeration("ZABoZQABZAAGyAACyQACAWEBYv////8=").as_deref(), Some("ENUM('a', 'b')"));
-        assert_eq!(enumeration("ZABoZQABZAAGyAACyQACAWEBYg=="), None);
-        assert_eq!(enumeration(""), None);
     }
 }

@@ -13,6 +13,7 @@ mod date;
 mod decimal;
 mod definition;
 mod duration;
+mod enumeration;
 mod float;
 mod int;
 mod interval;
@@ -39,6 +40,7 @@ pub use cast::{Cast, cast_call};
 pub use columns::{Column, Columns, UNSUPPORTED, UNSUPPORTED_NAME};
 pub use decimal::Decimal;
 pub use duration::Duration;
+pub use enumeration::Labels;
 pub use float::Float;
 pub use int::Int;
 
@@ -65,6 +67,7 @@ pub enum Type {
     Interval,
     Uuid,
     Json,
+    Enum(Labels),
     List(Box<Type>),
     /// Its fields, of which there is at least one, and none of the name of another.
     Struct(Fields),
@@ -76,7 +79,6 @@ pub type Fields = Vec<(String, Type)>;
 const DEEPEST: usize = 64;
 
 impl Type {
-    /// A field of it, with the label it needs where its Arrow type alone does not tell it.
     /// Whether its fields carry a label its Arrow type alone does not tell (`Definition::extension`).
     pub fn is_labelled(&self) -> bool {
         self.definition().extension().is_some()
@@ -87,15 +89,17 @@ impl Type {
         self.definition().arrow()
     }
 
+    /// A field of it, with the label it needs where its Arrow type alone does not tell it.
     pub fn field(&self, name: &str, nullable: bool) -> Field {
         let field = Field::new(name, self.storage(), nullable);
-        match self.definition().extension() {
-            Some(extension) => field.with_metadata(std::collections::HashMap::from([(
-                "ARROW:extension:name".to_owned(),
-                extension.to_owned(),
-            )])),
-            None => field,
+        let Some(extension) = self.definition().extension() else {
+            return field;
+        };
+        let mut label = std::collections::HashMap::from([("ARROW:extension:name".to_owned(), extension.to_owned())]);
+        if let Some(metadata) = self.definition().extension_metadata() {
+            label.insert("ARROW:extension:metadata".to_owned(), metadata);
         }
+        field.with_metadata(label)
     }
 
     /// A constant of this, labelled as its fields are.
@@ -144,6 +148,7 @@ impl Type {
             Self::Interval => &interval::Interval,
             Self::Uuid => &uuid::Uuid,
             Self::Json => &json::Json,
+            Self::Enum(labels) => labels,
             Self::List(item) => item,
             Self::Struct(fields) => fields,
         }
@@ -166,6 +171,7 @@ const KNOWN: &[Known] = &[
     Known::of::<interval::Interval>(),
     Known::of::<uuid::Uuid>(),
     Known::of::<json::Json>(),
+    Known::of::<Labels>(),
     Known::of::<Box<Type>>(),
     Known::of::<Fields>(),
 ];
@@ -173,7 +179,7 @@ const KNOWN: &[Known] = &[
 /// How to tell a type before there is a `Type` to ask.
 struct Known {
     from_arrow: fn(&DataType) -> Option<Result<Type, TypeError>>,
-    from_extension: fn(&str, &DataType) -> Option<Type>,
+    from_extension: fn(&str, Option<&str>, &DataType) -> Option<Type>,
     from_name: fn(&str) -> Option<Type>,
 }
 
@@ -233,7 +239,8 @@ impl TryFrom<&Field> for Type {
         let Some(name) = field.extension_type_name() else {
             return from_arrow(field.data_type());
         };
-        let found = KNOWN.iter().find_map(|known| (known.from_extension)(name, field.data_type()));
+        let metadata = field.extension_type_metadata();
+        let found = KNOWN.iter().find_map(|known| (known.from_extension)(name, metadata, field.data_type()));
         found.ok_or_else(|| TypeError::Unsupported(name.to_owned()))
     }
 }

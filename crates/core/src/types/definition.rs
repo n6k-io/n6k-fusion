@@ -18,7 +18,7 @@ pub(super) trait Definition {
         Self: Sized;
 
     /// That of an Arrow extension type, by its name and what holds it.
-    fn from_extension(_name: &str, _held: &DataType) -> Option<Type>
+    fn from_extension(_name: &str, _metadata: Option<&str>, _held: &DataType) -> Option<Type>
     where
         Self: Sized,
     {
@@ -62,6 +62,11 @@ pub(super) trait Definition {
 
     /// The Arrow extension type its fields are labelled with, where its Arrow type alone does not tell it.
     fn extension(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// What the label says of it besides its name.
+    fn extension_metadata(&self) -> Option<String> {
         None
     }
 

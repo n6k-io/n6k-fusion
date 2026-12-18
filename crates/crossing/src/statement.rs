@@ -401,6 +401,7 @@ impl Statement {
                     let (sent, said) = (batch.num_columns(), schema.fields().len());
                     return Err(LinkError::invalid_input(format!("{sent} columns arrived for {said}")));
                 }
+                let batch = crate::types::off_wire_batch(&batch).map_err(LinkError::invalid_input)?;
                 batches.push(seam.columns.fit(&batch).map_err(|e| LinkError::invalid_input(e.to_string()))?);
             }
         }
@@ -529,6 +530,7 @@ impl Statement {
         while let Some(batch) = batches.next().await {
             let batch = batch?;
             crate::types::check_sent(&batch).map_err(LinkError::invalid_input)?;
+            let batch = crate::types::on_wire_batch(&batch).map_err(LinkError::invalid_input)?;
             let batch = positional(&batch)?;
             rows.send(&batch).await?;
             count.fetch_add(batch.num_rows() as u64, Ordering::SeqCst);

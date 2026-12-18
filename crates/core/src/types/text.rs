@@ -12,7 +12,7 @@ impl Definition for Text {
     }
 
     /// It is held as text, though its own type is not supported (`unsupported`).
-    fn from_extension(name: &str, held: &DataType) -> Option<Type> {
+    fn from_extension(name: &str, _: Option<&str>, held: &DataType) -> Option<Type> {
         (name == crate::unsupported::LABEL && *held == DataType::Utf8).then_some(Type::Text)
     }
 

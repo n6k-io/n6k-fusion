@@ -7,6 +7,7 @@ mod date;
 mod decimal;
 mod describe;
 mod duration;
+mod enumeration;
 mod float;
 mod int;
 mod interval;
@@ -24,7 +25,7 @@ use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
-use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Type};
+use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Labels, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
 pub use codec::{Encoded, decode_rows, encode, encode_plain};
@@ -56,6 +57,14 @@ impl Base {
 trait InPostgres {
     /// That of `base`, a name in `pg_type`, if it is read as this.
     fn from_base(_base: &str, _modifier: i32) -> Option<Base>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// That of a type limited to `labels`, in their order, if it is read as this.
+    fn from_labels(_labels: &[String]) -> Option<Base>
     where
         Self: Sized,
     {
@@ -111,6 +120,7 @@ fn in_postgres(of: &Type) -> &dyn InPostgres {
         Type::Interval => &interval::Interval,
         Type::Uuid => &uuid::Uuid,
         Type::Json => &json::Json,
+        Type::Enum(labels) => labels,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }
@@ -130,23 +140,29 @@ const KNOWN: &[Known] = &[
     Known::of::<interval::Interval>(),
     Known::of::<uuid::Uuid>(),
     Known::of::<json::Json>(),
+    Known::of::<Labels>(),
     Known::of::<Box<Type>>(),
 ];
 
 /// How to tell a type before there is a `Type` to ask.
 struct Known {
     from_base: fn(&str, i32) -> Option<Base>,
+    from_labels: fn(&[String]) -> Option<Base>,
     decode: Decode,
 }
 
 impl Known {
     const fn of<P: InPostgres>() -> Self {
-        Self { from_base: P::from_base, decode: P::decode }
+        Self { from_base: P::from_base, from_labels: P::from_labels, decode: P::decode }
     }
 }
 
 fn of_base(base: &str, modifier: i32) -> Option<Base> {
     KNOWN.iter().find_map(|known| (known.from_base)(base, modifier))
+}
+
+fn of_labels(labels: &[String]) -> Option<Base> {
+    KNOWN.iter().find_map(|known| (known.from_labels)(labels))
 }
 
 fn decode(sent: &PgType, wanted: &DataType, values: &[Option<&[u8]>]) -> CodecResult<ArrayRef> {

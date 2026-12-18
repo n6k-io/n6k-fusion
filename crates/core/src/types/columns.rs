@@ -1,10 +1,8 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, StringArray};
 use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
-use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use super::definition::strict;
@@ -110,21 +108,6 @@ impl Columns {
         &self.arrow
     }
 
-    /// The schema, as an Arrow stream begins.
-    pub fn ipc(&self) -> Vec<u8> {
-        let marked =
-            self.arrow.fields().iter().zip(self.columns.iter()).map(|(field, column)| match column.unsupported {
-                Some(_) => Arc::new(field.as_ref().clone().with_metadata(HashMap::from([
-                    ("ARROW:extension:name".to_owned(), "n6k.duckdb_type".to_owned()),
-                    ("ARROW:extension:metadata".to_owned(), UNSUPPORTED.to_owned()),
-                ]))),
-                None => Arc::clone(field),
-            });
-        let marked = Schema::new(marked.collect::<Vec<_>>());
-        let mut writer = StreamWriter::try_new(Vec::new(), &marked).expect("every type has an Arrow form");
-        std::mem::take(writer.get_mut())
-    }
-
     /// `batch` as these, by place. Any it has after them are left out.
     pub fn fit(&self, batch: &RecordBatch) -> Result<RecordBatch, ColumnError> {
         let given = batch.schema_ref();
@@ -208,8 +191,9 @@ mod tests {
 
     #[test]
     fn unsupported_columns_of_a_table_are_held_as_text() {
-        let marked = Field::new("u", DataType::FixedSizeBinary(1), false)
-            .with_metadata(HashMap::from([("ARROW:extension:name".to_owned(), "arrow.uuid".to_owned())]));
+        let marked = Field::new("u", DataType::FixedSizeBinary(1), false).with_metadata(
+            std::collections::HashMap::from([("ARROW:extension:name".to_owned(), "arrow.uuid".to_owned())]),
+        );
         let schema = Schema::new(vec![Field::new("half", DataType::Float16, true), marked]);
         let columns = Columns::of_table(&schema);
         let reasons = [TypeError::OnlyAsText("Float16".to_owned()), TypeError::Unsupported("arrow.uuid".to_owned())];

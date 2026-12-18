@@ -310,7 +310,7 @@ TYPES: dict[str, tuple[str, str, str, str | None]] = {
     "interval_": ("interval", "'1 mon 2 days 03:00'", "INTERVAL", None),
     "json_": ("json", """'{"a": [1, null]}'""", "JSON", "text"),
     "jsonb_": ("jsonb", """'{"b": "x''y"}'""", "JSON", "text"),
-    "enum_": ("n6k_level", "'high'", "VARCHAR", "text"),
+    "enum_": ("n6k_level", "'high'", "ENUM('low', 'medium', 'high')", None),
     "citext_": ("citext", "'MiXed'", "VARCHAR", "text"),
     "range_": ("int4range", "'[1,5)'", "VARCHAR", "text"),
     "inet_": ("inet", "'10.0.0.1/8'", "VARCHAR", "text"),
@@ -321,5 +321,5 @@ TYPES: dict[str, tuple[str, str, str, str | None]] = {
     "numeric_array": ("numeric(6,2)[]", "'{1.25,-3.5}'", "DECIMAL(6,2)[]", None),
     "enum_array": ("n6k_level[]", "'{low,high}'", "VARCHAR", "text"),
     'odd "na\\me': ("integer", "5", "INTEGER", None),
-    'odd "ca\\st': ("n6k_level", "'low'", "VARCHAR", "text"),
+    'odd "ca\\st': ("n6k_level", "'low'", "ENUM('low', 'medium', 'high')", None),
 }
