@@ -103,8 +103,18 @@ struct Flags {
 }
 
 fn main() -> ExitCode {
+    // Variables already set are kept.
+    let dotenv = dotenvy::dotenv();
     let flags = Flags::parse();
     log_to_stderr(&flags);
+    match dotenv {
+        Ok(path) => info!("read {}", path.display()),
+        Err(why) if why.not_found() => {}
+        Err(why) => {
+            error!(".env: {why}");
+            return ExitCode::FAILURE;
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK).build();
     let runtime = match runtime {
         Ok(runtime) => runtime,

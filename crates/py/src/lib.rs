@@ -13,7 +13,7 @@ use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::provided::{ProblemsByServedName, Provided};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
-use n6k_fusion_provider_files::{FilesDatabase, TableSpec};
+use n6k_fusion_provider_files::{DropboxSettings, FilesDatabase, S3Settings, Settings, TableSpec};
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::PostgresDatabase;
 use n6k_fusion_provider_python::{
@@ -335,10 +335,36 @@ fn table_spec((schema, name, path, sheet, columns): FileTable) -> PyResult<Table
     Ok(TableSpec { columns, sheet, ..TableSpec::new(schema, name, path) })
 }
 
+/// Each of `keys` that `given` has, in order; any other is refused.
+fn settings_of<const N: usize>(
+    of: &str,
+    given: Option<HashMap<String, String>>,
+    keys: [&str; N],
+) -> PyResult<[Option<String>; N]> {
+    let mut given = given.unwrap_or_default();
+    let taken = keys.map(|key| given.remove(key));
+    match given.keys().next() {
+        Some(other) => Err(PyValueError::new_err(format!("{of}: {other:?} is not one of {}", keys.join(", ")))),
+        None => Ok(taken),
+    }
+}
+
 #[pyfunction]
-fn open_files(py: Python<'_>, tables: Vec<FileTable>) -> PyResult<PyDatabase> {
+#[pyo3(signature = (tables, s3=None, dropbox=None))]
+fn open_files(
+    py: Python<'_>,
+    tables: Vec<FileTable>,
+    s3: Option<HashMap<String, String>>,
+    dropbox: Option<HashMap<String, String>>,
+) -> PyResult<PyDatabase> {
     let tables = tables.into_iter().map(table_spec).collect::<PyResult<_>>()?;
-    block_on_open(py, FilesDatabase::open(tables)).map(PyDatabase::of)
+    let keys = ["profile", "region", "endpoint", "access_key_id", "secret_access_key", "session_token"];
+    let [profile, region, endpoint, access_key_id, secret_access_key, session_token] = settings_of("s3", s3, keys)?;
+    let s3 = S3Settings { profile, region, endpoint, access_key_id, secret_access_key, session_token };
+    let keys = ["app_key", "app_secret", "refresh_token", "access_token"];
+    let [app_key, app_secret, refresh_token, access_token] = settings_of("dropbox", dropbox, keys)?;
+    let dropbox = DropboxSettings { app_key, app_secret, refresh_token, access_token };
+    block_on_open(py, FilesDatabase::open(Settings { s3, dropbox }, tables)).map(PyDatabase::of)
 }
 
 /// A database whose tables `scan(schema, table, columns, filters)` computes; `insert`, `update`, `delete`

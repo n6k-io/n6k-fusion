@@ -7,7 +7,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_core::types::Type;
-use n6k_fusion_provider_files::{FilesDatabase, TableSpec};
+use n6k_fusion_provider_files::{FilesDatabase, Settings, TableSpec};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, batch, row, rows};
@@ -22,7 +22,7 @@ fn write(path: &Path, rows: &[Row]) {
 }
 
 async fn opened(name: &str, path: String) -> Result<FilesDatabase, String> {
-    FilesDatabase::open(vec![TableSpec::new("main", name, path)]).await
+    FilesDatabase::open(Settings::default(), vec![TableSpec::new("main", name, path)]).await
 }
 
 struct Files {
@@ -42,7 +42,7 @@ impl Provider for Files {
         write(&at("hidden.parquet"), &[row(1, SECRET, 1.0, "x")]);
         let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
         let tables = vec![table("items", "items/*.parquet"), table("hidden", "hidden.parquet")];
-        let database = Arc::new(FilesDatabase::open(tables).await.unwrap());
+        let database = Arc::new(FilesDatabase::open(Settings::default(), tables).await.unwrap());
         Self { _directory: directory, database, rows: rows.to_vec() }
     }
 
@@ -233,7 +233,7 @@ impl Provider for Csv {
         write_csv(&at("hidden.csv"), &[row(1, SECRET, 1.0, "x")]);
         let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
         let tables = vec![table("items", "items/*.csv"), table("hidden", "hidden.csv")];
-        let database = Arc::new(FilesDatabase::open(tables).await.unwrap());
+        let database = Arc::new(FilesDatabase::open(Settings::default(), tables).await.unwrap());
         Self(Files { _directory: directory, database, rows: rows.to_vec() })
     }
 
@@ -259,7 +259,9 @@ impl Provider for Xlsx {
             ..TableSpec::new("main", name, at(path).display().to_string())
         };
         let items = TableSpec { sheet: Some("items".to_owned()), ..table("items", "book.xlsx") };
-        let database = Arc::new(FilesDatabase::open(vec![items, table("hidden", "hidden.xlsx")]).await.unwrap());
+        let database = Arc::new(
+            FilesDatabase::open(Settings::default(), vec![items, table("hidden", "hidden.xlsx")]).await.unwrap(),
+        );
         Self(Files { _directory: directory, database, rows: rows.to_vec() })
     }
 
@@ -357,14 +359,20 @@ fn columns_are_served_as_the_types_given() {
             columns: columns.iter().map(|(name, of)| ((*name).to_owned(), of.parse::<Type>().unwrap())).collect(),
             ..TableSpec::new("main", "t", at(path))
         };
-        let database = FilesDatabase::open(vec![typed("t.csv", &[("year", "INTEGER"), ("target", "BIGINT")])]);
+        let database = FilesDatabase::open(
+            Settings::default(),
+            vec![typed("t.csv", &[("year", "INTEGER"), ("target", "BIGINT")])],
+        );
         let database = database.await.unwrap();
         assert_eq!(types_of(&database, "t"), pairs(&[("year", "INTEGER"), ("target", "BIGINT"), ("note", "VARCHAR")]));
 
-        let error = FilesDatabase::open(vec![typed("t.csv", &[("none", "INTEGER")])]).await.err().unwrap();
+        let error =
+            FilesDatabase::open(Settings::default(), vec![typed("t.csv", &[("none", "INTEGER")])]).await.err().unwrap();
         assert!(error.contains("no column \"none\""), "{error}");
 
-        let bad = Arc::new(FilesDatabase::open(vec![typed("bad.csv", &[("price", "DOUBLE")])]).await.unwrap());
+        let bad = Arc::new(
+            FilesDatabase::open(Settings::default(), vec![typed("bad.csv", &[("price", "DOUBLE")])]).await.unwrap(),
+        );
         let served = serving([(
             "d",
             Arc::new(Governed::new(bad, vec![GrantSpec::new("main", "t", "select", None)]).unwrap()) as _,
@@ -400,7 +408,10 @@ fn what_cannot_be_served_of_a_sheet_is_refused() {
             (sheet("t.csv", "s"), "only an xlsx file has sheets"),
         ] {
             let path = spec.path.clone();
-            let error = FilesDatabase::open(vec![spec]).await.err().unwrap_or_else(|| panic!("{path} was served"));
+            let error = FilesDatabase::open(Settings::default(), vec![spec])
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{path} was served"));
             assert!(error.contains(why), "{path}: {error}");
         }
     });

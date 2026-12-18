@@ -24,12 +24,15 @@ def _table_of(given: str | os.PathLike[str] | FileTable) -> _Table:
 
 
 class _FilesBackend(Backend):
-    def __init__(self, grants: Grants) -> None:
+    def __init__(self, grants: Grants, s3: Mapping[str, str] | None, dropbox: Mapping[str, str] | None) -> None:
         super().__init__(grants)
         self.paths: dict[tuple[str, str], _Table] = {}
+        self.s3 = None if s3 is None else dict(s3)
+        self.dropbox = None if dropbox is None else dict(dropbox)
 
     def open(self) -> _core.Database:
-        return _core.open_files([(*of, *table) for of, table in self.paths.items()])
+        tables = [(*of, *table) for of, table in self.paths.items()]
+        return _core.open_files(tables, self.s3, self.dropbox)
 
     def parse_unused_name(self, name: str) -> tuple[str, str]:
         if (of := split_name(name)) in self.paths:
@@ -38,8 +41,15 @@ class _FilesBackend(Backend):
 
 
 class Files(Provider):
-    """Tables that are Parquet, CSV or xlsx files on the server's disk: ``{"schema.table": path}``. Clients only read
-    them.
+    """Tables that are Parquet, CSV or xlsx files: ``{"schema.table": path}``. Clients only read them.
+
+    A path is on the server's disk, or is an ``s3://bucket/...``, ``https://...`` or ``dropbox:///...`` URL. Over
+    HTTP, a path is of one file; a Dropbox share link is read as the file it shares.
+
+    ``s3`` takes ``profile``, ``region``, ``endpoint``, ``access_key_id``, ``secret_access_key`` and
+    ``session_token``; what it does not give is taken from the ``AWS_`` environment variables, then the profile in
+    ``~/.aws``, then the instance's role. ``dropbox`` takes ``app_key``, ``app_secret``, ``refresh_token`` and
+    ``access_token``; what it does not give is taken from the ``DROPBOX_`` environment variables.
 
     A path is a file, a directory ending in ``/`` (of Parquet files), or a directory's files by a glob:
     ``/data/events/*.csv``. With the last two, files in ``name=value`` directories are found too, and each ``name`` is
@@ -53,8 +63,15 @@ class Files(Provider):
 
     _backend: _FilesBackend
 
-    def __init__(self, tables: Mapping[str, str | os.PathLike[str] | FileTable], *, grants: Grants) -> None:
-        backend = _FilesBackend(grants)
+    def __init__(
+        self,
+        tables: Mapping[str, str | os.PathLike[str] | FileTable],
+        *,
+        grants: Grants,
+        s3: Mapping[str, str] | None = None,
+        dropbox: Mapping[str, str] | None = None,
+    ) -> None:
+        backend = _FilesBackend(grants, s3, dropbox)
         for name, table in tables.items():
             backend.paths[backend.parse_unused_name(name)] = _table_of(table)
         super().__init__(backend)
