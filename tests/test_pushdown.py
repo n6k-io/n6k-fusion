@@ -71,6 +71,8 @@ EDGE_QUERIES = [
     "SELECT s, lower(s) FROM {t} WHERE s <> 'İstanbul'",
     "SELECT s, upper(s) FROM {t} WHERE s <> 'straße'",
     "SELECT s FROM {t} WHERE s LIKE 'a%'",
+    "SELECT s FROM {t} WHERE s LIKE 'a\\%'",
+    "SELECT s FROM {t} WHERE s LIKE 'a\\b'",
     "SELECT s FROM {t} WHERE s NOT LIKE '%a%'",
     "SELECT x * 2, x + x, x - 1, x / 0 FROM {t}",
     "SELECT count(*), count(s), count(x), sum(x), avg(x), min(x), max(x), min(s), max(s) FROM {t}",
@@ -80,8 +82,6 @@ EDGE_QUERIES = [
 KNOWN_DIFFERENCES = [
     ("SELECT upper(s) FROM {t} WHERE s = 'straße'", [("STRASSE",)], [("STRAẞE",)]),
     ("SELECT lower(s) FROM {t} WHERE s = 'İstanbul'", [("i̇stanbul",)], [("istanbul",)]),
-    ("SELECT s FROM {t} WHERE s LIKE 'a\\%'", [], [("a\\b",)]),
-    ("SELECT s FROM {t} WHERE s LIKE 'a\\b'", [], [("a\\b",)]),
 ]
 
 

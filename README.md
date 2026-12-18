@@ -101,12 +101,13 @@ It opens every database before it listens. If any cannot be served as the files 
 
 A database that goes down later keeps its tables: queries on it fail with an error that says so, until it is back. With
 `max_downtime: 10m` beside `postgres` or `n6k`, the server exits once it has been down for that long, and will not start
-again until it is back. A table that is dropped is no longer served. One that its grant no longer fits stays listed, and
-queries on it fail with an error.
+again until it is back. A table that is dropped is no longer served, unless it is granted by name: then, like one that
+its grant no longer fits, it stays listed, and queries on it fail with an error. While its schema cannot be read again,
+or changes to it would go unheard, queries on all of it fail with an error that says so.
 
 `schema_refresh` is how a change to a Postgres schema is noticed: `listen`, the default, needs an event trigger, and the
-log has the SQL to make it; an interval looks that often; `off` waits for a `SIGHUP`, which reads both files and every
-schema again. If anything is wrong then, it is logged, and the server goes on as before.
+log has the SQL to make it; an interval looks that often; `off` reads it once, at start. A change to either file takes
+a restart.
 
 It does not serve TLS: put a proxy in front of it.
 
