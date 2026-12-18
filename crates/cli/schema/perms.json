@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "perms.yml",
+  "description": "What clients may do with each catalog of connections.yml, and the docs an agent connected over MCP is given. Each catalog here needs an entry of the same name in connections.yml.",
+  "type": "object",
+  "properties": {
+    "catalogs": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": { "$ref": "#/$defs/catalog" }
+    }
+  },
+  "required": ["catalogs"],
+  "additionalProperties": false,
+  "$defs": {
+    "catalog": {
+      "type": "object",
+      "properties": {
+        "description": { "type": "string", "description": "What the catalog holds, for agents." },
+        "hints": { "type": "string", "description": "How to query it well, for agents." },
+        "prompts": {
+          "description": "MCP prompts, by name.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/prompt" }
+        },
+        "tables": {
+          "description": "Grants, by table or RPC name, or schema.name (schema main when not given). '*' is every table and RPC without an entry of its own. An entry with no verbs grants nothing of it, whatever '*' grants. Only what is granted is served.",
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/table" }
+        }
+      },
+      "required": ["tables"],
+      "additionalProperties": false
+    },
+    "table": {
+      "type": "object",
+      "properties": {
+        "select": { "$ref": "#/$defs/rows", "description": "Reading rows: true for all, false for none, or a filter of the rows that may be read." },
+        "delete": { "$ref": "#/$defs/rows", "description": "Deleting rows: true for all, false for none, or a filter of the rows that may be deleted." },
+        "insert": {
+          "description": "Inserting rows: true, false, or a filter that each row inserted must pass, alone or as check.",
+          "type": ["boolean", "string", "object"],
+          "properties": { "check": { "$ref": "#/$defs/filter" } },
+          "required": ["check"],
+          "additionalProperties": false
+        },
+        "update": {
+          "description": "Updating rows: true, false, a filter of the rows that may be updated (which they must still pass after), or using (the rows that may be updated) and check (what they must pass after; default: using).",
+          "type": ["boolean", "string", "object"],
+          "properties": {
+            "using": { "$ref": "#/$defs/filter" },
+            "check": { "$ref": "#/$defs/filter" }
+          },
+          "anyOf": [{ "required": ["using"] }, { "required": ["check"] }],
+          "additionalProperties": false
+        },
+        "call": { "type": "boolean", "description": "Calling the RPC." },
+        "description": { "type": "string", "description": "What the table holds, for agents." },
+        "hints": { "type": "string", "description": "How to query it well, for agents." },
+        "columns": {
+          "description": "What each column holds, by name, for agents. Each must be a column of the table.",
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "examples": {
+          "description": "Example SQL, for agents.",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "rows": {
+      "description": "true for every row, false for none, or a filter: see filter.",
+      "type": ["boolean", "string"]
+    },
+    "filter": {
+      "description": "true for every row, or a SQL condition on the table's columns, such as owner = $sub. $name is the claim name of the client's OIDC token: a client whose token has no such claim, as text, a number or a boolean, is not served the catalog.",
+      "type": ["boolean", "string"],
+      "if": { "type": "boolean" },
+      "then": { "const": true }
+    },
+    "prompt": {
+      "type": "object",
+      "properties": {
+        "description": { "type": "string" },
+        "args": {
+          "description": "The prompt's arguments, by name.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "description": { "type": "string" },
+              "required": { "type": "boolean", "description": "Default false." }
+            },
+            "additionalProperties": false
+          }
+        },
+        "template": { "type": "string", "description": "A Jinja template of the prompt's text; {{ name }} is an argument, empty when not given." }
+      },
+      "required": ["template"],
+      "additionalProperties": false
+    }
+  }
+}

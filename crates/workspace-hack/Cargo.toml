@@ -16,6 +16,7 @@ publish = false
 
 ### BEGIN HAKARI SECTION
 [dependencies]
+ahash = { version = "0.8", features = ["serde"] }
 arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 arrow = { version = "60", features = ["canonical_extension_types", "chrono-tz", "ffi", "prettyprint"] }
 arrow-array = { version = "60", default-features = false, features = ["chrono-tz", "ffi"] }
@@ -59,6 +60,7 @@ md-5 = { version = "0.11" }
 memchr = { version = "2" }
 native-tls = { version = "0.2", features = ["alpn"] }
 num-bigint = { version = "0.4" }
+num-integer = { version = "0.1", features = ["i128"] }
 object_store = { version = "0.14", features = ["aws"] }
 once_cell = { version = "1", features = ["critical-section"] }
 petgraph = { version = "0.8" }
@@ -71,7 +73,7 @@ regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "native-tls", "rustls", "stream"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
 simd-adler32 = { version = "0.3", default-features = false, features = ["std"] }
 smallvec = { version = "1", default-features = false, features = ["const_new"] }
@@ -105,7 +107,7 @@ regex-syntax = { version = "0.8" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 tempfile = { version = "3" }

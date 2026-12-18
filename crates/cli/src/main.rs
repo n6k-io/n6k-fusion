@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::event::Events;
 use n6k_fusion_crossing::served::Served;
@@ -26,6 +26,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::auth::{Auth, Oidc};
 use crate::catalogs::Catalogs;
+use crate::config::schema::Which;
 use crate::http::Web;
 use crate::socket::Host;
 
@@ -35,15 +36,18 @@ const GRACE: Duration = Duration::from_secs(10);
 
 /// Serve Postgres, files and other n6k servers to n6k clients.
 #[derive(Parser)]
-#[command(name = "n6k-fusion", version)]
+#[command(name = "n6k-fusion", version, subcommand_negates_reqs = true)]
 struct Flags {
-    /// YAML file of what to serve, and how to reach it
-    #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS")]
-    connections: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
 
-    /// YAML file of what clients may do with it
-    #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS")]
-    perms: PathBuf,
+    /// YAML file of what to serve, and how to reach it; `n6k-fusion schema connections` describes it
+    #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS", required = true)]
+    connections: Option<PathBuf>,
+
+    /// YAML file of what clients may do with it; `n6k-fusion schema perms` describes it
+    #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS", required = true)]
+    perms: Option<PathBuf>,
 
     /// Address to listen on [default: :8080, or :$PORT]
     #[arg(long, value_name = "HOST:PORT")]
@@ -102,10 +106,20 @@ struct Flags {
     json_logging: bool,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Print the JSON Schema that connections.yml or perms.yml is checked against
+    Schema { which: Which },
+}
+
 fn main() -> ExitCode {
     // Variables already set are kept.
     let dotenv = dotenvy::dotenv();
     let flags = Flags::parse();
+    if let Some(Command::Schema { which }) = flags.command {
+        print!("{}", which.text());
+        return ExitCode::SUCCESS;
+    }
     log_to_stderr(&flags);
     match dotenv {
         Ok(path) => info!("read {}", path.display()),
@@ -203,7 +217,10 @@ async fn bound(addr: Option<&str>) -> Result<TcpListener, String> {
 async fn run(flags: Flags) -> Result<(), String> {
     let (auth, origins) = (auth(&flags)?, origins(&flags)?);
     let knows_clients = matches!(auth, Auth::Oidc(_));
-    let config = config::load(&flags.connections, &flags.perms)?;
+    let (Some(connections), Some(perms)) = (&flags.connections, &flags.perms) else {
+        unreachable!("clap requires them without a command");
+    };
+    let config = config::load(connections, perms)?;
     let names: Vec<String> = config.keys().cloned().collect();
     let (ready, opened) = tokio::join!(auth.ready(), catalogs::open_all(config, knows_clients));
     let opened = match (ready, opened) {

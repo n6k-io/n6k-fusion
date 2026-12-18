@@ -2,6 +2,7 @@ pub mod connections;
 mod env;
 mod fields;
 pub mod perms;
+pub mod schema;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,6 +12,7 @@ use n6k_fusion_core::grants::GrantSpec;
 
 use crate::config::connections::{Connected, Connection};
 use crate::config::perms::Docs;
+use crate::config::schema::Which;
 
 #[derive(Clone)]
 pub struct Catalog {
@@ -27,10 +29,21 @@ pub type Config = BTreeMap<String, Catalog>;
 
 pub fn load(connections: &Path, perms: &Path) -> Result<Config, String> {
     let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    let (connections_text, perms_text) = (read(connections)?, read(perms)?);
+    let problems: Vec<String> =
+        [(connections, Which::Connections, &connections_text), (perms, Which::Perms, &perms_text)]
+            .into_iter()
+            .flat_map(|(path, which, text)| {
+                schema::problems(which, text).into_iter().map(|p| format!("{}: {p}", path.display()))
+            })
+            .collect();
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
     let base = connections.parent().unwrap_or(Path::new(""));
-    let connected = connections::parse(&read(connections)?, base, &|name| std::env::var(name).ok());
+    let connected = connections::parse(&connections_text, base, &|name| std::env::var(name).ok());
     let connected = connected.map_err(|e| format!("{}: {e}", connections.display()))?;
-    let granted = perms::parse(&read(perms)?).map_err(|e| format!("{}: {e}", perms.display()))?;
+    let granted = perms::parse(&perms_text).map_err(|e| format!("{}: {e}", perms.display()))?;
     joined(connected, granted)
 }
 
