@@ -139,7 +139,9 @@ def test_grants_of_a_server(server: Server, host: str, caplog: pytest.LogCapture
     functions.remove_table("items")
     assert "main.items" in caplog.text
     assert columns(con) == ITEMS
-    with pytest.raises(duckdb.Error, match='"d.main.items" cannot be served: it no longer exists in its source database'):
+    with pytest.raises(
+        duckdb.Error, match='"d.main.items" cannot be served: it no longer exists in its source database'
+    ):
         rows(con)
     functions.table("items", lambda: {"id": [1, 3]})
     assert_eventually_equals(lambda: rows(con), [(3,)])

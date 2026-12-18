@@ -130,7 +130,9 @@ def test_dropped_table(
     admin.execute("DROP TABLE public.orders")
     upstream.sync()
     assert "public.orders" in caplog.text
-    with pytest.raises(duckdb.Error, match='"pg.public.orders" cannot be served: it no longer exists in its source database'):
+    with pytest.raises(
+        duckdb.Error, match='"pg.public.orders" cannot be served: it no longer exists in its source database'
+    ):
         run_within(pg, "SELECT oid FROM pg.public.orders")
     wait_for_tables(pg, [("orders",), ("users",)])
 

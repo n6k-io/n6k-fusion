@@ -351,7 +351,9 @@ def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture
     changing.sync()
     assert "main.items" in caplog.text
     assert_eventually_equals(lambda: tables(client), ["b", "items"])
-    with pytest.raises(duckdb.Error, match='"d.main.items" cannot be served: it no longer exists in its source database'):
+    with pytest.raises(
+        duckdb.Error, match='"d.main.items" cannot be served: it no longer exists in its source database'
+    ):
         ids(client)
     assert ids(client, "d.main.b") == [6]
 
