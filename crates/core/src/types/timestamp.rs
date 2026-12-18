@@ -38,7 +38,7 @@ impl Definition for TimeUnit {
     }
 
     fn takes(&self, from: &Type) -> bool {
-        *from != Type::TimestampTz && can_cast_types(&from.into(), &self.arrow())
+        *from != Type::TimestampTz && can_cast_types(&from.storage(), &self.arrow())
     }
 
     fn takes_constant(&self, of: &Type) -> bool {

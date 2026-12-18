@@ -123,7 +123,7 @@ pub fn not_written<T>(held: &DataType) -> CodecResult<T> {
 /// `values` as one Postgres array of their type.
 pub fn encode(values: &dyn Array) -> CodecResult<Encoded> {
     let held = values.data_type();
-    let Some(of) = type_of(held).ok().filter(|of| DataType::from(of) == *held) else {
+    let Some(of) = type_of(held).ok().filter(|of| of.storage() == *held) else {
         return not_written(held);
     };
     let Items { array, element, values: items } = in_postgres(&of).encode(values)?;

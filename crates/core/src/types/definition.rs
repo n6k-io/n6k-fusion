@@ -4,10 +4,14 @@ use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::logical_expr::Expr;
 
 use super::{Type, TypeError};
 
 /// All there is to say of one type. `Type::definition` and `KNOWN` are the only lists of those there are.
+///
+/// One labelled by an extension type is held as another type's values (`extension`): what is not said of it is not
+/// done, as Arrow would do it to those values instead.
 pub(super) trait Definition {
     /// That of `held`; `None` if it is not one of these.
     fn from_arrow(held: &DataType) -> Option<Result<Type, TypeError>>
@@ -39,7 +43,7 @@ pub(super) trait Definition {
 
     /// Whether Arrow tells its values apart, and which comes first, as databases do.
     fn is_comparable(&self) -> bool {
-        true
+        self.extension().is_none()
     }
 
     /// Whether what `fitted` makes of it may be only the nearest there is.
@@ -57,9 +61,30 @@ pub(super) trait Definition {
         self.fitted(&Type::Text, text)
     }
 
+    /// The Arrow extension type its fields are labelled with, where its Arrow type alone does not tell it.
+    fn extension(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Its values as text.
+    fn as_text(&self, values: &ArrayRef) -> Option<ArrayRef> {
+        if self.extension().is_some() { None } else { strict(values, &DataType::Utf8) }
+    }
+
+    /// A cast of `expr`, of type `from`, to it, where Arrow's would not do: `None` where it would.
+    fn cast_from(&self, _from: &Type, _expr: Expr) -> Option<Expr> {
+        None
+    }
+
+    /// A cast of `expr`, of it, to text, where Arrow's would not do.
+    fn cast_to_text(&self, _expr: Expr) -> Option<Expr> {
+        None
+    }
+
     /// Whether there is a cast to it from another type.
     fn takes(&self, from: &Type) -> bool {
-        can_cast_types(&from.into(), &self.arrow())
+        let labelled = self.extension().is_some() || from.is_labelled();
+        !labelled && can_cast_types(&from.storage(), &self.arrow())
     }
 
     /// Whether a constant of another type may be taken for one of it, where the two are compared.

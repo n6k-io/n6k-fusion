@@ -51,14 +51,14 @@ pub(super) fn castable(from: &Type, to: &Type) -> bool {
 
 /// `None` if a value does not fit.
 pub(super) fn converted(from: &Type, to: &Type, values: &ArrayRef) -> Option<ArrayRef> {
-    if *values.data_type() == DataType::from(to) {
+    if *values.data_type() == to.storage() {
         return Some(Arc::clone(values));
     }
     if let DataType::Dictionary(_, held) = values.data_type() {
         return converted(from, to, &strict(values, held)?);
     }
     if *from == Type::Null {
-        return strict(values, &to.into());
+        return strict(values, &to.storage());
     }
     to.definition().fitted(from, &from.definition().plain(values)?)
 }
@@ -178,7 +178,7 @@ mod tests {
     fn lists() {
         let list = |items: Vec<Option<Vec<Option<i64>>>>| ListArray::from_iter_primitive::<Int64Type, _, _>(items);
         let made = cast(list(vec![Some(vec![Some(1), None]), None, Some(vec![])]), "INTEGER[]").unwrap();
-        assert_eq!(*made.data_type(), DataType::from(&"INTEGER[]".parse::<Type>().unwrap()));
+        assert_eq!(*made.data_type(), "INTEGER[]".parse::<Type>().unwrap().storage());
         let made = made.as_list::<i32>();
         assert_eq!(made.value(0).as_ref(), &Int32Array::from(vec![Some(1), None]) as &dyn Array);
         assert!(made.is_null(1) && made.value(2).is_empty());

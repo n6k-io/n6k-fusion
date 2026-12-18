@@ -1,7 +1,9 @@
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::DataType;
 
-use super::definition::{Definition, strict};
+use datafusion::logical_expr::Expr;
+
+use super::definition::Definition;
 use super::{Type, TypeError};
 
 pub(super) struct Text;
@@ -28,7 +30,16 @@ impl Definition for Text {
         "VARCHAR".to_owned()
     }
 
-    fn fitted(&self, _from: &Type, values: &ArrayRef) -> Option<ArrayRef> {
-        strict(values, &DataType::Utf8)
+    fn fitted(&self, from: &Type, values: &ArrayRef) -> Option<ArrayRef> {
+        from.definition().as_text(values)
+    }
+
+    fn takes(&self, from: &Type) -> bool {
+        from.definition().cast_to_text(Expr::Literal(datafusion::common::ScalarValue::Null, None)).is_some()
+            || !from.is_labelled() && datafusion::arrow::compute::can_cast_types(&from.storage(), &DataType::Utf8)
+    }
+
+    fn cast_from(&self, from: &Type, expr: Expr) -> Option<Expr> {
+        from.definition().cast_to_text(expr)
     }
 }

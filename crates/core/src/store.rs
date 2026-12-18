@@ -560,7 +560,7 @@ fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option
                 let fitted = column.data_type.fit(batch.column(i));
                 Ok(fitted.map_err(|error| ColumnError { column: column.name.clone(), error })?)
             }
-            None => Ok(new_null_array(&(&column.data_type).into(), batch.num_rows())),
+            None => Ok(new_null_array(&column.data_type.storage(), batch.num_rows())),
         });
         let values = values.collect::<Result<Vec<_>>>()?;
         let count = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));

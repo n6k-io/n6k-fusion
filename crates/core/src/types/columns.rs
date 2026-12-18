@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, StringArray};
 use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
@@ -60,7 +60,7 @@ pub struct Columns {
 impl Columns {
     pub fn new(columns: Vec<Column>) -> Self {
         let field = |c: &Column| {
-            let field = Field::new(&c.name, DataType::from(&c.data_type), c.nullable);
+            let field = c.data_type.field(&c.name, c.nullable);
             match &c.unsupported {
                 Some(reason) => field.with_metadata(label(&c.name, reason)),
                 None => field,
@@ -178,6 +178,8 @@ impl TryFrom<&Schema> for Columns {
 mod tests {
     use datafusion::arrow::array::{FixedSizeBinaryArray, Int32Array, Int64Array, NullArray};
     use datafusion::arrow::compute::cast;
+
+    use datafusion::arrow::datatypes::Field;
 
     use super::*;
 

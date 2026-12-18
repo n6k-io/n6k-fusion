@@ -170,7 +170,7 @@ pub fn has(data_type: &DataType) -> bool {
 /// The text Postgres is to cast for `value`; `None` where DataFusion writes it as well.
 pub fn constant(value: &ScalarValue) -> Result<Option<String>> {
     let held = value.data_type();
-    match type_of(&held).ok().filter(|of| DataType::from(of) == held) {
+    match type_of(&held).ok().filter(|of| of.storage() == held) {
         Some(of) => in_postgres(&of).constant(value.to_array()?.as_ref()).map_err(DataFusionError::Plan),
         None => Ok(None),
     }

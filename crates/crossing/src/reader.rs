@@ -1,10 +1,11 @@
 //! Reads the client's relations and expressions as DataFusion's. A relation that is not served is refused, and so is a
 //! table the client may not name: what is not listed here cannot be reached.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
@@ -19,8 +20,8 @@ use datafusion::logical_expr::{
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_substrait_rel, from_substrait_rex,
-    from_substrait_rex_vec, from_substrait_sorts, from_substrait_type,
+    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_read_rel, from_substrait_rel,
+    from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
@@ -146,8 +147,8 @@ impl<'a> Reader<'a> {
 
     fn seam(&self, seam: &extension::Seam<Type>) -> Result<LogicalPlan> {
         let columns = seam.types.iter().enumerate().map(|(i, given)| {
-            let held = Field::new("", from_substrait_type(self, given, &[], &mut 0)?, true);
-            let data_type = types::Type::try_from(&held)
+            let held = field_from_substrait_type(self, given, &[], &mut 0)?;
+            let data_type = types::Type::try_from(held.as_ref())
                 .map_err(|e| ProviderError::of(ErrorKind::NotImplemented, e.to_string()))?;
             Ok(Column::new(format!("c{i}"), data_type, true))
         });
@@ -236,8 +237,8 @@ impl<'a> Reader<'a> {
         for (name, given) in schema.names.iter().zip(schema.r#struct.iter_mut().flat_map(|of| &mut of.types)) {
             let Some(own) = table.columns.get(name).map(|column| &column.data_type) else { continue };
             let Some(called) = to_client(own) else { continue };
-            let held = Field::new("", from_substrait_type(self, given, &[], &mut 0)?, true);
-            if types::Type::try_from(&held).is_ok_and(|given| given == called) {
+            let held = field_from_substrait_type(self, given, &[], &mut 0)?;
+            if types::Type::try_from(held.as_ref()).is_ok_and(|given| given == called) {
                 *given = serde_json::from_value(readable(own)).map_err(|e| invalid(e.to_string()))?;
                 changed = true;
             }
@@ -387,9 +388,22 @@ impl SubstraitConsumer for Reader<'_> {
         }
     }
 
+    /// What a type's Arrow form alone does not tell, such as that 16 bytes are a uuid.
+    fn consume_type_metadata(&self, of: &Type) -> Result<Option<HashMap<String, String>>> {
+        let Some(Kind::UserDefined(named)) = &of.kind else {
+            return Ok(None);
+        };
+        let Some(Ok(of)) = crate::types::of_named(named) else {
+            return Ok(None);
+        };
+        let labelled = of.field("", true);
+        Ok((!labelled.metadata().is_empty())
+            .then(|| labelled.metadata().iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
+    }
+
     fn consume_user_defined_type(&self, named: &UserDefined) -> Result<DataType> {
         let of = crate::types::of_named(named).ok_or_else(|| invalid("a type of its own without a name"))?;
-        Ok(DataType::from(&of?))
+        Ok(of?.storage())
     }
 
     fn push_outer_schema(&self, schema: Arc<DFSchema>) {
@@ -419,7 +433,7 @@ fn constant(expr: Expr) -> Result<Expr> {
         TypeError::NoConstant(_) => ProviderError::of(ErrorKind::NotImplemented, error.to_string()),
         error => error.into(),
     })?;
-    Ok(Expr::Literal(ScalarValue::try_from_array(&value, 0)?, None))
+    Ok(of.literal(ScalarValue::try_from_array(&value, 0)?))
 }
 
 /// `plan` with its columns called `names`. DataFusion would have names for a struct's fields too, which its type says.

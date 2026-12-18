@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StructArray};
 use datafusion::arrow::compute::nullif;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::DataType;
 
 use super::cast::{castable, converted};
 use super::definition::Definition;
@@ -28,7 +28,7 @@ impl Definition for Fields {
     }
 
     fn arrow(&self) -> DataType {
-        DataType::Struct(self.iter().map(|(name, of)| Field::new(name, of.into(), true)).collect())
+        DataType::Struct(self.iter().map(|(name, of)| of.field(name, true)).collect())
     }
 
     fn name(&self) -> String {

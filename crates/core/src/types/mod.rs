@@ -31,6 +31,7 @@ use std::str::FromStr;
 
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::Expr;
 
 pub use cast::Cast;
 pub use columns::{Column, Columns, UNSUPPORTED, UNSUPPORTED_NAME};
@@ -71,6 +72,51 @@ pub type Fields = Vec<(String, Type)>;
 const DEEPEST: usize = 64;
 
 impl Type {
+    /// A field of it, with the label it needs where its Arrow type alone does not tell it.
+    /// Whether its fields carry a label its Arrow type alone does not tell (`Definition::extension`).
+    pub fn is_labelled(&self) -> bool {
+        self.definition().extension().is_some()
+    }
+
+    /// The Arrow type that holds it. That alone may not tell it: a field of it does (`field`).
+    pub fn storage(&self) -> DataType {
+        self.definition().arrow()
+    }
+
+    pub fn field(&self, name: &str, nullable: bool) -> Field {
+        let field = Field::new(name, self.storage(), nullable);
+        match self.definition().extension() {
+            Some(extension) => field.with_metadata(std::collections::HashMap::from([(
+                "ARROW:extension:name".to_owned(),
+                extension.to_owned(),
+            )])),
+            None => field,
+        }
+    }
+
+    /// A constant of this, labelled as its fields are.
+    pub fn literal(&self, value: datafusion::common::ScalarValue) -> Expr {
+        let labelled = self.field("", true);
+        let metadata = (!labelled.metadata().is_empty())
+            .then(|| datafusion::common::metadata::FieldMetadata::from(labelled.metadata()));
+        Expr::Literal(value, metadata)
+    }
+
+    /// A cast of `expr`, of type `from`, to this, where Arrow's would not do: `None` where it would.
+    pub fn cast_where_arrow_does_not(&self, from: &Self, expr: Expr) -> Option<Expr> {
+        self.definition().cast_from(from, expr)
+    }
+
+    /// An expression that casts `expr`, of type `from`, to this.
+    pub fn cast(&self, from: &Self, expr: Expr) -> Expr {
+        if let Some(converted) = self.cast_where_arrow_does_not(from, expr.clone()) {
+            return converted;
+        }
+        let field = self.field("", true);
+        let field = if field.metadata().is_empty() { field } else { field.with_name(self.to_string()) };
+        Expr::Cast(datafusion::logical_expr::Cast::new_from_field(Box::new(expr), std::sync::Arc::new(field)))
+    }
+
     fn definition(&self) -> &dyn Definition {
         match self {
             Self::Null => &null::Null,
@@ -186,12 +232,6 @@ fn from_arrow(held: &DataType) -> Result<Type, TypeError> {
     found.unwrap_or_else(|| Err(TypeError::Unsupported(held.to_string())))
 }
 
-impl From<&Type> for DataType {
-    fn from(of: &Type) -> Self {
-        of.definition().arrow()
-    }
-}
-
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.definition().name())
@@ -254,7 +294,7 @@ mod tests {
     #[test]
     fn to_arrow_and_back() {
         for each in every() {
-            assert_eq!(of(DataType::from(&each)), Ok(each));
+            assert_eq!(Type::try_from(&each.field("c", true)), Ok(each));
         }
     }
 
@@ -349,9 +389,9 @@ mod tests {
             Field::new("c", stored, true).with_metadata(metadata)
         };
         assert_eq!(Type::try_from(&marked("arrow.bool8", DataType::Int8)), Ok(Type::Boolean));
-        let uuid = marked("arrow.uuid", DataType::FixedSizeBinary(16));
-        assert_eq!(Type::try_from(&uuid), Err(TypeError::Unsupported("arrow.uuid".to_owned())));
-        assert_eq!(of(DataType::List(Arc::new(uuid))), Err(TypeError::Unsupported("arrow.uuid".to_owned())));
+        let other = marked("arrow.opaque", DataType::FixedSizeBinary(16));
+        assert_eq!(Type::try_from(&other), Err(TypeError::Unsupported("arrow.opaque".to_owned())));
+        assert_eq!(of(DataType::List(Arc::new(other))), Err(TypeError::Unsupported("arrow.opaque".to_owned())));
     }
 
     #[test]

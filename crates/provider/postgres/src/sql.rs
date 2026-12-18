@@ -418,7 +418,7 @@ pub fn row_expression(expr: &Expr, name: &str, table: &[Served]) -> Result<Strin
         .map(|c| Named {
             plan: Column::from_name(&c.name),
             sql: Column::new(Some(name), &c.name),
-            cast: c.cast.map(|_| (&c.data_type).into()),
+            cast: c.cast.map(|_| c.data_type.storage()),
             narrows: false,
             uuid: c.uuid,
         })
@@ -457,7 +457,7 @@ impl<'a> Scope<'a> {
             .map(|c| Named {
                 plan: Column::new(Some(TARGET), &c.name),
                 sql: Column::new(Some(row), &c.name),
-                cast: c.cast.filter(|_| !c.narrows).map(|_| (&c.data_type).into()),
+                cast: c.cast.filter(|_| !c.narrows).map(|_| c.data_type.storage()),
                 narrows: c.narrows,
                 uuid: c.uuid,
             })

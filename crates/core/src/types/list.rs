@@ -32,7 +32,7 @@ impl Definition for Box<Type> {
     }
 
     fn arrow(&self) -> DataType {
-        DataType::List(Arc::new(Field::new("item", self.as_ref().into(), true)))
+        DataType::List(Arc::new(self.field("item", true)))
     }
 
     fn name(&self) -> String {

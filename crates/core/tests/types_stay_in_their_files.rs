@@ -1,0 +1,86 @@
+//! A type is said in its own files: the rest of the code asks it what it needs, and so stays the same as types are
+//! added. Each shared file may name only the types listed for it here.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// What each shared file says of a type itself, and why.
+const NAMED: &[(&str, &[&str])] = &[
+    // A number written as a float is taken for the decimal it says, beside a whole number or a decimal.
+    ("core/src/align.rs", &["Decimal", "Int", "Text"]),
+    // Which calls DuckDB and DataFusion answer alike, by the types of their arguments.
+    ("core/src/functions.rs", &["Date", "Float", "Int", "Text"]),
+    // Whole numbers beside doubles fail in ways the fence must know.
+    ("core/src/fence.rs", &["Float", "Int"]),
+    // A column read as text is cast to text.
+    ("core/src/unsupported.rs", &["Text"]),
+    ("crossing/src/connection/request.rs", &["Text"]),
+    // The rows a write answers with have a text column of what it did.
+    ("provider/n6k/src/write.rs", &["Text"]),
+    // A remote's double may not hold all a numeric's digits.
+    ("provider/n6k/src/lib.rs", &["Float"]),
+    // A remote counts in 64 bits.
+    ("provider/n6k/src/plan.rs", &["Int"]),
+    // Python's `list[...]` names a list type.
+    ("provider/python/src/schema.rs", &["List"]),
+    // numpy's days are dates.
+    ("provider/python/src/column.rs", &["Date"]),
+];
+
+fn crates() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn sources(under: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(under).unwrap().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !["types", "tests", "target"].contains(&name.as_str()) {
+                sources(&path, found);
+            }
+        } else if name.ends_with(".rs") && name != "types.rs" {
+            found.push(path);
+        }
+    }
+}
+
+/// Each `Type::Name` in `text`, outside its tests.
+fn named(text: &str) -> BTreeSet<String> {
+    let text = text.split("#[cfg(test)]").next().unwrap_or(text);
+    let mut found = BTreeSet::new();
+    for (at, _) in text.match_indices("Type::") {
+        let before = text[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let name: String = text[at + 6..].chars().take_while(|c| c.is_alphanumeric()).collect();
+        if name.starts_with(char::is_uppercase) {
+            found.insert(name);
+        }
+    }
+    found
+}
+
+#[test]
+fn shared_files_name_only_the_types_they_must() {
+    let root = crates().canonicalize().unwrap();
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let allowed: BTreeMap<&str, &[&str]> = NAMED.iter().copied().collect();
+    let mut wrong = Vec::new();
+    for file in files {
+        let relative = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        if relative.starts_with("testing/") {
+            continue;
+        }
+        let may = allowed.get(relative.as_str()).copied().unwrap_or_default();
+        for name in named(&fs::read_to_string(&file).unwrap()) {
+            if !may.contains(&name.as_str()) {
+                wrong.push(format!("{relative} names Type::{name}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "say these in the type's own files:\n{}", wrong.join("\n"));
+}
