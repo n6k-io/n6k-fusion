@@ -205,7 +205,7 @@ pub enum TypeError {
     #[error("n6k-fusion does not serve {0} constants yet")]
     NoConstant(Type),
     #[error("{0} is not a type n6k-fusion supports yet: cast the column to another type to read it")]
-    OnlyAsText(String),
+    AtSource(String),
     #[error("a value is NULL, which it may not be")]
     Null,
     #[error("it is missing")]

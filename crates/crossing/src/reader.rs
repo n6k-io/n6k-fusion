@@ -129,7 +129,6 @@ impl<'a> Reader<'a> {
         };
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
-        unsupported::check(&logical)?;
         unsupported::refuse_any(logical.schema())?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }

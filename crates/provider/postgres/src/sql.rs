@@ -67,10 +67,15 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(DataFusionError::NotImplemented(format!("{what} in postgres")))
 }
 
+/// `NULL` where `column` is, and an empty text where it is not.
+fn null_or_empty(column: &str) -> String {
+    format!("(CASE WHEN {column} IS NULL THEN NULL ELSE ''::text END)")
+}
+
 /// A `SELECT` of `c0, c1, …`.
 pub struct Relation {
     pub sql: String,
-    /// Which of its columns hold the value of one served as its text.
+    /// Which of its columns hold the value of one of a type that is not supported.
     raw: Vec<bool>,
 }
 
@@ -79,13 +84,16 @@ impl Relation {
         Self { sql, raw }
     }
 
-    /// Each column as it is served.
+    /// Each column as it is served: of one of a type that is not supported, only whether it is NULL.
     fn served(self, name: &str) -> Self {
         if !self.raw.contains(&true) {
             return self;
         }
         let items: Vec<String> = (self.raw.iter().enumerate())
-            .map(|(i, raw)| format!("\"{name}\".\"c{i}\"{}", if *raw { "::text" } else { "" }))
+            .map(|(i, raw)| {
+                let column = format!("\"{name}\".\"c{i}\"");
+                if *raw { null_or_empty(&column) } else { column }
+            })
             .collect();
         let raw = vec![false; items.len()];
         Self { sql: format!("{} FROM ({}) AS \"{name}\"", select(&items), self.sql), raw }
@@ -100,7 +108,7 @@ struct Named {
     cast: Option<DataType>,
     /// Read through `exact_double`.
     narrows: bool,
-    /// Holds the value of a column served as its text, which `cast` reads it as.
+    /// Holds the value of a column of a type that is not supported, which only Postgres reads.
     raw: bool,
 }
 
@@ -152,7 +160,7 @@ impl SqlRenderer<'_> {
             .map(|(i, plan)| Named {
                 plan,
                 sql: Column::new(Some(name.as_str()), format!("c{i}")),
-                cast: relation.raw[i].then_some(DataType::Utf8),
+                cast: None,
                 narrows: false,
                 raw: relation.raw[i],
             })
@@ -257,7 +265,9 @@ impl SqlRenderer<'_> {
                 for input in &union.inputs {
                     let from = self.aliased_subquery(input)?;
                     let items: Vec<String> = (from.columns.iter())
-                        .map(|c| format!("{}{}", c.sql.quoted_flat_name(), if c.raw { "::text" } else { "" }))
+                        .map(
+                            |c| if c.raw { null_or_empty(&c.sql.quoted_flat_name()) } else { c.sql.quoted_flat_name() },
+                        )
                         .collect();
                     branches.push(format!("({} FROM {})", select(&items), from.sql));
                 }
@@ -304,7 +314,7 @@ impl SqlRenderer<'_> {
             } else {
                 served_column(&table, column_served)
             });
-            columns.push(Named { plan, sql, cast: raw.then_some(DataType::Utf8), narrows: false, raw });
+            columns.push(Named { plan, sql, cast: None, narrows: false, raw });
         }
         let mut read = format!(
             "{} FROM {}.{} AS \"{table}\"",
@@ -450,7 +460,7 @@ pub fn row_expression(expr: &Expr, name: &str, table: &[Served]) -> Result<Strin
         .map(|c| Named {
             plan: Column::from_name(&c.name),
             sql: Column::new(Some(name), &c.name),
-            cast: c.cast.map(|_| c.data_type.storage()),
+            cast: c.cast.filter(|_| c.is_supported).map(|_| c.data_type.storage()),
             narrows: false,
             raw: !c.is_supported,
         })
@@ -489,7 +499,7 @@ impl<'a> Scope<'a> {
             .map(|c| Named {
                 plan: Column::new(Some(TARGET), &c.name),
                 sql: Column::new(Some(row), &c.name),
-                cast: c.cast.filter(|_| !c.narrows).map(|_| c.data_type.storage()),
+                cast: c.cast.filter(|_| !c.narrows && c.is_supported).map(|_| c.data_type.storage()),
                 narrows: c.narrows,
                 raw: !c.is_supported,
             })
@@ -542,6 +552,9 @@ pub fn served_column(table: &str, column: &Served) -> String {
     if column.narrows {
         return exact_double(table, &column.name);
     }
+    if !column.is_supported {
+        return null_or_empty(&format!("\"{table}\".{}", quoted(&column.name)));
+    }
     let cast = column.cast.map(|cast| format!("::{cast}")).unwrap_or_default();
     format!("\"{table}\".{}{cast}", quoted(&column.name))
 }
@@ -589,8 +602,8 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
     Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?, columns)?))
 }
 
-/// Postgres writes each of its types as text as a client does, and casts a column served as its text from its own
-/// type.
+/// Postgres writes each of its types as text as a client does, and casts a column of a type that is not supported from
+/// its own type.
 fn cast(input: &Expr, to: &Type, columns: &[Named]) -> Result<Transformed<Expr>> {
     if *to == Type::Text {
         return Ok(Transformed::yes(Expr::Cast(Cast::new(Box::new(input.clone()), DataType::Utf8))));

@@ -165,7 +165,8 @@ mod tests {
         use datafusion::common::DFSchema;
         use datafusion::prelude::SessionContext;
 
-        let schema = DFSchema::try_from(Schema::new(vec![levels().field("p", true), levels().field("q", true)])).unwrap();
+        let schema =
+            DFSchema::try_from(Schema::new(vec![levels().field("p", true), levels().field("q", true)])).unwrap();
         let written = |sql: &str| {
             let expr = SessionContext::new().parse_sql_expr(sql, &schema).unwrap();
             crate::align::aligned_expr(expr, &schema).unwrap().data.to_string()

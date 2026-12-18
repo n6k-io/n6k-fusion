@@ -246,9 +246,8 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         Expr::Cast(cast) => {
             let to = Type::try_from(cast.field.as_ref());
             match (type_of(&cast.expr, schema), to) {
-                // Its text is what the source writes: `Cast` reads it as exactly as a value of `to`.
-                (Some(from), Ok(to)) if to != Type::Text && crate::unsupported::held_as_text(&cast.expr, schema) => {
-                    crate::types::Cast::new(&from, &to)?;
+                // A call its source finds, which DataFusion does not drop as a cast to what the column seems to be.
+                (Some(from), Ok(to)) if crate::unsupported::is_read_at_source(&cast.expr, schema) => {
                     Ok(Transformed::yes(to.cast_exactly(&from, *cast.expr)))
                 }
                 (Some(from), Ok(to)) if !to.arrow_casts(&from) => {

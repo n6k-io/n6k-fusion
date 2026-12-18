@@ -43,7 +43,7 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
 /// As they are served.
 pub fn served(columns: &[types::Column]) -> Columns {
     let column = |c: &types::Column| match &c.unsupported {
-        Some(named) => ServedColumn::only_as_text(&c.name, named, true),
+        Some(named) => ServedColumn::read_at_source(&c.name, named, true),
         None => ServedColumn::new(&c.name, c.data_type.clone(), true),
     };
     Columns::new(columns.iter().map(column).collect())
@@ -229,12 +229,21 @@ impl<'a> Writer<'a> {
             return Ok(relation);
         }
         let items = (plan.schema().fields().iter().enumerate())
-            .map(|(i, f)| if held(f) { cast(field(i), &said(&Type::Text)) } else { field(i) })
-            .collect();
+            .map(|(i, f)| if held(f) { self.null_or_empty(field(i)) } else { Ok(field(i)) })
+            .collect::<Result<_>>()?;
         Ok(project(relation, items))
     }
 
-    /// Its columns of a type the remote does not support are as the remote has them, not their text.
+    /// `NULL` where `value` is, and an empty text where it is not: the remote alone reads the value.
+    fn null_or_empty(&mut self, value: Json) -> Result<Json> {
+        let is_null = self.boolean_call("is_null", vec![value])?;
+        Ok(json!({ "ifThen": {
+            "ifs": [{ "if": is_null, "then": { "literal": { "null": nullable("string") } } }],
+            "else": { "literal": { "string": "" } }
+        } }))
+    }
+
+    /// Its columns of a type the remote does not support are as the remote has them.
     fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
         if let Some((scan, visible)) = split::scan(plan) {
             return self.scan(scan, visible);
@@ -341,14 +350,14 @@ impl<'a> Writer<'a> {
         self.read_as(name, table, names, visible, true)
     }
 
-    /// `read`, with a column of a type the remote does not support as its text only `as_text`.
+    /// `read`, with a column of a type the remote does not support as only whether it is NULL where `as_served`.
     fn read_as(
         &mut self,
         name: &datafusion::common::TableReference,
         table: &[types::Column],
         names: &[String],
         visible: Option<&Expr>,
-        as_text: bool,
+        as_served: bool,
     ) -> Result<Relation> {
         let columns = served(table);
         let visible = visible.map(|v| typed(v, columns.arrow())).transpose()?;
@@ -366,10 +375,15 @@ impl<'a> Writer<'a> {
         let mut items = Vec::new();
         for (i, column) in read.iter().enumerate() {
             match table.iter().position(|c| c.name == *column) {
-                Some(place) if as_text || table[place].unsupported.is_none() => {
+                Some(place) if table[place].unsupported.is_none() => {
                     places.push(json!({ "field": place }));
                     casts |= table[place].cast;
                     items.push(field_as(i, Some(&table[place])));
+                }
+                Some(place) if as_served => {
+                    places.push(json!({ "field": place }));
+                    casts = true;
+                    items.push(self.null_or_empty(field(i))?);
                 }
                 Some(place) => {
                     places.push(json!({ "field": place }));
@@ -608,11 +622,7 @@ impl<'a> Writer<'a> {
         let of = |e: &Expr| e.to_field(scope.schema).map(|(_, field)| field.as_ref().clone());
         match expr {
             Expr::Alias(alias) => self.expression_unchecked(&alias.expr, scope),
-            Expr::Column(column) => {
-                let at = place_in(column, scope)?;
-                let held = of(expr).is_ok_and(|field| unsupported::reason(&field).is_some());
-                Ok(if held { cast(at, &said(&Type::Text)) } else { at })
-            }
+            Expr::Column(column) => place_in(column, scope),
             Expr::Literal(value, metadata) => literal(value, metadata.as_ref()),
             Expr::Not(e) => {
                 let e = self.expression_unchecked(e, scope)?;

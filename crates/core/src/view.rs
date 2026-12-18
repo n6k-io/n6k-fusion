@@ -28,7 +28,6 @@ use crate::fence::{Fence, plan_can_fail};
 use crate::split::{self, Part};
 use crate::transaction::Transaction;
 use crate::types::{ColumnError, Columns, Type};
-use crate::unsupported;
 use crate::write::{Output, Plan};
 
 const SELECT: &str = "select";
@@ -366,7 +365,6 @@ impl Planner {
         let state = self.context.state();
         let plan = futures::executor::block_on(state.create_logical_plan(sql))?;
         ensure_plain_select(&plan)?;
-        unsupported::check(&plan)?;
         let plan = aligned(plan)?;
         // Typed now, so that its columns are what they will be when it runs.
         let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;

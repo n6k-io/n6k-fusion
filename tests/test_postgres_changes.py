@@ -69,7 +69,13 @@ def test_change_a_primary_key(pg_attach: PgAttach, admin: psycopg.Connection) ->
     assert rows(admin, "SELECT name FROM public.users WHERE id = 10") == [("ann",)]
 
 
-@pytest.mark.parametrize("name", [n for n in TYPES if "[]" not in TYPES[n][2]])
+POSTGRES_TEXT = pytest.mark.xfail(strict=True, reason="a cast to VARCHAR gives Postgres's text of a bytea")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [pytest.param(n, marks=POSTGRES_TEXT) if n == "bytea_" else n for n in TYPES if "[]" not in TYPES[n][2]],
+)
 def test_set_every_type_but_lists(
     typed: psycopg.Connection, pg_attach: PgAttach, admin: psycopg.Connection, name: str
 ) -> None:

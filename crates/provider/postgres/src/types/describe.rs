@@ -39,7 +39,7 @@ pub type Tables = HashMap<(String, String), Vec<Column>>;
 pub fn served(columns: &[Column]) -> Columns {
     let column = |c: &Column| match c.is_supported {
         true => types::Column::new(&c.name, c.data_type.clone(), c.nullable),
-        false => types::Column::only_as_text(&c.name, &c.pg_type, c.nullable),
+        false => types::Column::read_at_source(&c.name, &c.pg_type, c.nullable),
     };
     Columns::new(columns.iter().map(column).collect())
 }

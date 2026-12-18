@@ -1,6 +1,6 @@
-//! Columns of a type that is not supported. Each is held as its text, and labelled so (`Columns::new`); a query may read
-//! one only where it casts it to another type, tests it for NULL or counts it. Compared, sorted or shown as it is, it would
-//! be taken for a text. DataFusion keeps a column's label wherever it is passed on as it is.
+//! Columns of a type that is not supported. Only their source reads them: anything else that does is refused. Here only
+//! whether each value is NULL is held, and labelled so (`Columns::new`): a query may test it for NULL or count it.
+//! DataFusion keeps a column's label wherever it is passed on as it is.
 
 use std::collections::HashMap;
 
@@ -9,21 +9,21 @@ use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{InSubquery, SetComparison};
-use datafusion::logical_expr::{Cast, Distinct, Expr, LogicalPlan, TryCast};
+use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
 
-use crate::types::{ColumnError, Type, TypeError};
+use crate::types::{ColumnError, TypeError};
 
-/// The Arrow extension type of a column held as text. A cast drops it, as of any extension type.
+/// The Arrow extension type of a column its source alone reads. A cast drops it, as of any extension type.
 pub const LABEL: &str = "n6k.unsupported";
 
-/// The label of the column `column` held as text, as `reason` reads it.
+/// The label of the column `column`, as `reason` reads it.
 pub(crate) fn label(column: &str, reason: &TypeError) -> HashMap<String, String> {
-    let (named, as_text) = match reason {
-        TypeError::OnlyAsText(named) => (named.clone(), true),
+    let (named, at_source) = match reason {
+        TypeError::AtSource(named) => (named.clone(), true),
         TypeError::Unsupported(named) => (named.clone(), false),
         other => (other.to_string(), false),
     };
-    let said = format!("{}\t{named}\t{column}", if as_text { "text" } else { "none" });
+    let said = format!("{}\t{named}\t{column}", if at_source { "source" } else { "none" });
     HashMap::from([
         ("ARROW:extension:name".to_owned(), LABEL.to_owned()),
         ("ARROW:extension:metadata".to_owned(), said),
@@ -37,17 +37,18 @@ pub fn reason(field: &Field) -> Option<ColumnError> {
     }
     // The column's name may hold anything, so it comes last.
     let mut said = field.extension_type_metadata()?.splitn(3, '\t');
-    let (as_text, named, column) = (said.next()?, said.next()?.to_owned(), said.next()?.to_owned());
-    let error = if as_text == "text" { TypeError::OnlyAsText(named) } else { TypeError::Unsupported(named) };
+    let (at_source, named, column) = (said.next()?, said.next()?.to_owned(), said.next()?.to_owned());
+    let error = if at_source == "source" { TypeError::AtSource(named) } else { TypeError::Unsupported(named) };
     Some(ColumnError { column, error })
 }
 
-/// An error for the first of `schema`'s columns that is held as text: a query gives those only as text.
+/// An error for the first of `schema`'s columns that its source alone reads.
 pub fn refuse_any(schema: &DFSchema) -> Result<()> {
     schema.fields().iter().find_map(|field| reason(field)).map_or(Ok(()), |reason| Err(reason.into()))
 }
 
-/// An error if `plan` reads a column held as text otherwise than as text.
+/// An error if `plan`, which runs here, reads a column its source alone reads, but to test it for NULL or count it. A
+/// part of it a source runs is not looked into.
 pub fn check(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         let mut schema = DFSchema::empty();
@@ -111,19 +112,16 @@ fn bare(expr: &Expr, schema: &DFSchema) -> Option<ColumnError> {
     }
 }
 
-/// Whether `expr` is a column held as its text.
-pub(crate) fn held_as_text(expr: &Expr, schema: &DFSchema) -> bool {
-    matches!(bare(expr, schema), Some(ColumnError { error: TypeError::OnlyAsText(_), .. }))
+/// Whether `expr` is a column whose source reads it, as `cast` asks.
+pub(crate) fn is_read_at_source(expr: &Expr, schema: &DFSchema) -> bool {
+    matches!(bare(expr, schema), Some(ColumnError { error: TypeError::AtSource(_), .. }))
 }
 
-/// An error if `expr`, over the columns of `schema`, reads one held as text otherwise than as text.
+/// An error if `expr`, over the columns of `schema`, reads one its source alone reads, but to test it for NULL or count
+/// it.
 pub fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         let allowed = match e {
-            Expr::Cast(Cast { expr, field }) => Type::try_from(field.as_ref()).is_ok() && held_as_text(expr, schema),
-            Expr::TryCast(TryCast { expr, field }) => {
-                Type::try_from(field.as_ref()) == Ok(Type::Text) && held_as_text(expr, schema)
-            }
             Expr::IsNull(expr) | Expr::IsNotNull(expr) => bare(expr, schema).is_some(),
             Expr::AggregateFunction(call) if call.func.name() == "count" && !call.params.distinct => {
                 call.params.filter.is_none() && call.params.args.iter().all(|arg| bare(arg, schema).is_some())
@@ -161,7 +159,7 @@ mod tests {
     use super::*;
     use crate::types::Columns;
 
-    /// `t (id, m)` and `u (id, m)`, whose `m` is only read as text.
+    /// `t (id, m, s)` and `u (id, m, s)`, whose `m` and `s` only their source reads.
     fn given(sql: &str) -> Result<Vec<bool>> {
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int64, true),
@@ -179,28 +177,27 @@ mod tests {
     }
 
     #[test]
-    fn may_be_passed_on_or_read_as_text() {
+    fn may_be_passed_on_tested_for_null_or_counted_here() {
         for (sql, expected) in [
             ("SELECT id FROM t", vec![false]),
             ("SELECT m FROM t", vec![true]),
-            ("SELECT m::VARCHAR, id FROM t", vec![false, false]),
-            ("SELECT m::INTEGER AS i, m::UUID AS u FROM t WHERE m::DOUBLE > 1", vec![false, false]),
-            ("SELECT x.m::VARCHAR FROM (SELECT m, id FROM t ORDER BY id LIMIT 1) x", vec![false]),
-            ("SELECT id FROM t WHERE m::VARCHAR = '1' AND m IS NOT NULL", vec![false]),
-            ("SELECT m::VARCHAR, count(*), count(m) FROM t GROUP BY m::VARCHAR", vec![false, false, false]),
+            ("SELECT id FROM t WHERE m IS NOT NULL", vec![false]),
+            ("SELECT count(*), count(m) FROM t", vec![false, false]),
             ("SELECT t.id, u.m FROM t JOIN u ON t.id = u.id", vec![false, true]),
             ("SELECT t.* FROM t LEFT SEMI JOIN u ON t.id = u.id", vec![false, true, true]),
-            ("SELECT id, m FROM t UNION ALL SELECT id, 'x' FROM t", vec![false, true]),
+            ("SELECT id, m FROM t UNION ALL SELECT id, m FROM u", vec![false, true]),
             ("SELECT id, row_number() OVER (ORDER BY id) FROM t", vec![false, false]),
-            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.m::VARCHAR = t.m::VARCHAR)", vec![false]),
         ] {
             assert_eq!(given(sql).unwrap_or_else(|e| panic!("{sql}: {e}")), expected, "{sql}");
         }
     }
 
     #[test]
-    fn may_not_be_read_otherwise() {
+    fn may_not_be_read_here() {
         for sql in [
+            "SELECT m::VARCHAR FROM t",
+            "SELECT m::INTEGER FROM t",
+            "SELECT TRY_CAST(m AS INTEGER) FROM t",
             "SELECT upper(m) FROM t",
             "SELECT id FROM t WHERE m = '1'",
             "SELECT id FROM t ORDER BY m",
@@ -210,52 +207,12 @@ mod tests {
             "SELECT DISTINCT m FROM t",
             "SELECT t.id FROM t JOIN u ON t.m = u.m",
             "SELECT row_number() OVER (ORDER BY m) FROM t",
-            "SELECT id FROM t WHERE m::VARCHAR IN (SELECT m FROM u)",
             "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1 AND t.m = 'x')",
-            "SELECT m::VARCHAR FROM t WHERE m > 'x'",
         ] {
             let error = given(sql).expect_err(sql).to_string();
-            assert!(error.contains("column \"m\": Float16 is not a type"), "{sql}: {error}");
+            assert!(error.contains("column \"m\": Float16 is not a type n6k-fusion supports"), "{sql}: {error}");
         }
-        for sql in ["SELECT s::VARCHAR FROM t", "SELECT s::INTEGER FROM t", "SELECT TRY_CAST(m AS INTEGER) FROM t"] {
-            let error = given(sql).expect_err(sql).to_string();
-            assert!(error.contains("is not a type"), "{sql}: {error}");
-        }
-    }
-
-    /// `m`, held as the text in `held`, cast by `sql`.
-    fn cast(held: &str, sql: &str) -> Result<String> {
-        use datafusion::arrow::array::{RecordBatch, StringArray};
-        use datafusion::arrow::util::display::array_value_to_string;
-        use datafusion::datasource::MemTable;
-
-        let columns = Columns::new(vec![crate::types::Column::only_as_text("m", "money", true)]);
-        let batch = RecordBatch::try_new(Arc::clone(columns.arrow()), vec![Arc::new(StringArray::from(vec![held]))])?;
-        let context = SessionContext::new();
-        context.register_table("t", Arc::new(MemTable::try_new(Arc::clone(columns.arrow()), vec![vec![batch]])?))?;
-        let plan = futures::executor::block_on(context.state().create_logical_plan(&format!("SELECT {sql} FROM t")))?;
-        check(&plan)?;
-        let plan = crate::align::aligned(plan)?;
-        let batches = futures::executor::block_on(async { context.execute_logical_plan(plan).await?.collect().await })?;
-        Ok(array_value_to_string(batches[0].column(0), 0)?)
-    }
-
-    #[test]
-    fn casts_are_of_the_text_and_exact() {
-        let uuid = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        for (held, sql, expected) in [
-            ("7", "m::INTEGER", "7"),
-            ("1.5", "m::DECIMAL(10,2)", "1.50"),
-            ("1.5", "m::DOUBLE", "1.5"),
-            (uuid, "m::UUID::VARCHAR", uuid),
-            ("$1.00", "m::VARCHAR", "$1.00"),
-        ] {
-            assert_eq!(cast(held, sql).unwrap_or_else(|e| panic!("{sql}: {e}")), expected, "{sql}");
-        }
-        for (held, sql) in
-            [("abc", "m::INTEGER"), ("1.5", "m::INTEGER"), ("1.234", "m::DECIMAL(10,2)"), ("x", "m::UUID")]
-        {
-            assert!(cast(held, sql).is_err(), "{held} {sql}");
-        }
+        let error = given("SELECT s::VARCHAR FROM t").unwrap_err().to_string();
+        assert!(error.contains("column \"s\": Struct"), "{error}");
     }
 }

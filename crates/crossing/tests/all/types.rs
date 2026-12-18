@@ -268,7 +268,7 @@ fn intervals_are_not_compared() {
 }
 
 #[test]
-fn unsupported_type_is_read_only_as_text() {
+fn unsupported_type_is_read_read_at_source() {
     run(async {
         let held = datafusion::arrow::compute::cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16);
         let (mut client, inserted) = client_of(&held.unwrap()).await;

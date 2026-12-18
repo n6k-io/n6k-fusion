@@ -1,11 +1,9 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, StringArray};
-use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::array::{Array, StringArray};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
-use super::definition::strict;
 use super::{ColumnError, Type, TypeError};
 use crate::unsupported::{label, reason};
 
@@ -14,7 +12,8 @@ pub struct Column {
     pub name: String,
     pub data_type: Type,
     pub nullable: bool,
-    /// Why it may not be read as it is, where its own type is not supported: it is then held as text (`unsupported`).
+    /// Why it may not be read as it is, where its own type is not supported: only whether each value is NULL is held
+    /// (`unsupported`).
     pub unsupported: Option<TypeError>,
 }
 
@@ -30,15 +29,15 @@ impl Column {
         Self { name: name.into(), data_type, nullable, unsupported: None }
     }
 
-    /// One of the type its owner calls `named`, held as text.
-    pub fn only_as_text(name: impl Into<String>, named: impl Into<String>, nullable: bool) -> Self {
-        Self { unsupported: Some(TypeError::OnlyAsText(named.into())), ..Self::new(name, Type::Text, nullable) }
+    /// One of the type its owner calls `named`, which its source reads.
+    pub fn read_at_source(name: impl Into<String>, named: impl Into<String>, nullable: bool) -> Self {
+        Self { unsupported: Some(TypeError::AtSource(named.into())), ..Self::new(name, Type::Text, nullable) }
     }
 
     /// An error if its values cannot be made of the text it is held as.
     pub fn writable(&self) -> Result<(), ColumnError> {
         match self.unsupported.clone() {
-            Some(TypeError::OnlyAsText(named)) => Err(self.wrong(TypeError::Unsupported(named))),
+            Some(TypeError::AtSource(named)) => Err(self.wrong(TypeError::Unsupported(named))),
             Some(error) => Err(self.wrong(error)),
             None => Ok(()),
         }
@@ -72,20 +71,17 @@ impl Columns {
     pub fn of_table(schema: &Schema) -> Self {
         let columns = schema.fields().iter().map(|field| match Type::try_from(field.as_ref()) {
             Ok(data_type) => Column::new(field.name(), data_type, field.is_nullable()),
-            // How an extension type is stored is not its text.
-            Err(error)
-                if field.extension_type_name().is_some() || !can_cast_types(field.data_type(), &DataType::Utf8) =>
-            {
+            // Its source runs no query.
+            Err(error) => {
                 let named = match error {
                     TypeError::Unsupported(named) => named,
                     error => error.to_string(),
                 };
                 Column {
                     unsupported: Some(TypeError::Unsupported(named)),
-                    ..Column::new(field.name(), Type::Text, true)
+                    ..Column::new(field.name(), Type::Text, field.is_nullable())
                 }
             }
-            Err(_) => Column::only_as_text(field.name(), field.data_type().to_string(), field.is_nullable()),
         });
         Self::new(columns.collect())
     }
@@ -114,12 +110,11 @@ impl Columns {
         let fitted = self.columns.iter().enumerate().map(|(at, column)| {
             let values = batch.columns().get(at).ok_or_else(|| column.wrong(TypeError::Missing))?;
             let fitted = match &column.unsupported {
-                // No text holds it, and it is never read: only which are NULL.
-                Some(TypeError::Unsupported(_)) => {
+                // Only its source reads it: here, only which are NULL.
+                Some(_) => {
                     let empty = StringArray::from(vec![""; values.len()]);
                     Arc::new(StringArray::new(empty.offsets().clone(), empty.values().clone(), values.logical_nulls()))
                 }
-                Some(_) => as_text(values).ok_or_else(|| column.wrong(TypeError::DoesNotFit(Type::Text)))?,
                 None => column.data_type.fit_of(given.field(at), values).map_err(|e| column.wrong(e))?,
             };
             if !column.nullable && fitted.logical_null_count() > 0 {
@@ -132,10 +127,6 @@ impl Columns {
         Ok(RecordBatch::try_new_with_options(Arc::clone(&self.arrow), fitted, &count)
             .expect("each column is of its type, and as long as the batch"))
     }
-}
-
-fn as_text(values: &ArrayRef) -> Option<ArrayRef> {
-    strict(values, &DataType::Utf8)
 }
 
 impl TryFrom<&Schema> for Columns {
@@ -159,10 +150,9 @@ impl TryFrom<&Schema> for Columns {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{FixedSizeBinaryArray, Int32Array, Int64Array, NullArray};
+    use datafusion::arrow::array::{ArrayRef, FixedSizeBinaryArray, Int32Array, Int64Array, NullArray};
     use datafusion::arrow::compute::cast;
-
-    use datafusion::arrow::datatypes::Field;
+    use datafusion::arrow::datatypes::{DataType, Field};
 
     use super::*;
 
@@ -190,19 +180,19 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_columns_of_a_table_are_held_as_text() {
+    fn unsupported_columns_of_a_table_hold_only_which_are_null() {
         let marked = Field::new("u", DataType::FixedSizeBinary(1), false).with_metadata(
             std::collections::HashMap::from([("ARROW:extension:name".to_owned(), "arrow.uuid".to_owned())]),
         );
         let schema = Schema::new(vec![Field::new("half", DataType::Float16, true), marked]);
         let columns = Columns::of_table(&schema);
-        let reasons = [TypeError::OnlyAsText("Float16".to_owned()), TypeError::Unsupported("arrow.uuid".to_owned())];
+        let reasons = [TypeError::Unsupported("Float16".to_owned()), TypeError::Unsupported("arrow.uuid".to_owned())];
         assert_eq!(columns.iter().map(|c| c.unsupported.clone().unwrap()).collect::<Vec<_>>(), reasons);
         let halves = cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16).unwrap();
         let unreadable =
             FixedSizeBinaryArray::try_from_sparse_iter_with_size([Some([7u8]), None].into_iter(), 1).unwrap();
         let made = columns.fit(&batch(vec![halves, Arc::new(unreadable)])).unwrap();
-        assert_eq!(made.column(0).as_ref(), &StringArray::from(vec![Some("1.5"), None]) as &dyn Array);
+        assert_eq!(made.column(0).as_ref(), &StringArray::from(vec![Some(""), None]) as &dyn Array);
         assert_eq!(made.column(1).logical_nulls().unwrap().iter().collect::<Vec<_>>(), [true, false]);
         assert_eq!(
             columns.supported().unwrap_err().to_string(),
