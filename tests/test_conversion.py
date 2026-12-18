@@ -206,11 +206,11 @@ def test_length_of_time_finer_than_a_client_holds_is_an_error(
 ) -> None:
     """A client holds microseconds: it would drop the rest without a word."""
     database.table("t", lambda: pa.table({"id": [1, 2], "d": pa.array([1000, 1], pa.duration("ns"))}))
+    held = pa.table({"id": [1], "i": pa.array([(0, 0, 1)], pa.month_day_nano_interval())})
+    database.table("u", lambda: held)
     assert run_within(db, "SELECT d FROM db.t WHERE id = 1") == [(timedelta(microseconds=1),)]
     with pytest.raises(duckdb.Error, match="column 1 of the result: a value does not fit exactly in a INTERVAL"):
         run_within(db, "SELECT d FROM db.t")
-    held = pa.table({"id": [1], "i": pa.array([(0, 0, 1)], pa.month_day_nano_interval())})
-    database.table("u", lambda: held)
     with pytest.raises(duckdb.Error, match="column 1 of the result: a value does not fit exactly in a INTERVAL"):
         run_within(db, "SELECT i FROM db.u")
 
