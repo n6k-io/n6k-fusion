@@ -1,7 +1,7 @@
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::DataType;
 
-use super::definition::{Definition, strict};
+use super::definition::{Definition, shown, strict};
 use super::{Type, TypeError};
 
 pub(super) struct Boolean;
@@ -30,5 +30,9 @@ impl Definition for Boolean {
     /// `arrow.bool8`: any number but 0 is true.
     fn plain(&self, values: &ArrayRef) -> Option<ArrayRef> {
         strict(values, &DataType::Boolean)
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        shown(value)
     }
 }

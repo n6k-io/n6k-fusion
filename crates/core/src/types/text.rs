@@ -1,7 +1,7 @@
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::DataType;
 
-use super::definition::Definition;
+use super::definition::{Definition, shown};
 use super::{Type, TypeError};
 
 pub(super) struct Text;
@@ -34,5 +34,9 @@ impl Definition for Text {
 
     fn takes(&self, from: &Type) -> bool {
         from.definition().as_text(&datafusion::arrow::array::new_empty_array(&from.storage())).is_some()
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        shown(value)
     }
 }

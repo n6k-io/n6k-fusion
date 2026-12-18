@@ -270,7 +270,8 @@ impl<'a> Writer<'a> {
             count += batch.num_rows();
             let flag = |i: usize| -> Result<BooleanArray> {
                 let field = batch.schema_ref().field(width + i).clone();
-                let held = Type::Boolean.fit_of(&field, batch.column(width + i)).map_err(|e| refused(e.to_string()))?;
+                let of = Type::try_from(&field)?;
+                let held = of.fit_of(&field, batch.column(width + i)).map_err(|e| refused(e.to_string()))?;
                 Ok(held.as_boolean().clone())
             };
             let (keeps, shown) = (flag(0)?, flag(1)?);

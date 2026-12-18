@@ -1,7 +1,7 @@
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::DataType;
 
-use super::definition::{Definition, exact};
+use super::definition::{Definition, exact, shown};
 use super::{Type, TypeError, moments};
 
 pub(super) struct Date;
@@ -42,5 +42,9 @@ impl Definition for Date {
     /// One may be out of a timestamp's range.
     fn widens_to(&self, _wider: &Type) -> bool {
         false
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        shown(value)
     }
 }

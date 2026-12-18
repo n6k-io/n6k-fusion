@@ -4,7 +4,6 @@
 use std::ops::ControlFlow;
 
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, ScalarValue};
@@ -76,23 +75,20 @@ impl Dialect for Duck {
         Ok(Transformed::new(call, true, TreeNodeRecursion::Jump))
     }
 
-    /// Text and booleans as they are; any other as the text a client says it by, cast to its type.
+    /// The text a client says it by, cast to its type.
     fn literal(value: ScalarValue, metadata: Option<FieldMetadata>) -> Result<Transformed<Expr>> {
         let field = Field::new("", value.data_type(), true);
         let field = match &metadata {
             Some(metadata) => field.with_metadata(metadata.to_hashmap()),
             None => field,
         };
-        match Type::try_from(&field) {
-            Ok(Type::Boolean | Type::Text) => Ok(Transformed::no(Expr::Literal(value, metadata))),
-            Ok(of) if Self::has(&of) => match constant_text(&of, &value.to_array()?) {
-                Some(text) => {
-                    let call = ScalarUDF::new_from_impl(DuckCast::new()).call(vec![lit(text), lit(of.to_string())]);
-                    Ok(Transformed::new(call, true, TreeNodeRecursion::Jump))
-                }
-                None => unsupported::<Self, _>(format!("the value {value}")),
-            },
-            _ => unsupported::<Self, _>(format!("the value {value}")),
+        let of = Type::try_from(&field).ok().filter(Self::has);
+        match of.and_then(|of| Some((of.write_constant(&value.to_array().ok()?)?, of))) {
+            Some((text, of)) => {
+                let call = ScalarUDF::new_from_impl(DuckCast::new()).call(vec![lit(text), lit(of.to_string())]);
+                Ok(Transformed::new(call, true, TreeNodeRecursion::Jump))
+            }
+            None => unsupported::<Self, _>(format!("the value {value}")),
         }
     }
 
@@ -118,14 +114,6 @@ impl Dialect for Duck {
     fn rewritten(expr: &SqlExpr) -> Option<Result<SqlExpr, String>> {
         duck_cast(expr)
     }
-}
-
-/// The text a client says `value` by; for those that core writes none of, Arrow's ISO text, which DuckDB reads.
-fn constant_text(of: &Type, value: &datafusion::arrow::array::ArrayRef) -> Option<String> {
-    of.write_constant(value).or_else(|| match of {
-        Type::Date | Type::Time | Type::TimestampTz => array_value_to_string(value, 0).ok(),
-        _ => None,
-    })
 }
 
 /// `CAST(value AS name)`, by DuckDB's name of the type: the call is rewritten by `Dialect::rewritten`.
