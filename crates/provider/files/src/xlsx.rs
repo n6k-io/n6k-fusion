@@ -1,7 +1,9 @@
-use std::path::Path;
+use std::io::Cursor;
 use std::sync::Arc;
 
-use calamine::{Data, Reader, Xlsx, XlsxError, open_workbook};
+use bytes::Bytes;
+
+use calamine::{Data, Reader, Xlsx, XlsxError};
 use datafusion::arrow::array::{
     ArrayRef, BooleanArray, Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
 };
@@ -10,8 +12,8 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
 
 /// A sheet, `sheet` or the first, whose first row names its columns.
-pub fn read(file: &Path, sheet: Option<&str>) -> Result<MemTable, String> {
-    let mut book: Xlsx<_> = open_workbook(file).map_err(|e: XlsxError| e.to_string())?;
+pub fn read(file: Bytes, sheet: Option<&str>) -> Result<MemTable, String> {
+    let mut book = Xlsx::new(Cursor::new(file)).map_err(|e: XlsxError| e.to_string())?;
     let names = book.sheet_names();
     let sheet = match sheet {
         Some(sheet) if names.iter().any(|name| name == sheet) => sheet.to_owned(),

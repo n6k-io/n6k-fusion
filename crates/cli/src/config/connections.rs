@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use n6k_fusion_core::types::Type;
-use n6k_fusion_provider_files::TableSpec;
+use n6k_fusion_provider_files::{DropboxSettings, S3Settings, Settings, TableSpec};
 use percent_encoding::percent_decode_str;
 use serde_yaml_ng::Value;
 use url::Url;
@@ -28,7 +28,10 @@ pub enum Connection {
         params: HashMap<String, String>,
         refresh: Refresh,
     },
-    Files(Vec<TableSpec>),
+    Files {
+        tables: Vec<TableSpec>,
+        settings: Settings,
+    },
     N6k {
         url: String,
         token: String,
@@ -65,7 +68,7 @@ fn connected(name: &str, mut fields: Fields, base: &Path) -> Result<Connected, S
     };
     let connection = connection(name, fields, base)?;
     let unnoticed = match &connection {
-        Connection::Files(_) => Some("files are never down"),
+        Connection::Files { .. } => Some("files are never down"),
         Connection::Postgres { refresh: Refresh::Off, .. } => Some("with schema_refresh: off, nothing would notice"),
         Connection::Postgres { .. } | Connection::N6k { .. } => None,
     };
@@ -98,7 +101,14 @@ fn connection(name: &str, mut fields: Fields, base: &Path) -> Result<Connection,
         }
         (None, Some(value), None) => {
             let at = fields.at("files");
-            (Connection::Files(files_of(&at, Fields::new(&at, value)?, base)?), "files, max_downtime")
+            let tables = files_of(&at, Fields::new(&at, value)?, base)?;
+            let s3 = fields.take("s3").map(|value| s3_of(Fields::new(fields.at("s3"), value)?)).transpose()?;
+            let dropbox = fields
+                .take("dropbox")
+                .map(|value| dropbox_of(Fields::new(fields.at("dropbox"), value)?))
+                .transpose()?;
+            let settings = Settings { s3: s3.unwrap_or_default(), dropbox: dropbox.unwrap_or_default() };
+            (Connection::Files { tables, settings }, "files, s3, dropbox, max_downtime")
         }
         (None, None, Some(value)) => (n6k_of(name, &fields.at("n6k"), value)?, "n6k, max_downtime"),
         _ => return Err(format!("{name} must have one of postgres, files or n6k")),
@@ -199,11 +209,42 @@ fn files_of(at: &str, fields: Fields, base: &Path) -> Result<Vec<TableSpec>, Str
             }
             _ => return Err(format!("{at} must be a path, or a mapping of path, sheet and columns")),
         };
-        spec.path = base.join(&spec.path).to_string_lossy().into_owned();
+        if !is_url(&spec.path) {
+            spec.path = base.join(&spec.path).to_string_lossy().into_owned();
+        }
         Ok(spec)
     });
     let files: Vec<_> = files.collect::<Result<_, _>>()?;
     if files.is_empty() { Err(format!("{at} has no tables")) } else { Ok(files) }
+}
+
+/// A Windows path such as `C:/data` is not one.
+fn is_url(path: &str) -> bool {
+    Url::parse(path).is_ok_and(|url| url.scheme().len() > 1)
+}
+
+fn s3_of(mut fields: Fields) -> Result<S3Settings, String> {
+    let s3 = S3Settings {
+        profile: fields.text("profile")?,
+        region: fields.text("region")?,
+        endpoint: fields.text("endpoint")?,
+        access_key_id: fields.text("access_key_id")?,
+        secret_access_key: fields.text("secret_access_key")?,
+        session_token: fields.text("session_token")?,
+    };
+    fields.finish("profile, region, endpoint, access_key_id, secret_access_key, session_token")?;
+    Ok(s3)
+}
+
+fn dropbox_of(mut fields: Fields) -> Result<DropboxSettings, String> {
+    let dropbox = DropboxSettings {
+        app_key: fields.text("app_key")?,
+        app_secret: fields.text("app_secret")?,
+        refresh_token: fields.text("refresh_token")?,
+        access_token: fields.text("access_token")?,
+    };
+    fields.finish("app_key, app_secret, refresh_token, access_token")?;
+    Ok(dropbox)
 }
 
 fn columns_of(at: &str, fields: Fields) -> Result<Vec<(String, Type)>, String> {
@@ -315,7 +356,7 @@ mod tests {
     #[test]
     fn a_file_may_have_a_sheet_and_column_types() {
         let text = "a: { files: { t: { path: t.xlsx, sheet: S, columns: { year: INTEGER } } } }";
-        let Connection::Files(files) = one(text).unwrap() else { panic!("not files") };
+        let Connection::Files { tables: files, .. } = one(text).unwrap() else { panic!("not files") };
         let beside = Path::new("/etc/n6k").join("t.xlsx");
         let t = TableSpec {
             sheet: Some("S".to_owned()),
@@ -336,8 +377,36 @@ mod tests {
     }
 
     #[test]
+    fn files_may_be_remote_with_their_credentials() {
+        let text = "a: { s3: { profile: prod, access_key_id: '${PW}' }, dropbox: { app_key: k }, \
+                    files: { t: 's3://b/t/*.parquet', u: 'dropbox:///F/u.csv', v: 'https://h/v.csv?k=1' } }";
+        let Connection::Files { tables, settings } = one(text).unwrap() else { panic!("not files") };
+        let paths: Vec<_> = tables.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(paths, ["s3://b/t/*.parquet", "dropbox:///F/u.csv", "https://h/v.csv?k=1"]);
+        let s3 = S3Settings {
+            profile: Some("prod".to_owned()),
+            access_key_id: Some("p@ss w/rd".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            settings,
+            Settings { s3, dropbox: DropboxSettings { app_key: Some("k".to_owned()), ..Default::default() } }
+        );
+        for (text, error) in [
+            ("a: { s3: { bucket: b }, files: { t: t } }", "a.s3: \"bucket\" is not one of profile"),
+            ("a: { dropbox: { token: t }, files: { t: t } }", "a.dropbox: \"token\" is not one of app_key"),
+            ("a: { s3: { region: r }, postgres: 'postgres://u@h/d' }", "\"s3\" is not one of postgres"),
+        ] {
+            let found = one(text).err().unwrap_or_else(|| panic!("{text} was taken"));
+            assert!(found.contains(error), "{text}: {found}");
+        }
+    }
+
+    #[test]
     fn files_are_beside_the_config() {
-        let Connection::Files(files) = one("a: { files: { t: data/t.parquet, s.u: /u.parquet } }").unwrap() else {
+        let Connection::Files { tables: files, .. } =
+            one("a: { files: { t: data/t.parquet, s.u: /u.parquet } }").unwrap()
+        else {
             panic!("not files")
         };
         let of = |s: &str, t: &str, p: &str| TableSpec::new(s, t, p);
@@ -359,7 +428,10 @@ mod tests {
             ("a: 1", "a must be a mapping"),
             ("a: {}", "a must have one of postgres, files or n6k"),
             ("a: { files: { t: t }, n6k: 'n6k://h' }", "a must have one of postgres, files or n6k"),
-            ("a: { files: { t: t }, schema_refresh: off }", "a: \"schema_refresh\" is not one of files, max_downtime"),
+            (
+                "a: { files: { t: t }, schema_refresh: off }",
+                "a: \"schema_refresh\" is not one of files, s3, dropbox, max_downtime",
+            ),
             ("a: { files: {} }", "a.files has no tables"),
             ("a: { postgres: 'mysql://u@h/d' }", "a.postgres: its URL must start with postgres://"),
             ("a: { postgres: 'postgres://h/d' }", "a.postgres: it has no user"),

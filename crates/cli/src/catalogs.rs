@@ -167,8 +167,8 @@ async fn open(name: &str, connection: &Connection) -> Result<(Base, Source, Reac
                 let outage = database.outage();
                 Ok((Base::Postgres(Arc::new(database)), source, Some(outage)))
             }
-            Connection::Files(files) => {
-                let database = FilesDatabase::open(files.clone()).await?;
+            Connection::Files { tables, settings } => {
+                let database = FilesDatabase::open(settings.clone(), tables.clone()).await?;
                 Ok((Base::Other(Arc::new(database)), Source::Still, None))
             }
             Connection::N6k { url, token, catalog } => {
@@ -519,7 +519,12 @@ mod tests {
     fn catalog() -> Catalog {
         let perms::Catalog { grants, docs } =
             perms::parse("catalogs: { shop: { tables: { '*': { select: true } } } }").unwrap().remove("shop").unwrap();
-        Catalog { connection: Connection::Files(Vec::new()), max_downtime: None, grants, docs }
+        Catalog {
+            connection: Connection::Files { tables: Vec::new(), settings: Default::default() },
+            max_downtime: None,
+            grants,
+            docs,
+        }
     }
 
     #[test]

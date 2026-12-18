@@ -1,6 +1,10 @@
 //! A database whose tables are files, only read.
 
+mod dropbox;
+mod http;
+mod origin;
 mod read;
+mod remote;
 mod table;
 mod xlsx;
 
@@ -19,6 +23,8 @@ use n6k_fusion_core::transaction::Transaction;
 use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 
+use crate::origin::Origins;
+pub use crate::origin::{DropboxSettings, S3Settings, Settings};
 use crate::table::Table;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,24 +46,31 @@ impl TableSpec {
 }
 
 pub struct FilesDatabase {
+    settings: Settings,
     asked: Vec<TableSpec>,
+    origins: Origins,
     tables: Vec<Arc<Table>>,
     unservable: Vec<Unservable>,
 }
 
 impl FilesDatabase {
-    pub async fn open(asked: Vec<TableSpec>) -> Result<Self, String> {
-        let (opened, problems) = Self::open_reporting_problems(asked).await?;
+    pub async fn open(settings: Settings, asked: Vec<TableSpec>) -> Result<Self, String> {
+        let (opened, problems) = Self::open_reporting_problems(settings, asked).await?;
         problems.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
     }
 
-    async fn open_reporting_problems(asked: Vec<TableSpec>) -> Result<(Self, Problems), String> {
-        let state = session().map_err(|e| e.to_string())?;
+    async fn open_reporting_problems(settings: Settings, asked: Vec<TableSpec>) -> Result<(Self, Problems), String> {
+        let (origins, unreached) = Origins::new(&settings, &asked);
+        let state = session(&origins).map_err(|e| e.to_string())?;
         let mut tables = Vec::new();
         let mut problems = Problems::new();
         let mut unservable = Vec::new();
-        for spec in &asked {
-            match Table::open(&state, spec).await {
+        for (at, spec) in asked.iter().enumerate() {
+            let opened = match unreached.iter().find(|(of, _)| *of == at) {
+                Some((_, why)) => Err(format!("{}: {why}", spec.path)),
+                None => Table::open(&state, spec).await,
+            };
+            match opened {
                 Ok(table) => tables.push(Arc::new(table)),
                 Err(why) => {
                     problems.push((format!("{}.{}", spec.schema, spec.name), why.clone()));
@@ -66,7 +79,7 @@ impl FilesDatabase {
                 }
             }
         }
-        Ok((Self { asked, tables, unservable }, problems))
+        Ok((Self { settings, asked, origins, tables, unservable }, problems))
     }
 
     /// This database with one table more.
@@ -74,19 +87,29 @@ impl FilesDatabase {
         if self.asked.iter().any(|asked| (&asked.schema, &asked.name) == (&table.schema, &table.name)) {
             return Err(DatabaseError::Duplicate { schema: table.schema, name: table.name }.to_string());
         }
-        let mut one = Self::open(vec![table]).await?;
-        one.asked.splice(..0, self.asked.iter().cloned());
-        one.tables.splice(..0, self.tables.iter().cloned());
-        one.unservable.clone_from(&self.unservable);
-        Ok(one)
+        let mut asked = self.asked.clone();
+        asked.push(table);
+        let (origins, unreached) = Origins::new(&self.settings, &asked);
+        let added = asked.last().expect("it was pushed");
+        if let Some((_, why)) = unreached.iter().find(|(at, _)| *at == asked.len() - 1) {
+            return Err(format!("{}.{}: {}: {why}", added.schema, added.name, added.path));
+        }
+        let table = Table::open(&session(&origins).map_err(|e| e.to_string())?, added).await;
+        let table = table.map_err(|why| format!("{}.{}: {why}", added.schema, added.name))?;
+        let mut tables = self.tables.clone();
+        tables.push(Arc::new(table));
+        let (settings, unservable) = (self.settings.clone(), self.unservable.clone());
+        Ok(Self { settings, asked, origins, tables, unservable })
     }
 }
 
 /// What the Parquet reader decodes is not counted in the client's memory, so a scan reads one file at a time.
 /// Statistics would open every file, a hidden partition's too.
-fn session() -> Result<SessionState> {
+fn session(origins: &Origins) -> Result<SessionState> {
     let config = SessionConfig::new().with_target_partitions(1).with_collect_statistics(false);
-    Ok(SessionStateBuilder::new().with_config(config).with_runtime_env(memory::runtime()?).build())
+    let runtime = memory::runtime()?;
+    origins.register(&runtime);
+    Ok(SessionStateBuilder::new().with_config(config).with_runtime_env(runtime).build())
 }
 
 struct NoTransaction;
@@ -142,11 +165,11 @@ impl Database for FilesDatabase {
         let (schema, name) = (of.schema().unwrap_or_default(), of.table());
         let table = self.tables.iter().find(|t| t.info.schema == schema && t.info.name == name);
         let table = table.ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{name}")))?;
-        read::read(&session()?, table, scanned).await.map(Output::Rows)
+        read::read(&session(&self.origins)?, table, scanned).await.map(Output::Rows)
     }
 
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
-        let (opened, problems) = Self::open_reporting_problems(self.asked.clone()).await?;
+        let (opened, problems) = Self::open_reporting_problems(self.settings.clone(), self.asked.clone()).await?;
         Ok(Some((Arc::new(opened), problems)))
     }
 

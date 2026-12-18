@@ -7,7 +7,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_core::types::Type;
-use n6k_fusion_provider_files::{FilesDatabase, TableSpec};
+use n6k_fusion_provider_files::{FilesDatabase, Settings, TableSpec};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, batch, row, rows};
@@ -22,7 +22,7 @@ fn write(path: &Path, rows: &[Row]) {
 }
 
 async fn opened(name: &str, path: String) -> Result<FilesDatabase, String> {
-    FilesDatabase::open(vec![TableSpec::new("main", name, path)]).await
+    FilesDatabase::open(Settings::default(), vec![TableSpec::new("main", name, path)]).await
 }
 
 struct Files {
@@ -42,7 +42,7 @@ impl Provider for Files {
         write(&at("hidden.parquet"), &[row(1, SECRET, 1.0, "x")]);
         let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
         let tables = vec![table("items", "items/*.parquet"), table("hidden", "hidden.parquet")];
-        let database = Arc::new(FilesDatabase::open(tables).await.unwrap());
+        let database = Arc::new(FilesDatabase::open(Settings::default(), tables).await.unwrap());
         Self { _directory: directory, database, rows: rows.to_vec() }
     }
 
@@ -98,7 +98,7 @@ fn what_cannot_be_served_is_refused() {
             (at("none/*.parquet"), "no files"),
             (at("plain/*.orc"), "orc"),
             (at("plain/*"), "extension"),
-            ("s3://bucket/*.parquet".to_owned(), "s3"),
+            ("gs://bucket/*.parquet".to_owned(), "not gs://"),
             (at("mixed/"), "directories"),
             (at("late/"), "directories"),
             (at("late/a=*/*.parquet"), "file name"),
@@ -233,7 +233,7 @@ impl Provider for Csv {
         write_csv(&at("hidden.csv"), &[row(1, SECRET, 1.0, "x")]);
         let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
         let tables = vec![table("items", "items/*.csv"), table("hidden", "hidden.csv")];
-        let database = Arc::new(FilesDatabase::open(tables).await.unwrap());
+        let database = Arc::new(FilesDatabase::open(Settings::default(), tables).await.unwrap());
         Self(Files { _directory: directory, database, rows: rows.to_vec() })
     }
 
@@ -259,7 +259,9 @@ impl Provider for Xlsx {
             ..TableSpec::new("main", name, at(path).display().to_string())
         };
         let items = TableSpec { sheet: Some("items".to_owned()), ..table("items", "book.xlsx") };
-        let database = Arc::new(FilesDatabase::open(vec![items, table("hidden", "hidden.xlsx")]).await.unwrap());
+        let database = Arc::new(
+            FilesDatabase::open(Settings::default(), vec![items, table("hidden", "hidden.xlsx")]).await.unwrap(),
+        );
         Self(Files { _directory: directory, database, rows: rows.to_vec() })
     }
 
@@ -357,14 +359,20 @@ fn columns_are_served_as_the_types_given() {
             columns: columns.iter().map(|(name, of)| ((*name).to_owned(), of.parse::<Type>().unwrap())).collect(),
             ..TableSpec::new("main", "t", at(path))
         };
-        let database = FilesDatabase::open(vec![typed("t.csv", &[("year", "INTEGER"), ("target", "BIGINT")])]);
+        let database = FilesDatabase::open(
+            Settings::default(),
+            vec![typed("t.csv", &[("year", "INTEGER"), ("target", "BIGINT")])],
+        );
         let database = database.await.unwrap();
         assert_eq!(types_of(&database, "t"), pairs(&[("year", "INTEGER"), ("target", "BIGINT"), ("note", "VARCHAR")]));
 
-        let error = FilesDatabase::open(vec![typed("t.csv", &[("none", "INTEGER")])]).await.err().unwrap();
+        let error =
+            FilesDatabase::open(Settings::default(), vec![typed("t.csv", &[("none", "INTEGER")])]).await.err().unwrap();
         assert!(error.contains("no column \"none\""), "{error}");
 
-        let bad = Arc::new(FilesDatabase::open(vec![typed("bad.csv", &[("price", "DOUBLE")])]).await.unwrap());
+        let bad = Arc::new(
+            FilesDatabase::open(Settings::default(), vec![typed("bad.csv", &[("price", "DOUBLE")])]).await.unwrap(),
+        );
         let served = serving([(
             "d",
             Arc::new(Governed::new(bad, vec![GrantSpec::new("main", "t", "select", None)]).unwrap()) as _,
@@ -400,8 +408,156 @@ fn what_cannot_be_served_of_a_sheet_is_refused() {
             (sheet("t.csv", "s"), "only an xlsx file has sheets"),
         ] {
             let path = spec.path.clone();
-            let error = FilesDatabase::open(vec![spec]).await.err().unwrap_or_else(|| panic!("{path} was served"));
+            let error = FilesDatabase::open(Settings::default(), vec![spec])
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{path} was served"));
             assert!(error.contains(why), "{path}: {error}");
         }
+    });
+}
+
+/// Serves `directory`'s files to a request with `?key=k`, a part of one for a `Range`.
+async fn http_server(directory: std::path::PathBuf) -> String {
+    use axum::extract::{Path as Asked, Query};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+
+    let serve = move |Asked(path): Asked<String>, Query(query): Query<Vec<(String, String)>>, headers: HeaderMap| {
+        let file = directory.join(path);
+        async move {
+            if !query.contains(&("key".to_owned(), "k".to_owned())) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let Ok(body) = std::fs::read(file) else { return StatusCode::NOT_FOUND.into_response() };
+            let Some(range) = headers.get("range") else { return body.into_response() };
+            let (start, end) = range.to_str().unwrap().trim_start_matches("bytes=").split_once('-').unwrap();
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            (StatusCode::PARTIAL_CONTENT, body[start..=end.min(body.len() - 1)].to_vec()).into_response()
+        }
+    };
+    let router = axum::Router::new().route("/{*path}", axum::routing::get(serve));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    at
+}
+
+#[test]
+fn files_are_read_over_http() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let held = [row(1, "ann", 1.5, "x"), row(2, "bob", 2.5, "y")];
+        write(&directory.path().join("items.parquet"), &held);
+        write_csv(&directory.path().join("items.csv"), &held);
+        write_xlsx(&directory.path().join("items.xlsx"), &[("s", items_sheet(&held))]);
+        let at = http_server(directory.path().to_owned()).await;
+
+        for file in ["items.parquet", "items.csv", "items.xlsx"] {
+            let spec = TableSpec::new("main", "items", format!("{at}/{file}?key=k"));
+            let database = Arc::new(FilesDatabase::open(Settings::default(), vec![spec]).await.unwrap());
+            let grants = vec![GrantSpec::new("main", "items", "select", None)];
+            let served = serving([("d", Arc::new(Governed::new(database, grants).unwrap()) as _)]);
+            let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
+            let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
+            assert_eq!(rows(&found), held, "{file}");
+        }
+        for (path, why) in [
+            (format!("{at}/*.csv?key=k"), "name one file"),
+            (format!("{at}/dir/?key=k"), "name one file"),
+            (format!("{at}/items.csv"), "403"),
+            (format!("{at}/none.csv?key=k"), "no files"),
+        ] {
+            let error = opened("t", path.clone()).await.err().unwrap_or_else(|| panic!("{path} was served"));
+            assert!(error.contains(why), "{path}: {error}");
+        }
+    });
+}
+
+/// Against an S3 at `N6K_TEST_S3`, such as MinIO, of user and password `minioadmin`, with a bucket `n6k-test`.
+#[test]
+fn files_are_read_from_s3() {
+    use object_store::ObjectStoreExt;
+
+    let Ok(endpoint) = std::env::var("N6K_TEST_S3") else {
+        eprintln!("N6K_TEST_S3 is not set: skipped");
+        return;
+    };
+    run(async {
+        let s3 = n6k_fusion_provider_files::S3Settings {
+            region: Some("us-east-1".to_owned()),
+            endpoint: Some(endpoint.clone()),
+            access_key_id: Some("minioadmin".to_owned()),
+            secret_access_key: Some("minioadmin".to_owned()),
+            ..Default::default()
+        };
+        let bucket = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("n6k-test")
+            .with_region("us-east-1")
+            .with_endpoint(&endpoint)
+            .with_allow_http(true)
+            .with_access_key_id("minioadmin")
+            .with_secret_access_key("minioadmin")
+            .build()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let held = [row(1, "ann", 1.5, "x"), row(2, "bob", 2.5, "y")];
+        write(&directory.path().join("a.parquet"), &held[..1]);
+        write(&directory.path().join("b.parquet"), &held[1..]);
+        write_csv(&directory.path().join("items.csv"), &held);
+        write_xlsx(&directory.path().join("items.xlsx"), &[("s", items_sheet(&held))]);
+        for (file, at) in [
+            ("a.parquet", "orders/a.parquet"),
+            ("b.parquet", "orders/b.parquet"),
+            ("items.csv", "items.csv"),
+            ("items.xlsx", "items.xlsx"),
+        ] {
+            let bytes = std::fs::read(directory.path().join(file)).unwrap();
+            bucket.put(&object_store::path::Path::from(at), bytes.into()).await.unwrap();
+        }
+
+        let settings = Settings { s3, ..Default::default() };
+        for path in ["s3://n6k-test/items.csv", "s3://n6k-test/items.xlsx", "s3://n6k-test/orders/*.parquet"] {
+            let spec = TableSpec::new("main", "items", path);
+            let database = Arc::new(FilesDatabase::open(settings.clone(), vec![spec]).await.unwrap());
+            let grants = vec![GrantSpec::new("main", "items", "select", None)];
+            let served = serving([("d", Arc::new(Governed::new(database, grants).unwrap()) as _)]);
+            let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
+            let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
+            let mut found = rows(&found);
+            found.sort_by_key(|row| row.0);
+            assert_eq!(found, held, "{path}");
+        }
+        let none = TableSpec::new("main", "t", "s3://n6k-test/none/*.csv");
+        let error = FilesDatabase::open(settings, vec![none]).await.err().unwrap();
+        assert!(error.contains("no files"), "{error}");
+    });
+}
+
+/// Against the Dropbox of `DROPBOX_ACCESS_TOKEN`, or of `DROPBOX_REFRESH_TOKEN` and `DROPBOX_APP_KEY`, which holds
+/// `/test/parquet/{a,b}.parquet` and `/test/csv/{a,b}.csv` of rows 1 to 3, and `/targets.xlsx`.
+#[test]
+fn files_are_read_from_dropbox() {
+    if std::env::var("DROPBOX_ACCESS_TOKEN").is_err() && std::env::var("DROPBOX_REFRESH_TOKEN").is_err() {
+        eprintln!("no Dropbox credentials: skipped");
+        return;
+    }
+    run(async {
+        let held = [row(1, "ann", 1.5, "x"), row(2, "bob", 2.5, "y"), row(3, "cy", 3.5, "z")];
+        for path in ["dropbox:///test/parquet/*.parquet", "dropbox:///test/csv/*.csv"] {
+            let spec = TableSpec::new("main", "items", path);
+            let database = Arc::new(FilesDatabase::open(Settings::default(), vec![spec]).await.unwrap());
+            let grants = vec![GrantSpec::new("main", "items", "select", None)];
+            let served = serving([("d", Arc::new(Governed::new(database, grants).unwrap()) as _)]);
+            let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
+            let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
+            let mut found = rows(&found);
+            found.sort_by_key(|row| row.0);
+            assert_eq!(found, held, "{path}");
+        }
+        let sheet = opened("t", "dropbox:///targets.xlsx".to_owned()).await.unwrap();
+        assert_eq!(types_of(&sheet, "t"), pairs(&[("region", "VARCHAR"), ("year", "BIGINT"), ("target", "BIGINT")]));
+        let error = opened("t", "dropbox:///none/*.csv".to_owned()).await.err().unwrap();
+        assert!(error.contains("no files"), "{error}");
     });
 }

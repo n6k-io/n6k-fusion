@@ -12,25 +12,30 @@ use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{FunctionRegistry, SessionState};
+use datafusion::functions_window::expr_fn::row_number;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionParams};
+use datafusion::logical_expr::requalify_sides_if_needed;
 use datafusion::logical_expr::{
     Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound, WindowFrameUnits,
     WindowFunctionDefinition, col, lit,
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_read_rel, from_scalar_function,
-    from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_join_rel, from_read_rel,
+    from_scalar_function, from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
 use datafusion_substrait::substrait::proto::expression::ScalarFunction;
+use datafusion_substrait::substrait::proto::expression::literal::LiteralType;
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
+use datafusion_substrait::substrait::proto::expression::{Literal, RexType};
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
 use datafusion_substrait::substrait::proto::rel::RelType;
 use datafusion_substrait::substrait::proto::r#type::{I64, Kind, Nullability, UserDefined};
 use datafusion_substrait::substrait::proto::{
     Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, ReadRel, Rel, RelRoot, Type,
 };
+use datafusion_substrait::substrait::proto::{JoinRel, join_rel};
 
 use crate::error::LinkError;
 use crate::extension;
@@ -42,6 +47,7 @@ use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::types::{self, Column, Columns, TypeError};
 use n6k_fusion_core::unsupported;
 use n6k_fusion_core::view;
@@ -53,6 +59,9 @@ const DEEPEST: usize = 64;
 /// How many relations and expressions the CTEs may then stand for: one that reads another twice, and so on, doubles with
 /// each.
 const MOST_OF_CTES: usize = 100_000;
+
+/// Numbers the left rows of a single join.
+const SINGLE_ROW: &str = "__n6k_single_row";
 
 /// `(catalog, schema, table)`
 pub type Name = (String, String, String);
@@ -101,6 +110,26 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// DuckDB's single join, as a left join whose left rows are numbered, and may each be met once at most.
+    async fn single(&self, join: &JoinRel) -> Result<LogicalPlan> {
+        let (Some(left), Some(right)) = (&join.left, &join.right) else {
+            return Err(invalid("a join without both its inputs"));
+        };
+        let left = LogicalPlanBuilder::from(self.consume_rel(left).await?);
+        let right = LogicalPlanBuilder::from(self.consume_rel(right).await?);
+        let (left, right, _) = requalify_sides_if_needed(left, right)?;
+        let condition = match &join.expression {
+            Some(on) => self.consume_expression(on, &left.schema().join(right.schema())?).await?,
+            None => lit(true),
+        };
+        let numbered = left.window(vec![row_number().alias(SINGLE_ROW)])?;
+        let joined = numbered.join_on(right.build()?, JoinType::Left, vec![condition])?.build()?;
+        let kept: Vec<Expr> =
+            joined.schema().columns().into_iter().filter(|c| c.name != SINGLE_ROW).map(Expr::Column).collect();
+        let checked = AtMostOne::over(joined, datafusion::common::Column::from_name(SINGLE_ROW));
+        LogicalPlanBuilder::from(checked).project(kept)?.build()
+    }
+
     pub fn new(
         plan: &'a ClientPlan,
         state: &'a SessionState,
@@ -337,6 +366,20 @@ impl SubstraitConsumer for Reader<'_> {
         let read = from_substrait_rel(self, relation).await;
         self.progress().size.depth -= 1;
         read
+    }
+
+    /// DuckDB pairs every row of one side with every row of the other by a join with no condition, of any type; DataFusion
+    /// takes one only as an inner join.
+    async fn consume_join(&self, join: &JoinRel) -> Result<LogicalPlan> {
+        if join.r#type() == join_rel::JoinType::LeftSingle {
+            return self.single(join).await;
+        }
+        if join.expression.is_some() || join.r#type() == join_rel::JoinType::Inner {
+            return from_join_rel(self, join).await;
+        }
+        let always = Literal { literal_type: Some(LiteralType::Boolean(true)), ..Literal::default() };
+        let always = Expression { rex_type: Some(RexType::Literal(always)) };
+        from_join_rel(self, &JoinRel { expression: Some(Box::new(always)), ..join.clone() }).await
     }
 
     async fn consume_scalar_function(&self, call: &ScalarFunction, schema: &DFSchema) -> Result<Expr> {

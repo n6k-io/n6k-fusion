@@ -76,6 +76,8 @@ EDGE_QUERIES = [
     "SELECT s FROM {t} WHERE s NOT LIKE '%a%'",
     "SELECT x * 2, x + x, x - 1, x / 0 FROM {t}",
     "SELECT count(*), count(s), count(x), sum(x), avg(x), min(x), max(x), min(s), max(s) FROM {t}",
+    # DuckDB sends this as a LEFT join with no condition.
+    "SELECT s, (SELECT count(*) FROM {t} b WHERE b.s = a.s) FROM {t} a",
 ]
 
 # Accepted differences (docs/differences.md): (query, n6k-fusion's rows, DuckDB's rows).
@@ -102,6 +104,15 @@ def local_duckdb(sql: str) -> list[tuple[object, ...]]:
 def test_edges_match_local_duckdb(edges: duckdb.DuckDBPyConnection, sql: str) -> None:
     expected = normalized(local_duckdb(sql))
     assert normalized(run_within(edges, sql.format(t="db.main.edges"))) == expected
+
+
+def test_subquery_of_many_rows_fails(edges: duckdb.DuckDBPyConnection) -> None:
+    sql = "SELECT a.s, (SELECT b.s FROM {t} b WHERE b.x > a.x) FROM {t} a"
+    said = "More than one row returned by a subquery used as an expression"
+    with pytest.raises(duckdb.Error, match=said):
+        local_duckdb(sql)
+    with pytest.raises(duckdb.Error, match=said):
+        run_within(edges, sql.format(t="db.main.edges"))
 
 
 @pytest.mark.parametrize("sql, fusion, duck", KNOWN_DIFFERENCES)

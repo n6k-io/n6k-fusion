@@ -11,7 +11,9 @@ use datafusion::execution::SessionState;
 use futures::TryStreamExt;
 use n6k_fusion_core::database::TableInfo;
 use n6k_fusion_core::types::{Cast, Column, Columns, Type};
+use object_store::ObjectStoreExt;
 
+use crate::origin::listing_url;
 use crate::{TableSpec, xlsx};
 
 const PARQUET: &str = "parquet";
@@ -37,9 +39,16 @@ impl Table {
     pub async fn open(state: &SessionState, spec: &TableSpec) -> Result<Self, String> {
         let TableSpec { schema, name, path, sheet, columns } = spec;
         let explain = |e: datafusion::error::DataFusionError| e.to_string();
-        let url = ListingTableUrl::parse(path).map_err(explain)?;
-        if url.scheme() != "file" {
-            return Err(format!("{path}: only local files are served, not {}://", url.scheme()));
+        let url = listing_url(path).map_err(|e| format!("{path}: {e}"))?;
+        if !["file", "s3", "http", "https", "dropbox"].contains(&url.scheme()) {
+            return Err(format!(
+                "{path}: files are served from s3://, https://, dropbox:// or local paths, not {}://",
+                url.scheme()
+            ));
+        }
+        let remote_http = ["http", "https"].contains(&url.scheme());
+        if remote_http && (url.is_collection() || url.get_glob().is_some()) {
+            return Err(format!("{path}: files over HTTP cannot be listed: name one file"));
         }
         // DataFusion matches a glob against the file's name alone, and would leave the rest out without a word.
         if url.get_glob().as_ref().is_some_and(|glob| glob.as_str().contains('/')) {
@@ -47,7 +56,8 @@ impl Table {
                 "{path}: a glob may only be of the file name; files in name=value directories are found without one"
             ));
         }
-        let extension = match path.rsplit('/').next().and_then(|file| file.rsplit_once('.')) {
+        let named = format!("{}{}", url.get_url().path(), url.get_glob().as_ref().map_or("", |glob| glob.as_str()));
+        let extension = match named.rsplit('/').next().and_then(|file| file.rsplit_once('.')) {
             _ if url.is_folder() && url.get_glob().is_none() => PARQUET,
             Some((_, extension)) => extension,
             None => return Err(format!("{path}: which format it is of is told by an extension, such as .{PARQUET}")),
@@ -56,8 +66,10 @@ impl Table {
             if url.is_folder() || url.get_glob().is_some() {
                 return Err(format!("{path}: an {XLSX} table is of one file"));
             }
-            let file = url.get_url().to_file_path().map_err(|()| format!("{path}: it is not a file's path"))?;
-            Arc::new(xlsx::read(&file, sheet.as_deref()).map_err(|e| format!("{path}: {e}"))?)
+            let store = state.runtime_env().object_store(&url).map_err(explain)?;
+            let got = store.get(url.prefix()).await.map_err(|e| format!("{path}: {e}"))?;
+            let bytes = got.bytes().await.map_err(|e| format!("{path}: {e}"))?;
+            Arc::new(xlsx::read(bytes, sheet.as_deref()).map_err(|e| format!("{path}: {e}"))?)
         } else if let Some(sheet) = sheet {
             return Err(format!("{path}: only an {XLSX} file has sheets, such as {sheet:?}"));
         } else {
