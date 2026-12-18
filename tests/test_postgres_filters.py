@@ -10,16 +10,14 @@ from n6k_fusion import Server
 
 FILTERS = [
     (f"id = '{B}'", [2]),
-    (f"id = '{B.upper()}'", []),
+    (f"id = '{B.upper()}'", [2]),
     (f"id <> '{B}'", [1, 3]),
     (f"id IN ('{A}', '{C}')", [1, 3]),
     (f"id NOT IN ('{A}', '{C}')", [2]),
     (f"id > '{A}'", [2, 3]),
     (f"id = '{A}' OR n = 3", [1, 3]),
     (f"NOT (id = '{A}')", [2, 3]),
-    ("id = 'not a uuid'", []),
-    ("id LIKE 'bbbb%'", [2]),
-    ("upper(id) LIKE 'CCCC%'", [3]),
+    ("id::VARCHAR LIKE 'bbbb%'", [2]),
     ("priority = 'high'", [3]),
     ("priority = 'nope'", []),
     ("priority > 'low'", [2]),

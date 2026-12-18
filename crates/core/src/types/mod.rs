@@ -8,29 +8,39 @@ mod boolean;
 mod cast;
 mod columns;
 mod common;
+mod constant;
 mod date;
 mod decimal;
 mod definition;
+mod duration;
+mod enumeration;
 mod float;
 mod int;
+mod interval;
+mod json;
 mod list;
 mod moments;
+mod null;
 mod numbers;
 mod structure;
 mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod uuid;
 
 use std::fmt;
 use std::str::FromStr;
 
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::Expr;
 
-pub use cast::Cast;
-pub use columns::{Column, Columns};
+pub use cast::{Cast, cast_call};
+pub use columns::{Column, Columns, UNSUPPORTED, UNSUPPORTED_NAME};
 pub use decimal::Decimal;
+pub use duration::Duration;
+pub use enumeration::Labels;
 pub use float::Float;
 pub use int::Int;
 
@@ -38,6 +48,8 @@ use definition::Definition;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
+    /// Of no value but NULL, which is of every other type too.
+    Null,
     Boolean,
     Int(Int),
     Float(Float),
@@ -50,6 +62,12 @@ pub enum Type {
     Timestamp(TimeUnit),
     /// In microseconds, and UTC.
     TimestampTz,
+    Duration(Duration),
+    /// Months, days and nanoseconds, each apart.
+    Interval,
+    Uuid,
+    Json,
+    Enum(Labels),
     List(Box<Type>),
     /// Its fields, of which there is at least one, and none of the name of another.
     Struct(Fields),
@@ -61,8 +79,61 @@ pub type Fields = Vec<(String, Type)>;
 const DEEPEST: usize = 64;
 
 impl Type {
+    /// Whether its fields carry a label its Arrow type alone does not tell (`Definition::extension`).
+    pub fn is_labelled(&self) -> bool {
+        self.definition().extension().is_some()
+    }
+
+    /// The Arrow type that holds it. That alone may not tell it: a field of it does (`field`).
+    pub fn storage(&self) -> DataType {
+        self.definition().arrow()
+    }
+
+    /// A field of it, with the label it needs where its Arrow type alone does not tell it.
+    pub fn field(&self, name: &str, nullable: bool) -> Field {
+        let field = Field::new(name, self.storage(), nullable);
+        let Some(extension) = self.definition().extension() else {
+            return field;
+        };
+        let mut label = std::collections::HashMap::from([("ARROW:extension:name".to_owned(), extension.to_owned())]);
+        if let Some(metadata) = self.definition().extension_metadata() {
+            label.insert("ARROW:extension:metadata".to_owned(), metadata);
+        }
+        field.with_metadata(label)
+    }
+
+    /// A constant of this, labelled as its fields are.
+    pub fn literal(&self, value: datafusion::common::ScalarValue) -> Expr {
+        let labelled = self.field("", true);
+        let metadata = (!labelled.metadata().is_empty())
+            .then(|| datafusion::common::metadata::FieldMetadata::from(labelled.metadata()));
+        Expr::Literal(value, metadata)
+    }
+
+    /// An expression that casts `expr`, of type `from`, to this by `Cast`.
+    pub fn cast_exactly(&self, from: &Self, expr: Expr) -> Expr {
+        cast::call(from, self, expr)
+    }
+
+    /// Whether Arrow's cast from `from` is the same as `Cast`'s: it takes a labelled type's values for any others they
+    /// hold.
+    pub fn arrow_casts(&self, from: &Self) -> bool {
+        self == from || !self.is_labelled() && !from.is_labelled()
+    }
+
+    /// An expression that casts `expr`, of type `from`, to this.
+    pub fn cast(&self, from: &Self, expr: Expr) -> Expr {
+        if !self.arrow_casts(from) {
+            return self.cast_exactly(from, expr);
+        }
+        let field = self.field("", true);
+        let field = if field.metadata().is_empty() { field } else { field.with_name(self.to_string()) };
+        Expr::Cast(datafusion::logical_expr::Cast::new_from_field(Box::new(expr), std::sync::Arc::new(field)))
+    }
+
     fn definition(&self) -> &dyn Definition {
         match self {
+            Self::Null => &null::Null,
             Self::Boolean => &boolean::Boolean,
             Self::Int(int) => int,
             Self::Float(float) => float,
@@ -73,6 +144,11 @@ impl Type {
             Self::Time => &time::Time,
             Self::Timestamp(unit) => unit,
             Self::TimestampTz => &timestamp_tz::TimestampTz,
+            Self::Duration(duration) => duration,
+            Self::Interval => &interval::Interval,
+            Self::Uuid => &uuid::Uuid,
+            Self::Json => &json::Json,
+            Self::Enum(labels) => labels,
             Self::List(item) => item,
             Self::Struct(fields) => fields,
         }
@@ -80,6 +156,7 @@ impl Type {
 }
 
 const KNOWN: &[Known] = &[
+    Known::of::<null::Null>(),
     Known::of::<boolean::Boolean>(),
     Known::of::<Int>(),
     Known::of::<Float>(),
@@ -90,6 +167,11 @@ const KNOWN: &[Known] = &[
     Known::of::<time::Time>(),
     Known::of::<TimeUnit>(),
     Known::of::<timestamp_tz::TimestampTz>(),
+    Known::of::<Duration>(),
+    Known::of::<interval::Interval>(),
+    Known::of::<uuid::Uuid>(),
+    Known::of::<json::Json>(),
+    Known::of::<Labels>(),
     Known::of::<Box<Type>>(),
     Known::of::<Fields>(),
 ];
@@ -97,7 +179,7 @@ const KNOWN: &[Known] = &[
 /// How to tell a type before there is a `Type` to ask.
 struct Known {
     from_arrow: fn(&DataType) -> Option<Result<Type, TypeError>>,
-    from_extension: fn(&str, &DataType) -> Option<Type>,
+    from_extension: fn(&str, Option<&str>, &DataType) -> Option<Type>,
     from_name: fn(&str) -> Option<Type>,
 }
 
@@ -118,6 +200,12 @@ pub enum TypeError {
     DoesNotFit(Type),
     #[error("a {0} and a {1} cannot be compared without a cast")]
     NoCommon(Type, Type),
+    #[error("{0} values cannot be compared, sorted or grouped")]
+    NotComparable(Type),
+    #[error("n6k-fusion does not serve {0} constants yet")]
+    NoConstant(Type),
+    #[error("{0} is not a type n6k-fusion supports yet: cast the column to another type to read it")]
+    AtSource(String),
     #[error("a value is NULL, which it may not be")]
     Null,
     #[error("it is missing")]
@@ -151,7 +239,8 @@ impl TryFrom<&Field> for Type {
         let Some(name) = field.extension_type_name() else {
             return from_arrow(field.data_type());
         };
-        let found = KNOWN.iter().find_map(|known| (known.from_extension)(name, field.data_type()));
+        let metadata = field.extension_type_metadata();
+        let found = KNOWN.iter().find_map(|known| (known.from_extension)(name, metadata, field.data_type()));
         found.ok_or_else(|| TypeError::Unsupported(name.to_owned()))
     }
 }
@@ -162,12 +251,6 @@ fn from_arrow(held: &DataType) -> Result<Type, TypeError> {
     }
     let found = KNOWN.iter().find_map(|known| (known.from_arrow)(held));
     found.unwrap_or_else(|| Err(TypeError::Unsupported(held.to_string())))
-}
-
-impl From<&Type> for DataType {
-    fn from(of: &Type) -> Self {
-        of.definition().arrow()
-    }
 }
 
 impl fmt::Display for Type {
@@ -190,8 +273,6 @@ impl FromStr for Type {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::IntervalUnit;
-
     use super::*;
 
     fn every() -> Vec<Type> {
@@ -199,6 +280,7 @@ mod tests {
         let units = [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond];
         let decimals = [(1, 0), (10, 2), (38, 38)].map(|(p, s)| Type::Decimal(Decimal::new(p, s).unwrap()));
         let others = [
+            Type::Null,
             Type::Boolean,
             Type::Float(Float::F32),
             Type::Float(Float::F64),
@@ -207,9 +289,16 @@ mod tests {
             Type::Date,
             Type::Time,
             Type::TimestampTz,
+            Type::Interval,
+            Type::Uuid,
         ];
-        let scalars: Vec<Type> =
-            ints.into_iter().chain(units.map(Type::Timestamp)).chain(decimals).chain(others).collect();
+        let scalars: Vec<Type> = ints
+            .into_iter()
+            .chain(units.map(Type::Timestamp))
+            .chain(units.map(Duration).map(Type::Duration))
+            .chain(decimals)
+            .chain(others)
+            .collect();
         let list = |of: &Type| Type::List(Box::new(of.clone()));
         let lists: Vec<Type> = scalars.iter().map(list).collect();
         let nested: Vec<Type> = lists.iter().map(list).collect();
@@ -227,7 +316,7 @@ mod tests {
     #[test]
     fn to_arrow_and_back() {
         for each in every() {
-            assert_eq!(of(DataType::from(&each)), Ok(each));
+            assert_eq!(Type::try_from(&each.field("c", true)), Ok(each));
         }
     }
 
@@ -246,6 +335,7 @@ mod tests {
             ("timestamptz", Type::TimestampTz),
             ("DECIMAL", decimal(38, 9)),
             ("HUGEINT", decimal(38, 0)),
+            ("null", Type::Null),
             ("DECIMAL(5)", decimal(5, 0)),
             ("decimal (5, 2)[]", Type::List(Box::new(decimal(5, 2)))),
             (
@@ -321,27 +411,24 @@ mod tests {
             Field::new("c", stored, true).with_metadata(metadata)
         };
         assert_eq!(Type::try_from(&marked("arrow.bool8", DataType::Int8)), Ok(Type::Boolean));
-        let uuid = marked("arrow.uuid", DataType::FixedSizeBinary(16));
-        assert_eq!(Type::try_from(&uuid), Err(TypeError::Unsupported("arrow.uuid".to_owned())));
-        assert_eq!(of(DataType::List(Arc::new(uuid))), Err(TypeError::Unsupported("arrow.uuid".to_owned())));
+        let other = marked("arrow.opaque", DataType::FixedSizeBinary(16));
+        assert_eq!(Type::try_from(&other), Err(TypeError::Unsupported("arrow.opaque".to_owned())));
+        assert_eq!(of(DataType::List(Arc::new(other))), Err(TypeError::Unsupported("arrow.opaque".to_owned())));
     }
 
     #[test]
     fn arrow_types_that_are_not_supported() {
         let field = |name: &str, of: DataType| Field::new(name, of, true);
         for data_type in [
-            DataType::Null,
             DataType::Float16,
             DataType::Decimal256(50, 2),
             DataType::Decimal128(10, -2),
-            DataType::Duration(TimeUnit::Second),
-            DataType::Interval(IntervalUnit::MonthDayNano),
             DataType::Struct(Default::default()),
             DataType::Struct(vec![field("a", DataType::Int64), field("a", DataType::Utf8)].into()),
         ] {
             assert_eq!(of(data_type.clone()), Err(TypeError::Unsupported(data_type.to_string())));
         }
-        let inside = DataType::Duration(TimeUnit::Second);
+        let inside = DataType::Float16;
         let error = of(DataType::Struct(vec![field("a", inside.clone())].into())).unwrap_err();
         assert_eq!(error, TypeError::Unsupported(inside.to_string()));
     }

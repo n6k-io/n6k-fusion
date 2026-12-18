@@ -1,10 +1,14 @@
 """Every Postgres column type is served, and reads as Postgres has it."""
 
+from collections.abc import Callable
+from decimal import Decimal
+
 import duckdb
 import psycopg
 import pytest
-from helpers import TYPES, PgAttach, Verbs, add_postgres, quote_identifier, rows, run_within
-from n6k_fusion import Server
+from conftest import Web
+from helpers import EVERYTHING, TYPES, PgAttach, Verbs, add_postgres, quote_identifier, rows, run_within
+from n6k_fusion import N6kRemote, Server
 
 
 def in_postgres(name: str) -> str:
@@ -16,8 +20,13 @@ def in_postgres(name: str) -> str:
 
 
 def in_duckdb(name: str) -> str:
-    """DuckDB's Python client needs pytz to return a TIMESTAMPTZ."""
-    return f"{quote_identifier(name)} AT TIME ZONE 'UTC'" if TYPES[name][0] == "timestamptz" else quote_identifier(name)
+    """DuckDB's Python client needs pytz to return a TIMESTAMPTZ. A column of a type that is not supported is read as
+    its text."""
+    if TYPES[name][0] == "timestamptz":
+        return f"{quote_identifier(name)} AT TIME ZONE 'UTC'"
+    if TYPES[name][2] == "n6k_unsupported":
+        return f"{quote_identifier(name)}::VARCHAR"
+    return quote_identifier(name)
 
 
 def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: Verbs) -> None:
@@ -36,14 +45,16 @@ def test_every_column_is_listed(
 def test_values_equal_what_postgres_has(
     typed: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
+    """Of the supported types: `test_one_column_alone` reads the others."""
     attach(server, server_url, client, public__types={"select": True})
-    served = ", ".join(in_postgres(name) for name in TYPES)
+    supported = [name for name in TYPES if TYPES[name][2] != "n6k_unsupported"]
+    served = ", ".join(in_postgres(name) for name in supported)
     expected = typed.execute(f"SELECT {served} FROM public.types ORDER BY n".encode()).fetchall()
     rows = run_within(
-        client, f"SELECT n, {', '.join(in_duckdb(name) for name in TYPES)} FROM pg.public.types ORDER BY n"
+        client, f"SELECT n, {', '.join(in_duckdb(name) for name in supported)} FROM pg.public.types ORDER BY n"
     )
     assert [row[0] for row in rows] == [1, 2]
-    for i, name in enumerate(TYPES):
+    for i, name in enumerate(supported):
         assert [row[i + 1] for row in rows] == [row[i] for row in expected], name
 
 
@@ -208,3 +219,147 @@ def test_numeric_that_does_not_fit_under_an_odd_name(amounts: psycopg.Connection
         with pytest.raises(duckdb.Error) as error:
             run_within(client, sql)
         assert 'odd "na\\me' in str(error.value)
+
+
+@pytest.mark.parametrize("through", ["postgres", "remote"])
+def test_column_not_supported_is_cast_from_its_own_type(
+    tasks: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    web: Web,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+    through: str,
+) -> None:
+    """A money's text has its currency sign: only Postgres's cast of the money itself is a number. A remote that serves
+    it sends the cast on."""
+    tasks.execute("DROP TABLE IF EXISTS public.paid")
+    tasks.execute("CREATE TABLE public.paid (n integer, m money)")
+    tasks.execute("INSERT INTO public.paid VALUES (1, 12.34), (2, -1.5), (3, NULL)")
+    add_postgres(server, "paid", public__paid={"select": True})
+    url = server_url
+    if through == "remote":
+        remote = Server()
+        remote.add("paid", N6kRemote(f"n6k://{server_url}").provider("paid", grants=EVERYTHING), grants=EVERYTHING)
+        number = next(web.numbers)
+        web.servers[number] = remote
+        url = f"127.0.0.1:{web.port}/{number}"
+    client.execute(f"ATTACH 'n6k://{url}' AS paid (TYPE n6k)")
+    sql = "SELECT n, m::DECIMAL(10,2) FROM paid.public.paid ORDER BY n"
+    assert run_within(client, sql) == [(1, Decimal("12.34")), (2, Decimal("-1.50")), (3, None)]
+    before = len(statements())
+    assert run_within(client, "SELECT n FROM paid.public.paid WHERE m::DECIMAL(10,2) > 0") == [(1,)]
+    assert any("WHERE ((CAST(" in s and "AS NUMERIC) > " in s for s in statements()[before:]), statements()[before:]
+    assert run_within(client, "SELECT m::VARCHAR FROM paid.public.paid ORDER BY n") == [
+        ("$12.34",),
+        ("-$1.50",),
+        (None,),
+    ]
+    with pytest.raises(duckdb.Error, match="cannot cast type money to integer"):
+        run_within(client, "SELECT m::INTEGER FROM paid.public.paid")
+    with pytest.raises(duckdb.Error, match="cast the column to another type to read it"):
+        run_within(client, "SELECT m FROM paid.public.paid")
+
+
+JSON_FILTERS = [
+    """j = '{"a": 1}'""",
+    """j = '{"a":1}'""",
+    "j = b",
+    "j < b",
+    "j::VARCHAR LIKE '%a%'",
+    "b IS NULL",
+    """b = '{"a": 1, "c": null}'""",
+]
+
+
+def test_json_compares_as_duckdb_does(
+    tasks: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+    subtests: pytest.Subtests,
+) -> None:
+    """By its text, though Postgres compares a jsonb by its value and has no `=` of json."""
+    tasks.execute("DROP TABLE IF EXISTS public.docs")
+    tasks.execute("CREATE TABLE public.docs (n integer, j json, b jsonb)")
+    tasks.execute(
+        """INSERT INTO public.docs VALUES (1, '{"a": 1}', '{"a": 1}'), (2, '{"a":1}', '{"b": [1, 2]}'),
+        (3, '[1, 2]', '{"a":1, "c": null}'), (4, NULL, NULL)"""
+    )
+    add_postgres(server, "docs", public__docs={"select": True, "insert": True})
+    client.execute(f"ATTACH 'n6k://{server_url}' AS docs (TYPE n6k)")
+    assert client.execute("SELECT typeof(j), typeof(b) FROM docs.public.docs LIMIT 1").fetchall() == [("JSON", "JSON")]
+    client.execute("CREATE TEMP TABLE copied AS SELECT * FROM docs.public.docs")
+    for where in JSON_FILTERS:
+        with subtests.test(where):
+            expected = run_within(client, f"SELECT n FROM copied WHERE {where} ORDER BY n")
+            before = len(statements())
+            assert run_within(client, f"SELECT n FROM docs.public.docs WHERE {where} ORDER BY n") == expected
+            assert any("WHERE" in s for s in statements()[before:]), statements()[before:]
+    ordered = "SELECT n FROM {} ORDER BY j NULLS LAST, n"
+    assert run_within(client, ordered.format("docs.public.docs")) == run_within(client, ordered.format("copied"))
+    assert run_within(client, "SELECT b FROM docs.public.docs WHERE n = 3") == [('{"a": 1, "c": null}',)]
+
+    run_within(client, """INSERT INTO docs.public.docs VALUES (5, '{"x": [true]}', '{"y":  2}')""")
+    assert tasks.execute("SELECT j::text, b::text FROM public.docs WHERE n = 5").fetchall() == [
+        ('{"x": [true]}', '{"y": 2}')
+    ]
+    with pytest.raises(duckdb.Error):
+        run_within(client, "INSERT INTO docs.public.docs VALUES (6, '{nope', NULL)")
+    assert tasks.execute("SELECT count(*) FROM public.docs WHERE n = 6").fetchall() == [(0,)]
+
+
+ENUM_FILTERS = ["p > 'low'", "p = 'nope'", "p > q", "p = q", "p IN ('high', 'nope')", "p::VARCHAR < 'm'"]
+
+
+def test_enum_compares_as_duckdb_does(
+    tasks: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+    subtests: pytest.Subtests,
+) -> None:
+    """By its labels' order, or as text beside a text, which Postgres alone would not."""
+    tasks.execute("DROP TABLE IF EXISTS public.levels; DROP TYPE IF EXISTS public.n6k_size")
+    tasks.execute("CREATE TYPE public.n6k_size AS ENUM ('small', 'large', 'high', 'low')")
+    tasks.execute("CREATE TABLE public.levels (n integer, p public.n6k_size, q public.n6k_size)")
+    tasks.execute(
+        "INSERT INTO public.levels VALUES (1, 'low', 'small'), (2, 'high', 'large'), (3, 'small', 'low'), (4, NULL, 'high')"
+    )
+    add_postgres(server, "levels", public__levels={"select": True, "insert": True})
+    client.execute(f"ATTACH 'n6k://{server_url}' AS levels (TYPE n6k)")
+    kind = "ENUM('small', 'large', 'high', 'low')"
+    assert client.execute("SELECT typeof(p) FROM levels.public.levels LIMIT 1").fetchall() == [(kind,)]
+    client.execute("CREATE TEMP TABLE copied AS SELECT * FROM levels.public.levels")
+    for where in ENUM_FILTERS:
+        with subtests.test(where):
+            expected = run_within(client, f"SELECT n FROM copied WHERE {where} ORDER BY n")
+            before = len(statements())
+            assert run_within(client, f"SELECT n FROM levels.public.levels WHERE {where} ORDER BY n") == expected
+            assert any("WHERE" in s for s in statements()[before:]), statements()[before:]
+    for sql in ["SELECT n FROM {} ORDER BY p NULLS LAST", "SELECT max(p), min(q) FROM {}"]:
+        with subtests.test(sql):
+            assert run_within(client, sql.format("levels.public.levels")) == run_within(client, sql.format("copied"))
+    run_within(client, "INSERT INTO levels.public.levels VALUES (5, 'large', NULL)")
+    assert tasks.execute("SELECT p::text FROM public.levels WHERE n = 5").fetchall() == [("large",)]
+    with pytest.raises(duckdb.Error):
+        run_within(client, "INSERT INTO levels.public.levels VALUES (6, 'nope', NULL)")
+    tasks.execute("DROP TABLE public.levels; DROP TYPE public.n6k_size")
+
+
+def test_column_not_supported_is_read_by_postgres_alone(
+    typed: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+) -> None:
+    """A citext compares as Postgres compares it: here nothing could."""
+    attach(server, server_url, client, public__types={"select": True})
+    before = len(statements())
+    assert run_within(client, "SELECT n FROM pg.public.types WHERE citext_ = 'mixed'") == [(1,)]
+    assert any("WHERE" in s for s in statements()[before:]), statements()[before:]
+    with pytest.raises(duckdb.Error, match="citext is not a type n6k-fusion supports"):
+        run_within(client, "SELECT citext_::UTINYINT FROM pg.public.types")

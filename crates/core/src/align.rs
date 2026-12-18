@@ -9,7 +9,8 @@ use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{InList, InSubquery};
 use datafusion::logical_expr::{
-    Between, BinaryExpr, Case, Cast, Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, Subquery, Union,
+    Between, BinaryExpr, Case, Cast, Distinct, Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, Subquery,
+    Union,
 };
 
 use crate::types::{Type, TypeError};
@@ -27,17 +28,26 @@ fn part(expr: &Expr, schema: &DFSchema) -> Option<Part> {
         if value.is_null() {
             return Some(Part::Null);
         }
-        let of = type_of(&value.data_type())?;
-        return Some(Part::Constant(value, of));
+        return Some(Part::Constant(value, type_of(expr, schema)?));
     }
     match expr.get_type(schema).ok()? {
         DataType::Null => Some(Part::Null),
-        held => type_of(&held).map(Part::Of),
+        _ => type_of(expr, schema).map(Part::Of),
     }
 }
 
-fn type_of(held: &DataType) -> Option<Type> {
-    Type::try_from(&Field::new("", held.clone(), true)).ok()
+/// From its field: a type may be told by a label its Arrow type alone does not have.
+fn type_of(expr: &Expr, schema: &DFSchema) -> Option<Type> {
+    Type::try_from(expr.to_field(schema).ok()?.1.as_ref()).ok()
+}
+
+fn type_of_field(field: &Field) -> Option<Type> {
+    Type::try_from(field).ok()
+}
+
+/// A constant of type `of`, labelled as its fields are.
+fn literal(value: ScalarValue, of: &Type) -> Expr {
+    of.literal(value)
 }
 
 /// The value of one that is the same for every row. `DATE '2024-01-01'` is a cast.
@@ -56,9 +66,9 @@ fn same_value(value: &ScalarValue, of: &Type, to: &Type) -> Option<ScalarValue> 
         return Some(value.clone());
     }
     let held = value.to_array().ok().filter(|_| to.takes_constant(of))?;
-    let made = to.fit(&held).ok()?;
-    // `fit` gives the nearest float.
-    if matches!(of, Type::Float(_) | Type::List(_) | Type::Struct(_)) && of.fit(&made).ok()? != held {
+    let made = to.fit_from(of, &held).ok()?;
+    // `fit_from` gives the nearest float.
+    if of.rounds() && of.fit_from(to, &made).ok()? != held {
         return None;
     }
     ScalarValue::try_from_array(&made, 0).ok()
@@ -113,8 +123,8 @@ fn common_type(parts: &mut [Part]) -> Result<Option<Type>, TypeError> {
     Ok(Some(common))
 }
 
-fn cast(expr: Expr, to: &Type) -> Expr {
-    Expr::Cast(Cast::new(Box::new(expr), to.into()))
+fn cast(expr: Expr, from: &Type, to: &Type) -> Expr {
+    to.cast(from, expr)
 }
 
 /// `exprs` as one type; `None` if they are already.
@@ -137,14 +147,33 @@ fn together(exprs: &[&Expr], schema: &DFSchema) -> Result<Option<Vec<Expr>>> {
     }
     let made = exprs.iter().zip(parts).zip(before).map(|((expr, part), before)| match part {
         _ if before.as_ref() == Some(&common) => Ok((*expr).clone()),
-        Part::Null => Ok(Expr::Literal(ScalarValue::try_new_null(&(&common).into())?, None)),
+        Part::Null => Ok(literal(ScalarValue::try_new_null(&common.storage())?, &common)),
         Part::Constant(value, of) => {
             let made = same_value(&value, &of, &common).ok_or_else(|| TypeError::DoesNotFit(common.clone()))?;
-            Ok(Expr::Literal(made, None))
+            Ok(literal(made, &common))
         }
-        Part::Of(_) => Ok(cast((*expr).clone(), &common)),
+        Part::Of(of) => Ok(cast((*expr).clone(), &of, &common)),
     });
     made.collect::<Result<_>>().map(Some)
+}
+
+fn check_comparable<'a>(exprs: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -> Result<()> {
+    for expr in exprs {
+        if let Some(of) = type_of(expr, schema) {
+            of.comparable()?;
+        }
+    }
+    Ok(())
+}
+
+/// `together`, of those that are then compared.
+fn compared(exprs: &[&Expr], schema: &DFSchema) -> Result<Option<Vec<Expr>>> {
+    let made = together(exprs, schema)?;
+    match &made {
+        Some(made) => check_comparable(made, schema)?,
+        None => check_comparable(exprs.iter().copied(), schema)?,
+    }
+    Ok(made)
 }
 
 fn compares(op: Operator) -> bool {
@@ -168,14 +197,14 @@ const ALIKE: &[&str] = &["coalesce", "nullif", "greatest", "least"];
 pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| match e {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) if compares(op) => {
-            let Some(made) = together(&[&left, &right], schema)? else {
+            let Some(made) = compared(&[&left, &right], schema)? else {
                 return Ok(Transformed::no(Expr::BinaryExpr(BinaryExpr { left, op, right })));
             };
             let [left, right] = exactly(made);
             Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr { left: Box::new(left), op, right: Box::new(right) })))
         }
         Expr::Between(between) => {
-            let Some(made) = together(&[&between.expr, &between.low, &between.high], schema)? else {
+            let Some(made) = compared(&[&between.expr, &between.low, &between.high], schema)? else {
                 return Ok(Transformed::no(Expr::Between(between)));
             };
             let [expr, low, high] = exactly(made).map(Box::new);
@@ -183,7 +212,7 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         }
         Expr::InList(of) => {
             let all: Vec<&Expr> = std::iter::once(&*of.expr).chain(&of.list).collect();
-            let Some(mut made) = together(&all, schema)? else {
+            let Some(mut made) = compared(&all, schema)? else {
                 return Ok(Transformed::no(Expr::InList(of)));
             };
             let list = made.split_off(1);
@@ -191,18 +220,95 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
             Ok(Transformed::yes(Expr::InList(InList { expr, list, negated: of.negated })))
         }
         Expr::InSubquery(of) => in_subquery(of, schema),
-        Expr::Case(case) => aligned_case(case, schema),
+        Expr::Case(case) => {
+            let case = aligned_case(case, schema)?;
+            let Expr::Case(made) = &case.data else { unreachable!("a CASE stays one") };
+            let mut results: Vec<Expr> = made.when_then_expr.iter().map(|(_, then)| (**then).clone()).collect();
+            results.extend(made.else_expr.as_deref().cloned());
+            Ok(labelled(case, &results.iter().collect::<Vec<_>>(), schema))
+        }
         Expr::ScalarFunction(mut call) if ALIKE.contains(&call.name()) => {
-            match together(&call.args.iter().collect::<Vec<_>>(), schema)? {
+            if call.name() != "coalesce" {
+                check_comparable(&call.args, schema)?;
+            }
+            let made = match together(&call.args.iter().collect::<Vec<_>>(), schema)? {
                 Some(made) => {
                     call.args = made;
-                    Ok(Transformed::yes(Expr::ScalarFunction(call)))
+                    Transformed::yes(Expr::ScalarFunction(call))
                 }
-                None => Ok(Transformed::no(Expr::ScalarFunction(call))),
+                None => Transformed::no(Expr::ScalarFunction(call)),
+            };
+            let Expr::ScalarFunction(call) = &made.data else { unreachable!("a call stays one") };
+            let results = if call.name() == "nullif" { &call.args[..1] } else { &call.args[..] };
+            let results = results.to_vec();
+            Ok(labelled(made, &results.iter().collect::<Vec<_>>(), schema))
+        }
+        Expr::Cast(cast) => {
+            let to = Type::try_from(cast.field.as_ref());
+            match (type_of(&cast.expr, schema), to) {
+                // A call its source finds, which DataFusion does not drop as a cast to what the column seems to be.
+                (Some(from), Ok(to)) if crate::unsupported::is_read_at_source(&cast.expr, schema) => {
+                    Ok(Transformed::yes(to.cast_exactly(&from, *cast.expr)))
+                }
+                (Some(from), Ok(to)) if !to.arrow_casts(&from) => {
+                    crate::types::Cast::new(&from, &to)?;
+                    Ok(Transformed::yes(to.cast(&from, *cast.expr)))
+                }
+                _ => Ok(Transformed::no(Expr::Cast(cast))),
             }
+        }
+        Expr::AggregateFunction(call) => {
+            if call.params.distinct || matches!(call.func.name(), "min" | "max") {
+                check_comparable(&call.params.args, schema)?;
+            }
+            check_comparable(call.params.order_by.iter().map(|sort| &sort.expr), schema)?;
+            Ok(Transformed::no(Expr::AggregateFunction(call)))
+        }
+        Expr::WindowFunction(call) => {
+            if call.params.distinct || matches!(call.fun.name(), "min" | "max") {
+                check_comparable(&call.params.args, schema)?;
+            }
+            check_comparable(&call.params.partition_by, schema)?;
+            check_comparable(call.params.order_by.iter().map(|sort| &sort.expr), schema)?;
+            Ok(Transformed::no(Expr::WindowFunction(call)))
         }
         other => Ok(Transformed::no(other)),
     })
+}
+
+/// What `node` sorts or groups its rows by is of types that can be.
+fn check_keys(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
+    match node {
+        LogicalPlan::Sort(sort) => check_comparable(sort.expr.iter().map(|sort| &sort.expr), schema),
+        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.iter().try_for_each(|expr| match expr {
+            Expr::GroupingSet(sets) => check_comparable(sets.distinct_expr(), schema),
+            expr => check_comparable([expr], schema),
+        }),
+        LogicalPlan::Distinct(Distinct::All(input)) => {
+            let columns: Vec<Expr> = input.schema().columns().into_iter().map(Expr::Column).collect();
+            check_comparable(&columns, schema)
+        }
+        LogicalPlan::Distinct(Distinct::On(distinct)) => check_comparable(&distinct.on_expr, schema),
+        LogicalPlan::Join(join) => check_comparable(join.on.iter().flat_map(|(left, right)| [left, right]), schema),
+        _ => Ok(()),
+    }
+}
+
+/// `made`, whose value is one of `results`, labelled as they are: DataFusion drops a label there.
+fn labelled(made: Transformed<Expr>, results: &[&Expr], schema: &DFSchema) -> Transformed<Expr> {
+    let of: Vec<Type> = results
+        .iter()
+        .filter(|e| part(e, schema).is_some_and(|p| !matches!(p, Part::Null)))
+        .filter_map(|e| type_of(e, schema))
+        .collect();
+    let [first, rest @ ..] = &of[..] else {
+        return made;
+    };
+    let labels = !first.field("", true).metadata().is_empty();
+    if !labels || rest.iter().any(|other| other != first) || type_of(&made.data, schema).as_ref() == Some(first) {
+        return made;
+    }
+    made.update_data(|e| first.cast(first, e))
 }
 
 fn exactly<const N: usize>(exprs: Vec<Expr>) -> [Expr; N] {
@@ -213,7 +319,7 @@ fn aligned_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
     let mut changed = false;
     if let Some(value) = &case.expr {
         let all: Vec<&Expr> = std::iter::once(&**value).chain(case.when_then_expr.iter().map(|(w, _)| &**w)).collect();
-        if let Some(made) = together(&all, schema)? {
+        if let Some(made) = compared(&all, schema)? {
             let mut made = made.into_iter().map(Box::new);
             case.expr = made.next();
             case.when_then_expr.iter_mut().zip(made).for_each(|((when, _), made)| *when = made);
@@ -233,7 +339,7 @@ fn aligned_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
 
 fn in_subquery(of: InSubquery, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let inner = of.subquery.subquery.schema();
-    let parts = (part(&of.expr, schema), type_of(inner.field(0).data_type()));
+    let parts = (part(&of.expr, schema), type_of_field(inner.field(0)));
     let (Some(value), Some(found)) = parts else {
         return Ok(Transformed::no(Expr::InSubquery(of)));
     };
@@ -241,9 +347,11 @@ fn in_subquery(of: InSubquery, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Some(common) = common_type(&mut parts)? else {
         return Ok(Transformed::no(Expr::InSubquery(of)));
     };
+    common.comparable()?;
     let expr = match &parts[0] {
         Part::Of(own) if *own == common => of.expr,
-        _ => Box::new(cast(*of.expr, &common)),
+        Part::Of(own) => Box::new(cast(*of.expr, own, &common)),
+        _ => Box::new(Expr::Cast(Cast::new_from_field(of.expr, Arc::new(common.field("", true))))),
     };
     let subquery = match found == common {
         true => of.subquery.subquery,
@@ -259,9 +367,10 @@ fn columns_as(plan: &Arc<LogicalPlan>, types: &[Option<Type>]) -> Result<Logical
     let columns = plan.schema().iter().zip(types).map(|((qualifier, field), of)| {
         let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
         match of {
-            Some(of) if type_of(field.data_type()).as_ref() != Some(of) => {
-                cast(column, of).alias_qualified(qualifier.cloned(), field.name())
-            }
+            Some(of) if type_of_field(field).as_ref() != Some(of) => match type_of_field(field) {
+                Some(from) => cast(column, &from, of).alias_qualified(qualifier.cloned(), field.name()),
+                None => column,
+            },
             _ => column,
         }
     });
@@ -277,7 +386,7 @@ fn aligned_join(mut join: Join) -> Result<Join> {
         let common = l.common(&r)?;
         for (key, of) in [(left, l), (right, r)] {
             if of != common {
-                *key = cast(key.clone(), &common);
+                *key = cast(key.clone(), &of, &common);
             }
         }
     }
@@ -288,8 +397,9 @@ fn aligned_union(union: Union) -> Result<LogicalPlan> {
     let width = union.schema.fields().len();
     let mut types: Vec<Option<Type>> = Vec::with_capacity(width);
     for at in 0..width {
-        let held = union.inputs.iter().map(|input| input.schema().field(at).data_type());
-        let held = held.filter(|held| **held != DataType::Null).map(type_of).collect::<Option<Vec<_>>>();
+        let held = union.inputs.iter().map(|input| input.schema().field(at));
+        let held = held.filter(|held| *held.data_type() != DataType::Null).map(|held| type_of_field(held));
+        let held = held.collect::<Option<Vec<_>>>();
         let mut common: Option<Type> = None;
         for of in held.into_iter().flatten() {
             common = Some(common.map_or_else(|| Ok(of.clone()), |common| common.common(&of))?);
@@ -298,7 +408,7 @@ fn aligned_union(union: Union) -> Result<LogicalPlan> {
     }
     let alike = |input: &Arc<LogicalPlan>| {
         let mut fields = input.schema().fields().iter().zip(&types);
-        fields.all(|(field, of)| of.is_none() || type_of(field.data_type()) == *of)
+        fields.all(|(field, of)| of.is_none() || type_of_field(field) == *of)
     };
     if union.inputs.iter().all(alike) {
         return Ok(LogicalPlan::Union(union));
@@ -325,6 +435,7 @@ pub fn aligned(plan: LogicalPlan) -> Result<LogicalPlan> {
         if let LogicalPlan::TableScan(scan) = &node {
             schema.merge(&scan.projected_schema);
         }
+        check_keys(&node, &schema)?;
         let named = node.map_expressions(|e| {
             let name = e.schema_name().to_string();
             let aligned = aligned_expr(e, &schema)?;
@@ -356,8 +467,10 @@ mod tests {
             ("seen", "TIMESTAMP"),
             ("fine", "TIMESTAMP_NS"),
             ("due", "TIMESTAMPTZ"),
+            ("u", "UUID"),
+            ("v", "UUID"),
         ];
-        let field = |(name, of): &(&str, &str)| Field::new(*name, (&of.parse::<Type>().unwrap()).into(), true);
+        let field = |(name, of): &(&str, &str)| of.parse::<Type>().unwrap().field(name, true);
         DFSchema::try_from(Schema::new(columns.iter().map(field).collect::<Vec<_>>())).unwrap()
     }
 
@@ -402,6 +515,43 @@ mod tests {
             ("coalesce(small, id) = 1", "coalesce(CAST(small AS Int64), id) = Int64(1)"),
         ] {
             assert_eq!(written(sql).unwrap(), expected, "{sql}");
+        }
+    }
+
+    /// Typed as `aligned_expr` gives it.
+    fn typed(sql: &str) -> Type {
+        let expr = SessionContext::new().parse_sql_expr(sql, &schema()).unwrap();
+        let aligned = aligned_expr(expr, &schema()).unwrap().data;
+        Type::try_from(aligned.to_field(&schema()).unwrap().1.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn uuids_keep_their_label() {
+        let text = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        let compared = written(&format!("u = '{text}'")).unwrap();
+        assert!(
+            compared.starts_with("u = FixedSizeBinary(16, \"160,238,") && compared.contains("arrow.uuid"),
+            "{compared}"
+        );
+        for sql in ["CASE WHEN id = 1 THEN u ELSE v END", "coalesce(u, v)", &format!("coalesce(u, '{text}')")] {
+            assert_eq!(typed(sql), Type::Uuid, "{sql}");
+        }
+        assert_eq!(written("CAST(u AS VARCHAR)").unwrap(), "n6k_cast(u)");
+        assert_eq!(typed("CAST(u AS VARCHAR)"), Type::Text);
+        assert!(written("u = name").is_err());
+        assert!(written("CAST(u AS BYTEA)").is_err());
+    }
+
+    #[test]
+    fn uuids_keep_their_label_through_a_union() {
+        let schema = Arc::new(Schema::new(vec![Type::Uuid.field("u", true)]));
+        let context = SessionContext::new();
+        let table = datafusion::datasource::empty::EmptyTable::new(schema);
+        context.register_table("t", Arc::new(table)).unwrap();
+        for sql in ["SELECT u FROM t UNION ALL SELECT u FROM t", "SELECT u FROM t UNION SELECT u FROM t"] {
+            let plan = futures::executor::block_on(context.state().create_logical_plan(sql)).unwrap();
+            let plan = aligned(plan).unwrap();
+            assert_eq!(Type::try_from(plan.schema().field(0).as_ref()), Ok(Type::Uuid), "{sql}");
         }
     }
 

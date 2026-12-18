@@ -13,6 +13,7 @@ pub mod split;
 pub mod store;
 pub mod transaction;
 pub mod types;
+pub mod unsupported;
 pub mod view;
 pub mod write;
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use n6k_fusion_core::types::{self, Columns, Float, Type};
 use tokio_postgres::{Client, Row};
 
-use super::{Base, of_base};
+use super::{Base, of_base, of_labels};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
@@ -20,8 +20,8 @@ pub struct Column {
     pub cast: Option<&'static str>,
     /// A numeric served as a double, which may not hold all its digits.
     pub narrows: bool,
-    /// Served as text but left a uuid in Postgres: `sql::cast_uuids` casts it where that matters.
-    pub uuid: bool,
+    /// Whether its own type is; it is served as text if not, which a client has to ask for.
+    pub is_supported: bool,
     pub nullable: bool,
 }
 
@@ -37,8 +37,10 @@ pub type Tables = HashMap<(String, String), Vec<Column>>;
 
 /// As they are served.
 pub fn served(columns: &[Column]) -> Columns {
-    let column =
-        |c: &Column| types::Column { name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable };
+    let column = |c: &Column| match c.is_supported {
+        true => types::Column::new(&c.name, c.data_type.clone(), c.nullable),
+        false => types::Column::read_at_source(&c.name, &c.pg_type, c.nullable),
+    };
     Columns::new(columns.iter().map(column).collect())
 }
 
@@ -84,7 +86,10 @@ SELECT a.attname::text,
        CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END,
        a.attrelid,
        a.attnum,
-       pg_catalog.format_type(a.atttypid, -1)
+       pg_catalog.format_type(a.atttypid, -1),
+       CASE WHEN b.typtype = 'e' THEN ARRAY(
+         SELECT e.enumlabel::text FROM pg_catalog.pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder
+       ) END
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
@@ -103,8 +108,13 @@ ORDER BY i.indexrelid";
 
 fn column(row: &Row) -> Column {
     let base: String = row.get(3);
-    let uuid = base == "uuid";
-    let Base { of, cast, name } = if uuid { Base::plain(Type::Text, "uuid") } else { of_base(&base, row.get(4)) };
+    let labels: Option<Vec<String>> = row.get(8);
+    let known = of_base(&base, row.get(4)).or_else(|| labels.as_deref().and_then(of_labels));
+    let is_supported = known.is_some();
+    let Base { of, cast, name } = match known {
+        Some(known) => known,
+        None => Base::AS_TEXT,
+    };
     Column {
         name: row.get(0),
         origin: (row.get(5), row.get(6)),
@@ -112,7 +122,7 @@ fn column(row: &Row) -> Column {
         data_type: of,
         pg_type: row.get(7),
         cast: cast.or_else(|| if row.get(2) { name } else { None }),
-        uuid,
+        is_supported,
         nullable: !row.get::<_, bool>(1),
     }
 }

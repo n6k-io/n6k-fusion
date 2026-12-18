@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
@@ -17,14 +17,15 @@ use datafusion::logical_expr::{
 };
 use n6k_fusion_core::functions::undeclared;
 use n6k_fusion_core::split;
-use n6k_fusion_core::types::{Column as ServedColumn, Columns, Int, Type};
+use n6k_fusion_core::types::{Column as ServedColumn, Columns, Float, Int, Type, cast_call};
+use n6k_fusion_core::unsupported;
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
-use n6k_fusion_crossing::types::said;
+use n6k_fusion_crossing::types::{cast, constant, said};
 use serde_json::{Value as Json, json};
 
-use crate::types::{self, is_text, nullable, substrait};
+use crate::types::{self, nullable, substrait};
 
 /// The calls a remote has, as `(name, argument types)`. Names are in DuckDB's spelling.
 pub type Calls = HashSet<(String, Vec<Type>)>;
@@ -41,8 +42,10 @@ fn unsupported<T>(what: impl std::fmt::Display) -> Result<T> {
 
 /// As they are served.
 pub fn served(columns: &[types::Column]) -> Columns {
-    let column =
-        |c: &types::Column| ServedColumn { name: c.name.clone(), data_type: c.data_type.clone(), nullable: true };
+    let column = |c: &types::Column| match &c.unsupported {
+        Some(named) => ServedColumn::read_at_source(&c.name, named, true),
+        None => ServedColumn::new(&c.name, c.data_type.clone(), true),
+    };
     Columns::new(columns.iter().map(column).collect())
 }
 
@@ -127,14 +130,6 @@ pub fn field_as(i: usize, column: Option<&types::Column>) -> Json {
     }
 }
 
-fn cast(input: Json, to: &Json) -> Json {
-    json!({ "cast": { "type": to, "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
-}
-
-fn text(value: impl Into<String>) -> Json {
-    json!({ "literal": { "string": value.into() } })
-}
-
 fn project(input: Relation, mut expressions: Vec<Json>) -> Relation {
     if expressions.is_empty() {
         // There are still rows to count.
@@ -206,7 +201,7 @@ impl<'a> Writer<'a> {
         })
     }
 
-    pub fn call(&mut self, name: &str, returns: &DataType, arguments: Vec<Json>) -> Result<Json> {
+    pub fn call(&mut self, name: &str, returns: &Field, arguments: Vec<Json>) -> Result<Json> {
         let arguments: Vec<Json> = arguments.into_iter().map(|a| json!({ "value": a })).collect();
         let reference = self.declare_function(name);
         Ok(json!({ "scalarFunction": {
@@ -215,7 +210,7 @@ impl<'a> Writer<'a> {
     }
 
     fn boolean_call(&mut self, name: &str, arguments: Vec<Json>) -> Result<Json> {
-        self.call(name, &DataType::Boolean, arguments)
+        self.call(name, &Field::new("", DataType::Boolean, true), arguments)
     }
 
     pub fn all_of(&mut self, mut conditions: Vec<Json>) -> Result<Json> {
@@ -226,7 +221,30 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+    /// `plan`'s rows, each column as it is served.
+    pub fn served_relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
+        let relation = self.relation(plan)?;
+        let held = |field: &Field| unsupported::reason(field).is_some();
+        if !plan.schema().fields().iter().any(|f| held(f)) {
+            return Ok(relation);
+        }
+        let items = (plan.schema().fields().iter().enumerate())
+            .map(|(i, f)| if held(f) { self.null_or_empty(field(i)) } else { Ok(field(i)) })
+            .collect::<Result<_>>()?;
+        Ok(project(relation, items))
+    }
+
+    /// `NULL` where `value` is, and an empty text where it is not: the remote alone reads the value.
+    fn null_or_empty(&mut self, value: Json) -> Result<Json> {
+        let is_null = self.boolean_call("is_null", vec![value])?;
+        Ok(json!({ "ifThen": {
+            "ifs": [{ "if": is_null, "then": { "literal": { "null": nullable("string") } } }],
+            "else": { "literal": { "string": "" } }
+        } }))
+    }
+
+    /// Its columns of a type the remote does not support are as the remote has them.
+    fn relation(&mut self, plan: &LogicalPlan) -> Result<Relation> {
         if let Some((scan, visible)) = split::scan(plan) {
             return self.scan(scan, visible);
         }
@@ -303,7 +321,7 @@ impl<'a> Writer<'a> {
             }
         }
         let table = self.table(scan)?;
-        let mut read = self.read(&scan.table_name, table, &names, visible)?;
+        let mut read = self.read_as(&scan.table_name, table, &names, visible, false)?;
         if !scan.filters.is_empty() {
             let schema = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())?;
             let place = |c: &Column| place_of(&names, &c.name);
@@ -329,6 +347,18 @@ impl<'a> Writer<'a> {
         names: &[String],
         visible: Option<&Expr>,
     ) -> Result<Relation> {
+        self.read_as(name, table, names, visible, true)
+    }
+
+    /// `read`, with a column of a type the remote does not support as only whether it is NULL where `as_served`.
+    fn read_as(
+        &mut self,
+        name: &datafusion::common::TableReference,
+        table: &[types::Column],
+        names: &[String],
+        visible: Option<&Expr>,
+        as_served: bool,
+    ) -> Result<Relation> {
         let columns = served(table);
         let visible = visible.map(|v| typed(v, columns.arrow())).transpose()?;
         let mut read: Vec<String> = names.to_vec();
@@ -345,10 +375,19 @@ impl<'a> Writer<'a> {
         let mut items = Vec::new();
         for (i, column) in read.iter().enumerate() {
             match table.iter().position(|c| c.name == *column) {
-                Some(place) => {
+                Some(place) if table[place].unsupported.is_none() => {
                     places.push(json!({ "field": place }));
                     casts |= table[place].cast;
                     items.push(field_as(i, Some(&table[place])));
+                }
+                Some(place) if as_served => {
+                    places.push(json!({ "field": place }));
+                    casts = true;
+                    items.push(self.null_or_empty(field(i))?);
+                }
+                Some(place) => {
+                    places.push(json!({ "field": place }));
+                    items.push(field(i));
                 }
                 None if column == ROW_ID => {
                     places.push(json!({ "field": table.len() }));
@@ -427,7 +466,7 @@ impl<'a> Writer<'a> {
             NullEquality::NullEqualsNull => "is_not_distinct_from",
         };
         for (l, r) in &join.on {
-            require_same_type(&l.get_type(join.left.schema())?, &r.get_type(join.right.schema())?)?;
+            require_same_type(&l.to_field(join.left.schema())?.1, &r.to_field(join.right.schema())?.1)?;
             let l = self.over(std::slice::from_ref(l), &join.left)?.remove(0);
             let r = self.over(std::slice::from_ref(r), &join.right)?.remove(0);
             let (near, mut far) = if swapped { (r, l) } else { (l, r) };
@@ -483,7 +522,7 @@ impl<'a> Writer<'a> {
         } else {
             params.args.iter().map(|a| self.expression(a, scope)).collect::<Result<Vec<_>>>()?
         };
-        let returns = Expr::AggregateFunction(call.clone()).get_type(scope.schema)?;
+        let (_, returns) = Expr::AggregateFunction(call.clone()).to_field(scope.schema)?;
         let reference = self.declare_function(name);
         Ok(json!({
             "functionReference": reference,
@@ -580,14 +619,11 @@ impl<'a> Writer<'a> {
     }
 
     fn expression_unchecked(&mut self, expr: &Expr, scope: &Scope) -> Result<Json> {
-        let of = |e: &Expr| e.get_type(scope.schema);
+        let of = |e: &Expr| e.to_field(scope.schema).map(|(_, field)| field.as_ref().clone());
         match expr {
             Expr::Alias(alias) => self.expression_unchecked(&alias.expr, scope),
-            Expr::Column(column) => match scope.place {
-                Some(place) => place(column),
-                None => Ok(field(scope.schema.index_of_column(column)?)),
-            },
-            Expr::Literal(value, _) => literal(value),
+            Expr::Column(column) => place_in(column, scope),
+            Expr::Literal(value, metadata) => literal(value, metadata.as_ref()),
             Expr::Not(e) => {
                 let e = self.expression_unchecked(e, scope)?;
                 self.boolean_call("not", vec![e])
@@ -663,14 +699,26 @@ impl<'a> Writer<'a> {
                 };
                 Ok(json!({ "ifThen": whole }))
             }
+            // The remote casts the column from its own type.
+            Expr::ScalarFunction(_)
+                if let Some((Expr::Column(column), _, to)) = cast_call(expr)
+                    && (scope.schema.qualified_field_from_column(column))
+                        .is_ok_and(|(_, f)| unsupported::reason(f).is_some()) =>
+            {
+                Ok(cast(place_in(column, scope)?, &type_of(&to.field("", true))?))
+            }
             Expr::Cast(c) => {
-                let (from, to) = (of(&c.expr)?, c.field.data_type());
+                let (from, to) = (of(&c.expr)?, &c.field);
                 let input = self.expression_unchecked(&c.expr, scope)?;
-                if from == *to || is_text(&from) && is_text(to) {
+                let (from_type, to_type) = (Type::try_from(&from), Type::try_from(to.as_ref()));
+                let (Ok(from_type), Ok(to_type)) = (from_type, to_type) else {
+                    return unsupported(format!("a cast of {} to {}", from.data_type(), to.data_type()));
+                };
+                if from_type == to_type {
                     return Ok(input);
                 }
-                if !casts_alike_everywhere(&from, to) {
-                    return unsupported(format!("a cast of {from} to {to}"));
+                if !casts_alike_everywhere(&from_type, &to_type) {
+                    return unsupported(format!("a cast of {from_type} to {to_type}"));
                 }
                 Ok(cast(input, &type_of(to)?))
             }
@@ -685,8 +733,15 @@ impl<'a> Writer<'a> {
     }
 }
 
-fn type_of(data_type: &DataType) -> Result<Json> {
-    substrait(data_type).or_else(|_| unsupported(format!("the type {data_type}")))
+fn place_in(column: &Column, scope: &Scope) -> Result<Json> {
+    match scope.place {
+        Some(place) => place(column),
+        None => Ok(field(scope.schema.index_of_column(column)?)),
+    }
+}
+
+fn type_of(field: &Field) -> Result<Json> {
+    substrait(field).or_else(|_| unsupported(format!("the type {}", field.data_type())))
 }
 
 fn place_of(names: &[String], name: &str) -> Result<Json> {
@@ -698,21 +753,24 @@ fn scope_of(input: &LogicalPlan) -> Scope<'_> {
     Scope { place: None, schema: input.schema() }
 }
 
-fn require_same_type(left: &DataType, right: &DataType) -> Result<()> {
-    if left == right || is_text(left) && is_text(right) {
-        return Ok(());
+fn require_same_type(left: &Field, right: &Field) -> Result<()> {
+    match (Type::try_from(left), Type::try_from(right)) {
+        (Ok(left), Ok(right)) if left == right => Ok(()),
+        _ => unsupported(format!("{} beside {}", left.data_type(), right.data_type())),
     }
-    unsupported(format!("{left} beside {right}"))
 }
 
 /// A cast that fails on no value, and gives the same one everywhere.
-fn casts_alike_everywhere(from: &DataType, to: &DataType) -> bool {
-    use DataType::{Float32, Float64, Int8, Int16, Int32, Int64};
-    let whole = |t: &DataType| [Int8, Int16, Int32, Int64].iter().position(|i| i == t);
+fn casts_alike_everywhere(from: &Type, to: &Type) -> bool {
+    let signed = [Int::I8, Int::I16, Int::I32, Int::I64];
+    let whole = |of: &Type| match of {
+        Type::Int(int) => signed.iter().position(|i| i == int),
+        _ => None,
+    };
     match (whole(from), whole(to)) {
         (Some(from), Some(to)) => from < to,
-        (Some(_), None) => *to == Float64 || is_text(to),
-        _ => *from == Float32 && *to == Float64,
+        (Some(_), None) => *to == Type::Float(Float::F64) || *to == Type::Text,
+        _ => *from == Type::Float(Float::F32) && *to == Type::Float(Float::F64),
     }
 }
 
@@ -741,41 +799,21 @@ fn shift(node: &mut Json, offset: usize) {
     }
 }
 
-fn literal(value: &ScalarValue) -> Result<Json> {
+/// `metadata` labels it as its type, where its Arrow type alone does not tell it.
+fn literal(value: &ScalarValue, metadata: Option<&FieldMetadata>) -> Result<Json> {
     let data_type = value.data_type();
+    let field = Field::new("", data_type.clone(), true);
+    let field = match metadata {
+        Some(metadata) => field.with_metadata(metadata.to_hashmap()),
+        None => field,
+    };
     if value.is_null() {
-        return Ok(json!({ "literal": { "null": type_of(&data_type)? } }));
+        return Ok(json!({ "literal": { "null": type_of(&field)? } }));
     }
-    let plain = |kind: &str, value: Json| Ok(json!({ "literal": { kind: value } }));
-    match value {
-        ScalarValue::Boolean(Some(v)) => plain("boolean", (*v).into()),
-        ScalarValue::Int8(Some(v)) => plain("i8", (*v).into()),
-        ScalarValue::Int16(Some(v)) => plain("i16", (*v).into()),
-        ScalarValue::Int32(Some(v)) => plain("i32", (*v).into()),
-        ScalarValue::Int64(Some(v)) => plain("i64", v.to_string().into()),
-        ScalarValue::Date32(Some(v)) => plain("date", (*v).into()),
-        ScalarValue::Float32(Some(v)) if v.is_finite() => plain("fp32", (*v).into()),
-        ScalarValue::Float64(Some(v)) if v.is_finite() => plain("fp64", (*v).into()),
-        ScalarValue::Utf8(Some(v)) | ScalarValue::LargeUtf8(Some(v)) | ScalarValue::Utf8View(Some(v)) => Ok(text(v)),
-        ScalarValue::Float32(Some(v)) => Ok(cast(text(v.to_string()), &type_of(&data_type)?)),
-        ScalarValue::Float64(Some(v)) => Ok(cast(text(v.to_string()), &type_of(&data_type)?)),
-        ScalarValue::Binary(Some(v)) | ScalarValue::LargeBinary(Some(v)) | ScalarValue::BinaryView(Some(v)) => {
-            let escaped: String = v.iter().map(|byte| format!("\\x{byte:02X}")).collect();
-            Ok(cast(text(escaped), &type_of(&data_type)?))
-        }
-        ScalarValue::Decimal128(..)
-        | ScalarValue::UInt8(_)
-        | ScalarValue::UInt16(_)
-        | ScalarValue::UInt32(_)
-        | ScalarValue::UInt64(_)
-        | ScalarValue::TimestampSecond(_, None)
-        | ScalarValue::TimestampMillisecond(_, None)
-        | ScalarValue::TimestampMicrosecond(_, None)
-        | ScalarValue::TimestampNanosecond(_, None) => {
-            let written = array_value_to_string(&value.to_array()?, 0)?;
-            Ok(cast(text(written.replace('T', " ")), &type_of(&data_type)?))
-        }
-        _ => unsupported(format!("a {data_type} literal")),
+    let of = Type::try_from(&field).ok();
+    match of.map(|of| Ok::<_, DataFusionError>(constant(&of, &value.to_array()?))).transpose()?.flatten() {
+        Some(constant) => Ok(constant),
+        None => unsupported(format!("a {data_type} literal")),
     }
 }
 
@@ -806,6 +844,6 @@ pub fn refuse_if_errors_could_reveal_hidden_rows(plan: &LogicalPlan, beside: &[&
 pub fn read_statement(plan: &LogicalPlan, tables: &Tables, calls: &Calls) -> Result<Statement> {
     refuse_if_errors_could_reveal_hidden_rows(plan, &[])?;
     let mut writer = Writer::new(tables, calls);
-    let relation = writer.relation(plan)?;
+    let relation = writer.served_relation(plan)?;
     writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
 }

@@ -1,10 +1,11 @@
 //! Reads the client's relations and expressions as DataFusion's. A relation that is not served is refused, and so is a
 //! table the client may not name: what is not listed here cannot be reached.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
@@ -19,8 +20,8 @@ use datafusion::logical_expr::{
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_read_rel, from_scalar_function, from_substrait_rel,
-    from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts, from_substrait_type,
+    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_read_rel, from_scalar_function,
+    from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
 use datafusion_substrait::substrait::proto::expression::ScalarFunction;
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
@@ -37,10 +38,12 @@ use crate::like;
 use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
+use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::types::{self, Column, Columns};
+use n6k_fusion_core::types::{self, Column, Columns, TypeError};
+use n6k_fusion_core::unsupported;
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
@@ -127,6 +130,7 @@ impl<'a> Reader<'a> {
         };
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
+        unsupported::refuse_any(logical.schema())?;
         let logical = like::plan_backslashed(logical)?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
@@ -134,6 +138,7 @@ impl<'a> Reader<'a> {
     /// An expression over the columns of `schema`.
     pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
         let expr = self.consume_expression(expression, schema).await?;
+        unsupported::check_expr(&expr, schema)?;
         check_calls(&expr, schema, self.database)?;
         let expr = like::expr_backslashed(expr)?.data;
         Ok(aligned_expr(expr.unalias(), schema)?.data)
@@ -145,10 +150,10 @@ impl<'a> Reader<'a> {
 
     fn seam(&self, seam: &extension::Seam<Type>) -> Result<LogicalPlan> {
         let columns = seam.types.iter().enumerate().map(|(i, given)| {
-            let held = Field::new("", from_substrait_type(self, given, &[], &mut 0)?, true);
-            let data_type = types::Type::try_from(&held)
+            let held = field_from_substrait_type(self, given, &[], &mut 0)?;
+            let data_type = types::Type::try_from(held.as_ref())
                 .map_err(|e| ProviderError::of(ErrorKind::NotImplemented, e.to_string()))?;
-            Ok(Column { name: format!("c{i}"), data_type, nullable: true })
+            Ok(Column::new(format!("c{i}"), data_type, true))
         });
         let rows = Arc::new(Seam::new(seam.id, Columns::new(columns.collect::<Result<_>>()?)));
         self.progress().seams.push(Arc::clone(&rows));
@@ -212,6 +217,36 @@ impl<'a> Reader<'a> {
         let is_first = col(datafusion::common::Column::from_name(number.schema_name().to_string())).eq(lit(1_u64));
         let columns = schema.columns().into_iter().map(Expr::Column);
         LogicalPlanBuilder::from(input).window([number])?.filter(is_first)?.project(columns)?.build()
+    }
+
+    /// `read` with the table's own type for each column the client has another name for; `None` if there are none.
+    fn with_own_types(&self, read: &ReadRel) -> Result<Option<ReadRel>> {
+        let (Some(ReadType::NamedTable(table)), Some(session)) = (&read.read_type, self.session) else {
+            return Ok(None);
+        };
+        let found = match &table.names[..] {
+            [schema, table] => session.find(None, schema, table),
+            [catalog, schema, table] => session.find(Some(catalog), schema, table),
+            _ => None,
+        };
+        let Some((_, table)) = found else {
+            return Ok(None);
+        };
+        let mut with = read.clone();
+        let Some(schema) = &mut with.base_schema else {
+            return Ok(None);
+        };
+        let mut changed = false;
+        for (name, given) in schema.names.iter().zip(schema.r#struct.iter_mut().flat_map(|of| &mut of.types)) {
+            let Some(own) = table.columns.get(name).map(|column| &column.data_type) else { continue };
+            let Some(called) = to_client(own) else { continue };
+            let held = field_from_substrait_type(self, given, &[], &mut 0)?;
+            if types::Type::try_from(held.as_ref()).is_ok_and(|given| given == called) {
+                *given = serde_json::from_value(readable(own)).map_err(|e| invalid(e.to_string()))?;
+                changed = true;
+            }
+        }
+        Ok(changed.then_some(with))
     }
 
     /// `read` with the table's `ROW_ID`, which its schema leaves out; `None` unless it projects the place after the last
@@ -306,6 +341,20 @@ impl SubstraitConsumer for Reader<'_> {
 
     async fn consume_scalar_function(&self, call: &ScalarFunction, schema: &DFSchema) -> Result<Expr> {
         let name = self.get_extensions().functions.get(&call.function_reference).cloned().unwrap_or_default();
+        let function = name.split(':').next().unwrap_or(&name);
+        for option in call.options.iter().filter(|o| o.name.starts_with("compat_") && o.name != like::ESCAPE) {
+            let (option, preference) = (&option.name, &option.preference);
+            match honours(option, function, preference) {
+                Some(true) => {}
+                Some(false) => {
+                    let preference = preference.join(", ");
+                    return Err(DataFusionError::NotImplemented(format!(
+                        "n6k-fusion does not do {option} {preference}"
+                    )));
+                }
+                None => return Err(invalid(format!("{function} takes no option {option:?}"))),
+            }
+        }
         let escape = like::escape_of(&name, call)?;
         Ok(match from_scalar_function(self, call, schema).await? {
             Expr::Like(mut like) if escape.is_some() => {
@@ -318,7 +367,7 @@ impl SubstraitConsumer for Reader<'_> {
 
     async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {
         self.progress().size.parts += 1;
-        from_substrait_rex(self, expression, schema).await
+        constant(from_substrait_rex(self, expression, schema).await?)
     }
 
     async fn consume_read(&self, read: &ReadRel) -> Result<LogicalPlan> {
@@ -333,6 +382,8 @@ impl SubstraitConsumer for Reader<'_> {
             Some(ReadType::IcebergTable(_)) => return Err(refused("an icebergTable relation")),
             None => return Err(invalid("a read names no table")),
         }
+        let own = self.with_own_types(read)?;
+        let read = own.as_ref().unwrap_or(read);
         match Self::with_row_id(read) {
             Some(read) => from_read_rel(self, &read).await,
             None => from_read_rel(self, read).await,
@@ -366,9 +417,22 @@ impl SubstraitConsumer for Reader<'_> {
         }
     }
 
+    /// What a type's Arrow form alone does not tell, such as that 16 bytes are a uuid.
+    fn consume_type_metadata(&self, of: &Type) -> Result<Option<HashMap<String, String>>> {
+        let Some(Kind::UserDefined(named)) = &of.kind else {
+            return Ok(None);
+        };
+        let Some(Ok(of)) = crate::types::of_named(named) else {
+            return Ok(None);
+        };
+        let labelled = of.field("", true);
+        Ok((!labelled.metadata().is_empty())
+            .then(|| labelled.metadata().iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
+    }
+
     fn consume_user_defined_type(&self, named: &UserDefined) -> Result<DataType> {
         let of = crate::types::of_named(named).ok_or_else(|| invalid("a type of its own without a name"))?;
-        Ok(DataType::from(&of?))
+        Ok(of?.storage())
     }
 
     fn push_outer_schema(&self, schema: Arc<DFSchema>) {
@@ -382,6 +446,23 @@ impl SubstraitConsumer for Reader<'_> {
     fn get_outer_schema(&self, steps_out: usize) -> Option<Arc<DFSchema>> {
         self.inner.get_outer_schema(steps_out)
     }
+}
+
+/// The client says most constants as a cast of their text, which DataFusion reads otherwise than it writes them.
+fn constant(expr: Expr) -> Result<Expr> {
+    let Expr::Cast(cast) = &expr else {
+        return Ok(expr);
+    };
+    let (Expr::Literal(ScalarValue::Utf8(Some(text)), _), Ok(of)) =
+        (&*cast.expr, types::Type::try_from(cast.field.as_ref()))
+    else {
+        return Ok(expr);
+    };
+    let value = of.read_constant(text).map_err(|error| match error {
+        TypeError::NoConstant(_) => ProviderError::of(ErrorKind::NotImplemented, error.to_string()),
+        error => error.into(),
+    })?;
+    Ok(of.literal(ScalarValue::try_from_array(&value, 0)?))
 }
 
 /// `plan` with its columns called `names`. DataFusion would have names for a struct's fields too, which its type says.

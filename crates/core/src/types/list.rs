@@ -32,7 +32,7 @@ impl Definition for Box<Type> {
     }
 
     fn arrow(&self) -> DataType {
-        DataType::List(Arc::new(Field::new("item", self.as_ref().into(), true)))
+        DataType::List(Arc::new(self.field("item", true)))
     }
 
     fn name(&self) -> String {
@@ -80,5 +80,14 @@ impl Definition for Box<Type> {
 
     fn widens_to(&self, wider: &Type) -> bool {
         matches!(wider, Type::List(wider) if self.as_ref().widens_to(wider))
+    }
+
+    /// Its items may.
+    fn rounds(&self) -> bool {
+        true
+    }
+
+    fn is_comparable(&self) -> bool {
+        self.definition().is_comparable()
     }
 }

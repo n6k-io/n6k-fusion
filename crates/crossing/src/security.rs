@@ -77,7 +77,12 @@ fn check_types(expr: &Expr) -> Result<(), LinkError> {
     expr.apply(|e| {
         let found = match e {
             Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => Type::try_from(field.as_ref()),
-            Expr::Literal(value, _) => Type::try_from(&Field::new("", value.data_type(), true)),
+            Expr::Literal(value, labelled) => {
+                let field = Field::new("", value.data_type(), true);
+                Type::try_from(
+                    &labelled.as_ref().map_or_else(|| field.clone(), |l| field.clone().with_metadata(l.to_hashmap())),
+                )
+            }
             _ => return Ok(TreeNodeRecursion::Continue),
         };
         unsupported = found.map(drop);

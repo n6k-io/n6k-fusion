@@ -1,7 +1,7 @@
 //! Requests: what the catalog holds, and RPCs.
 
 use super::*;
-use n6k_fusion_core::types::Type;
+use n6k_fusion_core::types::{Type, UNSUPPORTED_NAME};
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
 fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
@@ -281,7 +281,7 @@ impl Connection {
                     Some(table) => vec![
                         encode(
                             vec![("t", FT_RESP_SCHEMA.into()), ("id", id.into()), ("ns", ns.into())],
-                            &table.columns.ipc(),
+                            &crate::types::ipc(&table.columns),
                         ),
                         resp_end(id, ns),
                     ],
@@ -304,7 +304,9 @@ impl Connection {
                             "the args of HAS_FUNCTION are not all types",
                         )];
                     }
-                    let types = args.iter().map(|name| name.parse()).collect::<Result<Vec<Type>, _>>();
+                    // Such a column is held as its text: what it may be given to is checked where it is.
+                    let of = |name: &String| if name == UNSUPPORTED_NAME { Ok(Type::Text) } else { name.parse() };
+                    let types = args.iter().map(of).collect::<Result<Vec<Type>, _>>();
                     let exists = types.is_ok_and(|types| catalog.has_function(name, &types));
                     vec![encode(
                         vec![

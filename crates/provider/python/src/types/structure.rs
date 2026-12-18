@@ -9,14 +9,23 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use super::{InPython, in_python};
-use crate::column::{self, Cell, Kind, cell, wrong};
+use crate::column::{self, Cell, DECLARE, cell, wrong};
+use crate::kind::Kind;
 use crate::rows::{self, Values};
+
+pub static DICT: Kind = Kind {
+    name: "dict",
+    is: |value| Ok(value.is_instance_of::<PyDict>()),
+    declared: None,
+    told_by: |_| wrong(format!("its dicts do not tell the types of their fields: {DECLARE}")),
+    numpy: None,
+};
 
 impl InPython for Fields {
     /// A field that a dict lacks is NULL.
     fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
         let to = Type::Struct(self.clone());
-        let dicts = column::each(cells, &to, &[Kind::Dict], |_, dict| {
+        let dicts = column::each(cells, &to, &[&DICT], |_, dict| {
             let dict = dict.cast::<PyDict>()?.clone();
             for key in dict.keys() {
                 let key: Option<String> = key.extract().ok();

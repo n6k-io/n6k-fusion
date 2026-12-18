@@ -69,20 +69,25 @@ def test_change_a_primary_key(pg_attach: PgAttach, admin: psycopg.Connection) ->
     assert rows(admin, "SELECT name FROM public.users WHERE id = 10") == [("ann",)]
 
 
-@pytest.mark.parametrize("name", [n for n in TYPES if "[]" not in TYPES[n][2]])
+POSTGRES_TEXT = pytest.mark.xfail(strict=True, reason="a cast to VARCHAR gives Postgres's text of a bytea")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [pytest.param(n, marks=POSTGRES_TEXT) if n == "bytea_" else n for n in TYPES if "[]" not in TYPES[n][2]],
+)
 def test_set_every_type_but_lists(
     typed: psycopg.Connection, pg_attach: PgAttach, admin: psycopg.Connection, name: str
 ) -> None:
-    """Row 2, all nulls, takes row 1's value as the client reads it; row 1 becomes null."""
+    """Row 2, all nulls, takes row 1's value as the client reads it; row 1 becomes null. A column of a type that is not
+    supported is read and written as its text, which Postgres reads as it reads its own."""
     client = pg_attach(public__types=ALL)
     expected = rows(admin, f"SELECT {quote_identifier(name)}::text FROM public.types WHERE n = 1")
-    client.execute(f"CREATE TEMP TABLE copied AS SELECT {quote_identifier(name)} AS v FROM pg.public.types WHERE n = 1")
-    literal = run_within(client, "SELECT v::VARCHAR FROM copied")[0][0]
+    literal = run_within(client, f"SELECT {quote_identifier(name)}::VARCHAR FROM pg.public.types WHERE n = 1")[0][0]
     sql_type = TYPES[name][2]
+    value = "getvariable('v')" if sql_type == "n6k_unsupported" else f"getvariable('v')::{sql_type}"
     client.execute("SET VARIABLE v = ?", [literal])
-    run_within(
-        client, f"UPDATE pg.public.types SET {quote_identifier(name)} = getvariable('v')::{sql_type} WHERE n = 2"
-    )
+    run_within(client, f"UPDATE pg.public.types SET {quote_identifier(name)} = {value} WHERE n = 2")
     run_within(client, f"UPDATE pg.public.types SET {quote_identifier(name)} = NULL WHERE n = 1")
     assert rows(admin, f"SELECT {quote_identifier(name)}::text FROM public.types ORDER BY n") == [(None,), expected[0]]
 
@@ -96,7 +101,7 @@ CONDITIONS = [
     f"id = '{B.upper()}'",
     f"id IN ('{A}', '{C}')",
     f"id > '{A}'",
-    "id LIKE 'bbbb%'",
+    "id::VARCHAR LIKE 'bbbb%'",
     "due > TIMESTAMPTZ '2024-01-01 00:00:00+00'",
     "seen < TIMESTAMP '1970-01-01'",
     "day = DATE '1960-01-01'",

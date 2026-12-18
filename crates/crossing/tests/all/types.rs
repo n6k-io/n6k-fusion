@@ -4,19 +4,20 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, StringArray, StructArray, Time64MicrosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DurationMillisecondArray, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, ListArray, NullArray,
+    StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
+use datafusion::arrow::datatypes::{DataType, Field, IntervalMonthDayNano, Schema, SchemaRef, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::Result;
 use datafusion::logical_expr::Expr;
 use n6k_fusion_core::database::{Inserter, TableInfo};
 use n6k_fusion_core::store::{ScannedRows, Store};
+use n6k_fusion_core::types::Columns;
 use n6k_fusion_testing::client::{Client, ipc};
 use n6k_fusion_testing::memory::info;
 use n6k_fusion_testing::plans::{self, Functions, captured, field, filter, literal, nullable_type};
@@ -94,10 +95,21 @@ fn cases() -> Vec<Case> {
             "1970-01-01 00:00:00.000000001",
         ),
         case(nullable_type("timestampTz"), Arc::new(zoned), "1970-01-01 00:00:01.000001+00"),
+        case(
+            named("INTERVAL"),
+            Arc::new(DurationMillisecondArray::from(vec![Some(86_401_000), None])),
+            "1 day 00:00:01",
+        ),
+        Case { named: named("INTERVAL"), held: intervals(), text: None },
+        Case { named: named("\"NULL\""), held: Arc::new(NullArray::new(2)), text: None },
         Case { named: list_of(named("UBIGINT")), held: Arc::new(unsigned), text: None },
         Case { named: structure.clone(), held: Arc::new(structs), text: None },
         Case { named: list_of(structure), held: Arc::new(of_structs), text: None },
     ]
+}
+
+fn intervals() -> ArrayRef {
+    Arc::new(IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(1, 2, 3000)), None]))
 }
 
 /// `main.held (v)`
@@ -132,7 +144,8 @@ impl Store for Holds {
 
     async fn scan(&self, _: &str, _: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
         let wanted: Vec<usize> = columns.iter().map(|c| self.held.schema().index_of(c).unwrap()).collect();
-        Ok(vec![self.held.project(&wanted)?].into())
+        let served = Columns::of_table(&self.held.schema()).fit(&self.held)?;
+        Ok(vec![served.project(&wanted)?].into())
     }
 
     fn inserter(&self, _: &str, _: &str) -> Option<Arc<dyn Inserter>> {
@@ -225,13 +238,75 @@ fn inserted_value_that_does_not_fit_is_refused() {
 }
 
 #[test]
+fn interval_constant_is_read() {
+    run(async {
+        let held = intervals();
+        let (mut client, _) = client_of(&held).await;
+        let constant = cast(literal("string", "1 month 2 days 00:00:00.000003"), &named("INTERVAL"));
+        let select = plans::select(read(&named("INTERVAL")), 1, &[constant]);
+        let rows = client.alone(1, &plans::query(select, 1)).await.unwrap();
+        assert_eq!(rows[0].column(0).slice(0, 1).as_ref(), held.slice(0, 1).as_ref());
+    });
+}
+
+#[test]
+fn intervals_are_not_compared() {
+    run(async {
+        let (mut client, _) = client_of(&intervals()).await;
+        let mut functions = Functions::default();
+        let constant = cast(literal("string", "1 day"), &named("INTERVAL"));
+        let equal = functions.call("equal", "bool", &[field(0), constant]);
+        let filtered = filter(read(&named("INTERVAL")), equal);
+        let sorted = json!({ "sort": { "input": read(&named("INTERVAL")), "sorts": [
+            { "expr": field(0), "direction": "SORT_DIRECTION_ASC_NULLS_LAST" }
+        ] } });
+        for relation in [filtered, sorted] {
+            let error = client.alone(1, &functions.declared_in(plans::query(relation, 1))).await.unwrap_err();
+            assert!(error.contains("INTERVAL values cannot be compared"), "{error}");
+        }
+    });
+}
+
+#[test]
+fn unsupported_type_of_a_source_that_runs_nothing_is_only_tested_for_null() {
+    run(async {
+        let held = datafusion::arrow::compute::cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16);
+        let (mut client, inserted) = client_of(&held.unwrap()).await;
+        let text = nullable_type("string");
+        let bare = client.alone(1, &plans::query(read(&text), 1)).await.unwrap_err();
+        let cast_here = plans::select(read(&text), 1, &[cast(field(0), &text)]);
+        let cast_here = client.alone(1, &plans::query(cast_here, 1)).await.unwrap_err();
+        for error in [bare, cast_here] {
+            assert!(error.contains("column \"v\": Float16 is not a type n6k-fusion supports"), "{error}");
+        }
+        let mut functions = Functions::default();
+        let is_null = functions.call("is_null", "bool", &[field(0)]);
+        let select = functions.declared_in(plans::query(plans::select(read(&text), 1, &[is_null]), 1));
+        let rows = client.alone(1, &select).await.unwrap();
+        let expected: ArrayRef = Arc::new(BooleanArray::from(vec![false, true]));
+        assert_holds(&rows, &expected, &text);
+
+        let mut insert = async |values: Vec<Option<&str>>| {
+            let sent: ArrayRef = Arc::new(StringArray::from(values));
+            let link = client.link(1, None);
+            client.insert_with(link, &insert(&text), &ipc(&Holds::new(&sent).held));
+            client.reply(link).await?;
+            client.end(link, "COMMIT").await
+        };
+        assert!(insert(vec![Some("2.5")]).await.unwrap_err().contains("column \"v\": Float16 is not a type"));
+        insert(vec![None]).await.unwrap();
+        assert_eq!(inserted.lock().unwrap().len(), 1);
+    });
+}
+
+#[test]
 fn struct_literals_are_refused() {
     run(async {
         let (mut client, _) = client_of(&(Arc::new(Int64Array::from(vec![1])) as _)).await;
         let constant = cast(literal("string", "{'a': 1}"), &named("STRUCT(a INTEGER)"));
         let select = plans::select(read(&nullable_type("i64")), 1, &[constant]);
         let error = client.alone(1, &plans::query(select, 1)).await.unwrap_err();
-        assert!(error.contains("does not serve struct literals yet"), "{error}");
+        assert!(error.contains("does not serve STRUCT(\"a\" INTEGER) constants yet"), "{error}");
     });
 }
 
@@ -260,6 +335,31 @@ fn others_are_refused_by_name() {
             let insert = client.reply(link).await.unwrap_err();
             for error in [read, insert] {
                 assert!(error.contains(name) && error.contains("is not a type n6k-fusion supports"), "{name}: {error}");
+            }
+        }
+    });
+}
+
+#[test]
+fn json_compared_by_its_value_is_refused() {
+    run(async {
+        let held: ArrayRef = Arc::new(StringArray::from(vec![Some("1"), None]));
+        let (mut client, _) = client_of(&held).await;
+        let refused = [
+            ("equal", "compat_json_compare", "value", "does not do compat_json_compare value"),
+            ("like", "compat_json_compare", "text", "like takes no option \"compat_json_compare\""),
+            ("equal", "compat_other", "text", "equal takes no option \"compat_other\""),
+        ];
+        for (function, option, preference, refusal) in
+            [[("equal", "compat_json_compare", "text", "")].as_slice(), &refused].concat()
+        {
+            let mut functions = Functions::default();
+            let mut call = functions.call(function, "bool", &[field(0), literal("string", "1")]);
+            call["scalarFunction"]["options"] = json!([{ "name": option, "preference": [preference] }]);
+            let plan = functions.declared_in(plans::query(filter(read(&nullable_type("string")), call), 1));
+            match client.alone(1, &plan).await {
+                Ok(rows) => assert!(refusal.is_empty(), "{function} {option} {preference}: {rows:?}"),
+                Err(error) => assert!(!refusal.is_empty() && error.contains(refusal), "{function} {option}: {error}"),
             }
         }
     });

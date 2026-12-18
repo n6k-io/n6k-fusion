@@ -15,12 +15,14 @@ fn invalid(message: impl Into<String>) -> DataFusionError {
     ProviderError::of(ErrorKind::Other, message)
 }
 
+pub const ESCAPE: &str = "compat_escape";
+
 /// The escape character `call` states, of the function `name`.
 pub fn escape_of(name: &str, call: &ScalarFunction) -> Result<Option<char>> {
     let name = name.split(':').next().unwrap_or(name);
     let mut escape = None;
-    for option in call.options.iter().filter(|option| option.name.starts_with("compat_")) {
-        if option.name != "compat_escape" || !LIKES.contains(&name) {
+    for option in call.options.iter().filter(|option| option.name == ESCAPE) {
+        if !LIKES.contains(&name) {
             return Err(invalid(format!("{name} takes no option {:?}", option.name)));
         }
         let mut chars = match &option.preference[..] {
@@ -107,7 +109,6 @@ mod tests {
         assert_eq!(escape_of("like", &with(&[("case_sensitivity", &["CASE_SENSITIVE"])])).unwrap(), None);
         for (name, options) in [
             ("upper", &[("compat_escape", &["!"][..])][..]),
-            ("like", &[("compat_other", &["!"])]),
             ("like", &[("compat_escape", &["!!"])]),
             ("like", &[("compat_escape", &[])]),
             ("like", &[("compat_escape", &["!", "#"])]),

@@ -269,15 +269,14 @@ A, B, C = (f"{c * 8}-{c * 4}-4{c * 3}-8{c * 3}-{c * 12}" for c in "abc")
 
 TASKS = f"""
 SET client_min_messages = warning;
-CREATE EXTENSION IF NOT EXISTS citext;
 DROP TABLE IF EXISTS public.tasks, public.notes, public.other;
 DROP TYPE IF EXISTS public.n6k_priority;
 CREATE TYPE public.n6k_priority AS ENUM ('low', 'medium', 'high');
 CREATE TABLE public.tasks (
-    n integer, id uuid PRIMARY KEY, priority public.n6k_priority, email citext, due timestamptz,
+    n integer, id uuid PRIMARY KEY, priority public.n6k_priority, email text, due timestamptz,
     cost numeric(10,2), day date, hour time, seen timestamp
 );
-CREATE TABLE public.notes (n integer, task uuid, email citext, priority public.n6k_priority);
+CREATE TABLE public.notes (n integer, task uuid, email text, priority public.n6k_priority);
 INSERT INTO public.tasks VALUES
     (1, '{A}', 'low', 'Ann@x', '2024-01-01 00:00+00', 1.10, '2024-01-01', '01:00', '2024-01-01 00:00'),
     (2, '{B}', 'medium', 'ann@x', '2024-01-01 00:00:00.000001+00', 2.20, '1960-01-01', '02:00', '1960-01-01 00:00'),
@@ -301,25 +300,25 @@ TYPES: dict[str, tuple[str, str, str, str | None]] = {
     "text_": ("text", "'a\\b''c'", "VARCHAR", None),
     "varchar_": ("varchar(20)", "'v'", "VARCHAR", None),
     "char_": ("char(5)", "'ab'", "VARCHAR", "text"),
-    "uuid_": ("uuid", "'A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11'", "VARCHAR", "text"),
+    "uuid_": ("uuid", "'A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11'", "UUID", None),
     "bytea_": ("bytea", r"'\x00ff10'", "BLOB", None),
     "date_": ("date", "'2024-02-29'", "DATE", None),
     "time_": ("time", "'23:59:59.123456'", "TIME", None),
     "timestamp_": ("timestamp", "'2024-02-29 12:34:56.789012'", "TIMESTAMP", None),
     "timestamptz_": ("timestamptz", "'2024-02-29 12:34:56.789012+05'", "TIMESTAMP WITH TIME ZONE", None),
-    "interval_": ("interval", "'1 mon 2 days 03:00'", "VARCHAR", "text"),
-    "json_": ("json", """'{"a": [1, null]}'""", "VARCHAR", "text"),
-    "jsonb_": ("jsonb", """'{"b": "x''y"}'""", "VARCHAR", "text"),
-    "enum_": ("n6k_level", "'high'", "VARCHAR", "text"),
-    "citext_": ("citext", "'MiXed'", "VARCHAR", "text"),
-    "range_": ("int4range", "'[1,5)'", "VARCHAR", "text"),
-    "inet_": ("inet", "'10.0.0.1/8'", "VARCHAR", "text"),
+    "interval_": ("interval", "'1 mon 2 days 03:00'", "INTERVAL", None),
+    "json_": ("json", """'{"a": [1, null]}'""", "JSON", "text"),
+    "jsonb_": ("jsonb", """'{"b": "x''y"}'""", "JSON", "text"),
+    "enum_": ("n6k_level", "'high'", "ENUM('low', 'medium', 'high')", None),
+    "citext_": ("citext", "'MiXed'", "n6k_unsupported", "text"),
+    "range_": ("int4range", "'[1,5)'", "n6k_unsupported", "text"),
+    "inet_": ("inet", "'10.0.0.1/8'", "n6k_unsupported", "text"),
     "domain_": ("n6k_positive", "7", "INTEGER", "integer"),
     "int_array": ("integer[]", "'{1,NULL,3}'", "INTEGER[]", None),
     "text_array": ("text[]", """'{a,"b,c",NULL}'""", "VARCHAR[]", None),
     "empty_array": ("bigint[]", "'{}'", "BIGINT[]", None),
     "numeric_array": ("numeric(6,2)[]", "'{1.25,-3.5}'", "DECIMAL(6,2)[]", None),
-    "enum_array": ("n6k_level[]", "'{low,high}'", "VARCHAR", "text"),
+    "enum_array": ("n6k_level[]", "'{low,high}'", "n6k_unsupported", "text"),
     'odd "na\\me': ("integer", "5", "INTEGER", None),
-    'odd "ca\\st': ("n6k_level", "'low'", "VARCHAR", "text"),
+    'odd "ca\\st': ("n6k_level", "'low'", "ENUM('low', 'medium', 'high')", None),
 }

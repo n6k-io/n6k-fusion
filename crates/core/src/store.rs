@@ -420,6 +420,7 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
         kept: Vec::new(),
     });
     let all: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+    check_sets(&table, &write.action)?;
     let merges = matches!(write.action, Action::Merge(_));
     let mut given = None;
     let whens = match write.action {
@@ -518,6 +519,29 @@ async fn write<S: Store>(store: &S, held: &Held, write: Write) -> Result<Output>
     Ok(answer)
 }
 
+/// An error if `action` sets a column whose type is not supported. A client sets those it was given no value for to NULL.
+fn check_sets(table: &TableInfo, action: &Action) -> Result<()> {
+    let sets: Vec<_> = match action {
+        Action::Update(set) => vec![set],
+        Action::Merge(whens) => whens
+            .iter()
+            .filter_map(|when| match &when.then {
+                Then::Insert(set) | Then::Update(set) => Some(set),
+                Then::Delete | Then::Nothing => None,
+            })
+            .collect(),
+        Action::Insert(_) | Action::Delete => return Ok(()),
+    };
+    let is_null = |value: &Expr| match value {
+        Expr::Cast(cast) => matches!(&*cast.expr, Expr::Literal(value, _) if value.is_null()),
+        value => matches!(value, Expr::Literal(value, _) if value.is_null()),
+    };
+    for (name, _) in sets.into_iter().flatten().filter(|(_, value)| !is_null(value)) {
+        table.columns.get(name).map_or(Ok(()), |column| column.writable())?;
+    }
+    Ok(())
+}
+
 /// The rows an INSERT gives `columns` of, with nulls for the rest.
 fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option<Rows>) -> Result<Vec<RecordBatch>> {
     let given = match source {
@@ -530,10 +554,13 @@ fn fill_missing_with_nulls(table: &TableInfo, columns: &[String], source: Option
     let whole = |batch: RecordBatch| {
         let values = table.columns.iter().map(|column| match columns.iter().position(|c| *c == column.name) {
             Some(i) => {
-                let fitted = column.data_type.fit(batch.column(i));
+                if batch.column(i).logical_null_count() < batch.num_rows() {
+                    column.writable()?;
+                }
+                let fitted = column.data_type.fit_of(batch.schema_ref().field(i), batch.column(i));
                 Ok(fitted.map_err(|error| ColumnError { column: column.name.clone(), error })?)
             }
-            None => Ok(new_null_array(&(&column.data_type).into(), batch.num_rows())),
+            None => Ok(new_null_array(&column.data_type.storage(), batch.num_rows())),
         });
         let values = values.collect::<Result<Vec<_>>>()?;
         let count = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{cast, concat_batches, filter_record_batch};
-use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Column as Named, DFSchema, TableReference};
 use datafusion::error::{DataFusionError, Result};
@@ -93,7 +93,7 @@ impl Target<'_> {
     fn answer_columns(&self, merges: bool) -> Columns {
         let mut columns: Vec<_> = self.table.columns.iter().cloned().collect();
         if merges {
-            columns.push(types::Column { name: MERGE_ACTION.to_owned(), data_type: Type::Text, nullable: true });
+            columns.push(types::Column::new(MERGE_ACTION, Type::Text, true));
         }
         Columns::new(columns)
     }
@@ -101,7 +101,7 @@ impl Target<'_> {
 
 /// A source of rows that are sent, and how many columns it has.
 fn sent(schema: &SchemaRef) -> Result<(RowsFrom, usize)> {
-    let types = schema.fields().iter().map(|f| substrait(f.data_type())).collect::<Result<Vec<_>, _>>()?;
+    let types = schema.fields().iter().map(|f| substrait(f)).collect::<Result<Vec<_>, _>>()?;
     let width = types.len();
     Ok((RowsFrom::Sent(types), width))
 }
@@ -221,7 +221,7 @@ impl N6kDatabase {
         let source = match write.source {
             Some(Source::Plan(plan)) if !checked && refuse_if_errors_could_reveal_hidden_rows(&plan, &[]).is_ok() => {
                 let mut writer = Writer::new(&self.columns, &self.calls);
-                let relation = writer.relation(&plan)?;
+                let relation = writer.served_relation(&plan)?;
                 // An INSERT's source has a column for each it sets, and no more.
                 if relation.width == given.len() {
                     let source = (RowsFrom::Relation(relation.json), relation.width);
@@ -296,7 +296,7 @@ impl N6kDatabase {
             None => ((RowsFrom::Nowhere, 0), None, None),
             Some(Source::Plan(plan)) => {
                 refuse_if_errors_could_reveal_hidden_rows(plan, &expressions(write))?;
-                let relation = writer.relation(plan)?;
+                let relation = writer.served_relation(plan)?;
                 let fields = plan.schema().as_arrow().clone();
                 if relation.width != fields.fields().len() {
                     return refuse("a source of no columns".to_owned());
@@ -560,7 +560,7 @@ impl Slice {
                 let place = readable.index_of(key)?;
                 writer.call(
                     "equal",
-                    &DataType::Boolean,
+                    &Field::new("", DataType::Boolean, true),
                     vec![field_as(place, target.columns.get(place)), field(source + i)],
                 )
             });

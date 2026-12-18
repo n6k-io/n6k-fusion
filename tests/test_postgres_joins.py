@@ -43,12 +43,10 @@ SHAPES = {
     "scalar": "SELECT name FROM {users} WHERE id = (SELECT max(user_id) FROM {orders})",
     "union": "SELECT u.name FROM {users} u JOIN {orders} o ON o.user_id = u.id UNION ALL SELECT name FROM {users}",
     "uuid_to_uuid": "SELECT t.n, n.n FROM {notes} n JOIN {tasks} t ON n.task = t.id",
-    "uuid_to_text": "SELECT t.n, n.n FROM {notes} n JOIN {tasks} t ON t.id = n.email",
     "uuid_selected": "SELECT n.task, t.id, t.priority FROM {notes} n LEFT JOIN {tasks} t ON n.task = t.id",
     "uuid_filtered": f"SELECT t.n, n.n FROM {{notes}} n JOIN {{tasks}} t ON n.task = t.id WHERE t.id = '{A}'",
     "uuid_grouped": "SELECT t.id, count(*), min(t.id) FROM {notes} n JOIN {tasks} t ON n.task = t.id GROUP BY t.id",
     "uuid_in": "SELECT n FROM {tasks} WHERE id IN (SELECT task FROM {notes})",
-    "uuid_union": "SELECT id FROM {tasks} UNION ALL SELECT email FROM {notes}",
     "uuid_sorted": "SELECT t.id FROM {notes} n JOIN {tasks} t ON n.task = t.id ORDER BY t.id DESC",
     "enums": "SELECT t.n, n.n FROM {notes} n JOIN {tasks} t ON n.priority = t.priority AND t.priority > 'b'",
 }

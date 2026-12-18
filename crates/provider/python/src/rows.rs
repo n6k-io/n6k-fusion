@@ -89,7 +89,7 @@ impl PyRows {
         for (at, column) in self.columns.iter().enumerate() {
             let parts: Vec<&dyn Array> = self.batches.iter().map(|b| b.column(at).as_ref()).collect();
             let whole = match self.batches.as_slice() {
-                [] => datafusion::arrow::array::new_empty_array(&(&column.data_type).into()),
+                [] => datafusion::arrow::array::new_empty_array(&column.data_type.storage()),
                 [one] => Arc::clone(one.column(at)),
                 _ => concat(&parts).map_err(arrow_error)?,
             };

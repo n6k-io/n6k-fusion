@@ -18,6 +18,7 @@ use crate::context::Context;
 use crate::database::{Commits, Database, Grant, Problems, Rpc, TableInfo, Unservable};
 use crate::transaction::Transaction;
 use crate::types::Type;
+use crate::unsupported;
 use crate::write::{Output, Plan};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
@@ -40,6 +41,7 @@ impl Rows {
         let explain = |e: DataFusionError| format!("filter {sql:?}: {e}");
         let schema = Arc::new(DFSchema::try_from(table.columns.arrow().as_ref().clone()).map_err(explain)?);
         let expr = ctx.parse_sql_expr(&sql, &schema).map_err(explain)?;
+        unsupported::check_expr(&expr, &schema).map_err(explain)?;
         if has_placeholders(&expr) {
             return Ok(Self::Where { sql, expr, schema, bound: false });
         }

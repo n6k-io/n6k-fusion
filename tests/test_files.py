@@ -93,11 +93,13 @@ def test_bad_path_fails_at_opening(tmp_path: Path, server: Server, path: str, me
         wait_until_open(server)
 
 
-def test_unsupported_column_fails_at_opening(tmp_path: Path, server: Server) -> None:
-    write(tmp_path / "a.parquet", id=[1], where=pa.array([[("x", 1)]], pa.map_(pa.string(), pa.int64())))
-    with pytest.raises(ValueError, match='main.events.*column "where": Map.* is not a type n6k-fusion supports'):
-        server.add("d", Files({"main.events": tmp_path / "a.parquet"}, grants=EVERYTHING))
-        wait_until_open(server)
+def test_unsupported_column_is_not_read(tmp_path: Path, serve: Serve) -> None:
+    write(tmp_path / "a.parquet", id=[1], tenant=[1], half=pa.array([1.5], pa.float16()))
+    ask = serve(tmp_path / "a.parquet", OWN)
+    assert ask("SELECT id FROM d.main.events WHERE half IS NOT NULL") == [(1,)]
+    for sql in ["SELECT half FROM d.main.events", "SELECT half::VARCHAR FROM d.main.events"]:
+        with pytest.raises(duckdb.Error, match='column "half": Float16 is not a type n6k-fusion supports'):
+            ask(sql)
 
 
 def test_value_that_does_not_fit_is_an_error_only_where_it_is_seen(tmp_path: Path, serve: Serve) -> None:

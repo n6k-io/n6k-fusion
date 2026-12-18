@@ -181,6 +181,8 @@ NUMPY: dict[str, tuple[Any, str, list[Any]]] = {
     "days": (np.array(["2024-01-02", "NaT"], "M8[D]"), "DATE", [date(2024, 1, 2), None]),
     "months": (np.array(["2024-02"], "M8[M]"), "DATE", [date(2024, 2, 1)]),
     "microseconds": (np.array([NOON, None], "M8[us]"), "TIMESTAMP", [NOON, None]),
+    "lengths": (np.array([90, "NaT"], "m8[s]"), "INTERVAL", [timedelta(seconds=90), None]),
+    "timedeltas": (np.array([timedelta(1, 2, 3), None], object), "INTERVAL", [timedelta(1, 2, 3), None]),
     "masked": (np.ma.masked_array([1, 2], [False, True]), "BIGINT", [1, None]),
     "masked time": (
         np.ma.masked_array(np.array([NOON, NOON], "M8[us]"), [False, True]),
@@ -197,6 +199,20 @@ def test_numpy(database: PythonDatabase, db: duckdb.DuckDBPyConnection, name: st
     database.table("t", lambda: {"v": array})
     assert typed(db) == [sql]
     assert run_within(db, "SELECT v FROM db.t") == [(value,) for value in expected]
+
+
+def test_length_of_time_finer_than_a_client_holds_is_an_error(
+    database: PythonDatabase, db: duckdb.DuckDBPyConnection
+) -> None:
+    """A client holds microseconds: it would drop the rest without a word."""
+    database.table("t", lambda: pa.table({"id": [1, 2], "d": pa.array([1000, 1], pa.duration("ns"))}))
+    assert run_within(db, "SELECT d FROM db.t WHERE id = 1") == [(timedelta(microseconds=1),)]
+    with pytest.raises(duckdb.Error, match="column 1 of the result: a value does not fit exactly in a INTERVAL"):
+        run_within(db, "SELECT d FROM db.t")
+    held = pa.table({"id": [1], "i": pa.array([(0, 0, 1)], pa.month_day_nano_interval())})
+    database.table("u", lambda: held)
+    with pytest.raises(duckdb.Error, match="column 1 of the result: a value does not fit exactly in a INTERVAL"):
+        run_within(db, "SELECT i FROM db.u")
 
 
 def test_numpy_scalars_in_a_list(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:

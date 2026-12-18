@@ -418,15 +418,15 @@ fn served(plan: LogicalPlan) -> Result<LogicalPlan> {
             return Err(DataFusionError::Plan(format!("two of its columns are named {:?}", field.name())));
         }
         let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        let served = match field.data_type() {
+        let column = match field.data_type() {
             // A NULL on its own has no type.
-            DataType::Null => DataType::Int32,
-            _ => {
+            DataType::Null => cast(column, DataType::Int32),
+            held => {
                 let served = Type::try_from(field.as_ref());
-                DataType::from(&served.map_err(|error| ColumnError { column: field.name().clone(), error })?)
+                let served = served.map_err(|error| ColumnError { column: field.name().clone(), error })?;
+                if served.storage() == *held { column } else { served.cast(&served, column) }
             }
         };
-        let column = if served == *field.data_type() { column } else { cast(column, served) };
         Ok(column.alias(field.name()))
     });
     let columns = columns.collect::<Result<Vec<_>>>()?;

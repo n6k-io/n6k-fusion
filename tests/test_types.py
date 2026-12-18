@@ -16,6 +16,7 @@ NAMED: dict[str, tuple[pa.DataType, Any, str]] = {
     "TIMESTAMP_S": (pa.timestamp("s"), 1, "1970-01-01 00:00:01"),
     "TIMESTAMP_MS": (pa.timestamp("ms"), 1, "1970-01-01 00:00:00.001"),
     "TIMESTAMP_NS": (pa.timestamp("ns"), 1, "1970-01-01 00:00:00.000000001"),
+    "INTERVAL": (pa.duration("ms"), 86_401_000, "1 day 00:00:01"),
     "UBIGINT[]": (pa.list_(pa.uint64()), [2**64 - 1, None], "[18446744073709551615, NULL]"),
 }
 
@@ -40,10 +41,21 @@ def test_read_filtered_and_inserted(
     assert inserted[0]["v"].combine_chunks().equals(held["v"].combine_chunks().slice(0, 1))
 
 
-def test_unsupported_column_is_refused_when_declared(database: PythonDatabase) -> None:
-    schema = pa.schema({"id": pa.int64(), "took": pa.duration("s")})
-    with pytest.raises(ValueError, match=r"took: Duration\(s\) is not a type n6k-fusion supports"):
-        database.table("t", dict, returns=schema)
+def test_unreadable_column_is_counted_and_its_nulls_found(
+    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
+    """Python reads nothing of it: what is and is not NULL is still told right."""
+    opaque = pa.opaque(pa.int64(), "thing", "vendor")
+    held = pa.table({"id": [1, 2, 3], "u": pa.array([1, None, 2], pa.int64()).cast(opaque)})
+    database.table("t", lambda: held)
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert [row[:2] for row in client.execute("DESCRIBE db.t").fetchall()][1] == ("u", "n6k_unsupported")
+    assert run_within(client, "SELECT count(u), count(*) FROM db.t") == [(2, 3)]
+    assert run_within(client, "SELECT id FROM db.t WHERE u IS NULL") == [(2,)]
+    assert run_within(client, "SELECT id FROM db.t WHERE u IS NOT NULL ORDER BY id") == [(1,), (3,)]
+    for sql in ["SELECT u FROM db.t", "SELECT u::VARCHAR FROM db.t"]:
+        with pytest.raises(duckdb.Error, match='column "u": arrow.opaque is not a type n6k-fusion supports'):
+            run_within(client, sql)
 
 
 WIDER = {

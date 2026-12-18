@@ -401,6 +401,7 @@ impl Statement {
                     let (sent, said) = (batch.num_columns(), schema.fields().len());
                     return Err(LinkError::invalid_input(format!("{sent} columns arrived for {said}")));
                 }
+                let batch = crate::types::off_wire_batch(&batch).map_err(LinkError::invalid_input)?;
                 batches.push(seam.columns.fit(&batch).map_err(|e| LinkError::invalid_input(e.to_string()))?);
             }
         }
@@ -441,7 +442,7 @@ impl Statement {
                 let columns = source.as_ref().map(|(_, schema)| schema);
                 let state = session.context.state();
                 let reader = Reader::new(plan, &state, None, &*self.database);
-                let (action, condition) = write.action(&table.readable(), columns, &reader).await?;
+                let (action, condition) = write.action(&table, columns, &reader).await?;
                 let grant = |verb| database.grant(&write.schema, &write.table, verb);
                 let check = |verb| database.write_policy(&write.schema, &write.table, verb);
                 let write = Write {
@@ -527,7 +528,10 @@ impl Statement {
     ) -> Result<(), LinkError> {
         let mut rows = RowSender::new(self, slice);
         while let Some(batch) = batches.next().await {
-            let batch = positional(&batch?)?;
+            let batch = batch?;
+            crate::types::check_sent(&batch).map_err(LinkError::invalid_input)?;
+            let batch = crate::types::on_wire_batch(&batch).map_err(LinkError::invalid_input)?;
+            let batch = positional(&batch)?;
             rows.send(&batch).await?;
             count.fetch_add(batch.num_rows() as u64, Ordering::SeqCst);
         }

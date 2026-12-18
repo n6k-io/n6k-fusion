@@ -8,14 +8,25 @@ use pyo3::prelude::*;
 
 use super::InPython;
 use super::moments::{EPOCH, days};
-use crate::column::{self, Cell, Kind};
+use crate::column::{self, Cell};
+use crate::kind::{Class, Kind};
 use crate::rows::{self, Values};
+
+static CLASS: Class = Class::new("datetime", "date");
+
+pub static DATE: Kind = Kind {
+    name: "date",
+    is: |value| CLASS.holds(value),
+    declared: Some((|py| CLASS.get(py), Type::Date)),
+    told_by: |_| Ok(Type::Date),
+    numpy: None,
+};
 
 pub(super) struct Date;
 
 impl InPython for Date {
     fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
-        let values = column::each(cells, &Type::Date, &[Kind::Date], |_, v| Ok(days(v)? as i32))?;
+        let values = column::each(cells, &Type::Date, &[&DATE], |_, v| Ok(days(v)? as i32))?;
         Ok(Arc::new(Date32Array::from(values)))
     }
 

@@ -105,24 +105,28 @@ class Odd(ReadOnly):
     is_odd = True
 
     def tables(self) -> dict[str, pa.Schema]:
-        odd = {"main.odd": pa.schema({"id": pa.int64(), "took": pa.duration("s")})}
+        odd = {"main.odd": pa.schema({"id": pa.int64(), "took": pa.float16()})}
         return {"main.people": PEOPLE, **(odd if self.is_odd else {})}
 
-
-UNSUPPORTED = r"main\.odd: took: Duration\(s\) is not a type n6k-fusion supports"
-
-
-def test_unsupported_column_fails_at_opening(server: Server) -> None:
-    server.add("crm", Odd(grants=EVERYTHING))
-    with pytest.raises(ValueError, match=rf"^crm: {UNSUPPORTED}$"):
-        wait_until_open(server)
+    def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> pa.Table:
+        if table == "main.people":
+            return super().scan(table, columns, filters)
+        return pa.table({"id": [1], "took": pa.array([1.5], pa.float16())}).select(columns)
 
 
-def test_unsupported_column_fails_a_sync(server: Server) -> None:
+@pytest.mark.parametrize("synced", [False, True])
+def test_unsupported_column_is_not_read(
+    server: Server, server_url: str, client: duckdb.DuckDBPyConnection, synced: bool
+) -> None:
     odd = Odd(grants=EVERYTHING)
-    odd.is_odd = False
+    odd.is_odd = not synced
     server.add("crm", odd)
     wait_until_open(server)
-    odd.is_odd = True
-    with pytest.raises(ValueError, match=UNSUPPORTED):
+    if synced:
+        odd.is_odd = True
         odd.sync()
+    client.execute(f"ATTACH 'n6k://{server_url}' AS crm (TYPE n6k)")
+    assert run_within(client, "SELECT id FROM crm.main.odd WHERE took IS NOT NULL") == [(1,)]
+    for sql in ["SELECT took FROM crm.main.odd", "SELECT took::VARCHAR FROM crm.main.odd"]:
+        with pytest.raises(duckdb.Error, match='column "took": Float16 is not a type n6k-fusion supports'):
+            run_within(client, sql)

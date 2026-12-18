@@ -266,7 +266,9 @@ impl PyFunctionDatabase {
         returns: &PySchema,
         function: Py<PyAny>,
     ) -> PyResult<()> {
-        let returns = Expected { what: format!("rpc {schema}.{name}"), columns: returns.columns.clone() };
+        let supported = returns.columns.clone().supported();
+        let columns = supported.map_err(|e| PyValueError::new_err(format!("{}: {}", e.column, e.error)))?;
+        let returns = Expected { what: format!("rpc {schema}.{name}"), columns };
         let rpc = Rpc {
             params: params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect(),
             function: Arc::new(PyRpc { function: Arc::new(function), returns: Arc::new(returns) }),

@@ -3245,6 +3245,7 @@ dependencies = [
  "log",
  "n6k-fusion-workspace-hack",
  "rmpv",
+ "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -3288,7 +3289,6 @@ name = "n6k-fusion-provider-n6k"
 version = "0.0.1"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "datafusion",
  "futures",
  "log",

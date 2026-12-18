@@ -4,20 +4,30 @@ use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, UInt64Array};
 use datafusion::arrow::datatypes::{Int64Type, UInt64Type};
 use n6k_fusion_core::types::{Int, Type};
 use pyo3::prelude::*;
+use pyo3::types::PyInt;
 
 use super::InPython;
-use crate::column::{self, Cell, Kind, does_not_fit, fitted};
+use crate::column::{self, Cell, does_not_fit, wrong_value};
+use crate::kind::Kind;
 use crate::rows::{self, Values};
+
+pub static INT: Kind = Kind {
+    name: "int",
+    is: |value| Ok(value.is_instance_of::<PyInt>()),
+    declared: Some((|py| Ok(py.get_type::<PyInt>().into_any()), Type::Int(Int::I64))),
+    told_by: |_| Ok(Type::Int(Int::I64)),
+    numpy: None,
+};
 
 impl InPython for Int {
     fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
         let to = Type::Int(*self);
         if *self == Self::U64 {
             let int = |_, v: &Bound<'_, PyAny>| v.extract::<u64>().or_else(|_| does_not_fit(&to));
-            return Ok(Arc::new(UInt64Array::from(column::each(cells, &to, &[Kind::Int], int)?)));
+            return Ok(Arc::new(UInt64Array::from(column::each(cells, &to, &[&INT], int)?)));
         }
         let int = |_, v: &Bound<'_, PyAny>| v.extract::<i64>().or_else(|_| does_not_fit(&to));
-        Ok(Arc::new(Int64Array::from(column::each(cells, &to, &[Kind::Int], int)?)))
+        Ok(Arc::new(Int64Array::from(column::each(cells, &to, &[&INT], int)?)))
     }
 
     fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {
@@ -25,7 +35,7 @@ impl InPython for Int {
             let values = values.as_primitive::<UInt64Type>();
             return rows::each(py, values, |at| Ok(values.value(at).into_pyobject(py)?.into_any()));
         }
-        let values = fitted(values, &Type::Int(Self::I64))?;
+        let values = Type::Int(Self::I64).fit_from(&Type::Int(*self), values).map_err(wrong_value)?;
         let values = values.as_primitive::<Int64Type>();
         rows::each(py, values, |at| Ok(values.value(at).into_pyobject(py)?.into_any()))
     }

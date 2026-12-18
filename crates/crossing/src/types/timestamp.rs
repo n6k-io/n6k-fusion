@@ -1,8 +1,8 @@
 use datafusion::arrow::datatypes::TimeUnit;
-use n6k_fusion_core::types::Type;
+use n6k_fusion_core::types::{Type, TypeError};
 use serde_json::{Value as Json, json};
 
-use super::{InPlan, named, substrait};
+use super::{InPlan, body, named, substrait};
 
 impl InPlan for TimeUnit {
     fn said(&self) -> Json {
@@ -21,4 +21,9 @@ impl InPlan for TimeUnit {
         };
         substrait("precisionTimestamp", json!({ "precision": precision }))
     }
+}
+
+/// Deprecated, in microseconds: DataFusion takes it for seconds.
+pub(super) fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
+    body(node, "timestamp").map(|_| Ok(Type::Timestamp(TimeUnit::Microsecond)))
 }

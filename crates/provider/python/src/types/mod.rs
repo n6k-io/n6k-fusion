@@ -4,21 +4,31 @@ mod binary;
 mod boolean;
 mod date;
 mod decimal;
+mod duration;
+mod enumeration;
 mod float;
 mod int;
+mod interval;
+mod json;
 mod list;
 mod moments;
+mod null;
 mod structure;
 mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod uuid;
+
+pub use float::FLOAT;
+pub use int::INT;
 
 use datafusion::arrow::array::{Array, ArrayRef};
 use n6k_fusion_core::types::Type;
 use pyo3::prelude::*;
 
 use crate::column::Cell;
+use crate::kind::Kind;
 use crate::rows::{Values, in_place};
 
 pub trait InPython {
@@ -30,6 +40,11 @@ pub trait InPython {
     /// Whether it is made of a numpy array whose `dtype.kind` is `kind`: of a bool, number or time.
     fn takes_numpy(&self, _kind: char) -> bool {
         false
+    }
+
+    /// The values of `array`, whose `dtype.kind` is `kind`, where this reads them otherwise than as numbers and moments.
+    fn of_numpy(&self, _array: &Bound<'_, PyAny>, _kind: char) -> PyResult<Option<ArrayRef>> {
+        Ok(None)
     }
 
     /// The numpy type that reads an array's memory as it is.
@@ -48,8 +63,26 @@ pub trait InPython {
     }
 }
 
+/// The first that a value is: a bool is an int too, and a datetime a date.
+pub static KINDS: &[&Kind] = &[
+    &boolean::BOOL,
+    &int::INT,
+    &float::FLOAT,
+    &text::STR,
+    &binary::BYTES,
+    &list::LIST,
+    &structure::DICT,
+    &timestamp::DATETIME,
+    &date::DATE,
+    &time::TIME,
+    &duration::TIMEDELTA,
+    &decimal::DECIMAL,
+    &uuid::UUID,
+];
+
 pub fn in_python(of: &Type) -> &dyn InPython {
     match of {
+        Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
         Type::Float(float) => float,
@@ -60,6 +93,11 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::Time => &time::Time,
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
+        Type::Duration(duration) => duration,
+        Type::Interval => &interval::Interval,
+        Type::Uuid => &uuid::Uuid,
+        Type::Json => &json::Json,
+        Type::Enum(labels) => labels,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }

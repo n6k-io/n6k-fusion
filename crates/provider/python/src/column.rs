@@ -4,23 +4,22 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    ArrayRef, ArrowPrimitiveType, BooleanArray, Date32Array, PrimitiveArray, Time64MicrosecondArray,
-    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray,
+    ArrayRef, ArrowPrimitiveType, BooleanArray, Date32Array, PrimitiveArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
 use datafusion::arrow::datatypes::{
-    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type, UInt32Type,
-    UInt64Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use n6k_fusion_core::types::{Decimal, Float, Int, Type, TypeError};
+use n6k_fusion_core::types::{Type, TypeError};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use crate::types::in_python;
+use crate::kind::Kind;
+use crate::types::{FLOAT, INT, KINDS, in_python};
 
+pub const DECLARE: &str = "declare the columns with returns=";
 pub const DAY_US: i64 = 86_400_000_000;
 
 pub fn wrong<T>(why: impl Into<String>) -> PyResult<T> {
@@ -32,85 +31,29 @@ pub fn does_not_fit<T>(to: &Type) -> PyResult<T> {
 }
 
 pub fn fitted(values: &ArrayRef, to: &Type) -> PyResult<ArrayRef> {
-    to.fit(values).map_err(|e| PyValueError::new_err(e.to_string()))
+    to.fit(values).map_err(wrong_value)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Bool,
-    Int,
-    Float,
-    Str,
-    Bytes,
-    Date,
-    Time,
-    DateTime,
-    Decimal,
-    List,
-    Dict,
+pub fn wrong_value(error: TypeError) -> PyErr {
+    PyValueError::new_err(error.to_string())
 }
 
-impl Kind {
-    fn name(self) -> &'static str {
-        match self {
-            Kind::Bool => "bool",
-            Kind::Int => "int",
-            Kind::Float => "float",
-            Kind::Str => "str",
-            Kind::Bytes => "bytes",
-            Kind::Date => "date",
-            Kind::Time => "time",
-            Kind::DateTime => "datetime",
-            Kind::Decimal => "Decimal",
-            Kind::List => "list",
-            Kind::Dict => "dict",
+fn kind(value: &Bound<'_, PyAny>) -> PyResult<&'static Kind> {
+    for kind in KINDS {
+        if (kind.is)(value)? {
+            return Ok(kind);
         }
     }
+    wrong(format!("a value is of type {}, which no column holds", value.get_type().name()?))
 }
 
-fn is_a(value: &Bound<'_, PyAny>, class: &PyOnceLock<Py<PyType>>, module: &str, name: &str) -> PyResult<bool> {
-    value.is_instance(class.import(value.py(), module, name)?)
-}
-
-fn kind(value: &Bound<'_, PyAny>) -> PyResult<Kind> {
-    static DATETIME: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    static DATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    static TIME: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    Ok(if value.is_instance_of::<PyBool>() {
-        Kind::Bool
-    } else if value.is_instance_of::<PyInt>() {
-        Kind::Int
-    } else if value.is_instance_of::<PyFloat>() {
-        Kind::Float
-    } else if value.is_instance_of::<PyString>() {
-        Kind::Str
-    } else if value.is_instance_of::<PyBytes>() || value.is_instance_of::<PyByteArray>() {
-        Kind::Bytes
-    } else if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
-        Kind::List
-    } else if value.is_instance_of::<PyDict>() {
-        Kind::Dict
-    } else if is_a(value, &DATETIME, "datetime", "datetime")? {
-        Kind::DateTime
-    } else if is_a(value, &DATE, "datetime", "date")? {
-        Kind::Date
-    } else if is_a(value, &TIME, "datetime", "time")? {
-        Kind::Time
-    } else if is_a(value, &DECIMAL, "decimal", "Decimal")? {
-        Kind::Decimal
-    } else {
-        return wrong(format!("a value is of type {}, which no column holds", value.get_type().name()?));
-    })
-}
-
-pub type Cell<'py> = Option<(Kind, Bound<'py, PyAny>)>;
+pub type Cell<'py> = Option<(&'static Kind, Bound<'py, PyAny>)>;
 
 fn is_numpy(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     value.hasattr("__array_interface__")
 }
 
-fn cells<'py>(items: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>) -> PyResult<Vec<Cell<'py>>> {
+pub fn cells<'py>(items: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>) -> PyResult<Vec<Cell<'py>>> {
     items.map(|item| cell(item?)).collect()
 }
 
@@ -152,69 +95,34 @@ pub fn column(given: &Bound<'_, PyAny>, to: Option<&Type>) -> PyResult<ArrayRef>
     }
 }
 
-fn told_by(cells: &[Cell<'_>]) -> PyResult<Type> {
-    const DECLARE: &str = "declare the columns with returns=";
-    let mut found: Option<Kind> = None;
+pub fn told_by(cells: &[Cell<'_>]) -> PyResult<Type> {
+    let mut found: Option<&Kind> = None;
     for (kind, _) in cells.iter().flatten() {
         found = Some(match found {
-            None => *kind,
+            None => kind,
             Some(before) if before == *kind => before,
-            Some(Kind::Int | Kind::Float) if matches!(kind, Kind::Int | Kind::Float) => Kind::Float,
+            Some(before) if [before, kind].iter().all(|kind| [&INT, &FLOAT].contains(kind)) => &FLOAT,
             Some(before) => {
-                return wrong(format!("it has both {} and {} values: {DECLARE}", before.name(), kind.name()));
+                return wrong(format!("it has both {} and {} values: {DECLARE}", before.name, kind.name));
             }
         });
     }
-    Ok(match found {
-        None => return wrong(format!("it has no values to tell its type: {DECLARE}")),
-        Some(Kind::Bool) => Type::Boolean,
-        Some(Kind::Int) => Type::Int(Int::I64),
-        Some(Kind::Float) => Type::Float(Float::F64),
-        Some(Kind::Str) => Type::Text,
-        Some(Kind::Bytes) => Type::Binary,
-        Some(Kind::Date) => Type::Date,
-        Some(Kind::Time) => Type::Time,
-        Some(Kind::Decimal) => Type::Decimal(Decimal::DEFAULT),
-        Some(Kind::List) => Type::List(Box::new(told_by(&items_of(cells)?.1)?)),
-        Some(Kind::Dict) => return wrong(format!("its dicts do not tell the types of their fields: {DECLARE}")),
-        Some(Kind::DateTime) => {
-            let mut zoned =
-                cells.iter().flatten().map(|(_, value)| Ok::<_, PyErr>(!value.call_method0("utcoffset")?.is_none()));
-            let first = zoned.next().unwrap_or(Ok(false))?;
-            for other in zoned {
-                if other? != first {
-                    return wrong(format!("only some of its values have a timezone: {DECLARE}"));
-                }
-            }
-            if first { Type::TimestampTz } else { Type::Timestamp(TimeUnit::Microsecond) }
-        }
-    })
-}
-
-/// How many items each list has, and all of them.
-pub fn items_of<'py>(cells: &[Cell<'py>]) -> PyResult<(Vec<usize>, Vec<Cell<'py>>)> {
-    let mut lengths = Vec::with_capacity(cells.len());
-    let mut items = Vec::new();
-    for cell in cells {
-        let before = items.len();
-        if let Some((_, list)) = cell {
-            items.extend(self::cells(list.try_iter()?)?);
-        }
-        lengths.push(items.len() - before);
+    match found {
+        None => wrong(format!("it has no values to tell its type: {DECLARE}")),
+        Some(kind) => (kind.told_by)(cells),
     }
-    Ok((lengths, items))
 }
 
 pub fn each<'py, T>(
     cells: &[Cell<'py>],
     to: &Type,
-    takes: &[Kind],
-    value: impl Fn(Kind, &Bound<'py, PyAny>) -> PyResult<T>,
+    takes: &[&Kind],
+    value: impl Fn(&'static Kind, &Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<Option<T>>> {
     let one = |cell: &Cell<'py>| match cell {
         None => Ok(None),
-        Some((kind, given)) if takes.contains(kind) => value(*kind, given).map(Some),
-        Some((kind, _)) => wrong(format!("a value is of type {}, not a {to}", kind.name())),
+        Some((kind, given)) if takes.contains(kind) => value(kind, given).map(Some),
+        Some((kind, _)) => wrong(format!("a value is of type {}, not a {to}", kind.name)),
     };
     cells.iter().map(one).collect()
 }
@@ -243,6 +151,10 @@ fn of_numpy(array: &Bound<'_, PyAny>, to: Option<&Type>) -> PyResult<Option<Arra
     if let Some(to) = to.filter(|to| !fits(to)) {
         return wrong(format!("its values are of type {}, not a {to}", dtype.str()?));
     }
+    let told = || KINDS.iter().find(|of| of.numpy == Some(kind)).and_then(|of| Some(&of.declared.as_ref()?.1));
+    if let Some(values) = to.or_else(told).map_or(Ok(None), |of| in_python(of).of_numpy(&array, kind))? {
+        return Ok(Some(values));
+    }
     Ok(Some(match (kind, size) {
         ('b', _) => Arc::new(BooleanArray::from_iter(copied::<u8>(&array, "u1")?.iter().map(|v| Some(*v != 0)))),
         ('i', 1) => numbers::<Int8Type>(&array, "i1")?,
@@ -256,7 +168,6 @@ fn of_numpy(array: &Bound<'_, PyAny>, to: Option<&Type>) -> PyResult<Option<Arra
         ('f', 4) => numbers::<Float32Type>(&array, "f4")?,
         ('f', _) => numbers::<Float64Type>(&array, "f8")?,
         ('M', _) => moments(&array, &dtype)?,
-        ('m', _) if to.is_some() => times_of_day(&array, &dtype)?,
         ('m', _) => return wrong("its values are lengths of time, which no column holds"),
         _ => return Ok(None),
     }))
@@ -274,13 +185,13 @@ fn copied<T: Element>(array: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<T>>
     PyBuffer::<T>::get(&array.call_method1("astype", (dtype,))?)?.to_vec(array.py())
 }
 
-fn unit_of(dtype: &Bound<'_, PyAny>) -> PyResult<String> {
+pub fn unit_of(dtype: &Bound<'_, PyAny>) -> PyResult<String> {
     let (unit, count): (String, i64) =
         dtype.py().import("numpy")?.call_method1("datetime_data", (dtype,))?.extract()?;
     Ok(if count == 1 { unit } else { format!("{count}{unit}") })
 }
 
-fn counted(array: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<Option<i64>>> {
+pub fn counted(array: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<Option<i64>>> {
     let counts = copied::<i64>(&array.call_method1("astype", (dtype,))?, "i8")?;
     // `NaT`
     Ok(counts.into_iter().map(|count| (count != i64::MIN).then_some(count)).collect())
@@ -298,23 +209,5 @@ fn moments(array: &Bound<'_, PyAny>, dtype: &Bound<'_, PyAny>) -> PyResult<Array
         "us" => Arc::new(TimestampMicrosecondArray::from(counted(array, "M8[us]")?)),
         "ns" => Arc::new(TimestampNanosecondArray::from(counted(array, "M8[ns]")?)),
         unit => return wrong(format!("its values are in a unit that no column holds: {unit}")),
-    })
-}
-
-fn times_of_day(array: &Bound<'_, PyAny>, dtype: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
-    let (unit, per_day) = match unit_of(dtype)?.as_str() {
-        "h" | "m" | "s" | "ms" | "us" => (TimeUnit::Microsecond, DAY_US),
-        "ns" => (TimeUnit::Nanosecond, DAY_US * 1000),
-        unit => return wrong(format!("its values are in a unit that no TIME is in: {unit}")),
-    };
-    let nanos = unit == TimeUnit::Nanosecond;
-    let counts = counted(array, if nanos { "m8[ns]" } else { "m8[us]" })?;
-    if counts.iter().flatten().any(|count| !(0..per_day).contains(count)) {
-        return does_not_fit(&Type::Time);
-    }
-    Ok(if nanos {
-        Arc::new(Time64NanosecondArray::from(counts))
-    } else {
-        Arc::new(Time64MicrosecondArray::from(counts))
     })
 }

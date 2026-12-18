@@ -6,14 +6,15 @@ use pyo3::prelude::*;
 
 use super::InPython;
 use super::moments::{datetimes, moment};
-use crate::column::{self, Cell, Kind};
+use super::timestamp::DATETIME;
+use crate::column::{self, Cell};
 use crate::rows::Values;
 
 pub(super) struct TimestampTz;
 
 impl InPython for TimestampTz {
     fn of_cells(&self, cells: &[Cell<'_>]) -> PyResult<ArrayRef> {
-        let values = column::each(cells, &Type::TimestampTz, &[Kind::DateTime], |_, v| moment(v, true))?;
+        let values = column::each(cells, &Type::TimestampTz, &[&DATETIME], |_, v| moment(v, true))?;
         Ok(Arc::new(TimestampMicrosecondArray::from(values).with_timezone("UTC")))
     }
 
