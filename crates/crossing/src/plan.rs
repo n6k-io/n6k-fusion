@@ -39,6 +39,21 @@ pub enum Detail {
     MaterializedCte(CteDetail),
     CteRef(CteDetail),
     DistinctOn(DistinctDetail),
+    Compat(CompatDetail),
+}
+
+/// Which reading a relation means, where engines read it differently (IMPLEMENTING.md, Function options).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct CompatDetail {
+    pub options: Vec<CompatOption>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct CompatOption {
+    pub name: String,
+    pub preference: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -66,6 +81,7 @@ fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
         "MaterializedCte" => serde_json::from_value(body).map(Detail::MaterializedCte),
         "CteRef" => serde_json::from_value(body).map(Detail::CteRef),
         "DistinctOn" => serde_json::from_value(body).map(Detail::DistinctOn),
+        "Compat" => serde_json::from_value(body).map(Detail::Compat),
         _ => return Err(LinkError::not_implemented(format!("n6k-fusion does not serve crossing.{name} yet"))),
     }
     .map_err(|e| LinkError::invalid_input(format!("a {name}: {e}")))
@@ -89,13 +105,21 @@ fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(
     if map.get("null").and_then(|t| t.pointer("/userDefined/typeParameters/0/string")) == Some(&json!("\"NULL\"")) {
         map.insert("null".to_owned(), json!({ "string": { "nullability": "NULLABILITY_NULLABLE" } }));
     }
+    // Only a join reads an enhancement; what any other relation has would go unread.
+    for (relation, body) in map.iter().filter(|(relation, _)| *relation != "join") {
+        if body.pointer("/advancedExtension/enhancement").is_some() {
+            return Err(LinkError::not_implemented(format!("n6k-fusion reads no enhancement of a {relation}")));
+        }
+    }
     map.values_mut().try_for_each(|value| make_readable(value, details))?;
-    if let Some(body) = map.get_mut("detail") {
-        let body = body.take();
-        let kind = body.get("@type").and_then(Json::as_str).unwrap_or_default().to_owned();
-        let place = base64::engine::general_purpose::STANDARD.encode(details.len().to_le_bytes());
-        details.push(Some(detail(&kind, body)?));
-        map.insert("detail".to_owned(), json!({ "typeUrl": kind, "value": place }));
+    for key in ["detail", "enhancement"] {
+        if let Some(body) = map.get_mut(key) {
+            let body = body.take();
+            let kind = body.get("@type").and_then(Json::as_str).unwrap_or_default().to_owned();
+            let place = base64::engine::general_purpose::STANDARD.encode(details.len().to_le_bytes());
+            details.push(Some(detail(&kind, body)?));
+            map.insert(key.to_owned(), json!({ "typeUrl": kind, "value": place }));
+        }
     }
     Ok(())
 }

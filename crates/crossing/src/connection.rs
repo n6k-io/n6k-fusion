@@ -48,7 +48,10 @@ const MAX_OPENING: usize = 64;
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
 /// The function option, and capability, of a LIKE's escape character.
 pub const COMPAT_ESCAPE: &str = "compat_escape";
-const SERVER_OPEN_CAPS: &[&str] = &["catalog_plans", "has_function", "rpc_signatures", COMPAT_ESCAPE];
+/// The `crossing.Compat` option of a single join, and capability.
+pub const COMPAT_SINGLE_ROWS: &str = "compat_single_rows";
+const SERVER_OPEN_CAPS: &[&str] =
+    &["catalog_plans", "has_function", "rpc_signatures", COMPAT_ESCAPE, COMPAT_SINGLE_ROWS];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
