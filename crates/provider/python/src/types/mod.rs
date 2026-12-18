@@ -8,6 +8,7 @@ mod duration;
 mod float;
 mod int;
 mod interval;
+mod json;
 mod list;
 mod moments;
 mod null;
@@ -94,6 +95,7 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::Duration(duration) => duration,
         Type::Interval => &interval::Interval,
         Type::Uuid => &uuid::Uuid,
+        Type::Json => &json::Json,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }

@@ -23,6 +23,7 @@ use datafusion_substrait::logical_plan::consumer::{
     DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_read_rel, from_substrait_rel,
     from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
+use datafusion_substrait::substrait::proto::expression::RexType;
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
 use datafusion_substrait::substrait::proto::rel::RelType;
@@ -36,7 +37,7 @@ use crate::extension;
 use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
-use crate::types::{readable, to_client};
+use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
@@ -338,6 +339,14 @@ impl SubstraitConsumer for Reader<'_> {
 
     async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {
         self.progress().size.parts += 1;
+        if let Some(RexType::ScalarFunction(call)) = &expression.rex_type {
+            for option in &call.options {
+                if honours(&option.name, &option.preference) == Some(false) {
+                    let (name, preference) = (&option.name, option.preference.join(", "));
+                    return Err(DataFusionError::NotImplemented(format!("n6k-fusion does not do {name} {preference}")));
+                }
+            }
+        }
         constant(from_substrait_rex(self, expression, schema).await?)
     }
 

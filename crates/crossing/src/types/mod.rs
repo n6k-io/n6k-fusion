@@ -8,6 +8,7 @@ mod duration;
 mod float;
 mod int;
 mod interval;
+mod json;
 mod list;
 mod null;
 mod structure;
@@ -64,6 +65,7 @@ fn in_plan(of: &Type) -> &dyn InPlan {
         Type::Duration(duration) => duration,
         Type::Interval => &interval::Interval,
         Type::Uuid => &uuid::Uuid,
+        Type::Json => &json::JsonText,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }
@@ -125,6 +127,15 @@ const UNREAD: &[Unread] = &[time::unread, timestamp::unread, timestamp_tz::unrea
 /// `node`'s body if it is a `kind`.
 fn body<'a>(node: &'a Json, kind: &str) -> Option<&'a Json> {
     node.get(kind).filter(|body| body.get("nullability").is_some())
+}
+
+type Honours = fn(&str, &[String]) -> Option<bool>;
+
+const OPTIONS: &[Honours] = &[json::honours];
+
+/// Whether a call that says `option` is done as it asks; `None` if no type knows the option.
+pub fn honours(option: &str, preference: &[String]) -> Option<bool> {
+    OPTIONS.iter().find_map(|honours| honours(option, preference))
 }
 
 /// One Substrait has, with what else it says of it.

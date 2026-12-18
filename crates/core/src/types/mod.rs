@@ -16,6 +16,7 @@ mod duration;
 mod float;
 mod int;
 mod interval;
+mod json;
 mod list;
 mod moments;
 mod null;
@@ -63,6 +64,7 @@ pub enum Type {
     /// Months, days and nanoseconds, each apart.
     Interval,
     Uuid,
+    Json,
     List(Box<Type>),
     /// Its fields, of which there is at least one, and none of the name of another.
     Struct(Fields),
@@ -141,6 +143,7 @@ impl Type {
             Self::Duration(duration) => duration,
             Self::Interval => &interval::Interval,
             Self::Uuid => &uuid::Uuid,
+            Self::Json => &json::Json,
             Self::List(item) => item,
             Self::Struct(fields) => fields,
         }
@@ -162,6 +165,7 @@ const KNOWN: &[Known] = &[
     Known::of::<Duration>(),
     Known::of::<interval::Interval>(),
     Known::of::<uuid::Uuid>(),
+    Known::of::<json::Json>(),
     Known::of::<Box<Type>>(),
     Known::of::<Fields>(),
 ];

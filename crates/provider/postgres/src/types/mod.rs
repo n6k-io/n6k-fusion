@@ -10,6 +10,7 @@ mod duration;
 mod float;
 mod int;
 mod interval;
+mod json;
 mod list;
 mod moments;
 mod null;
@@ -109,6 +110,7 @@ fn in_postgres(of: &Type) -> &dyn InPostgres {
         Type::Duration(duration) => duration,
         Type::Interval => &interval::Interval,
         Type::Uuid => &uuid::Uuid,
+        Type::Json => &json::Json,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }
@@ -127,6 +129,7 @@ const KNOWN: &[Known] = &[
     Known::of::<timestamp_tz::TimestampTz>(),
     Known::of::<interval::Interval>(),
     Known::of::<uuid::Uuid>(),
+    Known::of::<json::Json>(),
     Known::of::<Box<Type>>(),
 ];
 
