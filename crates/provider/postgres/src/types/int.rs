@@ -36,6 +36,7 @@ impl InPostgres for Int {
             Self::U16 | Self::I32 => Type::Int(Self::I32),
             Self::U32 | Self::I64 => Type::Int(Self::I64),
             Self::U64 => Type::Decimal(Decimal::new(20, 0).expect("a size there is")),
+            Self::I128 | Self::U128 => Type::Decimal(Decimal::new(39, 0).expect("a size there is")),
         })
     }
 
@@ -51,7 +52,9 @@ impl InPostgres for Int {
             Self::I16 => big_endian!(Int16Type, INT2_ARRAY, INT2),
             Self::I32 => big_endian!(Int32Type, INT4_ARRAY, INT4),
             Self::I64 => big_endian!(Int64Type, INT8_ARRAY, INT8),
-            Self::I8 | Self::U8 | Self::U16 | Self::U32 | Self::U64 => return not_written(values.data_type()),
+            Self::I8 | Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::I128 | Self::U128 => {
+                return not_written(values.data_type());
+            }
         })
     }
 }

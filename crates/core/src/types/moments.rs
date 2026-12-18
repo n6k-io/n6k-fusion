@@ -1,4 +1,4 @@
-//! What `Date`, `Time`, `Timestamp` and `TimestampTz` are to each other, and to a text.
+//! What `Date`, `Date64`, `Time`, `Timestamp` and `TimestampTz` are to each other, and to a text.
 
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::datatypes::DataType;
@@ -8,7 +8,10 @@ use super::definition::strict;
 
 pub(super) fn common(one: &Type, other: &Type) -> Option<Type> {
     Some(match (one, other) {
-        (Type::Date, Type::Timestamp(unit)) | (Type::Timestamp(unit), Type::Date) => Type::Timestamp(*unit),
+        (Type::Date | Type::Date64, Type::Timestamp(unit)) | (Type::Timestamp(unit), Type::Date | Type::Date64) => {
+            Type::Timestamp(*unit)
+        }
+        (Type::Date, Type::Date64) | (Type::Date64, Type::Date) => Type::Date64,
         (Type::Timestamp(one), Type::Timestamp(other)) => Type::Timestamp(*one.max(other)),
         _ => return None,
     })

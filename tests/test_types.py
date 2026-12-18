@@ -1,5 +1,7 @@
 """Types a client has its own names for, from a table to it and back."""
 
+import datetime
+from decimal import Decimal
 from typing import Any
 
 import duckdb
@@ -56,6 +58,35 @@ def test_unreadable_column_is_counted_and_its_nulls_found(
     for sql in ["SELECT u FROM db.t", "SELECT u::VARCHAR FROM db.t"]:
         with pytest.raises(duckdb.Error, match='column "u": arrow.opaque is not a type n6k-fusion supports'):
             run_within(client, sql)
+
+
+def dense_union() -> pa.Array:
+    types = pa.array([1, 0], pa.int8())
+    offsets = pa.array([0, 0], pa.int32())
+    return pa.UnionArray.from_dense(types, offsets, [pa.array([None], pa.int64()), pa.array(["x"])], ["i", "s"])
+
+
+SERVED_AS: dict[str, tuple[pa.Array, str, Any]] = {
+    "float16": (pa.array([1.5, None], pa.float16()), "FLOAT", 1.5),
+    "date64": (pa.array([86_400_000, None], pa.date64()), "DATE", datetime.date(1970, 1, 2)),
+    "decimal32": (pa.array([Decimal("1.25"), None], pa.decimal32(5, 2)), "DECIMAL(5,2)", Decimal("1.25")),
+    "decimal64": (pa.array([Decimal("1.25"), None], pa.decimal64(12, 2)), "DECIMAL(12,2)", Decimal("1.25")),
+    "decimal256": (pa.array([Decimal("1" * 45 + ".5"), None], pa.decimal256(50, 1)), "VARCHAR", "1" * 45 + ".5"),
+    "list_view": (pa.array([[1, None], None], pa.list_view(pa.int64())), "BIGINT[]", [1, None]),
+    "run_end": (pa.RunEndEncodedArray.from_arrays([1, 2], pa.array(["a", None])), "VARCHAR", "a"),
+    "map": (pa.array([[("k", 1)], None], pa.map_(pa.string(), pa.int64())), "MAP(VARCHAR, BIGINT)", {"k": 1}),
+    "dense_union": (dense_union(), "UNION(i BIGINT, s VARCHAR)", "x"),
+}
+
+
+@pytest.mark.parametrize("name", SERVED_AS)
+def test_arrow_form_is_served_as_a_type_the_client_has(
+    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection, name: str
+) -> None:
+    values, served_as, value = SERVED_AS[name]
+    database.table("t", lambda: pa.table({"id": [1, 2], "v": values}))
+    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert run_within(client, "SELECT typeof(v), v FROM db.t ORDER BY id") == [(served_as, value), (served_as, None)]
 
 
 WIDER = {

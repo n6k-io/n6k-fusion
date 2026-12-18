@@ -80,7 +80,7 @@ def test_decimal_without_a_size(database: PythonDatabase, db: duckdb.DuckDBPyCon
     "returns, why",
     [
         ({"v": "MONEY"}, "v: 'MONEY' is not a type"),
-        ({"v": "DECIMAL(39,1)"}, r"v: 'DECIMAL\(39,1\)' is not a type"),
+        ({"v": "DECIMAL(77,1)"}, r"v: 'DECIMAL\(77,1\)' is not a type"),
         ({"v": "DECIMAL(3,4)"}, r"v: 'DECIMAL\(3,4\)' is not a type"),
         ({"v": dict}, "v: <class 'dict'> is not a type"),
         ({"v": list}, "v: <class 'list'> is not a type"),

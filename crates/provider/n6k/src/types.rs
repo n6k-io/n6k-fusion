@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
-use n6k_fusion_core::types::{Decimal, Type, TypeError, UNSUPPORTED};
+use n6k_fusion_core::types::{Type, TypeError, UNSUPPORTED};
 use n6k_fusion_crossing::types::{named, of_duckdb_type, said};
 use serde_json::{Value as Json, json};
 
@@ -39,8 +39,8 @@ fn remote_name(field: &Field) -> Option<String> {
     if let Ok(of) = Type::try_from(field) {
         return Some(of.to_string());
     }
-    if field.extension_type_name().is_some() {
-        return None;
+    if let Some(name) = field.extension_type_name() {
+        return (name == "arrow.parquet.variant").then(|| "VARIANT".to_owned());
     }
     Some(match field.data_type() {
         DataType::Map(entries, _) => {
@@ -66,12 +66,10 @@ impl Column {
         let as_text = |name, remote, called: &str| {
             Ok(Self { name, data_type: Type::Text, remote, cast: true, unsupported: Some(called.to_owned()) })
         };
+        if let Ok(data_type) = Type::try_from(field) {
+            return Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None });
+        }
         match field.extension_type_name() {
-            // Too large a number is an error there, and not another number.
-            Some("arrow.opaque") if metadata.contains("\"hugeint\"") => {
-                let (remote, data_type) = (named("HUGEINT"), Type::Decimal(Decimal::WHOLE));
-                return Ok(Self { name, data_type, remote, cast: true, unsupported: None });
-            }
             Some("arrow.opaque") => {
                 if let Some(called) = opaque(metadata) {
                     return as_text(name, named(&called), &called);
@@ -87,12 +85,9 @@ impl Column {
             }
             _ => {}
         }
-        match Type::try_from(field) {
-            Ok(data_type) => Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None }),
-            Err(error) => match remote_name(field) {
-                Some(called) => as_text(name, named(&called), &called),
-                None => Err(error),
-            },
+        match remote_name(field) {
+            Some(called) => as_text(name, named(&called), &called),
+            None => Err(Type::try_from(field).expect_err("it is not supported")),
         }
     }
 }

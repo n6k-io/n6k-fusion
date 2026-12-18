@@ -3,22 +3,28 @@
 //! Each has a file of its own. To add one, write that, and name it three times here: in `Type`, `Type::definition` and
 //! `KNOWN`. What each provider then does with it does not compile until it is said.
 
+mod bignum;
 mod binary;
+mod bit;
 mod boolean;
 mod cast;
 mod columns;
 mod common;
 mod constant;
 mod date;
+mod date64;
 mod decimal;
 mod definition;
+mod duckdb;
 mod duration;
 mod enumeration;
 mod float;
+mod geometry;
 mod int;
 mod interval;
 mod json;
 mod list;
+mod map;
 mod moments;
 mod null;
 mod numbers;
@@ -27,7 +33,10 @@ mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod timetz;
+mod union;
 mod uuid;
+mod wide;
 
 use std::fmt;
 use std::str::FromStr;
@@ -43,6 +52,8 @@ pub use duration::Duration;
 pub use enumeration::Labels;
 pub use float::Float;
 pub use int::Int;
+pub use map::Map;
+pub use union::Members;
 
 use definition::Definition;
 
@@ -52,13 +63,20 @@ pub enum Type {
     Null,
     Boolean,
     Int(Int),
+    /// A whole number of any size: of no more than 76 digits here.
+    BigNum,
     Float(Float),
     Decimal(Decimal),
     Text,
     Binary,
+    Bit,
     Date,
+    /// A day, in milliseconds.
+    Date64,
     /// In microseconds.
     Time,
+    /// In microseconds, with its offset from UTC.
+    TimeTz,
     Timestamp(TimeUnit),
     /// In microseconds, and UTC.
     TimestampTz,
@@ -68,9 +86,12 @@ pub enum Type {
     Uuid,
     Json,
     Enum(Labels),
+    Geometry,
     List(Box<Type>),
+    Map(Map),
     /// Its fields, of which there is at least one, and none of the name of another.
     Struct(Fields),
+    Union(Members),
 }
 
 pub type Fields = Vec<(String, Type)>;
@@ -118,7 +139,7 @@ impl Type {
     /// Whether Arrow's cast from `from` is the same as `Cast`'s: it takes a labelled type's values for any others they
     /// hold.
     pub fn arrow_casts(&self, from: &Self) -> bool {
-        self == from || !self.is_labelled() && !from.is_labelled()
+        self == from || !self.is_labelled() && (!from.is_labelled() || from.definition().holds_itself())
     }
 
     /// An expression that casts `expr`, of type `from`, to this.
@@ -136,12 +157,16 @@ impl Type {
             Self::Null => &null::Null,
             Self::Boolean => &boolean::Boolean,
             Self::Int(int) => int,
+            Self::BigNum => &bignum::BigNum,
             Self::Float(float) => float,
             Self::Decimal(size) => size,
             Self::Text => &text::Text,
             Self::Binary => &binary::Binary,
+            Self::Bit => &bit::Bit,
             Self::Date => &date::Date,
+            Self::Date64 => &date64::Date64,
             Self::Time => &time::Time,
+            Self::TimeTz => &timetz::TimeTz,
             Self::Timestamp(unit) => unit,
             Self::TimestampTz => &timestamp_tz::TimestampTz,
             Self::Duration(duration) => duration,
@@ -149,8 +174,11 @@ impl Type {
             Self::Uuid => &uuid::Uuid,
             Self::Json => &json::Json,
             Self::Enum(labels) => labels,
+            Self::Geometry => &geometry::Geometry,
             Self::List(item) => item,
+            Self::Map(map) => map,
             Self::Struct(fields) => fields,
+            Self::Union(members) => members,
         }
     }
 }
@@ -159,12 +187,16 @@ const KNOWN: &[Known] = &[
     Known::of::<null::Null>(),
     Known::of::<boolean::Boolean>(),
     Known::of::<Int>(),
+    Known::of::<bignum::BigNum>(),
     Known::of::<Float>(),
     Known::of::<Decimal>(),
     Known::of::<text::Text>(),
     Known::of::<binary::Binary>(),
+    Known::of::<bit::Bit>(),
     Known::of::<date::Date>(),
+    Known::of::<date64::Date64>(),
     Known::of::<time::Time>(),
+    Known::of::<timetz::TimeTz>(),
     Known::of::<TimeUnit>(),
     Known::of::<timestamp_tz::TimestampTz>(),
     Known::of::<Duration>(),
@@ -172,8 +204,11 @@ const KNOWN: &[Known] = &[
     Known::of::<uuid::Uuid>(),
     Known::of::<json::Json>(),
     Known::of::<Labels>(),
+    Known::of::<geometry::Geometry>(),
     Known::of::<Box<Type>>(),
+    Known::of::<Map>(),
     Known::of::<Fields>(),
+    Known::of::<Members>(),
 ];
 
 /// How to tell a type before there is a `Type` to ask.
@@ -246,8 +281,10 @@ impl TryFrom<&Field> for Type {
 }
 
 fn from_arrow(held: &DataType) -> Result<Type, TypeError> {
-    if let DataType::Dictionary(_, values) = held {
-        return from_arrow(values);
+    match held {
+        DataType::Dictionary(_, values) => return from_arrow(values),
+        DataType::RunEndEncoded(_, values) => return Type::try_from(values.as_ref()),
+        _ => {}
     }
     let found = KNOWN.iter().find_map(|known| (known.from_arrow)(held));
     found.unwrap_or_else(|| Err(TypeError::Unsupported(held.to_string())))
@@ -276,21 +313,29 @@ mod tests {
     use super::*;
 
     fn every() -> Vec<Type> {
-        let ints = [Int::I8, Int::I16, Int::I32, Int::I64, Int::U8, Int::U16, Int::U32, Int::U64].map(Type::Int);
+        let ints = [Int::I8, Int::I16, Int::I32, Int::I64, Int::U8, Int::U16, Int::U32, Int::U64, Int::I128, Int::U128]
+            .map(Type::Int);
         let units = [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond];
-        let decimals = [(1, 0), (10, 2), (38, 38)].map(|(p, s)| Type::Decimal(Decimal::new(p, s).unwrap()));
+        let decimals =
+            [(1, 0), (10, 2), (38, 38), (39, 0), (76, 2)].map(|(p, s)| Type::Decimal(Decimal::new(p, s).unwrap()));
         let others = [
             Type::Null,
             Type::Boolean,
+            Type::BigNum,
+            Type::Float(Float::F16),
             Type::Float(Float::F32),
             Type::Float(Float::F64),
             Type::Text,
             Type::Binary,
+            Type::Bit,
             Type::Date,
+            Type::Date64,
             Type::Time,
+            Type::TimeTz,
             Type::TimestampTz,
             Type::Interval,
             Type::Uuid,
+            Type::Geometry,
         ];
         let scalars: Vec<Type> = ints
             .into_iter()
@@ -306,7 +351,19 @@ mod tests {
         let fields = scalars.iter().chain(&lists).enumerate();
         let whole = Type::Struct(fields.map(|(i, of)| (format!("{}{i}", names[i % 6]), of.clone())).collect());
         let structs = vec![whole.clone(), list(&whole), Type::Struct(vec![("inner".to_owned(), list(&whole))])];
-        [scalars, lists, nested, structs].concat()
+        let maps = vec![
+            Type::Map(Map::new(Type::Text, Type::Int(Int::I128))),
+            Type::Map(Map::new(Type::Int(Int::I32), list(&Type::TimeTz))),
+            list(&Type::Map(Map::new(Type::Text, whole.clone()))),
+        ];
+        let members = |of: Vec<(&str, Type)>| {
+            Type::Union(Members::new(of.into_iter().map(|(n, t)| (n.to_owned(), t)).collect()).unwrap())
+        };
+        let unions = vec![
+            members(vec![("i", Type::Int(Int::I32)), ("s q", Type::Text)]),
+            members(vec![("h", Type::Int(Int::I128)), ("l", list(&Type::Bit))]),
+        ];
+        [scalars, lists, nested, structs, maps, unions].concat()
     }
 
     fn of(data_type: DataType) -> Result<Type, TypeError> {
@@ -334,7 +391,16 @@ mod tests {
             (" bigint ", Type::Int(Int::I64)),
             ("timestamptz", Type::TimestampTz),
             ("DECIMAL", decimal(38, 9)),
-            ("HUGEINT", decimal(38, 0)),
+            ("HUGEINT", Type::Int(Int::I128)),
+            ("varint", Type::BigNum),
+            ("TIMETZ", Type::TimeTz),
+            ("MAP(VARCHAR, INTEGER[])", Type::Map(Map::new(Type::Text, Type::List(Box::new(Type::Int(Int::I32)))))),
+            (
+                "UNION(a INTEGER, \"b c\" VARCHAR)",
+                Type::Union(
+                    Members::new(vec![("a".to_owned(), Type::Int(Int::I32)), ("b c".to_owned(), Type::Text)]).unwrap(),
+                ),
+            ),
             ("null", Type::Null),
             ("DECIMAL(5)", decimal(5, 0)),
             ("decimal (5, 2)[]", Type::List(Box::new(decimal(5, 2)))),
@@ -359,7 +425,11 @@ mod tests {
             "MONEY",
             "",
             "[]",
-            "DECIMAL(39,1)",
+            "DECIMAL(77,1)",
+            "MAP(VARCHAR)",
+            "MAP(VARCHAR, MONEY)",
+            "UNION()",
+            "UNION(a INTEGER, a VARCHAR)",
             "DECIMAL(3,4)",
             "DECIMAL(0,0)",
             "DECIMAL(3,-1)",
@@ -398,7 +468,19 @@ mod tests {
             (DataType::Time64(TimeUnit::Nanosecond), Type::Time),
             (DataType::Timestamp(TimeUnit::Nanosecond, Some("America/New_York".into())), Type::TimestampTz),
             (DataType::LargeList(item()), texts.clone()),
-            (DataType::FixedSizeList(item(), 2), texts),
+            (DataType::FixedSizeList(item(), 2), texts.clone()),
+            (DataType::ListView(item()), texts.clone()),
+            (DataType::LargeListView(item()), texts),
+            (DataType::Decimal32(9, 2), Type::Decimal(Decimal::new(9, 2).unwrap())),
+            (DataType::Decimal64(18, 2), Type::Decimal(Decimal::new(18, 2).unwrap())),
+            (DataType::Decimal256(10, 2), Type::Decimal(Decimal::new(10, 2).unwrap())),
+            (
+                DataType::RunEndEncoded(
+                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                    Arc::new(Field::new("values", DataType::Utf8, true)),
+                ),
+                Type::Text,
+            ),
         ] {
             assert_eq!(of(layout), Ok(expected));
         }
@@ -420,15 +502,13 @@ mod tests {
     fn arrow_types_that_are_not_supported() {
         let field = |name: &str, of: DataType| Field::new(name, of, true);
         for data_type in [
-            DataType::Float16,
-            DataType::Decimal256(50, 2),
             DataType::Decimal128(10, -2),
             DataType::Struct(Default::default()),
             DataType::Struct(vec![field("a", DataType::Int64), field("a", DataType::Utf8)].into()),
         ] {
             assert_eq!(of(data_type.clone()), Err(TypeError::Unsupported(data_type.to_string())));
         }
-        let inside = DataType::Float16;
+        let inside = DataType::Decimal128(10, -2);
         let error = of(DataType::Struct(vec![field("a", inside.clone())].into())).unwrap_err();
         assert_eq!(error, TypeError::Unsupported(inside.to_string()));
     }

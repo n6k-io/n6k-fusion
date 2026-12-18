@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StructArray};
 use datafusion::arrow::compute::nullif;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 
 use super::cast::{castable, converted};
 use super::definition::Definition;
@@ -80,10 +80,31 @@ impl Definition for Fields {
     fn is_comparable(&self) -> bool {
         self.iter().all(|(_, of)| of.definition().is_comparable())
     }
+
+    fn duckdb_field(&self, name: &str, nullable: bool) -> Option<Field> {
+        self.iter().any(|(_, of)| of.has_duckdb_layout()).then(|| {
+            let fields = self.iter().map(|(name, of)| of.duckdb_field(name, true));
+            Field::new(name, DataType::Struct(fields.collect()), nullable)
+        })
+    }
+
+    fn to_duckdb(&self, values: &ArrayRef) -> Option<Result<ArrayRef, TypeError>> {
+        if !self.iter().any(|(_, of)| of.has_duckdb_layout()) {
+            return None;
+        }
+        let made = (|| {
+            let rows = values.as_struct_opt()?;
+            let columns = self.iter().zip(rows.columns()).map(|((_, of), column)| of.to_duckdb(column).ok());
+            let fields = self.iter().map(|(name, of)| of.duckdb_field(name, true)).collect();
+            let columns = columns.collect::<Option<Vec<_>>>()?;
+            Some(Arc::new(StructArray::try_new(fields, columns, rows.nulls().cloned()).ok()?) as ArrayRef)
+        })();
+        Some(made.ok_or_else(|| TypeError::DoesNotFit(Type::Struct(self.clone()))))
+    }
 }
 
 /// `None` if it has no fields, or two of one name.
-fn of(fields: Fields) -> Option<Type> {
+pub(super) fn of(fields: Fields) -> Option<Type> {
     let names: HashSet<&String> = fields.iter().map(|(name, _)| name).collect();
     (!fields.is_empty() && names.len() == fields.len()).then_some(Type::Struct(fields))
 }
@@ -98,7 +119,7 @@ fn paired<'a>(one: &'a Type, other: &'a Fields) -> Option<Vec<(&'a Type, &'a Typ
 }
 
 /// At the commas that are in no quotes or parentheses.
-fn split(fields: &str) -> Option<Vec<&str>> {
+pub(super) fn split(fields: &str) -> Option<Vec<&str>> {
     let (mut found, mut start, mut depth, mut quoted) = (Vec::new(), 0, 0_usize, false);
     for (at, c) in fields.char_indices() {
         match c {
@@ -118,7 +139,7 @@ fn split(fields: &str) -> Option<Vec<&str>> {
     (depth == 0 && !quoted).then_some(found)
 }
 
-fn field(text: &str) -> Option<(String, Type)> {
+pub(super) fn field(text: &str) -> Option<(String, Type)> {
     let (name, of) = field_name(text.trim_start())?;
     Some((name, of.parse().ok()?))
 }
