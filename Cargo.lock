@@ -3350,6 +3350,7 @@ dependencies = [
  "futures",
  "log",
  "n6k-fusion-core",
+ "n6k-fusion-executor-datafusion",
  "n6k-fusion-testing",
  "n6k-fusion-workspace-hack",
  "rmpv",
@@ -3357,6 +3358,17 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "n6k-fusion-executor-datafusion"
+version = "0.0.1"
+dependencies = [
+ "datafusion",
+ "datafusion-federation",
+ "futures",
+ "n6k-fusion-core",
+ "n6k-fusion-workspace-hack",
 ]
 
 [[package]]
@@ -3369,6 +3381,7 @@ dependencies = [
  "datafusion",
  "futures",
  "n6k-fusion-core",
+ "n6k-fusion-executor-datafusion",
  "n6k-fusion-testing",
  "n6k-fusion-workspace-hack",
  "rust_xlsxwriter",
@@ -3385,6 +3398,7 @@ dependencies = [
  "log",
  "n6k-fusion-core",
  "n6k-fusion-crossing",
+ "n6k-fusion-executor-datafusion",
  "n6k-fusion-testing",
  "n6k-fusion-workspace-hack",
  "rmpv",
@@ -3405,6 +3419,7 @@ dependencies = [
  "log",
  "n6k-fusion-core",
  "n6k-fusion-crossing",
+ "n6k-fusion-executor-datafusion",
  "n6k-fusion-testing",
  "n6k-fusion-workspace-hack",
  "native-tls",
@@ -3424,6 +3439,7 @@ dependencies = [
  "datafusion",
  "futures",
  "n6k-fusion-core",
+ "n6k-fusion-executor-datafusion",
  "n6k-fusion-testing",
  "n6k-fusion-workspace-hack",
  "pyo3",
@@ -3458,6 +3474,7 @@ dependencies = [
  "futures",
  "n6k-fusion-core",
  "n6k-fusion-crossing",
+ "n6k-fusion-executor-datafusion",
  "n6k-fusion-workspace-hack",
  "rmpv",
  "serde_json",

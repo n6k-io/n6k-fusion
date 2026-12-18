@@ -190,3 +190,13 @@ fn returning_is_asked_of_the_remote() {
         }
     });
 }
+
+#[test]
+fn like_with_a_backslash_states_its_escape() {
+    run(async {
+        let plan = fixture("in_like_case").to_string().replace(r#""c%""#, r#""%\\%""#);
+        let sent = Json::Array(sent(None, &serde_json::from_str(&plan).unwrap()).await).to_string();
+        assert!(sent.contains(r#"{"name":"compat_escape","preference":["\\"]}"#), "{sent}");
+        assert!(sent.contains(r#""%\\\\%""#), "{sent}");
+    });
+}

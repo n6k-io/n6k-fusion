@@ -216,8 +216,8 @@ pub fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
         ),
         // A pattern ending in an escape fails on the rows that match up to it.
         Expr::Like(like) => {
-            like.escape_char.is_none()
-                && matches!(&*like.pattern, Expr::Literal(ScalarValue::Utf8(Some(p)), _) if !p.contains('\\'))
+            let escape = like.escape_char.unwrap_or('\\');
+            matches!(&*like.pattern, Expr::Literal(ScalarValue::Utf8(Some(p)), _) if !p.contains(escape))
         }
         Expr::ScalarFunction(call) => ["upper", "lower"].contains(&call.name()),
         Expr::Cast(cast) => {
@@ -232,4 +232,25 @@ pub fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
         _ => false,
     };
     expr.exists(|e| Ok(!safe(e))).unwrap_or(true)
+}
+
+#[cfg(test)]
+mod like_tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::expr::Like;
+    use datafusion::logical_expr::{col, lit};
+
+    use super::*;
+
+    #[test]
+    fn like_whose_escape_is_stated_cannot_fail() {
+        let schema = DFSchema::try_from(Schema::new(vec![Field::new("s", DataType::Utf8, true)])).unwrap();
+        let like = |pattern: &str, escape| {
+            Expr::Like(Like::new(false, Box::new(col("s")), Box::new(lit(pattern)), escape, false))
+        };
+        assert!(!expression_can_fail(&like("a%", None), &schema));
+        assert!(!expression_can_fail(&like("a%", Some('\\')), &schema));
+        assert!(expression_can_fail(&like("a\\", Some('\\')), &schema));
+        assert!(expression_can_fail(&like("a!", Some('!')), &schema));
+    }
 }
