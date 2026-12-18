@@ -14,4 +14,3 @@ rmpv.workspace = true
 serde_json = "1.0.157"
 thiserror.workspace = true
 tokio.workspace = true
-n6k-fusion-workspace-hack.workspace = true

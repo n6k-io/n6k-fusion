@@ -14,7 +14,6 @@ n6k-fusion-executor-datafusion.workspace = true
 pyo3.workspace = true
 rmpv.workspace = true
 tokio.workspace = true
-n6k-fusion-workspace-hack.workspace = true
 
 [dev-dependencies]
 n6k-fusion-testing.workspace = true

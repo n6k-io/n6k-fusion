@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
+n6k-fusion-provider-duckdb.workspace = true
 n6k-fusion-provider-files.workspace = true
 n6k-fusion-provider-n6k.workspace = true
 n6k-fusion-provider-postgres.workspace = true
@@ -20,4 +21,3 @@ pyo3 = { workspace = true, features = ["abi3-py314", "extension-module"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 pyo3-log = "0.13.5"
 tokio.workspace = true
-n6k-fusion-workspace-hack.workspace = true

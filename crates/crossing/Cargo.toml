@@ -19,7 +19,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
 thiserror.workspace = true
 tokio.workspace = true
-n6k-fusion-workspace-hack.workspace = true
 
 [dev-dependencies]
 n6k-fusion-testing.workspace = true

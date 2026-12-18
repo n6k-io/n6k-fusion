@@ -9,4 +9,3 @@ datafusion.workspace = true
 datafusion-federation.workspace = true
 futures.workspace = true
 n6k-fusion-core.workspace = true
-n6k-fusion-workspace-hack.workspace = true

@@ -35,6 +35,11 @@ mod tests {
             ("DECIMAL(10,2)", "-12.50"),
             ("BLOB", "\\x00\\xFF\\x5C"),
             ("TIMESTAMP_NS", "1970-01-01 00:00:00.000000001"),
+            ("BOOLEAN", "true"),
+            ("VARCHAR", "it's \\ $x"),
+            ("DATE", "2026-01-02"),
+            ("TIME", "12:34:56.000001"),
+            ("TIMESTAMPTZ", "2026-01-03 10:00:00.000001Z"),
         ] {
             let of: Type = name.parse().unwrap();
             assert_eq!(of.write_constant(&of.read_constant(text).unwrap()).as_deref(), Some(text), "{name}");

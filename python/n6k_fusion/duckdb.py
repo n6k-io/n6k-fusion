@@ -1,0 +1,36 @@
+import os
+
+from n6k_fusion import _core
+from n6k_fusion._backend import Backend
+from n6k_fusion.grants import Grants
+from n6k_fusion.provider import Provider
+
+
+class _DuckDBBackend(Backend):
+    def __init__(self, grants: Grants, db: _core.DuckDb, catalog: str | None) -> None:
+        super().__init__(grants)
+        self.db = db
+        self.catalog = catalog
+
+    def open(self) -> _core.Database:
+        return self.db.open(self.catalog)
+
+
+class DuckDB:
+    """A DuckDB database, open in this process: ``path``, or one in memory. ``secrets`` are made, ``{name: {parameter:
+    value}}``, then ``sql`` (a file) is run. ``provider`` gives one of its catalogs, for a ``Server`` to ``add``."""
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        read_only: bool = False,
+        sql: str | os.PathLike[str] | None = None,
+        secrets: dict[str, dict[str, str]] | None = None,
+    ) -> None:
+        given = [(name, list(params.items())) for name, params in (secrets or {}).items()]
+        self._core = _core.DuckDb(path, read_only, sql, given)
+
+    def provider(self, catalog: str | None = None, *, grants: Grants) -> Provider:
+        """``catalog``: one attached to it; without, the database itself."""
+        return Provider(_DuckDBBackend(grants, self._core, catalog))

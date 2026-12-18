@@ -79,11 +79,19 @@ sources:
     schema_refresh: listen
   partner:
     n6k: { url: "n6ks://partner.example.com", token: "${PARTNER_TOKEN}" }
+  warehouse:
+    duckdb:
+      path: ./warehouse.duckdb
+      sql: ./boot.sql
+      secrets:
+        s3: { type: s3, key_id: "${S3_KEY}", secret: "${S3_SECRET}", region: us-east-1 }
 
 catalogs:
   shop: pg.shop
   crm: pg.crm
   app: partner.app
+  sales: warehouse
+  archive: warehouse.archive
   lake:
     files: { events: ./events.parquet, deals: "s3://bucket/deals.parquet" }
   billing:
@@ -91,9 +99,14 @@ catalogs:
     schema_refresh: 30s
 ```
 
-A catalog is written in place, or names a source and its catalog there: a Postgres database, or a catalog of an n6k
-server. A source that names one itself, such as `postgres://…/shop`, may be named alone. Files read `s3://` and
-`dropbox://` with the credentials in `auth`.
+A catalog is written in place, or names a source and its catalog there: a Postgres database, a catalog of an n6k
+server, or a catalog of a DuckDB database. A source that names one itself, such as `postgres://…/shop`, may be named
+alone. Files read `s3://` and `dropbox://` with the credentials in `auth`.
+
+`duckdb` is a database this server holds, in `path` or, without one, in memory; `read_only: true` serves it for reading
+only. Its `secrets` are made, then `sql` is run as it is: it may `ATTACH` other databases, which are its other
+catalogs. Named alone, as `sales` is, it is the catalog of `path`. DuckDB runs what is read and written of it, in a
+transaction of its own for each client's.
 
 `perms.yml` says what clients may do with it, and names the same catalogs:
 

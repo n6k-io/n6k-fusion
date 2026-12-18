@@ -299,6 +299,31 @@ fn catalogs_of_one_source_are_served() {
 }
 
 #[test]
+fn catalogs_of_one_duckdb_are_served_and_written() {
+    let boot = "CREATE TABLE main.items (id BIGINT PRIMARY KEY, name VARCHAR, price DOUBLE, cat VARCHAR);
+                INSERT INTO main.items VALUES (1, 'a', 1, 'x'), (2, 'b', 2, 'y');
+                ATTACH ':memory:' AS other;
+                CREATE TABLE other.main.items (id BIGINT PRIMARY KEY, name VARCHAR, price DOUBLE, cat VARCHAR);
+                INSERT INTO other.main.items VALUES (7, 'c', 3, 'x');";
+    let connections = "sources: { lake: { duckdb: { sql: boot.sql } } }\ncatalogs: { a: lake, b: lake.other }";
+    let all = "{ tables: { '*': { select: true, insert: true } } }";
+    let folder = Folder::new(connections, &format!("catalogs: {{ a: {all}, b: {all} }}"));
+    folder.write("boot.sql", boot);
+    let exe = folder.start(&["--no-auth"]);
+    run(async {
+        assert_eq!(exe.read("", "a").await, Ok(vec![1, 2]));
+        assert_eq!(exe.read("", "b").await, Ok(vec![7]));
+        let database: Arc<dyn Database> = Arc::new(exe.open("", "b").await.unwrap());
+        let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
+        let link = client.link(1, None);
+        client.insert(link, "", &batch(&[row(8, "d", 4.0, "y")])).await.unwrap();
+        client.end(link, "COMMIT").await.unwrap();
+        assert_eq!(exe.read("", "b").await, Ok(vec![7, 8]));
+        assert_eq!(exe.read("", "a").await, Ok(vec![1, 2]));
+    });
+}
+
+#[test]
 fn stops_when_told_to() {
     let folder = Folder::new(FILES, ALL);
     let mut exe = folder.start(&["--no-auth"]);

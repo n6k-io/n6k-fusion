@@ -1,0 +1,20 @@
+[package]
+name = "n6k-fusion-provider-duckdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+datafusion.workspace = true
+duckdb = { version = ">=1.20000.1, <1.20100.0", features = ["bundled", "appender-arrow"] }
+futures.workspace = true
+n6k-fusion-core.workspace = true
+n6k-fusion-executor-datafusion.workspace = true
+n6k-fusion-sql.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+n6k-fusion-testing.workspace = true
+tokio = { workspace = true, features = ["macros"] }
