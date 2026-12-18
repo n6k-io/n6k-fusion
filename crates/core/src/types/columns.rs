@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn unsupported_columns_of_a_table_hold_only_which_are_null() {
-        let marked = Field::new("u", DataType::FixedSizeBinary(1), false).with_metadata(
+        let marked = Field::new("u", DataType::FixedSizeBinary(1), true).with_metadata(
             std::collections::HashMap::from([("ARROW:extension:name".to_owned(), "arrow.uuid".to_owned())]),
         );
         let schema = Schema::new(vec![Field::new("half", DataType::Float16, true), marked]);

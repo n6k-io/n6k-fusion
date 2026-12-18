@@ -268,23 +268,22 @@ fn intervals_are_not_compared() {
 }
 
 #[test]
-fn unsupported_type_is_read_read_at_source() {
+fn unsupported_type_of_a_source_that_runs_nothing_is_only_tested_for_null() {
     run(async {
         let held = datafusion::arrow::compute::cast(&StringArray::from(vec![Some("1.5"), None]), &DataType::Float16);
         let (mut client, inserted) = client_of(&held.unwrap()).await;
         let text = nullable_type("string");
         let bare = client.alone(1, &plans::query(read(&text), 1)).await.unwrap_err();
-        let mut sorted = plans::select(read(&text), 1, &[cast(field(0), &text)]);
-        sorted["project"]["input"] = json!({ "sort": { "input": read(&text), "sorts": [
-            { "expr": field(0), "direction": "SORT_DIRECTION_ASC_NULLS_LAST" }
-        ] } });
-        let sorted = client.alone(1, &plans::query(sorted, 1)).await.unwrap_err();
-        for error in [bare, sorted] {
-            assert!(error.contains("column \"v\": Float16 is not a type n6k-fusion supports yet"), "{error}");
+        let cast_here = plans::select(read(&text), 1, &[cast(field(0), &text)]);
+        let cast_here = client.alone(1, &plans::query(cast_here, 1)).await.unwrap_err();
+        for error in [bare, cast_here] {
+            assert!(error.contains("column \"v\": Float16 is not a type n6k-fusion supports"), "{error}");
         }
-        let select = plans::select(read(&text), 1, &[cast(field(0), &text)]);
-        let rows = client.alone(1, &plans::query(select, 1)).await.unwrap();
-        let expected: ArrayRef = Arc::new(StringArray::from(vec![Some("1.5"), None]));
+        let mut functions = Functions::default();
+        let is_null = functions.call("is_null", "bool", &[field(0)]);
+        let select = functions.declared_in(plans::query(plans::select(read(&text), 1, &[is_null]), 1));
+        let rows = client.alone(1, &select).await.unwrap();
+        let expected: ArrayRef = Arc::new(BooleanArray::from(vec![false, true]));
         assert_holds(&rows, &expected, &text);
 
         let mut insert = async |values: Vec<Option<&str>>| {

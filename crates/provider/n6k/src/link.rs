@@ -245,6 +245,7 @@ impl Link {
         let mut writer: Option<StreamWriter<Vec<u8>>> = None;
         let mut sequence = 0;
         for batch in &rows.batches {
+            let batch = &n6k_fusion_crossing::types::on_wire_batch(batch).map_err(DataFusionError::Execution)?;
             let most = frame_rows(batch);
             for offset in (0..batch.num_rows()).step_by(most) {
                 while self.credits[&stream] == 0 {

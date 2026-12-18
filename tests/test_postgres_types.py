@@ -347,3 +347,19 @@ def test_enum_compares_as_duckdb_does(
     with pytest.raises(duckdb.Error):
         run_within(client, "INSERT INTO levels.public.levels VALUES (6, 'nope', NULL)")
     tasks.execute("DROP TABLE public.levels; DROP TYPE public.n6k_size")
+
+
+def test_column_not_supported_is_read_by_postgres_alone(
+    typed: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+) -> None:
+    """A citext compares as Postgres compares it: here nothing could."""
+    attach(server, server_url, client, public__types={"select": True})
+    before = len(statements())
+    assert run_within(client, "SELECT n FROM pg.public.types WHERE citext_ = 'mixed'") == [(1,)]
+    assert any("WHERE" in s for s in statements()[before:]), statements()[before:]
+    with pytest.raises(duckdb.Error, match="citext is not a type n6k-fusion supports"):
+        run_within(client, "SELECT citext_::UTINYINT FROM pg.public.types")

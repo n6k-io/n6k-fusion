@@ -41,28 +41,15 @@ def test_read_filtered_and_inserted(
     assert inserted[0]["v"].combine_chunks().equals(held["v"].combine_chunks().slice(0, 1))
 
 
-def test_unsupported_column_is_read_only_as_text(
-    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
-) -> None:
-    held = pa.table({"id": [1, 2], "took": pa.array([1.5, None], pa.float16())})
-    database.table("t", lambda: held)
-    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
-    assert [row[:2] for row in client.execute("DESCRIBE db.t").fetchall()][1] == ("took", "n6k_unsupported")
-    assert run_within(client, "SELECT took::VARCHAR FROM db.t ORDER BY id") == [("1.5",), (None,)]
-    assert run_within(client, "SELECT id FROM db.t WHERE took::VARCHAR = '1.5'") == [(1,)]
-    for sql in ["SELECT took FROM db.t", "SELECT id FROM db.t ORDER BY took"]:
-        with pytest.raises(duckdb.Error, match='column "took": Float16 is not a type n6k-fusion supports'):
-            run_within(client, sql)
-
-
 def test_unreadable_column_is_counted_and_its_nulls_found(
     database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
-    """No text holds it, so it cannot be read at all: what is and is not NULL is still told right."""
+    """Python reads nothing of it: what is and is not NULL is still told right."""
     opaque = pa.opaque(pa.int64(), "thing", "vendor")
     held = pa.table({"id": [1, 2, 3], "u": pa.array([1, None, 2], pa.int64()).cast(opaque)})
     database.table("t", lambda: held)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    assert [row[:2] for row in client.execute("DESCRIBE db.t").fetchall()][1] == ("u", "n6k_unsupported")
     assert run_within(client, "SELECT count(u), count(*) FROM db.t") == [(2, 3)]
     assert run_within(client, "SELECT id FROM db.t WHERE u IS NULL") == [(2,)]
     assert run_within(client, "SELECT id FROM db.t WHERE u IS NOT NULL ORDER BY id") == [(1,), (3,)]

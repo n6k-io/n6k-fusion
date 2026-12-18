@@ -115,7 +115,7 @@ class Odd(ReadOnly):
 
 
 @pytest.mark.parametrize("synced", [False, True])
-def test_unsupported_column_is_read_only_as_text(
+def test_unsupported_column_is_not_read(
     server: Server, server_url: str, client: duckdb.DuckDBPyConnection, synced: bool
 ) -> None:
     odd = Odd(grants=EVERYTHING)
@@ -126,6 +126,7 @@ def test_unsupported_column_is_read_only_as_text(
         odd.is_odd = True
         odd.sync()
     client.execute(f"ATTACH 'n6k://{server_url}' AS crm (TYPE n6k)")
-    assert run_within(client, "SELECT id, took::VARCHAR FROM crm.main.odd") == [(1, "1.5")]
-    with pytest.raises(duckdb.Error, match='column "took": Float16 is not a type n6k-fusion supports'):
-        run_within(client, "SELECT took FROM crm.main.odd")
+    assert run_within(client, "SELECT id FROM crm.main.odd WHERE took IS NOT NULL") == [(1,)]
+    for sql in ["SELECT took FROM crm.main.odd", "SELECT took::VARCHAR FROM crm.main.odd"]:
+        with pytest.raises(duckdb.Error, match='column "took": Float16 is not a type n6k-fusion supports'):
+            run_within(client, sql)
