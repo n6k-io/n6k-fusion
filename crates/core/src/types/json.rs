@@ -78,10 +78,10 @@ mod tests {
     #[test]
     fn is_text_that_is_json() {
         let texts: ArrayRef = Arc::new(StringArray::from(vec![Some(r#"{"a": [1, null]}"#), None, Some(" 2 ")]));
-        assert_eq!(Type::Json.fit(&texts).unwrap().as_ref(), texts.as_ref());
+        assert_eq!(Type::Json.fit_from(&Type::Text, &texts).unwrap().as_ref(), texts.as_ref());
         for wrong in ["", "{", "{'a': 1}", "[1,]", "1 2"] {
             let texts: ArrayRef = Arc::new(StringArray::from(vec![wrong]));
-            assert!(Type::Json.fit(&texts).is_err(), "{wrong}");
+            assert!(Type::Json.fit_from(&Type::Text, &texts).is_err(), "{wrong}");
         }
     }
 

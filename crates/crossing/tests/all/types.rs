@@ -340,3 +340,23 @@ fn others_are_refused_by_name() {
         }
     });
 }
+
+#[test]
+fn json_compared_by_its_value_is_refused() {
+    run(async {
+        let held: ArrayRef = Arc::new(StringArray::from(vec![Some("1"), None]));
+        let (mut client, _) = client_of(&held).await;
+        for (preference, done) in [("text", true), ("value", false)] {
+            let mut functions = Functions::default();
+            let mut equal = functions.call("equal", "bool", &[field(0), literal("string", "1")]);
+            equal["scalarFunction"]["options"] = json!([{ "name": "compat_json_compare", "preference": [preference] }]);
+            let plan = functions.declared_in(plans::query(filter(read(&nullable_type("string")), equal), 1));
+            match client.alone(1, &plan).await {
+                Ok(rows) => assert!(done, "{preference}: {rows:?}"),
+                Err(error) => {
+                    assert!(!done && error.contains("does not do compat_json_compare value"), "{preference}: {error}")
+                }
+            }
+        }
+    });
+}

@@ -252,3 +252,52 @@ def test_column_not_supported_is_cast_from_its_own_type(
         run_within(client, "SELECT m::INTEGER FROM paid.public.paid")
     with pytest.raises(duckdb.Error, match="cast the column to another type to read it"):
         run_within(client, "SELECT m FROM paid.public.paid")
+
+
+JSON_FILTERS = [
+    """j = '{"a": 1}'""",
+    """j = '{"a":1}'""",
+    "j = b",
+    "j < b",
+    "j::VARCHAR LIKE '%a%'",
+    "b IS NULL",
+    """b = '{"a": 1, "c": null}'""",
+]
+
+
+def test_json_compares_as_duckdb_does(
+    tasks: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    statements: Callable[[], list[str]],
+    subtests: pytest.Subtests,
+) -> None:
+    """By its text, though Postgres compares a jsonb by its value and has no `=` of json."""
+    tasks.execute("DROP TABLE IF EXISTS public.docs")
+    tasks.execute("CREATE TABLE public.docs (n integer, j json, b jsonb)")
+    tasks.execute(
+        """INSERT INTO public.docs VALUES (1, '{"a": 1}', '{"a": 1}'), (2, '{"a":1}', '{"b": [1, 2]}'),
+        (3, '[1, 2]', '{"a":1, "c": null}'), (4, NULL, NULL)"""
+    )
+    add_postgres(server, "docs", public__docs={"select": True, "insert": True})
+    client.execute(f"ATTACH 'n6k://{server_url}' AS docs (TYPE n6k)")
+    assert client.execute("SELECT typeof(j), typeof(b) FROM docs.public.docs LIMIT 1").fetchall() == [("JSON", "JSON")]
+    client.execute("CREATE TEMP TABLE copied AS SELECT * FROM docs.public.docs")
+    for where in JSON_FILTERS:
+        with subtests.test(where):
+            expected = run_within(client, f"SELECT n FROM copied WHERE {where} ORDER BY n")
+            before = len(statements())
+            assert run_within(client, f"SELECT n FROM docs.public.docs WHERE {where} ORDER BY n") == expected
+            assert any("WHERE" in s for s in statements()[before:]), statements()[before:]
+    ordered = "SELECT n FROM {} ORDER BY j NULLS LAST, n"
+    assert run_within(client, ordered.format("docs.public.docs")) == run_within(client, ordered.format("copied"))
+    assert run_within(client, "SELECT b FROM docs.public.docs WHERE n = 3") == [('{"a": 1, "c": null}',)]
+
+    run_within(client, """INSERT INTO docs.public.docs VALUES (5, '{"x": [true]}', '{"y":  2}')""")
+    assert tasks.execute("SELECT j::text, b::text FROM public.docs WHERE n = 5").fetchall() == [
+        ('{"x": [true]}', '{"y": 2}')
+    ]
+    with pytest.raises(duckdb.Error):
+        run_within(client, "INSERT INTO docs.public.docs VALUES (6, '{nope', NULL)")
+    assert tasks.execute("SELECT count(*) FROM public.docs WHERE n = 6").fetchall() == [(0,)]

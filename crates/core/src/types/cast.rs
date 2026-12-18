@@ -110,7 +110,8 @@ pub(super) fn castable(from: &Type, to: &Type) -> bool {
 
 /// `None` if a value does not fit.
 pub(super) fn converted(from: &Type, to: &Type, values: &ArrayRef) -> Option<ArrayRef> {
-    if *values.data_type() == to.storage() {
+    // A labelled type's values are held as another's, which are not all of it.
+    if *values.data_type() == to.storage() && (from == to || !to.is_labelled()) {
         return Some(Arc::clone(values));
     }
     if let DataType::Dictionary(_, held) = values.data_type() {
