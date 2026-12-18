@@ -415,7 +415,15 @@ async fn issuer() -> String {
     let mut public = Jwk::from_encoding_key(&key(include_bytes!("keys/issuer.pem")), Algorithm::ES256).unwrap();
     public.common.key_id = Some("one".to_owned());
     let keys = json!({ "keys": [public] });
-    let found = json!({ "issuer": url, "jwks_uri": format!("{url}/keys") });
+    let found = json!({
+        "issuer": url,
+        "jwks_uri": format!("{url}/keys"),
+        "authorization_endpoint": format!("{url}/authorize"),
+        "device_authorization_endpoint": format!("{url}/device"),
+        "grant_types_supported": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "claims_supported": ["sub", "tenant"],
+    });
     let router = Router::new()
         .route("/.well-known/openid-configuration", get(move || async { Json(found) }))
         .route("/keys", get(move || async { Json(keys) }));
@@ -468,6 +476,39 @@ catalogs:
         }
 
         mcp(&exe, &ann).await;
+    });
+}
+
+/// `oidc`, of `flags`: whether it was fine, what it printed, and what it said.
+fn oidc_said(flags: &[&str]) -> (bool, String, String) {
+    let done = Command::new(env!("CARGO_BIN_EXE_n6k-fusion")).arg("oidc").args(flags).output().unwrap();
+    (done.status.success(), String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
+}
+
+#[test]
+fn oidc_tells_what_the_issuer_offers() {
+    run(async {
+        let issuer = issuer().await;
+        let (fine, printed, said) = oidc_said(&["--oidc-issuer-url", &issuer]);
+        assert!(fine, "{said}");
+        let expected = format!(
+            "Issuer\n  {issuer}\n\n\
+             Sign-in a CLI can use\n\
+             \x20 device    yes              prints a URL and code; sign in from any browser\n\
+             \x20 browser   yes, with PKCE   opens a browser; needs the redirect http://127.0.0.1\n\n\
+             Claims it names (an issuer may add claims it does not list)\n\
+             \x20 sub  tenant\n\n\
+             Client registration\n  none\n\n\
+             Next\n\
+             \x20 1. Register a public client with device sign-in (or the redirect http://127.0.0.1),\n\
+             \x20    in the issuer's admin console.\n\
+             \x20 2. Run again with --oidc-client-id <id>.\n"
+        );
+        assert_eq!(printed, expected);
+        let (fine, _, said) = oidc_said(&["--oidc-issuer-url", &format!("{issuer}/")]);
+        assert!(!fine && said.contains("is of the issuer"), "{said}");
+        let (fine, _, said) = oidc_said(&["--oidc-issuer-url", "http://127.0.0.1:1"]);
+        assert!(!fine && said.contains("http://127.0.0.1:1/.well-known/openid-configuration"), "{said}");
     });
 }
 

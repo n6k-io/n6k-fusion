@@ -2,6 +2,7 @@ mod auth;
 mod catalogs;
 mod config;
 mod http;
+mod login;
 mod mcp;
 mod socket;
 
@@ -57,7 +58,8 @@ struct Flags {
     #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
-    /// OIDC issuer whose JWTs clients must present; their claims are $name in perms.yml
+    /// OIDC issuer whose JWTs clients must present; their claims are $name in perms.yml. `n6k-fusion oidc` finds what
+    /// else it takes
     #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
     oidc_issuer_url: Option<String>,
 
@@ -116,6 +118,12 @@ enum Command {
         #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS")]
         connections: PathBuf,
     },
+    /// Find what it takes to sign in with an OIDC issuer: give its URL, and it says what to give next
+    Oidc {
+        /// The OIDC issuer's URL
+        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
+        oidc_issuer_url: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -146,6 +154,7 @@ fn main() -> ExitCode {
     let done = runtime.block_on(async {
         match flags.command {
             Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
+            Some(Command::Oidc { oidc_issuer_url }) => tokio::spawn(oidc(oidc_issuer_url)).await,
             _ => tokio::spawn(run(flags)).await,
         }
     });
@@ -229,6 +238,11 @@ async fn inspect(connections: PathBuf) -> Result<(), String> {
     let (described, problems) = catalogs::described(&config::load_connections(&connections)?).await;
     print!("{described}");
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+}
+
+async fn oidc(issuer: String) -> Result<(), String> {
+    print!("{}", login::report(&issuer).await?);
+    Ok(())
 }
 
 async fn run(flags: Flags) -> Result<(), String> {
