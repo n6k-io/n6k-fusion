@@ -104,7 +104,6 @@ impl Column {
             Ok(Self { name, data_type: Type::Text, remote, cast: true, unsupported: Some(called.to_owned()) })
         };
         match field.extension_type_name() {
-            Some("arrow.uuid") => return as_text(name, nullable("uuid"), "UUID"),
             // Too large a number is an error there, and not another number.
             Some("arrow.opaque") if metadata.contains("\"hugeint\"") => {
                 let (remote, data_type) = (named("HUGEINT"), Type::Decimal(Decimal::WHOLE));

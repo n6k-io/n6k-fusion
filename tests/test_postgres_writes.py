@@ -186,11 +186,6 @@ def test_policy_sees_defaults(pg_attach: PgAttach, admin: psycopg.Connection) ->
             "uuid_) VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
             "uuid_) VALUES (NULL)",
         ),
-        (
-            "uuid_ LIKE 'a0%'",
-            "uuid_) VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
-            "uuid_) VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
-        ),
         ("numeric_bare < 1.5", "numeric_bare) VALUES (1.25)", "numeric_bare) VALUES (1.75)"),
     ],
 )

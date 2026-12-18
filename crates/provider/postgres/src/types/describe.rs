@@ -20,8 +20,6 @@ pub struct Column {
     pub cast: Option<&'static str>,
     /// A numeric served as a double, which may not hold all its digits.
     pub narrows: bool,
-    /// Served as text but left a uuid in Postgres: `sql::cast_uuids` casts it where that matters.
-    pub uuid: bool,
     /// Whether its own type is; it is served as text if not, which a client has to ask for.
     pub is_supported: bool,
     pub nullable: bool,
@@ -107,12 +105,10 @@ ORDER BY i.indexrelid";
 
 fn column(row: &Row) -> Column {
     let base: String = row.get(3);
-    let uuid = base == "uuid";
     let known = of_base(&base, row.get(4));
     let is_supported = known.is_some();
     let Base { of, cast, name } = match known {
         Some(known) => known,
-        None if uuid => Base::plain(Type::Text, "uuid"),
         None => Base::AS_TEXT,
     };
     Column {
@@ -122,7 +118,6 @@ fn column(row: &Row) -> Column {
         data_type: of,
         pg_type: row.get(7),
         cast: cast.or_else(|| if row.get(2) { name } else { None }),
-        uuid,
         is_supported,
         nullable: !row.get::<_, bool>(1),
     }

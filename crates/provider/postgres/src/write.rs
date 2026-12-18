@@ -13,7 +13,7 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::sql::{Scope, quoted, relation, row_expression, served_column};
 use crate::transaction::{Transaction, collected};
-use crate::types::{Column as Served, Encoded, Tables, decode_rows, encode, sendable, sent_as, served};
+use crate::types::{Column as Served, Encoded, Tables, decode_rows, encode, encode_plain, sendable, sent_as, served};
 use n6k_fusion_core::error::ProviderError;
 use n6k_fusion_core::memory::{self, RowReservation};
 use n6k_fusion_core::types::{self, ColumnError};
@@ -32,8 +32,6 @@ fn refused(e: String) -> DataFusionError {
 struct Given {
     sql: String,
     schema: SchemaRef,
-    /// Which are uuids in Postgres, though the plan takes them for text.
-    uuid: Vec<bool>,
     params: Vec<Encoded>,
 }
 
@@ -79,8 +77,8 @@ impl<'a> Writer<'a> {
             None => None,
             Some(Source::Plan(plan)) => {
                 let relation = relation(&plan, self.tables)?;
-                let schema = numbered(plan.schema().as_arrow().fields().iter().map(|f| f.data_type().clone()));
-                Some(Given { sql: relation.sql, schema, uuid: relation.uuid, params: Vec::new() })
+                let schema = numbered(plan.schema().as_arrow().fields().iter().map(|f| f.as_ref().clone()));
+                Some(Given { sql: relation.sql, schema, params: Vec::new() })
             }
             Some(Source::Rows(rows)) => {
                 let mut arrays = Arrays::new(rows.count(), held)?;
@@ -107,21 +105,20 @@ impl<'a> Writer<'a> {
                         None => {
                             let of = types::Type::try_from(rows.schema.field(i))?;
                             let to = sendable(&of).ok_or_else(|| refused(format!("postgres has no {of}")))?;
-                            (format!("c{i}"), sent_as(&to.storage()).map_err(refused)?, to)
+                            (format!("c{i}"), sent_as(&to).map_err(refused)?, to)
                         }
                     };
                     let values = to.fit(values).map_err(|error| ColumnError { column: name.clone(), error })?;
-                    types.push(values.data_type().clone());
-                    arrays.push_column(&pg_type, values.as_ref()).map_err(|e| e.of_column(&name))?;
+                    types.push(to.field("", true));
+                    arrays.push_column(&pg_type, values.as_ref(), &to).map_err(|e| e.of_column(&name))?;
                 }
-                let uuid = vec![false; types.len()];
-                Some(Given { sql: arrays.select(), schema: numbered(types.into_iter()), uuid, params: arrays.params })
+                Some(Given { sql: arrays.select(), schema: numbered(types.into_iter()), params: arrays.params })
             }
         })
     }
 
     fn scope(&self, given: Option<&Given>) -> Result<Scope<'a>> {
-        Scope::new(self.columns, ROW, given.map(|g| (FROM, &g.schema, &g.uuid[..])))
+        Scope::new(self.columns, ROW, given.map(|g| (FROM, &g.schema)))
     }
 
     /// Rows that meet the client's `condition` and that it may reach. Postgres runs the parts of an `AND` in an
@@ -440,8 +437,9 @@ impl Unsent {
     }
 }
 
-fn numbered(types: impl Iterator<Item = DataType>) -> SchemaRef {
-    Arc::new(Schema::new(types.enumerate().map(|(i, t)| Field::new(format!("c{i}"), t, true)).collect::<Vec<_>>()))
+fn numbered(fields: impl Iterator<Item = Field>) -> SchemaRef {
+    let fields = fields.enumerate().map(|(i, field)| field.with_name(format!("c{i}")).with_nullable(true));
+    Arc::new(Schema::new(fields.collect::<Vec<_>>()))
 }
 
 /// Rows as a `SELECT` of `c0, c1, …` over arrays, one a column: a statement's size does not grow with its rows, so
@@ -468,33 +466,40 @@ impl<'a> Arrays<'a> {
             joins: String::new(),
         };
         let numbers = datafusion::arrow::array::PrimitiveArray::<Int32Type>::from_iter_values(0..numbers);
-        let numbers = arrays.push_param(&numbers).map_err(|e| e.of_column("r"))?;
+        let numbers = arrays.push_plain(&numbers).map_err(|e| e.of_column("r"))?;
         arrays.arrays.push(numbers);
         Ok(arrays)
     }
 
-    fn push_param(&mut self, values: &dyn Array) -> Result<String, Unsent> {
-        let encoded = encode(values)?;
+    fn push_plain(&mut self, values: &dyn Array) -> Result<String, Unsent> {
+        self.push_encoded(encode_plain(values)?)
+    }
+
+    fn push_param(&mut self, values: &dyn Array, of: &types::Type) -> Result<String, Unsent> {
+        self.push_encoded(encode(values, of)?)
+    }
+
+    fn push_encoded(&mut self, encoded: Encoded) -> Result<String, Unsent> {
         self.held.try_grow(2 * encoded.size()).map_err(Unsent::Memory)?;
         self.params.push(encoded);
         Ok(format!("${}", self.params.len()))
     }
 
-    fn push_column(&mut self, pg_type: &str, values: &dyn Array) -> Result<(), Unsent> {
+    fn push_column(&mut self, pg_type: &str, values: &dyn Array, of: &types::Type) -> Result<(), Unsent> {
         let n = self.names.len();
         self.names.push(format!("c{n}"));
-        if !matches!(values.data_type(), DataType::List(_)) {
-            let array = self.push_param(values)?;
+        let types::Type::List(item) = of else {
+            let array = self.push_param(values, of)?;
             self.arrays.push(array);
             self.items.push(format!("v.c{n}::{pg_type}"));
             return Ok(());
-        }
+        };
         // `unnest` flattens arrays of arrays, so lists go as their elements and the rows those are from.
         let lists = values.as_list::<i32>();
         let present = datafusion::arrow::array::BooleanArray::from_iter(
             (0..lists.len()).map(|i| lists.is_valid(i).then_some(true)),
         );
-        let present = self.push_param(&present)?;
+        let present = self.push_plain(&present)?;
         self.arrays.push(present);
         let mut rows = Vec::new();
         let mut elements = Vec::new();
@@ -509,8 +514,8 @@ impl<'a> Arrays<'a> {
         } else {
             concat(&elements).map_err(|e| e.to_string())?
         };
-        let rows = self.push_param(&datafusion::arrow::array::Int32Array::from(rows))?;
-        let elements = self.push_param(elements.as_ref())?;
+        let rows = self.push_plain(&datafusion::arrow::array::Int32Array::from(rows))?;
+        let elements = self.push_param(elements.as_ref(), item)?;
         self.joins += &format!(
             " LEFT JOIN (SELECT r, array_agg(e ORDER BY i) AS items \
              FROM unnest({rows}, {elements}) WITH ORDINALITY AS u(r, e, i) GROUP BY r) AS l{n} ON l{n}.r = v.r"

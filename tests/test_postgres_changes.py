@@ -96,7 +96,7 @@ CONDITIONS = [
     f"id = '{B.upper()}'",
     f"id IN ('{A}', '{C}')",
     f"id > '{A}'",
-    "id LIKE 'bbbb%'",
+    "id::VARCHAR LIKE 'bbbb%'",
     "due > TIMESTAMPTZ '2024-01-01 00:00:00+00'",
     "seen < TIMESTAMP '1970-01-01'",
     "day = DATE '1960-01-01'",

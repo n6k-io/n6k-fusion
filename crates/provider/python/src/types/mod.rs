@@ -16,6 +16,7 @@ mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod uuid;
 
 pub use float::FLOAT;
 pub use int::INT;
@@ -74,6 +75,7 @@ pub static KINDS: &[&Kind] = &[
     &time::TIME,
     &duration::TIMEDELTA,
     &decimal::DECIMAL,
+    &uuid::UUID,
 ];
 
 pub fn in_python(of: &Type) -> &dyn InPython {
@@ -91,6 +93,7 @@ pub fn in_python(of: &Type) -> &dyn InPython {
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::Duration(duration) => duration,
         Type::Interval => &interval::Interval,
+        Type::Uuid => &uuid::Uuid,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }

@@ -301,7 +301,7 @@ TYPES: dict[str, tuple[str, str, str, str | None]] = {
     "text_": ("text", "'a\\b''c'", "VARCHAR", None),
     "varchar_": ("varchar(20)", "'v'", "VARCHAR", None),
     "char_": ("char(5)", "'ab'", "VARCHAR", "text"),
-    "uuid_": ("uuid", "'A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11'", "VARCHAR", "text"),
+    "uuid_": ("uuid", "'A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11'", "UUID", None),
     "bytea_": ("bytea", r"'\x00ff10'", "BLOB", None),
     "date_": ("date", "'2024-02-29'", "DATE", None),
     "time_": ("time", "'23:59:59.123456'", "TIME", None),

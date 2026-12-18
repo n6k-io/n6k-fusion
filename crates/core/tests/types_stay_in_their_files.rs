@@ -22,6 +22,8 @@ const NAMED: &[(&str, &[&str])] = &[
     ("provider/n6k/src/lib.rs", &["Float"]),
     // A remote counts in 64 bits.
     ("provider/n6k/src/plan.rs", &["Int"]),
+    // Postgres is sent a list column as its elements, and the rows they are of.
+    ("provider/postgres/src/write.rs", &["List"]),
     // Python's `list[...]` names a list type.
     ("provider/python/src/schema.rs", &["List"]),
     // numpy's days are dates.

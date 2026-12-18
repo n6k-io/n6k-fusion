@@ -25,6 +25,7 @@ mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod uuid;
 
 use std::fmt;
 use std::str::FromStr;
@@ -61,6 +62,7 @@ pub enum Type {
     Duration(Duration),
     /// Months, days and nanoseconds, each apart.
     Interval,
+    Uuid,
     List(Box<Type>),
     /// Its fields, of which there is at least one, and none of the name of another.
     Struct(Fields),
@@ -132,6 +134,7 @@ impl Type {
             Self::TimestampTz => &timestamp_tz::TimestampTz,
             Self::Duration(duration) => duration,
             Self::Interval => &interval::Interval,
+            Self::Uuid => &uuid::Uuid,
             Self::List(item) => item,
             Self::Struct(fields) => fields,
         }
@@ -152,6 +155,7 @@ const KNOWN: &[Known] = &[
     Known::of::<timestamp_tz::TimestampTz>(),
     Known::of::<Duration>(),
     Known::of::<interval::Interval>(),
+    Known::of::<uuid::Uuid>(),
     Known::of::<Box<Type>>(),
     Known::of::<Fields>(),
 ];
@@ -269,6 +273,7 @@ mod tests {
             Type::Time,
             Type::TimestampTz,
             Type::Interval,
+            Type::Uuid,
         ];
         let scalars: Vec<Type> = ints
             .into_iter()

@@ -30,7 +30,11 @@ impl Cast {
 
 impl Type {
     /// `values` as this, or an error if that would change one.
+    /// Values held as this holds its own are taken for it: their Arrow type alone may not say what they are.
     pub fn fit(&self, values: &ArrayRef) -> Result<ArrayRef, TypeError> {
+        if *values.data_type() == self.storage() {
+            return Ok(Arc::clone(values));
+        }
         self.fit_of(&Field::new("", values.data_type().clone(), true), values)
     }
 

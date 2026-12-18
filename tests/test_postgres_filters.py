@@ -18,7 +18,7 @@ FILTERS = [
     (f"id = '{A}' OR n = 3", [1, 3]),
     (f"NOT (id = '{A}')", [2, 3]),
     ("id = 'not a uuid'", []),
-    ("id LIKE 'bbbb%'", [2]),
+    ("id::VARCHAR LIKE 'bbbb%'", [2]),
     ("upper(id) LIKE 'CCCC%'", [3]),
     ("priority = 'high'", [3]),
     ("priority = 'nope'", []),

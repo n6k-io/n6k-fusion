@@ -356,7 +356,7 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     con.execute(f"CREATE TABLE src.types (n INTEGER, {', '.join(f'{c} {t}' for c, (t, _) in TYPES.items())})")
     con.execute(f"INSERT INTO src.types VALUES (1, {', '.join(v for _, v in TYPES.values())})")
     con.execute(f"INSERT INTO src.types VALUES (2{', NULL' * len(TYPES)})")
-    as_text = ", ".join(f"{column}::VARCHAR AS {column}" for column in ("u", "e"))
+    as_text = ", ".join(f"{column}::VARCHAR AS {column}" for column in ("e",))
     stored = con.execute(f"SELECT * REPLACE ({as_text}, epoch_us(tz) AS tz) FROM src.types ORDER BY n").fetchall()
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     client = connect(host, "ann/1")

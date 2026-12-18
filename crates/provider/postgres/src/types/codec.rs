@@ -120,13 +120,19 @@ pub fn not_written<T>(held: &DataType) -> CodecResult<T> {
     Err(format!("n6k-fusion does not write {held} values"))
 }
 
-/// `values` as one Postgres array of their type.
-pub fn encode(values: &dyn Array) -> CodecResult<Encoded> {
+/// `values`, of a type their Arrow type alone tells, as one Postgres array of it.
+pub fn encode_plain(values: &dyn Array) -> CodecResult<Encoded> {
+    let of = type_of(values.data_type()).map_err(|e| e.to_string())?;
+    encode(values, &of)
+}
+
+/// `values`, of type `of`, as one Postgres array of it.
+pub fn encode(values: &dyn Array, of: &Type) -> CodecResult<Encoded> {
     let held = values.data_type();
-    let Some(of) = type_of(held).ok().filter(|of| of.storage() == *held) else {
+    if of.storage() != *held {
         return not_written(held);
-    };
-    let Items { array, element, values: items } = in_postgres(&of).encode(values)?;
+    }
+    let Items { array, element, values: items } = in_postgres(of).encode(values)?;
     let length = |n: usize| i32::try_from(n).map(i32::to_be_bytes).map_err(|_| "more than Postgres takes".to_owned());
     let mut bytes = Vec::new();
     bytes.extend(i32::from(!values.is_empty()).to_be_bytes());

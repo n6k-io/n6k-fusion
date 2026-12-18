@@ -15,6 +15,7 @@ mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod uuid;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::TimeUnit;
@@ -63,6 +64,7 @@ fn in_plan(of: &Type) -> &dyn InPlan {
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::Duration(duration) => duration,
         Type::Interval => &interval::Interval,
+        Type::Uuid => &uuid::Uuid,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }
@@ -122,6 +124,8 @@ pub fn unread(node: &Json) -> Option<Result<Type, TypeError>> {
         Some(Ok(Type::Timestamp(TimeUnit::Microsecond)))
     } else if is("timestampTz") {
         Some(Ok(Type::TimestampTz))
+    } else if is("uuid") {
+        Some(Ok(Type::Uuid))
     } else if is("struct") && node.get("names").is_none() {
         // Its fields have no names. With names, it is a table's columns.
         Some(Err(TypeError::Unsupported("a STRUCT without names".to_owned())))

@@ -465,6 +465,8 @@ mod tests {
             ("seen", "TIMESTAMP"),
             ("fine", "TIMESTAMP_NS"),
             ("due", "TIMESTAMPTZ"),
+            ("u", "UUID"),
+            ("v", "UUID"),
         ];
         let field = |(name, of): &(&str, &str)| of.parse::<Type>().unwrap().field(name, true);
         DFSchema::try_from(Schema::new(columns.iter().map(field).collect::<Vec<_>>())).unwrap()
@@ -511,6 +513,43 @@ mod tests {
             ("coalesce(small, id) = 1", "coalesce(CAST(small AS Int64), id) = Int64(1)"),
         ] {
             assert_eq!(written(sql).unwrap(), expected, "{sql}");
+        }
+    }
+
+    /// Typed as `aligned_expr` gives it.
+    fn typed(sql: &str) -> Type {
+        let expr = SessionContext::new().parse_sql_expr(sql, &schema()).unwrap();
+        let aligned = aligned_expr(expr, &schema()).unwrap().data;
+        Type::try_from(aligned.to_field(&schema()).unwrap().1.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn uuids_keep_their_label() {
+        let text = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        let compared = written(&format!("u = '{text}'")).unwrap();
+        assert!(
+            compared.starts_with("u = FixedSizeBinary(16, \"160,238,") && compared.contains("arrow.uuid"),
+            "{compared}"
+        );
+        for sql in ["CASE WHEN id = 1 THEN u ELSE v END", "coalesce(u, v)", &format!("coalesce(u, '{text}')")] {
+            assert_eq!(typed(sql), Type::Uuid, "{sql}");
+        }
+        assert_eq!(written("CAST(u AS VARCHAR)").unwrap(), "uuid_text(u)");
+        assert_eq!(typed("CAST(u AS VARCHAR)"), Type::Text);
+        assert!(written("u = name").is_err());
+        assert!(written("CAST(u AS BYTEA)").is_err());
+    }
+
+    #[test]
+    fn uuids_keep_their_label_through_a_union() {
+        let schema = Arc::new(Schema::new(vec![Type::Uuid.field("u", true)]));
+        let context = SessionContext::new();
+        let table = datafusion::datasource::empty::EmptyTable::new(schema);
+        context.register_table("t", Arc::new(table)).unwrap();
+        for sql in ["SELECT u FROM t UNION ALL SELECT u FROM t", "SELECT u FROM t UNION SELECT u FROM t"] {
+            let plan = futures::executor::block_on(context.state().create_logical_plan(sql)).unwrap();
+            let plan = aligned(plan).unwrap();
+            assert_eq!(Type::try_from(plan.schema().field(0).as_ref()), Ok(Type::Uuid), "{sql}");
         }
     }
 

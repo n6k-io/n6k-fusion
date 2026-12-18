@@ -17,6 +17,7 @@ mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod uuid;
 
 use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
@@ -25,7 +26,7 @@ use datafusion::error::{DataFusionError, Result};
 use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
-pub use codec::{Encoded, decode_rows, encode};
+pub use codec::{Encoded, decode_rows, encode, encode_plain};
 pub use describe::{Column, Described, PRIVILEGES, Tables, describe, served};
 
 use codec::{CodecResult, Items, not_written};
@@ -82,6 +83,12 @@ trait InPostgres {
     fn constant(&self, _value: &dyn Array) -> CodecResult<Option<String>> {
         Ok(None)
     }
+
+    /// A value of it, in an array of one, as text that Postgres takes for the type of what it is beside, uncast:
+    /// DataFusion writes no cast to some types.
+    fn constant_as_text(&self, _value: &dyn Array) -> CodecResult<Option<String>> {
+        Ok(None)
+    }
 }
 
 impl InPostgres for Fields {}
@@ -101,6 +108,7 @@ fn in_postgres(of: &Type) -> &dyn InPostgres {
         Type::TimestampTz => &timestamp_tz::TimestampTz,
         Type::Duration(duration) => duration,
         Type::Interval => &interval::Interval,
+        Type::Uuid => &uuid::Uuid,
         Type::List(item) => item,
         Type::Struct(fields) => fields,
     }
@@ -118,6 +126,7 @@ const KNOWN: &[Known] = &[
     Known::of::<TimeUnit>(),
     Known::of::<timestamp_tz::TimestampTz>(),
     Known::of::<interval::Interval>(),
+    Known::of::<uuid::Uuid>(),
     Known::of::<Box<Type>>(),
 ];
 
@@ -147,11 +156,11 @@ fn type_of(held: &DataType) -> Result<Type> {
 }
 
 /// What Postgres calls the type `encode` gives values of `data_type`.
-pub fn sent_as(data_type: &DataType) -> CodecResult<String> {
-    if let DataType::List(item) = data_type {
-        return Ok(format!("{}[]", sent_as(item.data_type())?));
+pub fn sent_as(of: &Type) -> CodecResult<String> {
+    if let Type::List(item) = of {
+        return Ok(format!("{}[]", sent_as(item)?));
     }
-    let array = encode(&new_empty_array(data_type))?.data_type;
+    let array = encode(&new_empty_array(&of.storage()), of)?.data_type;
     match array.kind() {
         Kind::Array(element) => Ok(element.name().to_owned()),
         _ => Err(format!("{array} is not an array")),
@@ -167,13 +176,24 @@ pub fn has(data_type: &DataType) -> bool {
     type_of(data_type).map_or(true, |of| sendable(&of) == Some(of))
 }
 
-/// The text Postgres is to cast for `value`; `None` where DataFusion writes it as well.
-pub fn constant(value: &ScalarValue) -> Result<Option<String>> {
-    let held = value.data_type();
-    match type_of(&held).ok().filter(|of| of.storage() == held) {
-        Some(of) => in_postgres(&of).constant(value.to_array()?.as_ref()).map_err(DataFusionError::Plan),
-        None => Ok(None),
+/// How a constant is written for Postgres where DataFusion's own would not do.
+pub enum Constant {
+    /// Cast to the constant's type.
+    Cast(String),
+    /// As it is: Postgres takes it for the type of what it is beside.
+    Text(String),
+}
+
+/// How Postgres is to read `value`, of type `of`; `None` where DataFusion writes it as well.
+pub fn constant(value: &ScalarValue, of: &Type) -> Result<Option<Constant>> {
+    if of.storage() != value.data_type() {
+        return Ok(None);
     }
+    let (value, of) = (value.to_array()?, in_postgres(of));
+    if let Some(text) = of.constant_as_text(value.as_ref()).map_err(DataFusionError::Plan)? {
+        return Ok(Some(Constant::Text(text)));
+    }
+    Ok(of.constant(value.as_ref()).map_err(DataFusionError::Plan)?.map(Constant::Cast))
 }
 
 /// `value` as a type Postgres has, if one holds it.
@@ -197,7 +217,7 @@ mod tests {
     fn sent_exactly_or_not_at_all() {
         let sent = |values: ArrayRef| {
             let of = type_of(values.data_type()).unwrap();
-            sendable(&of).unwrap().fit(&values).map(|values| encode(&values).unwrap().data_type)
+            sendable(&of).unwrap().fit(&values).map(|values| encode_plain(&values).unwrap().data_type)
         };
         assert_eq!(sent(Arc::new(UInt64Array::from(vec![u64::MAX]))), Ok(PgType::NUMERIC_ARRAY));
         assert_eq!(sent(Arc::new(TimestampNanosecondArray::from(vec![1000]))), Ok(PgType::TIMESTAMP_ARRAY));

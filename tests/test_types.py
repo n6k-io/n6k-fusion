@@ -59,14 +59,15 @@ def test_unreadable_column_is_counted_and_its_nulls_found(
     database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
     """No text holds it, so it cannot be read at all: what is and is not NULL is still told right."""
-    held = pa.table({"id": [1, 2, 3], "u": pa.array([b"a" * 16, None, b"b" * 16], pa.uuid())})
+    opaque = pa.opaque(pa.int64(), "thing", "vendor")
+    held = pa.table({"id": [1, 2, 3], "u": pa.array([1, None, 2], pa.int64()).cast(opaque)})
     database.table("t", lambda: held)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     assert run_within(client, "SELECT count(u), count(*) FROM db.t") == [(2, 3)]
     assert run_within(client, "SELECT id FROM db.t WHERE u IS NULL") == [(2,)]
     assert run_within(client, "SELECT id FROM db.t WHERE u IS NOT NULL ORDER BY id") == [(1,), (3,)]
     for sql in ["SELECT u FROM db.t", "SELECT u::VARCHAR FROM db.t"]:
-        with pytest.raises(duckdb.Error, match='column "u": arrow.uuid is not a type n6k-fusion supports'):
+        with pytest.raises(duckdb.Error, match='column "u": arrow.opaque is not a type n6k-fusion supports'):
             run_within(client, sql)
 
 
