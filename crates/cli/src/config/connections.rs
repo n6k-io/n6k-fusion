@@ -39,82 +39,152 @@ pub enum Connection {
     },
 }
 
+#[derive(Clone)]
 pub struct Connected {
     pub connection: Connection,
     pub max_downtime: Option<Duration>,
+    /// The entry of `sources` it is of; `None` where it is written in place.
+    pub source: Option<String>,
 }
 
 /// A file's relative path is from `base`.
 pub fn parse(text: &str, base: &Path, lookup: Lookup<'_>) -> Result<BTreeMap<String, Connected>, String> {
-    let named = Fields::parse(text)?.rest()?;
+    let mut root = Fields::parse(text)?;
+    let auth = match root.take("auth") {
+        None => Settings::default(),
+        Some(value) => auth_of(Fields::new("auth", filled("auth", value, lookup)?)?)?,
+    };
+    let sources = match root.take("sources") {
+        None => Vec::new(),
+        Some(value) => Fields::new("sources", value)?.rest()?,
+    };
+    let catalogs = root.take("catalogs");
+    root.finish("auth, sources, catalogs")?;
+    let catalogs = catalogs.ok_or("it has no catalogs")?;
+    let reading = Reading { base, auth: &auth, lookup };
+    let sources = sources.into_iter().map(|(name, value)| {
+        let connected = reading.connected(&format!("sources.{name}"), None, value)?;
+        Ok::<_, String>((name, connected))
+    });
+    let sources: BTreeMap<String, Connected> = sources.collect::<Result<_, _>>()?;
+    let named = Fields::new("catalogs", catalogs)?.rest()?;
     if named.is_empty() {
-        return Err("it has no connections".to_owned());
+        return Err("it has no catalogs".to_owned());
     }
-    let connections = named.into_iter().map(|(name, value)| {
-        let fields = Fields::new(&name, filled(&name, value, lookup)?)?;
-        let connected = connected(&name, fields, base)?;
+    let catalogs = named.into_iter().map(|(name, value)| {
+        let at = format!("catalogs.{name}");
+        let connected = match value {
+            Value::String(reference) => referenced(&at, &reference, &sources)?,
+            value => reading.connected(&at, Some(&name), value)?,
+        };
         Ok((name, connected))
     });
-    connections.collect()
+    catalogs.collect()
 }
 
-fn connected(name: &str, mut fields: Fields, base: &Path) -> Result<Connected, String> {
-    let max_downtime = match fields.take("max_downtime") {
-        None => None,
-        Some(value) => {
-            let max = value.as_str().and_then(at_least_a_second);
-            Some(max.ok_or_else(|| format!("{name}.max_downtime must be how long, such as 10m"))?)
+fn auth_of(mut fields: Fields) -> Result<Settings, String> {
+    let s3 = fields.take("s3").map(|value| s3_of(Fields::new(fields.at("s3"), value)?)).transpose()?;
+    let dropbox =
+        fields.take("dropbox").map(|value| dropbox_of(Fields::new(fields.at("dropbox"), value)?)).transpose()?;
+    fields.finish("s3, dropbox")?;
+    Ok(Settings { s3: s3.unwrap_or_default(), dropbox: dropbox.unwrap_or_default() })
+}
+
+/// `reference` is `source`, or `source.catalog` of a source that has more than one.
+fn referenced(at: &str, reference: &str, sources: &BTreeMap<String, Connected>) -> Result<Connected, String> {
+    let (source, of) = match reference.split_once('.') {
+        Some((source, of)) => (source, Some(of)),
+        None => (reference, None),
+    };
+    let Some(found) = sources.get(source) else {
+        return Err(format!("{at}: there is no source named {source:?}"));
+    };
+    let mut connected = Connected { source: Some(source.to_owned()), ..found.clone() };
+    match (&mut connected.connection, of) {
+        (_, Some("")) => return Err(format!("{at}: {reference:?} names no catalog of {source}")),
+        (Connection::Files { .. }, Some(_)) => {
+            return Err(format!("{at}: {source} is files, which are one catalog: name it as {source}"));
         }
-    };
-    let connection = connection(name, fields, base)?;
-    let unnoticed = match &connection {
-        Connection::Files { .. } => Some("files are never down"),
-        Connection::Postgres { refresh: Refresh::Off, .. } => Some("with schema_refresh: off, nothing would notice"),
-        Connection::Postgres { .. } | Connection::N6k { .. } => None,
-    };
-    match unnoticed.filter(|_| max_downtime.is_some()) {
-        Some(why) => Err(format!("{name} cannot have a max_downtime: {why}")),
-        None => Ok(Connected { connection, max_downtime }),
+        (Connection::Postgres { params, .. }, Some(database)) => {
+            params.insert("db".to_owned(), database.to_owned());
+        }
+        (Connection::Postgres { params, .. }, None) if params["db"].is_empty() => {
+            return Err(format!("{at}: {source} has no database: name one, as {source}.<database>"));
+        }
+        (Connection::N6k { catalog, .. }, Some(of)) => *catalog = of.to_owned(),
+        (Connection::N6k { catalog, .. }, None) if catalog.is_empty() => {
+            return Err(format!("{at}: {source} has no catalog: name one, as {source}.<catalog>"));
+        }
+        _ => {}
+    }
+    Ok(connected)
+}
+
+struct Reading<'a> {
+    base: &'a Path,
+    auth: &'a Settings,
+    lookup: Lookup<'a>,
+}
+
+impl Reading<'_> {
+    /// `name`: the catalog an n6k server is asked for, unless it says, and a Postgres database must be named; `None` in
+    /// `sources`, where a catalog that refers to it names them.
+    fn connected(&self, at: &str, name: Option<&str>, value: Value) -> Result<Connected, String> {
+        let mut fields = Fields::new(at, filled(at, value, self.lookup)?)?;
+        let max_downtime = match fields.take("max_downtime") {
+            None => None,
+            Some(value) => {
+                let max = value.as_str().and_then(at_least_a_second);
+                Some(max.ok_or_else(|| format!("{at}.max_downtime must be how long, such as 10m"))?)
+            }
+        };
+        let connection = self.connection(at, name, fields)?;
+        let unnoticed = match &connection {
+            Connection::Files { .. } => Some("files are never down"),
+            Connection::Postgres { refresh: Refresh::Off, .. } => {
+                Some("with schema_refresh: off, nothing would notice")
+            }
+            Connection::Postgres { .. } | Connection::N6k { .. } => None,
+        };
+        match unnoticed.filter(|_| max_downtime.is_some()) {
+            Some(why) => Err(format!("{at} cannot have a max_downtime: {why}")),
+            None => Ok(Connected { connection, max_downtime, source: None }),
+        }
+    }
+
+    fn connection(&self, at: &str, name: Option<&str>, mut fields: Fields) -> Result<Connection, String> {
+        let kinds = (fields.take("postgres"), fields.take("files"), fields.take("n6k"));
+        let (connection, known) = match kinds {
+            (Some(value), None, None) => {
+                let of = fields.at("postgres");
+                let needs_database = name.is_some();
+                let params = match value {
+                    Value::String(url) => of_url(&url, needs_database).map_err(|e| format!("{of}: {e}"))?,
+                    value => of_fields(&of, Fields::new(&of, value)?, needs_database)?,
+                };
+                let refresh = match fields.take("schema_refresh") {
+                    None => Refresh::Listen,
+                    Some(value) => refresh_of(&value).ok_or_else(|| {
+                        format!("{at}.schema_refresh must be listen, off, or how often to check, such as 30s")
+                    })?,
+                };
+                (Connection::Postgres { params, refresh }, "postgres, schema_refresh, max_downtime")
+            }
+            (None, Some(value), None) => {
+                let of = fields.at("files");
+                let tables = files_of(&of, Fields::new(&of, value)?, self.base)?;
+                (Connection::Files { tables, settings: self.auth.clone() }, "files, max_downtime")
+            }
+            (None, None, Some(value)) => (n6k_of(name, &fields.at("n6k"), value)?, "n6k, max_downtime"),
+            _ => return Err(format!("{at} must have one of postgres, files or n6k")),
+        };
+        fields.finish(known)?;
+        Ok(connection)
     }
 }
 
 fn at_least_a_second(text: &str) -> Option<Duration> {
     humantime::parse_duration(text).ok().filter(|time| *time >= Duration::from_secs(1))
-}
-
-fn connection(name: &str, mut fields: Fields, base: &Path) -> Result<Connection, String> {
-    let kinds = (fields.take("postgres"), fields.take("files"), fields.take("n6k"));
-    let (connection, known) = match kinds {
-        (Some(value), None, None) => {
-            let at = fields.at("postgres");
-            let params = match value {
-                Value::String(url) => of_url(&url).map_err(|e| format!("{at}: {e}"))?,
-                value => of_fields(&at, Fields::new(&at, value)?)?,
-            };
-            let refresh = match fields.take("schema_refresh") {
-                None => Refresh::Listen,
-                Some(value) => refresh_of(&value).ok_or_else(|| {
-                    format!("{name}.schema_refresh must be listen, off, or how often to check, such as 30s")
-                })?,
-            };
-            (Connection::Postgres { params, refresh }, "postgres, schema_refresh, max_downtime")
-        }
-        (None, Some(value), None) => {
-            let at = fields.at("files");
-            let tables = files_of(&at, Fields::new(&at, value)?, base)?;
-            let s3 = fields.take("s3").map(|value| s3_of(Fields::new(fields.at("s3"), value)?)).transpose()?;
-            let dropbox = fields
-                .take("dropbox")
-                .map(|value| dropbox_of(Fields::new(fields.at("dropbox"), value)?))
-                .transpose()?;
-            let settings = Settings { s3: s3.unwrap_or_default(), dropbox: dropbox.unwrap_or_default() };
-            (Connection::Files { tables, settings }, "files, s3, dropbox, max_downtime")
-        }
-        (None, None, Some(value)) => (n6k_of(name, &fields.at("n6k"), value)?, "n6k, max_downtime"),
-        _ => return Err(format!("{name} must have one of postgres, files or n6k")),
-    };
-    fields.finish(known)?;
-    Ok(connection)
 }
 
 fn refresh_of(value: &Value) -> Option<Refresh> {
@@ -128,7 +198,7 @@ fn refresh_of(value: &Value) -> Option<Refresh> {
     }
 }
 
-fn of_url(text: &str) -> Result<HashMap<String, String>, String> {
+fn of_url(text: &str, needs_database: bool) -> Result<HashMap<String, String>, String> {
     let url = Url::parse(text).map_err(|e| format!("it is not a URL: {e}"))?;
     if !["postgres", "postgresql"].contains(&url.scheme()) {
         return Err("its URL must start with postgres://".to_owned());
@@ -152,10 +222,10 @@ fn of_url(text: &str) -> Result<HashMap<String, String>, String> {
             _ => return Err(format!("its URL has {name:?}, and takes only sslmode and sslrootcert")),
         }
     }
-    params(given)
+    params(given, needs_database)
 }
 
-fn of_fields(at: &str, mut fields: Fields) -> Result<HashMap<String, String>, String> {
+fn of_fields(at: &str, mut fields: Fields, needs_database: bool) -> Result<HashMap<String, String>, String> {
     let port = match fields.take("port") {
         None => Some(5432),
         Some(Value::Number(port)) => port.as_u64().and_then(|port| u16::try_from(port).ok()),
@@ -167,20 +237,23 @@ fn of_fields(at: &str, mut fields: Fields) -> Result<HashMap<String, String>, St
         ("host", fields.required("host")?),
         ("port", port.to_string()),
         ("user", fields.required("user")?),
-        ("db", fields.required("database")?),
+        (
+            "db",
+            if needs_database { fields.required("database")? } else { fields.text("database")?.unwrap_or_default() },
+        ),
     ];
     for (name, param) in [("password", "pass"), ("sslmode", "sslmode"), ("sslrootcert", "sslrootcert")] {
         given.extend(fields.text(name)?.map(|value| (param, value)));
     }
     fields.finish("host, port, database, user, password, sslmode, sslrootcert")?;
-    params(given).map_err(|e| format!("{at}: {e}"))
+    params(given, needs_database).map_err(|e| format!("{at}: {e}"))
 }
 
-fn params(given: Vec<(&str, String)>) -> Result<HashMap<String, String>, String> {
+fn params(given: Vec<(&str, String)>, needs_database: bool) -> Result<HashMap<String, String>, String> {
     let mut params = HashMap::from([("sslmode".to_owned(), "verify-full".to_owned())]);
     params.extend(given.into_iter().map(|(name, value)| (name.to_owned(), value)));
     for (param, name) in [("host", "host"), ("user", "user"), ("db", "database")] {
-        if params[param].is_empty() {
+        if params[param].is_empty() && (needs_database || param != "db") {
             return Err(format!("it has no {name}"));
         }
     }
@@ -258,7 +331,7 @@ fn columns_of(at: &str, fields: Fields) -> Result<Vec<(String, Type)>, String> {
     columns.collect()
 }
 
-fn n6k_of(name: &str, at: &str, value: Value) -> Result<Connection, String> {
+fn n6k_of(name: Option<&str>, at: &str, value: Value) -> Result<Connection, String> {
     let (url, token, catalog) = match value {
         Value::String(url) => (url, None, None),
         value => {
@@ -269,16 +342,25 @@ fn n6k_of(name: &str, at: &str, value: Value) -> Result<Connection, String> {
         }
     };
     n6k_fusion_provider_n6k::WebSocket::new(&url).map_err(|e| format!("{at}: {e}"))?;
-    Ok(Connection::N6k { url, token: token.unwrap_or_default(), catalog: catalog.unwrap_or_else(|| name.to_owned()) })
+    Ok(Connection::N6k {
+        url,
+        token: token.unwrap_or_default(),
+        catalog: catalog.or(name.map(str::to_owned)).unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn one(text: &str) -> Result<Connection, String> {
+    fn all(text: &str) -> Result<BTreeMap<String, Connected>, String> {
         let lookup = |name: &str| (name == "PW").then(|| "p@ss w/rd".to_owned());
-        parse(text, Path::new("/etc/n6k"), &lookup).map(|mut all| all.pop_first().unwrap().1.connection)
+        parse(text, Path::new("/etc/n6k"), &lookup)
+    }
+
+    /// `text`: the catalogs.
+    fn one(text: &str) -> Result<Connection, String> {
+        all(&format!("catalogs: {{ {text} }}")).map(|mut all| all.pop_first().unwrap().1.connection)
     }
 
     fn postgres(text: &str) -> (BTreeMap<String, String>, Refresh) {
@@ -330,23 +412,31 @@ mod tests {
         }
         for text in ["30", "0s", "true", "on", "{ poll: 30s }"] {
             let error = with(text).err().unwrap();
-            assert_eq!(error, "a.schema_refresh must be listen, off, or how often to check, such as 30s", "{text}");
+            assert_eq!(
+                error, "catalogs.a.schema_refresh must be listen, off, or how often to check, such as 30s",
+                "{text}"
+            );
         }
     }
 
     #[test]
     fn max_downtime() {
-        let with =
-            |text: &str| parse(text, Path::new(""), &|_| None).map(|mut all| all.pop_first().unwrap().1.max_downtime);
+        let with = |text: &str| {
+            let text = format!("catalogs: {{ {text} }}");
+            parse(&text, Path::new(""), &|_| None).map(|mut all| all.pop_first().unwrap().1.max_downtime)
+        };
         assert_eq!(with("a: { n6k: 'n6k://h' }"), Ok(None));
         assert_eq!(with("a: { n6k: 'n6k://h', max_downtime: 10m }"), Ok(Some(Duration::from_secs(600))));
         for (text, error) in [
-            ("a: { n6k: 'n6k://h', max_downtime: 10 }", "a.max_downtime must be how long, such as 10m"),
-            ("a: { n6k: 'n6k://h', max_downtime: 0s }", "a.max_downtime must be how long, such as 10m"),
-            ("a: { files: { t: t }, max_downtime: 10m }", "a cannot have a max_downtime: files are never down"),
+            ("a: { n6k: 'n6k://h', max_downtime: 10 }", "catalogs.a.max_downtime must be how long, such as 10m"),
+            ("a: { n6k: 'n6k://h', max_downtime: 0s }", "catalogs.a.max_downtime must be how long, such as 10m"),
+            (
+                "a: { files: { t: t }, max_downtime: 10m }",
+                "catalogs.a cannot have a max_downtime: files are never down",
+            ),
             (
                 "a: { postgres: 'postgres://u@h/d', schema_refresh: off, max_downtime: 10m }",
-                "a cannot have a max_downtime: with schema_refresh: off, nothing would notice",
+                "catalogs.a cannot have a max_downtime: with schema_refresh: off, nothing would notice",
             ),
         ] {
             assert_eq!(with(text), Err(error.to_owned()), "{text}");
@@ -365,11 +455,11 @@ mod tests {
         };
         assert_eq!(files[0], t);
         for (text, error) in [
-            ("a: { files: { t: { sheet: S } } }", "a.files.t.path is missing"),
-            ("a: { files: { t: { path: t, columns: { y: NOPE } } } }", "a.files.t.columns.y: "),
-            ("a: { files: { t: { path: t, columns: { y: 1 } } } }", "a.files.t.columns.y must be a type"),
+            ("a: { files: { t: { sheet: S } } }", "catalogs.a.files.t.path is missing"),
+            ("a: { files: { t: { path: t, columns: { y: NOPE } } } }", "catalogs.a.files.t.columns.y: "),
+            ("a: { files: { t: { path: t, columns: { y: 1 } } } }", "catalogs.a.files.t.columns.y must be a type"),
             ("a: { files: { t: { path: t, other: 1 } } }", "\"other\" is not one of path, sheet, columns"),
-            ("a: { files: { t: 1 } }", "a.files.t must be a path"),
+            ("a: { files: { t: 1 } }", "catalogs.a.files.t must be a path"),
         ] {
             let found = one(text).err().unwrap_or_else(|| panic!("{text} was taken"));
             assert!(found.contains(error), "{text}: {found}");
@@ -377,10 +467,12 @@ mod tests {
     }
 
     #[test]
-    fn files_may_be_remote_with_their_credentials() {
-        let text = "a: { s3: { profile: prod, access_key_id: '${PW}' }, dropbox: { app_key: k }, \
-                    files: { t: 's3://b/t/*.parquet', u: 'dropbox:///F/u.csv', v: 'https://h/v.csv?k=1' } }";
-        let Connection::Files { tables, settings } = one(text).unwrap() else { panic!("not files") };
+    fn files_take_the_credentials_of_auth() {
+        let text = "auth: { s3: { profile: prod, access_key_id: '${PW}' }, dropbox: { app_key: k } }\n\
+                    catalogs: { a: { files: { t: 's3://b/t/*.parquet', u: 'dropbox:///F/u.csv', v: 'https://h/v.csv?k=1' } } }";
+        let Connection::Files { tables, settings } = all(text).unwrap().pop_first().unwrap().1.connection else {
+            panic!("not files")
+        };
         let paths: Vec<_> = tables.iter().map(|t| t.path.as_str()).collect();
         assert_eq!(paths, ["s3://b/t/*.parquet", "dropbox:///F/u.csv", "https://h/v.csv?k=1"]);
         let s3 = S3Settings {
@@ -393,13 +485,66 @@ mod tests {
             Settings { s3, dropbox: DropboxSettings { app_key: Some("k".to_owned()), ..Default::default() } }
         );
         for (text, error) in [
-            ("a: { s3: { bucket: b }, files: { t: t } }", "a.s3: \"bucket\" is not one of profile"),
-            ("a: { dropbox: { token: t }, files: { t: t } }", "a.dropbox: \"token\" is not one of app_key"),
-            ("a: { s3: { region: r }, postgres: 'postgres://u@h/d' }", "\"s3\" is not one of postgres"),
+            (
+                "auth: { s3: { bucket: b } }\ncatalogs: { a: { files: { t: t } } }",
+                "auth.s3: \"bucket\" is not one of profile",
+            ),
+            (
+                "auth: { dropbox: { token: t } }\ncatalogs: { a: { files: { t: t } } }",
+                "auth.dropbox: \"token\" is not one of app_key",
+            ),
+            ("auth: { ftp: {} }\ncatalogs: { a: { files: { t: t } } }", "auth: \"ftp\" is not one of s3, dropbox"),
+            ("catalogs: { a: { s3: { region: r }, files: { t: t } } }", "\"s3\" is not one of files, max_downtime"),
         ] {
-            let found = one(text).err().unwrap_or_else(|| panic!("{text} was taken"));
+            let found = all(text).err().unwrap_or_else(|| panic!("{text} was taken"));
             assert!(found.contains(error), "{text}: {found}");
         }
+    }
+
+    #[test]
+    fn catalogs_share_a_source() {
+        let text = "sources:\n\
+                    \x20 pg: { postgres: 'postgres://u@h', schema_refresh: off }\n\
+                    \x20 remote: { n6k: 'n6k://h', max_downtime: 10m }\n\
+                    \x20 lake: { files: { t: t.parquet } }\n\
+                    catalogs: { shop: pg.shop, crm: pg.crm, app: remote.app, dev: lake }";
+        let all = all(text).unwrap();
+        let of = |name: &str| (&all[name].connection, all[name].source.as_deref(), all[name].max_downtime);
+        assert!(
+            matches!(of("shop"), (Connection::Postgres { params, refresh: Refresh::Off }, Some("pg"), None) if params["db"] == "shop")
+        );
+        assert!(matches!(of("crm"), (Connection::Postgres { params, .. }, Some("pg"), None) if params["db"] == "crm"));
+        assert!(matches!(of("app"), (Connection::N6k { catalog, .. }, Some("remote"), Some(_)) if catalog == "app"));
+        assert!(matches!(of("dev"), (Connection::Files { .. }, Some("lake"), None)));
+    }
+
+    #[test]
+    fn a_source_with_one_catalog_is_named_alone() {
+        let text = "sources: { pg: { postgres: 'postgres://u@h/d' }, remote: { n6k: { url: 'n6k://h', catalog: c } } }\n\
+                    catalogs: { a: pg, b: remote, c: pg.other }";
+        let all = all(text).unwrap();
+        assert!(matches!(&all["a"].connection, Connection::Postgres { params, .. } if params["db"] == "d"));
+        assert!(matches!(&all["b"].connection, Connection::N6k { catalog, .. } if catalog == "c"));
+        assert!(matches!(&all["c"].connection, Connection::Postgres { params, .. } if params["db"] == "other"));
+    }
+
+    #[test]
+    fn refuses_a_reference() {
+        let sources =
+            "sources: { pg: { postgres: 'postgres://u@h' }, remote: { n6k: 'n6k://h' }, lake: { files: { t: t } } }";
+        for (catalogs, error) in [
+            ("a: nope", "catalogs.a: there is no source named \"nope\""),
+            ("a: nope.x", "catalogs.a: there is no source named \"nope\""),
+            ("a: pg", "catalogs.a: pg has no database: name one, as pg.<database>"),
+            ("a: remote", "catalogs.a: remote has no catalog: name one, as remote.<catalog>"),
+            ("a: lake.x", "catalogs.a: lake is files, which are one catalog: name it as lake"),
+            ("a: pg.", "catalogs.a: \"pg.\" names no catalog of pg"),
+        ] {
+            let text = format!("{sources}\ncatalogs: {{ {catalogs} }}");
+            assert_eq!(all(&text).err().as_deref(), Some(error), "{catalogs}");
+        }
+        let error = all("sources: { pg: { postgres: 'mysql://u@h' } }\ncatalogs: { a: { files: { t: t } } }");
+        assert_eq!(error.err().as_deref(), Some("sources.pg.postgres: its URL must start with postgres://"));
     }
 
     #[test]
@@ -424,32 +569,40 @@ mod tests {
     #[test]
     fn refuses() {
         for (text, error) in [
-            ("{}", "it has no connections"),
-            ("a: 1", "a must be a mapping"),
-            ("a: {}", "a must have one of postgres, files or n6k"),
-            ("a: { files: { t: t }, n6k: 'n6k://h' }", "a must have one of postgres, files or n6k"),
+            ("a: 1", "catalogs.a must be a mapping"),
+            ("a: {}", "catalogs.a must have one of postgres, files or n6k"),
+            ("a: { files: { t: t }, n6k: 'n6k://h' }", "catalogs.a must have one of postgres, files or n6k"),
             (
                 "a: { files: { t: t }, schema_refresh: off }",
-                "a: \"schema_refresh\" is not one of files, s3, dropbox, max_downtime",
+                "catalogs.a: \"schema_refresh\" is not one of files, max_downtime",
             ),
-            ("a: { files: {} }", "a.files has no tables"),
-            ("a: { postgres: 'mysql://u@h/d' }", "a.postgres: its URL must start with postgres://"),
-            ("a: { postgres: 'postgres://h/d' }", "a.postgres: it has no user"),
-            ("a: { postgres: 'postgres://u@h' }", "a.postgres: it has no database"),
+            ("a: { files: {} }", "catalogs.a.files has no tables"),
+            ("a: { postgres: 'mysql://u@h/d' }", "catalogs.a.postgres: its URL must start with postgres://"),
+            ("a: { postgres: 'postgres://h/d' }", "catalogs.a.postgres: it has no user"),
+            ("a: { postgres: 'postgres://u@h' }", "catalogs.a.postgres: it has no database"),
             (
                 "a: { postgres: 'postgres://u@h/d?x=1' }",
-                "a.postgres: its URL has \"x\", and takes only sslmode and sslrootcert",
+                "catalogs.a.postgres: its URL has \"x\", and takes only sslmode and sslrootcert",
             ),
-            ("a: { postgres: { host: h } }", "a.postgres.user is missing"),
+            ("a: { postgres: { host: h } }", "catalogs.a.postgres.user is missing"),
             (
                 "a: { postgres: { host: h, user: u, database: d, pass: p } }",
-                "a.postgres: \"pass\" is not one of host, port, database, user, password, sslmode, sslrootcert",
+                "catalogs.a.postgres: \"pass\" is not one of host, port, database, user, password, sslmode, sslrootcert",
             ),
-            ("a: { n6k: 'http://h' }", "a.n6k: an n6k url starts with n6k:// or n6ks://"),
+            ("a: { n6k: 'http://h' }", "catalogs.a.n6k: an n6k url starts with n6k:// or n6ks://"),
         ] {
             assert_eq!(one(text).err().as_deref(), Some(error), "{text}");
         }
-        assert!(one("a: { n6k: 'n6k://h' }\na: { n6k: 'n6k://h' }").err().unwrap().contains("duplicate"));
+        for (text, error) in [
+            ("{}", "it has no catalogs"),
+            ("catalogs: {}", "it has no catalogs"),
+            ("a: { files: { t: t } }", "\"a\" is not one of auth, sources, catalogs"),
+        ] {
+            assert_eq!(all(text).err().as_deref(), Some(error), "{text}");
+        }
+        assert!(
+            all("catalogs:\n  a: { n6k: 'n6k://h' }\n  a: { n6k: 'n6k://h' }").err().unwrap().contains("duplicate")
+        );
     }
 
     #[test]

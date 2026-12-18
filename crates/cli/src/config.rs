@@ -17,6 +17,8 @@ pub struct Catalog {
     pub connection: Connection,
     /// How long it may be down before the server stops.
     pub max_downtime: Option<Duration>,
+    /// The entry of `sources` it is of, which it shares with others.
+    pub source: Option<String>,
     pub grants: Vec<GrantSpec>,
     pub docs: Docs,
 }
@@ -38,10 +40,10 @@ fn joined(
 ) -> Result<Config, String> {
     let mut config = Config::new();
     let mut problems = Vec::new();
-    for (name, Connected { connection, max_downtime }) in connections {
+    for (name, Connected { connection, max_downtime, source }) in connections {
         match granted.remove(&name) {
             Some(perms::Catalog { grants, docs }) => {
-                config.insert(name, Catalog { connection, max_downtime, grants, docs });
+                config.insert(name, Catalog { connection, max_downtime, source, grants, docs });
             }
             None => problems.push(format!("{name} has a connection and no perms")),
         }
@@ -56,7 +58,7 @@ mod tests {
 
     #[test]
     fn a_catalog_is_in_both_files() {
-        let connections = "a: { files: { t: t.parquet } }\nb: { files: { t: t.parquet } }";
+        let connections = "catalogs: { a: { files: { t: t.parquet } }, b: { files: { t: t.parquet } } }";
         let perms = "catalogs: { b: { tables: { t: { select: true } } }, c: { tables: { t: { select: true } } } }";
         let connections = connections::parse(connections, Path::new(""), &|_| None).unwrap();
         let error = joined(connections, perms::parse(perms).unwrap()).err().unwrap();

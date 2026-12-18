@@ -1,6 +1,6 @@
 //! What is served: all of it opened before the server listens, and kept as its source is now.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -108,7 +108,7 @@ impl Source {
 }
 
 fn cannot_watch(name: &str, why: &WatchError) -> String {
-    let poll = format!("in connections.yml:\n\n  {name}:\n    schema_refresh: 30s\n");
+    let poll = format!("with schema_refresh: 30s beside the postgres of {name} in connections.yml\n");
     match why {
         WatchError::NoTrigger => {
             let trigger = TRIGGER.replace('\n', "\n  ");
@@ -147,7 +147,12 @@ fn unheard(name: &str) -> String {
 /// What it has to be reached at, if anything, tells whether it can be.
 type Reached = Option<Arc<Outage>>;
 
-async fn open(name: &str, connection: &Connection) -> Result<(Base, Source, Reached), String> {
+/// `remote`: the one an n6k connection shares with others of its source.
+async fn open(
+    name: &str,
+    connection: &Connection,
+    remote: Option<Arc<Remote>>,
+) -> Result<(Base, Source, Reached), String> {
     let opening = async {
         match connection {
             Connection::Postgres { params, refresh } => {
@@ -172,7 +177,10 @@ async fn open(name: &str, connection: &Connection) -> Result<(Base, Source, Reac
                 Ok((Base::Other(Arc::new(database)), Source::Still, None))
             }
             Connection::N6k { url, token, catalog } => {
-                let remote = Remote::new(WebSocket::new(url)?, token);
+                let remote = match remote {
+                    Some(remote) => remote,
+                    None => Remote::new(WebSocket::new(url)?, token),
+                };
                 let listener = Listener::new(&remote);
                 listener.add(catalog).await.map_err(|e| e.to_string())?;
                 let database = N6kDatabase::open(&remote, catalog).await.map_err(|e| e.to_string())?;
@@ -244,8 +252,13 @@ struct Opened {
     database: Arc<dyn Database>,
 }
 
-async fn open_governed(name: &str, catalog: &Catalog, knows_clients: bool) -> Result<Opened, String> {
-    let (base, source, outage) = open(name, &catalog.connection).await?;
+async fn open_governed(
+    name: &str,
+    catalog: &Catalog,
+    remote: Option<Arc<Remote>>,
+    knows_clients: bool,
+) -> Result<Opened, String> {
+    let (base, source, outage) = open(name, &catalog.connection, remote).await?;
     let database = governed(&base, &catalog.grants, knows_clients)?;
     documented(&base, &catalog.docs)?;
     Ok(Opened { base, source, outage, database })
@@ -256,8 +269,18 @@ pub struct AllOpened(Vec<(String, Catalog, Opened)>);
 
 /// All of it, or what is wrong with each that does not open.
 pub async fn open_all(config: Config, knows_clients: bool) -> Result<AllOpened, Vec<String>> {
+    let mut remotes = HashMap::new();
+    for catalog in config.values() {
+        if let (Connection::N6k { url, token, .. }, Some(source)) = (&catalog.connection, &catalog.source)
+            && !remotes.contains_key(source)
+        {
+            let dial = WebSocket::new(url).map_err(|why| vec![format!("{source}: {why}")])?;
+            remotes.insert(source.clone(), Remote::new(dial, token));
+        }
+    }
     let opening = config.into_iter().map(async |(name, catalog)| {
-        let opened = open_governed(&name, &catalog, knows_clients).await;
+        let remote = catalog.source.as_ref().and_then(|source| remotes.get(source)).cloned();
+        let opened = open_governed(&name, &catalog, remote, knows_clients).await;
         (name, catalog, opened)
     });
     let (mut all, mut problems) = (Vec::new(), Vec::new());
@@ -522,6 +545,7 @@ mod tests {
         Catalog {
             connection: Connection::Files { tables: Vec::new(), settings: Default::default() },
             max_downtime: None,
+            source: None,
             grants,
             docs,
         }
