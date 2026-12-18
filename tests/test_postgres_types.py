@@ -20,8 +20,13 @@ def in_postgres(name: str) -> str:
 
 
 def in_duckdb(name: str) -> str:
-    """DuckDB's Python client needs pytz to return a TIMESTAMPTZ."""
-    return f"{quote_identifier(name)} AT TIME ZONE 'UTC'" if TYPES[name][0] == "timestamptz" else quote_identifier(name)
+    """DuckDB's Python client needs pytz to return a TIMESTAMPTZ. A column of a type that is not supported is read as
+    its text."""
+    if TYPES[name][0] == "timestamptz":
+        return f"{quote_identifier(name)} AT TIME ZONE 'UTC'"
+    if TYPES[name][2] == "n6k_unsupported":
+        return f"{quote_identifier(name)}::VARCHAR"
+    return quote_identifier(name)
 
 
 def attach(server: Server, server_url: str, client: duckdb.DuckDBPyConnection, **grants: Verbs) -> None:
@@ -40,14 +45,16 @@ def test_every_column_is_listed(
 def test_values_equal_what_postgres_has(
     typed: psycopg.Connection, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
 ) -> None:
+    """Of the supported types: `test_one_column_alone` reads the others."""
     attach(server, server_url, client, public__types={"select": True})
-    served = ", ".join(in_postgres(name) for name in TYPES)
+    supported = [name for name in TYPES if TYPES[name][2] != "n6k_unsupported"]
+    served = ", ".join(in_postgres(name) for name in supported)
     expected = typed.execute(f"SELECT {served} FROM public.types ORDER BY n".encode()).fetchall()
     rows = run_within(
-        client, f"SELECT n, {', '.join(in_duckdb(name) for name in TYPES)} FROM pg.public.types ORDER BY n"
+        client, f"SELECT n, {', '.join(in_duckdb(name) for name in supported)} FROM pg.public.types ORDER BY n"
     )
     assert [row[0] for row in rows] == [1, 2]
-    for i, name in enumerate(TYPES):
+    for i, name in enumerate(supported):
         assert [row[i + 1] for row in rows] == [row[i] for row in expected], name
 
 

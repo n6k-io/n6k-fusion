@@ -371,10 +371,14 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
 
 
 def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
-    of_duckdb.con.execute("CREATE TABLE src.bits AS SELECT 1 AS a, '101'::BIT AS b, MAP {1: [2]} AS m, [MAP {'k': 1}] AS l")
+    of_duckdb.con.execute(
+        "CREATE TABLE src.bits AS SELECT 1 AS a, '101'::BIT AS b, MAP {1: [2]} AS m, [MAP {'k': 1}] AS l"
+    )
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     client = connect(host, "ann/1")
-    assert run_within(client, "SELECT a, b::VARCHAR, m::VARCHAR, l::VARCHAR FROM d.bits") == [(1, "101", "{1=[2]}", "[{k=1}]")]
+    assert run_within(client, "SELECT a, b::VARCHAR, m::VARCHAR, l::VARCHAR FROM d.bits") == [
+        (1, "101", "{1=[2]}", "[{k=1}]")
+    ]
     for column, named in [("b", "BIT"), ("m", r"MAP\(INTEGER, INTEGER\[\]\)"), ("l", r"MAP\(VARCHAR, INTEGER\)\[\]")]:
         with pytest.raises(duckdb.Error, match=f'column "{column}": {named} is not a type n6k-fusion supports'):
             run_within(client, f"SELECT {column} FROM d.bits")

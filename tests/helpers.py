@@ -269,15 +269,14 @@ A, B, C = (f"{c * 8}-{c * 4}-4{c * 3}-8{c * 3}-{c * 12}" for c in "abc")
 
 TASKS = f"""
 SET client_min_messages = warning;
-CREATE EXTENSION IF NOT EXISTS citext;
 DROP TABLE IF EXISTS public.tasks, public.notes, public.other;
 DROP TYPE IF EXISTS public.n6k_priority;
 CREATE TYPE public.n6k_priority AS ENUM ('low', 'medium', 'high');
 CREATE TABLE public.tasks (
-    n integer, id uuid PRIMARY KEY, priority public.n6k_priority, email citext, due timestamptz,
+    n integer, id uuid PRIMARY KEY, priority public.n6k_priority, email text, due timestamptz,
     cost numeric(10,2), day date, hour time, seen timestamp
 );
-CREATE TABLE public.notes (n integer, task uuid, email citext, priority public.n6k_priority);
+CREATE TABLE public.notes (n integer, task uuid, email text, priority public.n6k_priority);
 INSERT INTO public.tasks VALUES
     (1, '{A}', 'low', 'Ann@x', '2024-01-01 00:00+00', 1.10, '2024-01-01', '01:00', '2024-01-01 00:00'),
     (2, '{B}', 'medium', 'ann@x', '2024-01-01 00:00:00.000001+00', 2.20, '1960-01-01', '02:00', '1960-01-01 00:00'),
@@ -311,15 +310,15 @@ TYPES: dict[str, tuple[str, str, str, str | None]] = {
     "json_": ("json", """'{"a": [1, null]}'""", "JSON", "text"),
     "jsonb_": ("jsonb", """'{"b": "x''y"}'""", "JSON", "text"),
     "enum_": ("n6k_level", "'high'", "ENUM('low', 'medium', 'high')", None),
-    "citext_": ("citext", "'MiXed'", "VARCHAR", "text"),
-    "range_": ("int4range", "'[1,5)'", "VARCHAR", "text"),
-    "inet_": ("inet", "'10.0.0.1/8'", "VARCHAR", "text"),
+    "citext_": ("citext", "'MiXed'", "n6k_unsupported", "text"),
+    "range_": ("int4range", "'[1,5)'", "n6k_unsupported", "text"),
+    "inet_": ("inet", "'10.0.0.1/8'", "n6k_unsupported", "text"),
     "domain_": ("n6k_positive", "7", "INTEGER", "integer"),
     "int_array": ("integer[]", "'{1,NULL,3}'", "INTEGER[]", None),
     "text_array": ("text[]", """'{a,"b,c",NULL}'""", "VARCHAR[]", None),
     "empty_array": ("bigint[]", "'{}'", "BIGINT[]", None),
     "numeric_array": ("numeric(6,2)[]", "'{1.25,-3.5}'", "DECIMAL(6,2)[]", None),
-    "enum_array": ("n6k_level[]", "'{low,high}'", "VARCHAR", "text"),
+    "enum_array": ("n6k_level[]", "'{low,high}'", "n6k_unsupported", "text"),
     'odd "na\\me': ("integer", "5", "INTEGER", None),
     'odd "ca\\st': ("n6k_level", "'low'", "ENUM('low', 'medium', 'high')", None),
 }

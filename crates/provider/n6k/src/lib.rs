@@ -202,7 +202,8 @@ fn served(batch: &RecordBatch, columns: &Columns) -> Result<RecordBatch> {
     if sent < expected {
         return Err(RemoteError::unexpected(format!("{sent} columns in place of {expected}")).into());
     }
-    Ok(columns.fit(batch)?)
+    let batch = n6k_fusion_crossing::types::off_wire_batch(batch).map_err(RemoteError::unexpected)?;
+    Ok(columns.fit(&batch)?)
 }
 
 struct Listed {
