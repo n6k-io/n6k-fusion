@@ -533,3 +533,31 @@ fn files_are_read_from_s3() {
         assert!(error.contains("no files"), "{error}");
     });
 }
+
+/// Against the Dropbox of `DROPBOX_ACCESS_TOKEN`, or of `DROPBOX_REFRESH_TOKEN` and `DROPBOX_APP_KEY`, which holds
+/// `/test/parquet/{a,b}.parquet` and `/test/csv/{a,b}.csv` of rows 1 to 3, and `/targets.xlsx`.
+#[test]
+fn files_are_read_from_dropbox() {
+    if std::env::var("DROPBOX_ACCESS_TOKEN").is_err() && std::env::var("DROPBOX_REFRESH_TOKEN").is_err() {
+        eprintln!("no Dropbox credentials: skipped");
+        return;
+    }
+    run(async {
+        let held = [row(1, "ann", 1.5, "x"), row(2, "bob", 2.5, "y"), row(3, "cy", 3.5, "z")];
+        for path in ["dropbox:///test/parquet/*.parquet", "dropbox:///test/csv/*.csv"] {
+            let spec = TableSpec::new("main", "items", path);
+            let database = Arc::new(FilesDatabase::open(Settings::default(), vec![spec]).await.unwrap());
+            let grants = vec![GrantSpec::new("main", "items", "select", None)];
+            let served = serving([("d", Arc::new(Governed::new(database, grants).unwrap()) as _)]);
+            let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
+            let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
+            let mut found = rows(&found);
+            found.sort_by_key(|row| row.0);
+            assert_eq!(found, held, "{path}");
+        }
+        let sheet = opened("t", "dropbox:///targets.xlsx".to_owned()).await.unwrap();
+        assert_eq!(types_of(&sheet, "t"), pairs(&[("region", "VARCHAR"), ("year", "BIGINT"), ("target", "BIGINT")]));
+        let error = opened("t", "dropbox:///none/*.csv".to_owned()).await.err().unwrap();
+        assert!(error.contains("no files"), "{error}");
+    });
+}

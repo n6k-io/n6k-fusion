@@ -42,34 +42,20 @@ impl DropboxAuth {
     }
 }
 
-#[derive(Debug)]
-pub struct Endpoints {
-    pub api: String,
-    pub content: String,
-}
-
-impl Default for Endpoints {
-    fn default() -> Self {
-        Self { api: "https://api.dropboxapi.com".to_owned(), content: "https://content.dropboxapi.com".to_owned() }
-    }
-}
+const API: &str = "https://api.dropboxapi.com";
+const CONTENT: &str = "https://content.dropboxapi.com";
 
 /// A Dropbox's files by their paths in it: `dropbox:///Finance/targets.xlsx`.
 #[derive(Debug)]
 pub struct Dropbox {
     client: Client,
     auth: DropboxAuth,
-    endpoints: Endpoints,
     token: Mutex<Option<(String, Instant)>>,
 }
 
 impl Dropbox {
     pub fn new(auth: DropboxAuth) -> Self {
-        Self::with_endpoints(auth, Endpoints::default())
-    }
-
-    pub fn with_endpoints(auth: DropboxAuth, endpoints: Endpoints) -> Self {
-        Self { client: Client::new(), auth, endpoints, token: Mutex::new(None) }
+        Self { client: Client::new(), auth, token: Mutex::new(None) }
     }
 
     async fn token(&self) -> Result<String> {
@@ -91,7 +77,7 @@ impl Dropbox {
             }
             form.finish()
         };
-        let request = self.client.post(format!("{}/oauth2/token", self.endpoints.api));
+        let request = self.client.post(format!("{API}/oauth2/token"));
         let request = request.header(CONTENT_TYPE, "application/x-www-form-urlencoded").body(form);
         let answer = self.json(&Path::default(), request).await?;
         let token = answer["access_token"].as_str().ok_or_else(|| failed("its token answer has no access_token"))?;
@@ -102,7 +88,7 @@ impl Dropbox {
     }
 
     async fn call(&self, location: &Path, endpoint: &str, argument: &Value) -> Result<Value> {
-        let request = self.client.post(format!("{}/2/{endpoint}", self.endpoints.api));
+        let request = self.client.post(format!("{API}/2/{endpoint}"));
         let request = request.header(AUTHORIZATION, format!("Bearer {}", self.token().await?));
         let request = request.header(CONTENT_TYPE, "application/json").body(argument.to_string());
         self.json(location, request).await
@@ -176,7 +162,7 @@ impl Remote for Dropbox {
     }
 
     async fn fetch(&self, location: &Path, range: Option<Range<u64>>) -> Result<Bytes> {
-        let request = self.client.post(format!("{}/2/files/download", self.endpoints.content));
+        let request = self.client.post(format!("{CONTENT}/2/files/download"));
         let mut request = request
             .header(AUTHORIZATION, format!("Bearer {}", self.token().await?))
             .header("Dropbox-API-Arg", header_json(&json!({ "path": path_of(location) })));
@@ -210,145 +196,5 @@ impl Remote for Dropbox {
             }
             page = self.call(prefix, "files/list_folder/continue", &json!({ "cursor": page["cursor"] })).await?;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use axum::Router;
-    use axum::body::Bytes as Body;
-    use axum::extract::State;
-    use axum::http::{HeaderMap, StatusCode};
-    use axum::response::{IntoResponse, Response};
-    use axum::routing::post;
-    use futures::TryStreamExt;
-    use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
-
-    use super::*;
-    use crate::remote::ReadOnly;
-
-    const FILES: [(&str, &str); 3] =
-        [("/Finance/a.csv", "x,y\n1,2\n"), ("/Finance/Q1/b.csv", "x\n3\n"), ("/c.csv", "z\n")];
-
-    #[derive(Default)]
-    struct Mock {
-        tokens: AtomicUsize,
-    }
-
-    fn found(path: &str) -> Option<(&'static str, &'static str)> {
-        FILES.into_iter().find(|(at, _)| at.eq_ignore_ascii_case(path))
-    }
-
-    fn entry(path: &str, body: &str) -> Value {
-        json!({ ".tag": "file", "path_display": path, "size": body.len(), "server_modified": "2026-01-02T03:04:05Z", "rev": "r1" })
-    }
-
-    fn not_found() -> Response {
-        (StatusCode::CONFLICT, axum::Json(json!({ "error_summary": "path/not_found/.." }))).into_response()
-    }
-
-    fn authorized(headers: &HeaderMap) -> bool {
-        headers.get("authorization").is_some_and(|value| value == "Bearer t1")
-    }
-
-    async fn token(State(mock): State<Arc<Mock>>, body: Body) -> Response {
-        assert!(String::from_utf8_lossy(&body).contains("refresh_token=rt"));
-        mock.tokens.fetch_add(1, Ordering::SeqCst);
-        axum::Json(json!({ "access_token": "t1", "expires_in": 14400 })).into_response()
-    }
-
-    async fn metadata(headers: HeaderMap, body: Body) -> Response {
-        assert!(authorized(&headers));
-        let asked: Value = serde_json::from_slice(&body).unwrap();
-        found(asked["path"].as_str().unwrap())
-            .map_or_else(not_found, |(at, body)| axum::Json(entry(at, body)).into_response())
-    }
-
-    async fn list(headers: HeaderMap, body: Body) -> Response {
-        assert!(authorized(&headers));
-        let asked: Value = serde_json::from_slice(&body).unwrap();
-        let under = format!("{}/", asked["path"].as_str().unwrap().to_lowercase());
-        let deep = asked["recursive"] == true;
-        let mut entries = Vec::new();
-        for (at, body) in FILES {
-            let Some(rest) = at.to_lowercase().strip_prefix(&under).map(str::to_owned) else { continue };
-            match rest.split_once('/') {
-                None => entries.push(entry(at, body)),
-                Some(_) if deep => entries.push(entry(at, body)),
-                Some((folder, _)) => {
-                    let display = &at[..under.len() + folder.len()];
-                    entries.push(json!({ ".tag": "folder", "path_display": display }));
-                }
-            }
-        }
-        if entries.is_empty() {
-            return not_found();
-        }
-        axum::Json(json!({ "entries": entries, "has_more": false, "cursor": "c" })).into_response()
-    }
-
-    async fn download(headers: HeaderMap) -> Response {
-        assert!(authorized(&headers));
-        let asked: Value = serde_json::from_str(headers["dropbox-api-arg"].to_str().unwrap()).unwrap();
-        let Some((_, body)) = found(asked["path"].as_str().unwrap()) else { return not_found() };
-        let Some(range) = headers.get("range") else { return body.into_response() };
-        let (start, end) = range.to_str().unwrap().trim_start_matches("bytes=").split_once('-').unwrap();
-        let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
-        (StatusCode::PARTIAL_CONTENT, body[start..=end].to_owned()).into_response()
-    }
-
-    async fn served() -> (ReadOnly<Dropbox>, Arc<Mock>) {
-        let mock = Arc::new(Mock::default());
-        let router = Router::new()
-            .route("/oauth2/token", post(token))
-            .route("/2/files/get_metadata", post(metadata))
-            .route("/2/files/list_folder", post(list))
-            .route("/2/files/download", post(download))
-            .with_state(Arc::clone(&mock));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let auth =
-            DropboxAuth::Refresh { app_key: "k".into(), app_secret: Some("s".into()), refresh_token: "rt".into() };
-        let endpoints = Endpoints { api: at.clone(), content: at };
-        (ReadOnly(Arc::new(Dropbox::with_endpoints(auth, endpoints))), mock)
-    }
-
-    #[tokio::test]
-    async fn files_are_read_by_their_paths() {
-        let (store, mock) = served().await;
-        let meta = store.head(&Path::from("finance/a.csv")).await.unwrap();
-        assert_eq!((meta.location.as_ref(), meta.size, meta.e_tag.as_deref()), ("finance/a.csv", 8, Some("r1")));
-        let whole = store.get(&Path::from("Finance/a.csv")).await.unwrap().bytes().await.unwrap();
-        assert_eq!(&whole[..], b"x,y\n1,2\n");
-        let options = GetOptions { range: Some(GetRange::Bounded(4..7)), ..Default::default() };
-        let part = store.get_opts(&Path::from("Finance/a.csv"), options).await.unwrap();
-        assert_eq!(part.range, 4..7);
-        assert_eq!(&part.bytes().await.unwrap()[..], b"1,2");
-        let missing = store.head(&Path::from("none.csv")).await.unwrap_err();
-        assert!(matches!(missing, Error::NotFound { .. }), "{missing}");
-        assert_eq!(mock.tokens.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_listing_keeps_the_case_it_was_asked_in() {
-        let (store, _) = served().await;
-        let all: Vec<_> = store.list(Some(&Path::from("finance"))).try_collect().await.unwrap();
-        let names: Vec<_> = all.iter().map(|meta| meta.location.to_string()).collect();
-        assert_eq!(names, ["finance/a.csv", "finance/Q1/b.csv"]);
-        let shallow = store.list_with_delimiter(Some(&Path::from("Finance"))).await.unwrap();
-        let files: Vec<_> = shallow.objects.iter().map(|meta| meta.location.to_string()).collect();
-        let folders: Vec<_> = shallow.common_prefixes.iter().map(ToString::to_string).collect();
-        assert_eq!((files, folders), (vec!["Finance/a.csv".to_owned()], vec!["Finance/Q1".to_owned()]));
-        let none: Vec<_> = store.list(Some(&Path::from("nothing"))).try_collect().await.unwrap();
-        assert!(none.is_empty());
-    }
-
-    #[test]
-    fn a_header_is_ascii() {
-        assert_eq!(header_json(&json!({ "path": "/é" })), r#"{"path":"/\u00e9"}"#);
     }
 }

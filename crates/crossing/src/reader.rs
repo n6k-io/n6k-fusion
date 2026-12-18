@@ -8,12 +8,14 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
+use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionParams};
+use datafusion::functions_window::expr_fn::row_number;
+use datafusion::logical_expr::requalify_sides_if_needed;
 use datafusion::logical_expr::{
     Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound, WindowFrameUnits,
     WindowFunctionDefinition, col, lit,
@@ -44,6 +46,7 @@ use crate::session::{SEAMS, Seam, Session};
 use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::types::{self, Column, Columns, TypeError};
 use n6k_fusion_core::unsupported;
@@ -56,6 +59,9 @@ const DEEPEST: usize = 64;
 /// How many relations and expressions the CTEs may then stand for: one that reads another twice, and so on, doubles with
 /// each.
 const MOST_OF_CTES: usize = 100_000;
+
+/// Numbers the left rows of a single join.
+const SINGLE_ROW: &str = "__n6k_single_row";
 
 /// `(catalog, schema, table)`
 pub type Name = (String, String, String);
@@ -104,6 +110,24 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// DuckDB's single join, as a left join whose left rows are numbered, and may each be met once at most.
+    async fn single(&self, join: &JoinRel) -> Result<LogicalPlan> {
+        let side = |rel: &Option<Box<Rel>>| rel.as_deref().ok_or_else(|| invalid("a join without both its inputs"));
+        let left = LogicalPlanBuilder::from(self.consume_rel(side(&join.left)?).await?);
+        let right = LogicalPlanBuilder::from(self.consume_rel(side(&join.right)?).await?);
+        let (left, right, _) = requalify_sides_if_needed(left, right)?;
+        let condition = match &join.expression {
+            Some(on) => self.consume_expression(on, &left.schema().join(right.schema())?).await?,
+            None => lit(true),
+        };
+        let numbered = left.window(vec![row_number().alias(SINGLE_ROW)])?;
+        let joined = numbered.join_on(right.build()?, JoinType::Left, vec![condition])?.build()?;
+        let kept: Vec<Expr> =
+            joined.schema().columns().into_iter().filter(|c| c.name != SINGLE_ROW).map(Expr::Column).collect();
+        let checked = AtMostOne::over(joined, Column::from_name(SINGLE_ROW));
+        LogicalPlanBuilder::from(checked).project(kept)?.build()
+    }
+
     pub fn new(
         plan: &'a ClientPlan,
         state: &'a SessionState,
@@ -345,6 +369,9 @@ impl SubstraitConsumer for Reader<'_> {
     /// DuckDB pairs every row of one side with every row of the other by a join with no condition, of any type; DataFusion
     /// takes one only as an inner join.
     async fn consume_join(&self, join: &JoinRel) -> Result<LogicalPlan> {
+        if join.r#type() == join_rel::JoinType::LeftSingle {
+            return self.single(join).await;
+        }
         if join.expression.is_some() || join.r#type() == join_rel::JoinType::Inner {
             return from_join_rel(self, join).await;
         }

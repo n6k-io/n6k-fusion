@@ -106,6 +106,15 @@ def test_edges_match_local_duckdb(edges: duckdb.DuckDBPyConnection, sql: str) ->
     assert normalized(run_within(edges, sql.format(t="db.main.edges"))) == expected
 
 
+def test_subquery_of_many_rows_fails(edges: duckdb.DuckDBPyConnection) -> None:
+    sql = "SELECT a.s, (SELECT b.s FROM {t} b WHERE b.x > a.x) FROM {t} a"
+    said = "More than one row returned by a subquery used as an expression"
+    with pytest.raises(duckdb.Error, match=said):
+        local_duckdb(sql)
+    with pytest.raises(duckdb.Error, match=said):
+        run_within(edges, sql.format(t="db.main.edges"))
+
+
 @pytest.mark.parametrize("sql, fusion, duck", KNOWN_DIFFERENCES)
 def test_known_differences(
     edges: duckdb.DuckDBPyConnection,
