@@ -345,16 +345,21 @@ fn json_compared_by_its_value_is_refused() {
     run(async {
         let held: ArrayRef = Arc::new(StringArray::from(vec![Some("1"), None]));
         let (mut client, _) = client_of(&held).await;
-        for (preference, done) in [("text", true), ("value", false)] {
+        let refused = [
+            ("equal", "compat_json_compare", "value", "does not do compat_json_compare value"),
+            ("like", "compat_json_compare", "text", "like takes no option \"compat_json_compare\""),
+            ("equal", "compat_other", "text", "equal takes no option \"compat_other\""),
+        ];
+        for (function, option, preference, refusal) in
+            [[("equal", "compat_json_compare", "text", "")].as_slice(), &refused].concat()
+        {
             let mut functions = Functions::default();
-            let mut equal = functions.call("equal", "bool", &[field(0), literal("string", "1")]);
-            equal["scalarFunction"]["options"] = json!([{ "name": "compat_json_compare", "preference": [preference] }]);
-            let plan = functions.declared_in(plans::query(filter(read(&nullable_type("string")), equal), 1));
+            let mut call = functions.call(function, "bool", &[field(0), literal("string", "1")]);
+            call["scalarFunction"]["options"] = json!([{ "name": option, "preference": [preference] }]);
+            let plan = functions.declared_in(plans::query(filter(read(&nullable_type("string")), call), 1));
             match client.alone(1, &plan).await {
-                Ok(rows) => assert!(done, "{preference}: {rows:?}"),
-                Err(error) => {
-                    assert!(!done && error.contains("does not do compat_json_compare value"), "{preference}: {error}")
-                }
+                Ok(rows) => assert!(refusal.is_empty(), "{function} {option} {preference}: {rows:?}"),
+                Err(error) => assert!(!refusal.is_empty() && error.contains(refusal), "{function} {option}: {error}"),
             }
         }
     });

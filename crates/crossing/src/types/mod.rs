@@ -222,13 +222,13 @@ fn body<'a>(node: &'a Json, kind: &str) -> Option<&'a Json> {
     node.get(kind).filter(|body| body.get("nullability").is_some())
 }
 
-type Honours = fn(&str, &[String]) -> Option<bool>;
+type Honours = fn(&str, &str, &[String]) -> Option<bool>;
 
 const OPTIONS: &[Honours] = &[json::honours];
 
-/// Whether a call that says `option` is done as it asks; `None` if no type knows the option.
-pub fn honours(option: &str, preference: &[String]) -> Option<bool> {
-    OPTIONS.iter().find_map(|honours| honours(option, preference))
+/// Whether a call of `function` that says `option` is done as it asks; `None` if no type knows the option on it.
+pub fn honours(option: &str, function: &str, preference: &[String]) -> Option<bool> {
+    OPTIONS.iter().find_map(|honours| honours(option, function, preference))
 }
 
 /// One Substrait has, with what else it says of it.

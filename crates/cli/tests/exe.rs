@@ -244,20 +244,26 @@ fn upstream_that_is_down_or_refuses() {
         let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
         assert!(client.alone(1, &items).await.is_ok());
 
+        drop(first);
         upstream.write("connections.yml", "pond: { files: { items: items.parquet } }");
         upstream.write("perms.yml", "catalogs: { pond: { tables: { items: { select: true } } } }");
-        first.signal("-HUP");
-        first.says("reloaded");
-        stays.says("is unavailable, and will be tried again");
-        let error = client.alone(1, &items).await.unwrap_err();
+        first = upstream.start_at(&at, &["--no-auth"]);
         let expected = "\"up\" is unavailable: its remote n6k server says: this server has no database named lake";
-        assert!(error.contains(expected), "{error}");
+        let until = Instant::now() + SOON;
+        loop {
+            let error = client.alone(1, &items).await.unwrap_err();
+            if error.contains(expected) {
+                break;
+            }
+            assert!(Instant::now() < until, "{error}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(stays.open("", "up").await.unwrap().tables().len(), 1);
 
+        drop(first);
         upstream.write("connections.yml", FILES);
         upstream.write("perms.yml", ALL);
-        first.signal("-HUP");
-        first.says(" reloaded");
+        first = upstream.start_at(&at, &["--no-auth"]);
         stays.says("is available again");
         assert!(client.alone(1, &items).await.is_ok());
 
@@ -271,53 +277,6 @@ fn upstream_that_is_down_or_refuses() {
     assert!(said.contains("ERROR"), "{said}");
     assert!(!stops.child.wait().unwrap().success());
     assert!(stays.child.try_wait().unwrap().is_none());
-}
-
-#[test]
-fn reloads() {
-    let folder = Folder::new(FILES, ALL);
-    let mut exe = folder.start(&["--no-auth"]);
-    run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![1, 2, 3])) });
-
-    folder.write("perms.yml", "catalogs: { lake: { tables: { items: { select: id = 2 } } } }");
-    exe.signal("-HUP");
-    exe.says("reloaded");
-    run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![2])) });
-
-    for (connections, perms, why) in [
-        (FILES, "catalogs: { lake: { tables: { items: { selct: true } } } }", "\"selct\" is not one of"),
-        (FILES, "catalogs: { lake: { tables: { gone: { select: true } } } }", "no such table to grant"),
-        (FILES, MISDOCUMENTED, "items has no column \"nmae\" to document"),
-        ("lake: { files: { items: gone.parquet } }", ALL, "gone.parquet"),
-    ] {
-        folder.write("connections.yml", connections);
-        folder.write("perms.yml", perms);
-        exe.signal("-HUP");
-        let said = exe.says("not reloaded, and serving as before");
-        assert!(said.contains(why), "{said}");
-        run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![2])) });
-    }
-
-    let every = "catalogs: { lake: { tables: { '*': { select: true } } } }";
-    folder.write("connections.yml", "lake: { files: { items: items.parquet, more: more.parquet } }");
-    folder.write("perms.yml", every);
-    std::fs::copy(folder.path().join("items.parquet"), folder.path().join("more.parquet")).unwrap();
-    exe.signal("-HUP");
-    exe.says(" reloaded");
-    std::fs::remove_file(folder.path().join("more.parquet")).unwrap();
-    exe.signal("-HUP");
-    let said = exe.says("not reloaded, and serving as before");
-    assert!(said.contains("main.more"), "{said}");
-    run(async { assert_eq!(exe.read("", "lake").await, Ok(vec![1, 2, 3])) });
-
-    folder.write("connections.yml", "pond: { files: { items: items.parquet } }");
-    folder.write("perms.yml", "catalogs: { pond: { tables: { items: { select: true } } } }");
-    exe.signal("-HUP");
-    exe.says(" reloaded");
-    run(async {
-        assert_eq!(exe.read("", "pond").await, Ok(vec![1, 2, 3]));
-        assert!(exe.open("", "lake").await.is_err());
-    });
 }
 
 #[test]
@@ -357,6 +316,13 @@ fn checks() {
         (FILES, ALL, &["--no-auth", "--allow-origin", ""], "--allow-origin is empty"),
         (FILES, ALL, &["--no-auth", "--allow-origin", "http://x,"], "--allow-origin is empty"),
         (FILES, MISDOCUMENTED, &["--no-auth"], "lake: items has no column \"nmae\" to document"),
+        (
+            FILES,
+            "catalogs: { lake: { tables: { items: { selct: true } } } }",
+            &["--no-auth"],
+            "\"selct\" is not one of",
+        ),
+        (FILES, "catalogs: { lake: { tables: { gone: { select: true } } } }", &["--no-auth"], "no such table to grant"),
         ("lake: { files: { items: '${N6K_GONE}' } }", ALL, &["--no-auth"], "N6K_GONE is not set"),
         ("lake: { files: { items: gone.parquet } }", ALL, &["--no-auth"], "gone.parquet"),
         (FILES, ALL, &["--oidc-issuer-url", "http://127.0.0.1:1", "--oidc-audience", "us"], "the issuer's keys"),

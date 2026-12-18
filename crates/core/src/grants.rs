@@ -352,11 +352,16 @@ impl Governed {
                 }
                 Err(why) => {
                     problems.push((format!("{}.{}", name.0, name.1), why.clone()));
-                    if bad.is_none() && table.is_none() {
+                    let was = before.and_then(|before| before.table(&name.0, &name.1)).filter(|_| named);
+                    if bad.is_none() && table.is_none() && was.is_none() {
                         continue;
                     }
                     let is_rpc = bad.is_some_and(|of| of.is_rpc);
-                    let told = bad.map_or("its schema changed and no longer fits its grant", |of| of.told);
+                    let told = match (bad, table) {
+                        (Some(of), _) => of.told,
+                        (None, None) => "it no longer exists in its source database",
+                        (None, Some(_)) => "its schema changed and no longer fits its grant",
+                    };
                     let known = table.cloned().or_else(|| before?.table(&name.0, &name.1)).filter(|_| !is_rpc);
                     let known = known.map(|mut table| {
                         table.verbs.retain(|verb| specs.iter().any(|spec| spec.verb == *verb));

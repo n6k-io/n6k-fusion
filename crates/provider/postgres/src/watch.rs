@@ -15,9 +15,12 @@ pub const CHANNEL: &str = "n6k_schema";
 
 impl Listening {
     async fn ensure_trigger(&self) -> Result<(), WatchError> {
-        let found = self.client.query_one(HAS_TRIGGER, &[&CHANNEL]).await;
+        let found = self.client.query(TRIGGERS, &[&CHANNEL]).await;
         let found = found.map_err(|e| WatchError::Lost(postgres_error(e).to_string()))?;
-        if found.get::<_, bool>(0) { Ok(()) } else { Err(WatchError::NoTrigger) }
+        if found.iter().any(|row| ["O", "A"].contains(&row.get::<_, &str>(1))) {
+            return Ok(());
+        }
+        Err(found.first().map_or(WatchError::NoTrigger, |row| WatchError::Disabled(row.get(0))))
     }
 }
 
@@ -27,17 +30,15 @@ CREATE FUNCTION n6k_notify() RETURNS event_trigger LANGUAGE plpgsql
   AS $$ BEGIN PERFORM pg_notify('n6k_schema', ''); END $$;
 CREATE EVENT TRIGGER n6k_ddl ON ddl_command_end EXECUTE FUNCTION n6k_notify();";
 
-const HAS_TRIGGER: &str = "
-SELECT EXISTS (
-  SELECT 1 FROM pg_catalog.pg_event_trigger e JOIN pg_catalog.pg_proc p ON p.oid = e.evtfoid
-  WHERE e.evtevent = 'ddl_command_end' AND e.evtenabled IN ('O', 'A') AND e.evttags IS NULL
-    AND strpos(p.prosrc, $1) > 0)";
+/// Those that would notify, with whether each fires (`O` or `A`).
+const TRIGGERS: &str = "
+SELECT e.evtname::text, e.evtenabled::text
+FROM pg_catalog.pg_event_trigger e JOIN pg_catalog.pg_proc p ON p.oid = e.evtfoid
+WHERE e.evtevent = 'ddl_command_end' AND e.evttags IS NULL AND strpos(p.prosrc, $1) > 0";
 
 /// A payload that starts so tells only that notifications arrive.
 const TEST: &str = "n6k-fusion test ";
 const TEST_ARRIVES: Duration = Duration::from_secs(5);
-/// A migration is many commands, each of which may notify.
-const SETTLES: Duration = Duration::from_millis(250);
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
@@ -45,6 +46,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 pub enum WatchError {
     #[error("no event trigger notifies {CHANNEL:?}")]
     NoTrigger,
+    #[error("the event trigger {0:?} that notifies {CHANNEL:?} is disabled")]
+    Disabled(String),
     /// As on a read replica, or behind a pooler that lends a connection for each transaction.
     #[error("notifications do not arrive: {0}")]
     NotHeard(String),
@@ -67,6 +70,10 @@ struct Listening {
 pub struct Changes {
     connector: Arc<Connector>,
     listening: Option<Listening>,
+    /// How often the trigger is looked for while listening: it can go without a word.
+    checks: Duration,
+    /// Whether the last error was told outside an outage. One told in an outage was the outage's.
+    told: bool,
 }
 
 async fn listen(connector: &Connector) -> Result<Listening, WatchError> {
@@ -115,7 +122,12 @@ impl Changes {
         if !timeout(TEST_ARRIVES, arrives).await.unwrap_or(false) {
             return Err(WatchError::NotHeard("a test was sent, and not received".to_owned()));
         }
-        Ok(Self { connector, listening: Some(listening) })
+        Ok(Self { connector, listening: Some(listening), checks: LONGEST_WAIT, told: false })
+    }
+
+    #[must_use]
+    pub fn checking_every(self, checks: Duration) -> Self {
+        Self { checks, ..self }
     }
 
     /// Waits until the schema has changed, or may have while no one listened. An error says why no one does; the next
@@ -132,10 +144,15 @@ impl Changes {
                 match listening {
                     Ok(listening) => {
                         self.listening = Some(listening);
+                        self.told = false;
                         return Ok(());
                     }
                     // The connector tells of that.
                     Err(_) if self.connector.outage.down().is_some() => {}
+                    Err(why) if !self.told => {
+                        self.told = true;
+                        return Err(why);
+                    }
                     Err(why) => {
                         let why = why.to_string();
                         if why != said {
@@ -149,18 +166,28 @@ impl Changes {
             }
         };
         let mut why = "it was closed".to_owned();
-        while let Some(payload) = listening.payloads.recv().await {
+        let deaf = loop {
+            let payload = tokio::select! {
+                payload = listening.payloads.recv() => payload,
+                () = sleep(self.checks) => match listening.ensure_trigger().await {
+                    Ok(()) => continue,
+                    Err(error) => break error,
+                },
+            };
             match payload {
-                Ok(payload) if payload.starts_with(TEST) => {}
-                Ok(_) => {
-                    sleep(SETTLES).await;
+                None => {
+                    break WatchError::Lost(format!("the connection that listens for schema changes was lost: {why}"));
+                }
+                Some(Ok(payload)) if payload.starts_with(TEST) => {}
+                Some(Ok(_)) => {
                     while let Ok(Ok(_)) = listening.payloads.try_recv() {}
                     return Ok(());
                 }
-                Err(error) => why = error,
+                Some(Err(error)) => why = error,
             }
-        }
+        };
         self.listening = None;
-        Err(WatchError::Lost(format!("the connection that listens for schema changes was lost: {why}")))
+        self.told = self.connector.outage.down().is_none();
+        Err(deaf)
     }
 }

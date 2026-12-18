@@ -20,10 +20,10 @@ use datafusion::logical_expr::{
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_read_rel, from_substrait_rel,
-    from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, field_from_substrait_type, from_read_rel, from_scalar_function,
+    from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
-use datafusion_substrait::substrait::proto::expression::RexType;
+use datafusion_substrait::substrait::proto::expression::ScalarFunction;
 use datafusion_substrait::substrait::proto::expression::mask_expression::StructItem;
 use datafusion_substrait::substrait::proto::read_rel::ReadType;
 use datafusion_substrait::substrait::proto::rel::RelType;
@@ -34,6 +34,7 @@ use datafusion_substrait::substrait::proto::{
 
 use crate::error::LinkError;
 use crate::extension;
+use crate::like;
 use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
@@ -130,6 +131,7 @@ impl<'a> Reader<'a> {
         check_logical(&logical, &named, &seams)?;
         check_functions(&logical, self.database)?;
         unsupported::refuse_any(logical.schema())?;
+        let logical = like::plan_backslashed(logical)?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
     }
 
@@ -138,6 +140,7 @@ impl<'a> Reader<'a> {
         let expr = self.consume_expression(expression, schema).await?;
         unsupported::check_expr(&expr, schema)?;
         check_calls(&expr, schema, self.database)?;
+        let expr = like::expr_backslashed(expr)?.data;
         Ok(aligned_expr(expr.unalias(), schema)?.data)
     }
 
@@ -336,16 +339,34 @@ impl SubstraitConsumer for Reader<'_> {
         read
     }
 
-    async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {
-        self.progress().size.parts += 1;
-        if let Some(RexType::ScalarFunction(call)) = &expression.rex_type {
-            for option in &call.options {
-                if honours(&option.name, &option.preference) == Some(false) {
-                    let (name, preference) = (&option.name, option.preference.join(", "));
-                    return Err(DataFusionError::NotImplemented(format!("n6k-fusion does not do {name} {preference}")));
+    async fn consume_scalar_function(&self, call: &ScalarFunction, schema: &DFSchema) -> Result<Expr> {
+        let name = self.get_extensions().functions.get(&call.function_reference).cloned().unwrap_or_default();
+        let function = name.split(':').next().unwrap_or(&name);
+        for option in call.options.iter().filter(|o| o.name.starts_with("compat_") && o.name != like::ESCAPE) {
+            let (option, preference) = (&option.name, &option.preference);
+            match honours(option, function, preference) {
+                Some(true) => {}
+                Some(false) => {
+                    let preference = preference.join(", ");
+                    return Err(DataFusionError::NotImplemented(format!(
+                        "n6k-fusion does not do {option} {preference}"
+                    )));
                 }
+                None => return Err(invalid(format!("{function} takes no option {option:?}"))),
             }
         }
+        let escape = like::escape_of(&name, call)?;
+        Ok(match from_scalar_function(self, call, schema).await? {
+            Expr::Like(mut like) if escape.is_some() => {
+                like.escape_char = escape;
+                Expr::Like(like)
+            }
+            expr => expr,
+        })
+    }
+
+    async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {
+        self.progress().size.parts += 1;
         constant(from_substrait_rex(self, expression, schema).await?)
     }
 

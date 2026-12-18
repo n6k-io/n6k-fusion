@@ -12,7 +12,11 @@ impl InPlan for JsonText {
     }
 }
 
+const COMPARISONS: &[&str] =
+    &["equal", "not_equal", "lt", "lte", "gt", "gte", "is_distinct_from", "is_not_distinct_from"];
+
 /// `compat_json_compare`: how a comparison of JSON reads it. Only by its text, DuckDB's reading, is done.
-pub(super) fn honours(option: &str, preference: &[String]) -> Option<bool> {
-    (option == "compat_json_compare").then(|| matches!(preference, [only] if only == "text"))
+pub(super) fn honours(option: &str, function: &str, preference: &[String]) -> Option<bool> {
+    let known = option == "compat_json_compare" && COMPARISONS.contains(&function);
+    known.then(|| matches!(preference, [only] if only == "text"))
 }

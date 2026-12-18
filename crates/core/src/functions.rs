@@ -129,7 +129,7 @@ impl<F: Fn(&str, &[Type]) -> bool> Undeclared<'_, F> {
                 };
                 (name, vec![left, right])
             }
-            Expr::Like(like) if like.escape_char.is_none() => {
+            Expr::Like(like) => {
                 let name = match (like.negated, like.case_insensitive) {
                     (false, false) => "~~",
                     (true, false) => "!~~",
