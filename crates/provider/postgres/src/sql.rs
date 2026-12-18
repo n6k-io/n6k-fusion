@@ -30,7 +30,7 @@ use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 use crate::types::{self, Column as Served, Constant, Tables};
 use n6k_fusion_core::fence::{Fence, expression_can_fail, plan_can_fail};
 use n6k_fusion_core::split;
-use n6k_fusion_core::types::Type;
+use n6k_fusion_core::types::{Type, cast_call};
 use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{ROW_ID, SOURCE, TARGET, coerced};
 
@@ -492,31 +492,44 @@ fn render(expr: Expr, columns: &[Named]) -> Result<String> {
     let expr = expr
         .unalias_nested()
         .data
-        .transform_down(|e| match e {
-            Expr::Column(c) => {
-                let named = find(columns, &c).ok_or_else(|| DataFusionError::Plan(format!("no column {c}")))?;
-                let column = Expr::Column(named.sql.clone());
-                Ok(Transformed::new(
-                    match &named.cast {
-                        Some(cast) => Expr::Cast(Cast::new(Box::new(column), cast.clone())),
-                        None => column,
-                    },
-                    true,
-                    TreeNodeRecursion::Jump,
-                ))
+        .transform_down(|e| {
+            if let Some((input, _, to)) = cast_call(&e) {
+                return as_text(input, to);
             }
-            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::ScalarSubquery(_) => {
-                unsupported("a subquery here")
+            match e {
+                Expr::Column(c) => {
+                    let named = find(columns, &c).ok_or_else(|| DataFusionError::Plan(format!("no column {c}")))?;
+                    let column = Expr::Column(named.sql.clone());
+                    Ok(Transformed::new(
+                        match &named.cast {
+                            Some(cast) => Expr::Cast(Cast::new(Box::new(column), cast.clone())),
+                            None => column,
+                        },
+                        true,
+                        TreeNodeRecursion::Jump,
+                    ))
+                }
+                Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::ScalarSubquery(_) => {
+                    unsupported("a subquery here")
+                }
+                Expr::Literal(value, metadata) if !value.is_null() => literal(value, metadata),
+                Expr::Cast(cast) if Type::try_from(cast.field.as_ref()).is_ok_and(|of| !types::has(&of)) => {
+                    unsupported(format!("the type {}", cast.field.data_type()))
+                }
+                Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported(format!("the expression {e}")),
+                _ => Ok(Transformed::no(e)),
             }
-            Expr::Literal(value, metadata) if !value.is_null() => literal(value, metadata),
-            Expr::Cast(cast) if Type::try_from(cast.field.as_ref()).is_ok_and(|of| !types::has(&of)) => {
-                unsupported(format!("the type {}", cast.field.data_type()))
-            }
-            Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported(format!("the expression {e}")),
-            _ => Ok(Transformed::no(e)),
         })?
         .data;
     Ok(format!("({})", quote_for_postgres(Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&expr)?, columns)?))
+}
+
+/// Postgres writes each of its types as text as a client does.
+fn as_text(input: &Expr, to: &Type) -> Result<Transformed<Expr>> {
+    match to {
+        Type::Text => Ok(Transformed::yes(Expr::Cast(Cast::new(Box::new(input.clone()), DataType::Utf8)))),
+        _ => unsupported(format!("a cast to {to}")),
+    }
 }
 
 fn literal(value: ScalarValue, metadata: Option<FieldMetadata>) -> Result<Transformed<Expr>> {
@@ -644,6 +657,15 @@ mod tests {
             let text = format!("SELECT {} AS {}", quote_for_postgres(value, &[]).unwrap(), quoted(s));
             assert_eq!(read_select(&text), (s.clone(), s.clone()), "{text}");
         }
+    }
+
+    #[test]
+    fn casts_to_text_as_postgres_does() {
+        let column = Column::new(Some("t"), "u");
+        let named = [Named { plan: column.clone(), sql: column.clone(), cast: None, narrows: false }];
+        let u = Expr::Column(column);
+        assert_eq!(render(Type::Text.cast(&Type::Uuid, u.clone()), &named).unwrap(), "(CAST(\"t\".\"u\" AS VARCHAR))");
+        assert!(render(Type::Uuid.cast(&Type::Text, u), &named).is_err());
     }
 
     /// Reads `SELECT <string> AS <name>` by Postgres's lexical rules.

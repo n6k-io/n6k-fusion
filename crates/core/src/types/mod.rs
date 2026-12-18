@@ -34,7 +34,7 @@ use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::Expr;
 
-pub use cast::Cast;
+pub use cast::{Cast, cast_call};
 pub use columns::{Column, Columns, UNSUPPORTED, UNSUPPORTED_NAME};
 pub use decimal::Decimal;
 pub use duration::Duration;
@@ -104,15 +104,16 @@ impl Type {
         Expr::Literal(value, metadata)
     }
 
-    /// A cast of `expr`, of type `from`, to this, where Arrow's would not do: `None` where it would.
-    pub fn cast_where_arrow_does_not(&self, from: &Self, expr: Expr) -> Option<Expr> {
-        self.definition().cast_from(from, expr)
+    /// Whether Arrow's cast from `from` is the same as `Cast`'s: it takes a labelled type's values for any others they
+    /// hold.
+    pub fn arrow_casts(&self, from: &Self) -> bool {
+        self == from || !self.is_labelled() && !from.is_labelled()
     }
 
     /// An expression that casts `expr`, of type `from`, to this.
     pub fn cast(&self, from: &Self, expr: Expr) -> Expr {
-        if let Some(converted) = self.cast_where_arrow_does_not(from, expr.clone()) {
-            return converted;
+        if !self.arrow_casts(from) {
+            return cast::call(from, self, expr);
         }
         let field = self.field("", true);
         let field = if field.metadata().is_empty() { field } else { field.with_name(self.to_string()) };

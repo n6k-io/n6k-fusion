@@ -2,10 +2,6 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, AsArray, FixedSizeBinaryArray, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::error::Result;
-use datafusion::logical_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
-};
 
 use super::definition::{Definition, strict};
 use super::{Type, TypeError};
@@ -65,14 +61,6 @@ impl Definition for Uuid {
         let uuids = values.as_fixed_size_binary_opt()?;
         Some(Arc::new(uuids.iter().map(|uuid| uuid.map(written)).collect::<StringArray>()))
     }
-
-    fn cast_from(&self, from: &Type, expr: Expr) -> Option<Expr> {
-        (*from == Type::Text).then(|| ScalarUDF::new_from_impl(Convert::of_text()).call(vec![expr]))
-    }
-
-    fn cast_to_text(&self, expr: Expr) -> Option<Expr> {
-        Some(ScalarUDF::new_from_impl(Convert::to_text()).call(vec![expr]))
-    }
 }
 
 /// As Postgres and DuckDB write one.
@@ -102,56 +90,6 @@ fn of_text(values: &ArrayRef) -> Option<ArrayRef> {
     let uuids = texts.as_string::<i32>().iter().map(|text| text.map(read).map_or(Some(None), |read| read.map(Some)));
     let uuids = uuids.collect::<Option<Vec<_>>>()?;
     Some(Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(uuids.into_iter(), 16).ok()?))
-}
-
-/// A cast Arrow has none for: its bytes are not its text.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Convert {
-    to_text: bool,
-    signature: Signature,
-}
-
-impl Convert {
-    fn of_text() -> Self {
-        Self {
-            to_text: false,
-            signature: Signature::new(TypeSignature::Exact(vec![DataType::Utf8]), Volatility::Immutable),
-        }
-    }
-
-    fn to_text() -> Self {
-        Self { to_text: true, signature: Signature::new(TypeSignature::Exact(vec![HELD]), Volatility::Immutable) }
-    }
-}
-
-impl ScalarUDFImpl for Convert {
-    fn name(&self) -> &str {
-        if self.to_text { "uuid_text" } else { "text_uuid" }
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(if self.to_text { DataType::Utf8 } else { HELD })
-    }
-
-    fn return_field_from_args(
-        &self,
-        args: datafusion::logical_expr::ReturnFieldArgs,
-    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
-        let nullable = args.arg_fields[0].is_nullable();
-        let of = if self.to_text { Type::Text } else { Type::Uuid };
-        Ok(Arc::new(of.field(self.name(), nullable)))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let values = ColumnarValue::values_to_arrays(&args.args)?.remove(0);
-        let made = if self.to_text { Uuid.as_text(&values) } else { of_text(&values) };
-        let of = if self.to_text { Type::Text } else { Type::Uuid };
-        Ok(ColumnarValue::Array(made.ok_or(TypeError::DoesNotFit(of))?))
-    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef};
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::error::Result;
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
 
 use super::definition::strict;
 use super::{Type, TypeError};
@@ -51,6 +55,52 @@ impl Type {
     /// Whether a constant of type `of` may be taken for one of this, where the two are compared.
     pub fn takes_constant(&self, of: &Type) -> bool {
         self == of || self.definition().takes_constant(of)
+    }
+}
+
+/// `Cast` in a plan, where Arrow's would cast the values that hold a labelled type as if they were it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Call {
+    from: Type,
+    to: Type,
+    signature: Signature,
+}
+
+/// A call of `Cast` from `from` to `to` on `expr`.
+pub(super) fn call(from: &Type, to: &Type, expr: Expr) -> Expr {
+    let made = Call { from: from.clone(), to: to.clone(), signature: Signature::any(1, Volatility::Immutable) };
+    ScalarUDF::new_from_impl(made).call(vec![expr])
+}
+
+/// What `expr` casts, from and to which type, if it is a call of `Cast`.
+pub fn cast_call(expr: &Expr) -> Option<(&Expr, &Type, &Type)> {
+    let Expr::ScalarFunction(function) = expr else {
+        return None;
+    };
+    let made = function.func.inner().downcast_ref::<Call>()?;
+    Some((function.args.first()?, &made.from, &made.to))
+}
+
+impl ScalarUDFImpl for Call {
+    fn name(&self) -> &str {
+        "n6k_cast"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(self.to.storage())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(self.to.field(self.name(), args.arg_fields[0].is_nullable())))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let values = ColumnarValue::values_to_arrays(&args.args)?.remove(0);
+        Ok(ColumnarValue::Array(self.to.fit_from(&self.from, &values)?))
     }
 }
 

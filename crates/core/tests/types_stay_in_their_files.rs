@@ -24,6 +24,8 @@ const NAMED: &[(&str, &[&str])] = &[
     ("provider/n6k/src/plan.rs", &["Float", "Int", "Text"]),
     // Any value read from a file is held exactly as text or bytes.
     ("provider/files/src/table.rs", &["Binary", "Text"]),
+    // A cast to text is Postgres's own.
+    ("provider/postgres/src/sql.rs", &["Text"]),
     // Postgres is sent a list column as its elements, and the rows they are of.
     ("provider/postgres/src/write.rs", &["List"]),
     // Python's `list[...]` names a list type.

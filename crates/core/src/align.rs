@@ -246,12 +246,10 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         Expr::Cast(cast) => {
             let to = Type::try_from(cast.field.as_ref());
             match (type_of(&cast.expr, schema), to) {
-                (Some(from), Ok(to)) if from != to => match to.cast_where_arrow_does_not(&from, (*cast.expr).clone()) {
-                    Some(made) => Ok(Transformed::yes(made)),
-                    // Arrow would cast the values that hold it, as if they were it.
-                    None if from.is_labelled() || to.is_labelled() => Err(TypeError::NoCast { from, to }.into()),
-                    None => Ok(Transformed::no(Expr::Cast(cast))),
-                },
+                (Some(from), Ok(to)) if !to.arrow_casts(&from) => {
+                    crate::types::Cast::new(&from, &to)?;
+                    Ok(Transformed::yes(to.cast(&from, *cast.expr)))
+                }
                 _ => Ok(Transformed::no(Expr::Cast(cast))),
             }
         }
@@ -534,7 +532,7 @@ mod tests {
         for sql in ["CASE WHEN id = 1 THEN u ELSE v END", "coalesce(u, v)", &format!("coalesce(u, '{text}')")] {
             assert_eq!(typed(sql), Type::Uuid, "{sql}");
         }
-        assert_eq!(written("CAST(u AS VARCHAR)").unwrap(), "uuid_text(u)");
+        assert_eq!(written("CAST(u AS VARCHAR)").unwrap(), "n6k_cast(u)");
         assert_eq!(typed("CAST(u AS VARCHAR)"), Type::Text);
         assert!(written("u = name").is_err());
         assert!(written("CAST(u AS BYTEA)").is_err());
