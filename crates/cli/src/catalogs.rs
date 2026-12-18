@@ -13,6 +13,7 @@ use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_crossing::error::log_panic;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_provider_duckdb::{DuckDb, DuckDbDatabase};
 use n6k_fusion_provider_files::FilesDatabase;
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::{CHANNEL, Changes, PostgresDatabase, TRIGGER, WatchError};
@@ -147,12 +148,14 @@ fn unheard(name: &str) -> String {
 /// What it has to be reached at, if anything, tells whether it can be.
 type Reached = Option<Arc<Outage>>;
 
-/// `remote`: the one an n6k connection shares with others of its source.
-async fn open(
-    name: &str,
-    connection: &Connection,
-    remote: Option<Arc<Remote>>,
-) -> Result<(Base, Source, Reached), String> {
+/// What catalogs of one source share.
+#[derive(Clone)]
+enum Shared {
+    Remote(Arc<Remote>),
+    DuckDb(Arc<DuckDb>),
+}
+
+async fn open(name: &str, connection: &Connection, shared: Option<Shared>) -> Result<(Base, Source, Reached), String> {
     let opening = async {
         match connection {
             Connection::Postgres { params, refresh } => {
@@ -177,9 +180,9 @@ async fn open(
                 Ok((Base::Other(Arc::new(database)), Source::Still, None))
             }
             Connection::N6k { url, token, catalog } => {
-                let remote = match remote {
-                    Some(remote) => remote,
-                    None => Remote::new(WebSocket::new(url)?, token),
+                let remote = match shared {
+                    Some(Shared::Remote(remote)) => remote,
+                    _ => Remote::new(WebSocket::new(url)?, token),
                 };
                 let listener = Listener::new(&remote);
                 listener.add(catalog).await.map_err(|e| e.to_string())?;
@@ -188,9 +191,21 @@ async fn open(
                 let source = Source::N6k { remote, catalog: catalog.clone(), listener: Some(Arc::new(listener)) };
                 Ok((Base::Other(Arc::new(database)), source, Some(outage)))
             }
+            Connection::DuckDb { settings, catalog } => {
+                let db = match shared {
+                    Some(Shared::DuckDb(db)) => db,
+                    _ => open_duckdb(settings.clone()).await?,
+                };
+                let database = DuckDbDatabase::open(db, catalog.clone()).await?;
+                Ok((Base::Other(Arc::new(database)), Source::Still, None))
+            }
         }
     };
     timeout(OPENS, opening).await.unwrap_or_else(|_| Err(format!("it did not open within {}s", OPENS.as_secs())))
+}
+
+async fn open_duckdb(settings: n6k_fusion_provider_duckdb::Settings) -> Result<Arc<DuckDb>, String> {
+    tokio::task::spawn_blocking(move || DuckDb::open(&settings)).await.map_err(|e| e.to_string())?
 }
 
 /// Of what `name` served `before`, and what it does `now`.
@@ -255,10 +270,10 @@ struct Opened {
 async fn open_governed(
     name: &str,
     catalog: &Catalog,
-    remote: Option<Arc<Remote>>,
+    shared: Option<Shared>,
     knows_clients: bool,
 ) -> Result<Opened, String> {
-    let (base, source, outage) = open(name, &catalog.connection, remote).await?;
+    let (base, source, outage) = open(name, &catalog.connection, shared).await?;
     let database = governed(&base, &catalog.grants, knows_clients)?;
     documented(&base, &catalog.docs)?;
     Ok(Opened { base, source, outage, database })
@@ -269,18 +284,23 @@ pub struct AllOpened(Vec<(String, Catalog, Opened)>);
 
 /// All of it, or what is wrong with each that does not open.
 pub async fn open_all(config: Config, knows_clients: bool) -> Result<AllOpened, Vec<String>> {
-    let mut remotes = HashMap::new();
+    let mut shared = HashMap::new();
     for catalog in config.values() {
-        if let (Connection::N6k { url, token, .. }, Some(source)) = (&catalog.connection, &catalog.source)
-            && !remotes.contains_key(source)
-        {
-            let dial = WebSocket::new(url).map_err(|why| vec![format!("{source}: {why}")])?;
-            remotes.insert(source.clone(), Remote::new(dial, token));
-        }
+        let Some(source) = catalog.source.as_ref().filter(|source| !shared.contains_key(*source)) else {
+            continue;
+        };
+        let opened = match &catalog.connection {
+            Connection::N6k { url, token, .. } => {
+                WebSocket::new(url).map(|dial| Shared::Remote(Remote::new(dial, token)))
+            }
+            Connection::DuckDb { settings, .. } => open_duckdb(settings.clone()).await.map(Shared::DuckDb),
+            _ => continue,
+        };
+        shared.insert(source.clone(), opened.map_err(|why| vec![format!("{source}: {why}")])?);
     }
     let opening = config.into_iter().map(async |(name, catalog)| {
-        let remote = catalog.source.as_ref().and_then(|source| remotes.get(source)).cloned();
-        let opened = open_governed(&name, &catalog, remote, knows_clients).await;
+        let of = catalog.source.as_ref().and_then(|source| shared.get(source)).cloned();
+        let opened = open_governed(&name, &catalog, of, knows_clients).await;
         (name, catalog, opened)
     });
     let (mut all, mut problems) = (Vec::new(), Vec::new());
