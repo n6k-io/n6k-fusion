@@ -83,7 +83,8 @@ impl Remote for HttpFiles {
         }
     }
 
-    async fn list(&self, prefix: &Path, _deep: bool) -> Result<(Vec<ObjectMeta>, Vec<Path>)> {
-        Err(Error::NotSupported { source: format!("{prefix}: files over HTTP cannot be listed").into() })
+    /// DataFusion lists where a file it looked for is not found: there is none.
+    async fn list(&self, _prefix: &Path, _deep: bool) -> Result<(Vec<ObjectMeta>, Vec<Path>)> {
+        Ok((Vec::new(), Vec::new()))
     }
 }
