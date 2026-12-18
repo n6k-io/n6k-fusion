@@ -328,11 +328,15 @@ TYPES = {
     "i4": ("INTEGER", "-4"),
     "u1": ("UTINYINT", "200"),
     "u8": ("UBIGINT", "18446744073709551615"),
-    "h": ("HUGEINT", "123456789012345678901234567890"),
+    "h": ("HUGEINT", "-170141183460469231731687303715884105728"),
+    "uh": ("UHUGEINT", "340282366920938463463374607431768211455"),
+    "bn": ("BIGNUM", "'-1234567890123456789012345678901234567890123456789012345678901234567890'::BIGNUM"),
     "f": ("FLOAT", "1.5"),
     "bl": ("BLOB", "'\\x00\\xFFa'::BLOB"),
     "da": ("DATE", "DATE '2026-12-16'"),
     "ti": ("TIME", "TIME '01:02:03.456789'"),
+    "tt": ("TIMETZ", "TIMETZ '01:02:03.456789+05:30'"),
+    "bt": ("BIT", "'10110'::BIT"),
     "ts": ("TIMESTAMP", "TIMESTAMP '2026-12-16 01:02:03.456789'"),
     "tz": ("TIMESTAMPTZ", "TIMESTAMPTZ '2026-12-16 01:02:03.456789+00'"),
     "tn": ("TIMESTAMP_NS", "TIMESTAMP_NS '2026-12-16 01:02:03.456789123'"),
@@ -340,14 +344,27 @@ TYPES = {
     "u": ("UUID", "'6ba7b810-9dad-11d1-80b4-00c04fd430c8'::UUID"),
     "l": ("INTEGER[]", "[1, NULL, 3]"),
     "lb": ("BOOLEAN[]", "[true, false]"),
+    "lh": ("HUGEINT[]", "[-170141183460469231731687303715884105728, NULL]"),
+    "m": ("MAP(INTEGER, INTEGER[])", "MAP {1: [2], 3: NULL}"),
+    "un": ("UNION(i INTEGER, s VARCHAR)", "union_value(s := 'x')"),
+    "g": ("GEOMETRY", "'POINT (1 2)'::GEOMETRY"),
     "e": ("src.mood", "'it''s'"),
 }
+
+
+NOT_COMPARED = {"m", "un", "g"}
+"""Of types whose values are not compared."""
 
 
 def as_served(column: str) -> str:
     """Its value as the type it is served as: the client names a number this large by a type of its own."""
     value = TYPES[column][1].removesuffix("::UUID")
-    return {"u8": f"'{value}'::UBIGINT", "h": f"'{value}'::DECIMAL(38,0)"}.get(column, value)
+    return {
+        "u8": f"'{value}'::UBIGINT",
+        "h": f"'{value}'::HUGEINT",
+        "uh": f"'{value}'::UHUGEINT",
+        "lh": "['-170141183460469231731687303715884105728'::HUGEINT, NULL]",
+    }.get(column, value)
 
 
 def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
@@ -364,22 +381,21 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
         # Python takes one with a time zone only where `pytz` is.
         read = "epoch_us(tz)" if column == "tz" else column
         assert run_within(client, f"SELECT {read} FROM d.types ORDER BY n") == [(row[i],) for row in stored], column
-    for column in TYPES:
+    for column in TYPES.keys() - NOT_COMPARED:
         sql = f"SELECT n FROM d.types WHERE {column} = {as_served(column)}"
         assert run_within(client, sql) == [(1,)], column
     assert run_within(client, "SELECT n FROM d.types WHERE u8 > n") == [(1,)]
+    assert run_within(client, "SELECT typeof(h), typeof(tt), typeof(m) FROM d.types LIMIT 1") == [
+        ("HUGEINT", "TIME WITH TIME ZONE", "MAP(INTEGER, INTEGER[])")
+    ]
 
 
 def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
-    of_duckdb.con.execute(
-        "CREATE TABLE src.bits AS SELECT 1 AS a, '101'::BIT AS b, MAP {1: [2]} AS m, [MAP {'k': 1}] AS l"
-    )
+    of_duckdb.con.execute("CREATE TABLE src.bits AS SELECT 1 AS a, 'x'::VARIANT AS v, ['y'::VARIANT] AS l")
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
     client = connect(host, "ann/1")
-    assert run_within(client, "SELECT a, b::VARCHAR, m::VARCHAR, l::VARCHAR FROM d.bits") == [
-        (1, "101", "{1=[2]}", "[{k=1}]")
-    ]
-    for column, named in [("b", "BIT"), ("m", r"MAP\(INTEGER, INTEGER\[\]\)"), ("l", r"MAP\(VARCHAR, INTEGER\)\[\]")]:
+    assert run_within(client, "SELECT a, v::VARCHAR, l::VARCHAR FROM d.bits") == [(1, "x", "[y]")]
+    for column, named in [("v", "VARIANT"), ("l", r"VARIANT\[\]")]:
         with pytest.raises(duckdb.Error, match=f'column "{column}": {named} is not a type n6k-fusion supports'):
             run_within(client, f"SELECT {column} FROM d.bits")
 

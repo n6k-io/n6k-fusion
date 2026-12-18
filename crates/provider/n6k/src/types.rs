@@ -39,8 +39,8 @@ fn remote_name(field: &Field) -> Option<String> {
     if let Ok(of) = Type::try_from(field) {
         return Some(of.to_string());
     }
-    if field.extension_type_name().is_some() {
-        return None;
+    if let Some(name) = field.extension_type_name() {
+        return (name == "arrow.parquet.variant").then(|| "VARIANT".to_owned());
     }
     Some(match field.data_type() {
         DataType::Map(entries, _) => {
