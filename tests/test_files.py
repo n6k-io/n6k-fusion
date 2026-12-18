@@ -92,7 +92,7 @@ def test_write_is_refused(tmp_path: Path, serve: Serve, grants: dict[str, dict[s
 
 @pytest.mark.parametrize(
     "path, message",
-    [("*.parquet", "no files"), ("*.orc", "are not served"), ("s3://bucket/*.parquet", "only local files")],
+    [("*.parquet", "no files"), ("*.orc", "are not served"), ("gs://bucket/*.parquet", "not gs://")],
 )
 def test_bad_path_fails_at_opening(tmp_path: Path, server: Server, path: str, message: str) -> None:
     path = path if "://" in path else f"{tmp_path}/{path}"

@@ -98,7 +98,7 @@ fn what_cannot_be_served_is_refused() {
             (at("none/*.parquet"), "no files"),
             (at("plain/*.orc"), "orc"),
             (at("plain/*"), "extension"),
-            ("s3://bucket/*.parquet".to_owned(), "s3"),
+            ("gs://bucket/*.parquet".to_owned(), "not gs://"),
             (at("mixed/"), "directories"),
             (at("late/"), "directories"),
             (at("late/a=*/*.parquet"), "file name"),
