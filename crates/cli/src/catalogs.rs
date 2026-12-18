@@ -117,6 +117,14 @@ fn cannot_watch(name: &str, why: &WatchError) -> String {
                  Run this in the database as an admin:\n\n  {trigger}\n\nOr poll instead, {poll}"
             )
         }
+        WatchError::Disabled(trigger) => {
+            let trigger = trigger.replace('"', "\"\"");
+            format!(
+                "{why}, so schema changes would be missed.\n\n\
+                 Run this in the database as an admin:\n\n  ALTER EVENT TRIGGER \"{trigger}\" ENABLE;\n\n\
+                 Or poll instead, {poll}"
+            )
+        }
         WatchError::NotHeard(_) => format!("{why}.\n\nPoll for schema changes instead, {poll}"),
         WatchError::Lost(_) => why.to_string(),
     }
@@ -512,6 +520,13 @@ mod tests {
         let perms::Catalog { grants, docs } =
             perms::parse("catalogs: { shop: { tables: { '*': { select: true } } } }").unwrap().remove("shop").unwrap();
         Catalog { connection: Connection::Files(Vec::new()), max_downtime: None, grants, docs }
+    }
+
+    #[test]
+    fn a_disabled_trigger_is_told_to_be_enabled() {
+        let said = cannot_watch("shop", &WatchError::Disabled("n6k_ddl".to_owned()));
+        assert!(said.contains("ALTER EVENT TRIGGER \"n6k_ddl\" ENABLE;"), "{said}");
+        assert!(!said.contains("CREATE"), "{said}");
     }
 
     #[test]
