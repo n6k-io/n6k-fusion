@@ -507,8 +507,8 @@ fn files_are_read_from_s3() {
         write_csv(&directory.path().join("items.csv"), &held);
         write_xlsx(&directory.path().join("items.xlsx"), &[("s", items_sheet(&held))]);
         for (file, at) in [
-            ("a.parquet", "orders/tenant=1/a.parquet"),
-            ("b.parquet", "orders/tenant=2/b.parquet"),
+            ("a.parquet", "orders/a.parquet"),
+            ("b.parquet", "orders/b.parquet"),
             ("items.csv", "items.csv"),
             ("items.xlsx", "items.xlsx"),
         ] {
@@ -528,7 +528,8 @@ fn files_are_read_from_s3() {
             found.sort_by_key(|row| row.0);
             assert_eq!(found, held, "{path}");
         }
-        let error = opened("t", "s3://n6k-test/none/*.csv".to_owned()).await.err().unwrap();
+        let none = TableSpec::new("main", "t", "s3://n6k-test/none/*.csv");
+        let error = FilesDatabase::open(settings, vec![none]).await.err().unwrap();
         assert!(error.contains("no files"), "{error}");
     });
 }

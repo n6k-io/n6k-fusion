@@ -21,12 +21,14 @@ arrow = { version = "60", features = ["canonical_extension_types", "chrono-tz", 
 arrow-array = { version = "60", default-features = false, features = ["chrono-tz", "ffi"] }
 arrow-data = { version = "60", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "60", default-features = false, features = ["canonical_extension_types", "ffi", "serde"] }
+axum = { version = "0.8", features = ["ws"] }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 bytes = { version = "1" }
 chrono = { version = "0.4", features = ["serde"] }
 constant_time_eq = { version = "0.6" }
 crc32fast = { version = "1" }
-crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
+crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["getrandom"] }
+crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["std"] }
 ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
 data-encoding = { version = "2" }
 datafusion = { version = "56" }
@@ -40,7 +42,8 @@ datafusion-optimizer = { version = "56", default-features = false, features = ["
 datafusion-physical-expr = { version = "56", default-features = false, features = ["recursive_protection"] }
 datafusion-physical-optimizer = { version = "56", default-features = false, features = ["recursive_protection"] }
 datafusion-sql = { version = "56", features = ["recursive_protection"] }
-digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
+digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 either = { version = "1", features = ["use_std"] }
 foldhash = { version = "0.2" }
 form_urlencoded = { version = "1" }
@@ -49,17 +52,23 @@ getrandom = { version = "0.4", default-features = false, features = ["std", "sys
 hashbrown = { version = "0.17" }
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["alloc", "subtle", "zeroize"] }
+hyper = { version = "1", features = ["http1", "server"] }
 indexmap = { version = "2", features = ["serde"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
+md-5 = { version = "0.11" }
 memchr = { version = "2" }
 native-tls = { version = "0.2", features = ["alpn"] }
 num-bigint = { version = "0.4" }
+object_store = { version = "0.14", features = ["aws"] }
 once_cell = { version = "1", features = ["critical-section"] }
 petgraph = { version = "0.8" }
 portable-atomic = { version = "1" }
+quick-xml = { version = "0.42", features = ["encoding", "overlapped-lists", "serialize"] }
+rand = { version = "0.10" }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "native-tls", "rustls", "stream"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
@@ -82,6 +91,7 @@ zeroize = { version = "1", features = ["derive"] }
 bytes = { version = "1" }
 either = { version = "1", features = ["use_std"] }
 foldhash = { version = "0.2" }
+getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown = { version = "0.17" }
 indexmap = { version = "2", features = ["serde"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
@@ -103,43 +113,59 @@ thiserror = { version = "2" }
 time-macros = { version = "0.2", default-features = false, features = ["formatting", "parsing"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+hyper = { version = "1", default-features = false, features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "http2", "server", "service"] }
+ipnet = { version = "2", features = ["serde"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
+slab = { version = "0.4" }
+tower = { version = "0.5", default-features = false, features = ["log", "make", "retry", "timeout"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
+hyper = { version = "1", default-features = false, features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "http2", "server", "service"] }
+ipnet = { version = "2", features = ["serde"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
+slab = { version = "0.4" }
+tower = { version = "0.5", default-features = false, features = ["log", "make", "retry", "timeout"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 
 [target.aarch64-apple-darwin.dependencies]
 errno = { version = "0.3" }
+hyper = { version = "1", default-features = false, features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "http2", "server", "service"] }
+ipnet = { version = "2", features = ["serde"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 nix = { version = "0.32", default-features = false, features = ["fs"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
+slab = { version = "0.4" }
+tower = { version = "0.5", default-features = false, features = ["log", "make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 errno = { version = "0.3" }
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
+hyper = { version = "1", default-features = false, features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "http2", "server", "service"] }
+ipnet = { version = "2", features = ["serde"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["aarch64_neon", "public_imp"] }
+slab = { version = "0.4" }
+tower = { version = "0.5", default-features = false, features = ["log", "make", "retry", "timeout"] }
 windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console"] }
-windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
-windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 ### END HAKARI SECTION

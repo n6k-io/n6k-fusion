@@ -377,6 +377,32 @@ mod tests {
     }
 
     #[test]
+    fn files_may_be_remote_with_their_credentials() {
+        let text = "a: { s3: { profile: prod, access_key_id: '${PW}' }, dropbox: { app_key: k }, \
+                    files: { t: 's3://b/t/*.parquet', u: 'dropbox:///F/u.csv', v: 'https://h/v.csv?k=1' } }";
+        let Connection::Files { tables, settings } = one(text).unwrap() else { panic!("not files") };
+        let paths: Vec<_> = tables.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(paths, ["s3://b/t/*.parquet", "dropbox:///F/u.csv", "https://h/v.csv?k=1"]);
+        let s3 = S3Settings {
+            profile: Some("prod".to_owned()),
+            access_key_id: Some("p@ss w/rd".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            settings,
+            Settings { s3, dropbox: DropboxSettings { app_key: Some("k".to_owned()), ..Default::default() } }
+        );
+        for (text, error) in [
+            ("a: { s3: { bucket: b }, files: { t: t } }", "a.s3: \"bucket\" is not one of profile"),
+            ("a: { dropbox: { token: t }, files: { t: t } }", "a.dropbox: \"token\" is not one of app_key"),
+            ("a: { s3: { region: r }, postgres: 'postgres://u@h/d' }", "\"s3\" is not one of postgres"),
+        ] {
+            let found = one(text).err().unwrap_or_else(|| panic!("{text} was taken"));
+            assert!(found.contains(error), "{text}: {found}");
+        }
+    }
+
+    #[test]
     fn files_are_beside_the_config() {
         let Connection::Files { tables: files, .. } =
             one("a: { files: { t: data/t.parquet, s.u: /u.parquet } }").unwrap()
@@ -402,7 +428,10 @@ mod tests {
             ("a: 1", "a must be a mapping"),
             ("a: {}", "a must have one of postgres, files or n6k"),
             ("a: { files: { t: t }, n6k: 'n6k://h' }", "a must have one of postgres, files or n6k"),
-            ("a: { files: { t: t }, schema_refresh: off }", "a: \"schema_refresh\" is not one of files, max_downtime"),
+            (
+                "a: { files: { t: t }, schema_refresh: off }",
+                "a: \"schema_refresh\" is not one of files, s3, dropbox, max_downtime",
+            ),
             ("a: { files: {} }", "a.files has no tables"),
             ("a: { postgres: 'mysql://u@h/d' }", "a.postgres: its URL must start with postgres://"),
             ("a: { postgres: 'postgres://h/d' }", "a.postgres: it has no user"),
