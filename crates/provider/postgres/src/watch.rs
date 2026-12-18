@@ -39,8 +39,6 @@ WHERE e.evtevent = 'ddl_command_end' AND e.evttags IS NULL AND strpos(p.prosrc, 
 /// A payload that starts so tells only that notifications arrive.
 const TEST: &str = "n6k-fusion test ";
 const TEST_ARRIVES: Duration = Duration::from_secs(5);
-/// A migration is many commands, each of which may notify.
-const SETTLES: Duration = Duration::from_millis(250);
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
@@ -182,7 +180,6 @@ impl Changes {
                 }
                 Some(Ok(payload)) if payload.starts_with(TEST) => {}
                 Some(Ok(_)) => {
-                    sleep(SETTLES).await;
                     while let Ok(Ok(_)) = listening.payloads.try_recv() {}
                     return Ok(());
                 }
