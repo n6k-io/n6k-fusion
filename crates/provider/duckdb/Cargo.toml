@@ -12,7 +12,6 @@ futures.workspace = true
 n6k-fusion-core.workspace = true
 n6k-fusion-executor-datafusion.workspace = true
 n6k-fusion-sql.workspace = true
-n6k-fusion-workspace-hack.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

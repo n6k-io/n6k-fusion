@@ -3552,7 +3552,6 @@ dependencies = [
  "n6k-fusion-executor-datafusion",
  "n6k-fusion-sql",
  "n6k-fusion-testing",
- "n6k-fusion-workspace-hack",
  "tempfile",
  "tokio",
 ]
@@ -3664,7 +3663,6 @@ version = "0.0.1"
 dependencies = [
  "datafusion",
  "n6k-fusion-core",
- "n6k-fusion-workspace-hack",
 ]
 
 [[package]]

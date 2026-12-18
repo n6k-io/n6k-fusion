@@ -7,4 +7,3 @@ license.workspace = true
 [dependencies]
 datafusion.workspace = true
 n6k-fusion-core.workspace = true
-n6k-fusion-workspace-hack.workspace = true
