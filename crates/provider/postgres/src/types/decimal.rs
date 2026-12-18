@@ -22,8 +22,9 @@ impl InPostgres for Decimal {
         (*sent == PgType::NUMERIC).then(|| decode_numerics(wanted, values))
     }
 
+    /// Held in 128 bits.
     fn sendable(&self) -> Option<Type> {
-        Some(Type::Decimal(*self))
+        (self.precision() <= Decimal::DUCKDB).then_some(Type::Decimal(*self))
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {
@@ -38,7 +39,7 @@ fn decimal(modifier: i32) -> Option<Decimal> {
     let packed = modifier.checked_sub(4).filter(|m| *m >= 0)?;
     let precision = (packed >> 16) & 0xffff;
     let scale = ((packed & 0x7ff) ^ 1024) - 1024;
-    Decimal::new(precision.try_into().ok()?, scale.try_into().ok()?)
+    Decimal::new(precision.try_into().ok()?, scale.try_into().ok()?).filter(|size| size.precision() <= Decimal::DUCKDB)
 }
 
 fn decode_numerics(wanted: &DataType, values: &[Option<&[u8]>]) -> CodecResult<ArrayRef> {

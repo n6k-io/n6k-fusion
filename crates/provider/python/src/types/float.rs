@@ -27,7 +27,8 @@ impl InPython for Float {
             Ok(float) if *kind != INT || v.eq(float)? => Ok(float),
             _ => does_not_fit(&to),
         };
-        Ok(Arc::new(Float64Array::from(column::each(cells, &to, &[&FLOAT, &INT], float)?)))
+        let floats: ArrayRef = Arc::new(Float64Array::from(column::each(cells, &to, &[&FLOAT, &INT], float)?));
+        to.fit_from(&Type::Float(Self::F64), &floats).map_err(wrong_value)
     }
 
     fn to_python<'py>(&self, py: Python<'py>, values: &ArrayRef) -> PyResult<Values<'py>> {
@@ -42,6 +43,7 @@ impl InPython for Float {
 
     fn numpy_type(&self) -> Option<&'static str> {
         match self {
+            Self::F16 => Some("f2"),
             Self::F32 => Some("f4"),
             Self::F64 => Some("f8"),
         }

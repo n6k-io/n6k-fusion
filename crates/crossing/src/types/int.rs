@@ -9,7 +9,9 @@ impl InPlan for Int {
     fn said(&self) -> Json {
         match self {
             Self::I8 | Self::I16 | Self::I32 | Self::I64 => self.readable(),
-            Self::U8 | Self::U16 | Self::U32 | Self::U64 => named(&Type::Int(*self).to_string()),
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::I128 | Self::U128 => {
+                named(&Type::Int(*self).to_string())
+            }
         }
     }
 
@@ -24,6 +26,7 @@ impl InPlan for Int {
             Self::U16 => substrait("i16", unsigned),
             Self::U32 => substrait("i32", unsigned),
             Self::U64 => substrait("i64", unsigned),
+            Self::I128 | Self::U128 => self.said(),
         }
     }
 
@@ -33,7 +36,7 @@ impl InPlan for Int {
             Self::I16 => literal("i16", value.as_primitive::<Int16Type>().value(0).into()),
             Self::I32 => literal("i32", value.as_primitive::<Int32Type>().value(0).into()),
             Self::I64 => literal("i64", value.as_primitive::<Int64Type>().value(0).to_string().into()),
-            Self::U8 | Self::U16 | Self::U32 | Self::U64 => return None,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::I128 | Self::U128 => return None,
         })
     }
 }

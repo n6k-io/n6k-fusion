@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::util::display::array_value_to_string;
 
 use super::{Type, TypeError};
@@ -77,8 +77,23 @@ pub(super) trait Definition {
 
     /// Whether there is a cast to it from another type.
     fn takes(&self, from: &Type) -> bool {
-        let labelled = self.extension().is_some() || from.is_labelled();
+        let labelled = self.extension().is_some() || from.is_labelled() && !from.definition().holds_itself();
         !labelled && can_cast_types(&from.storage(), &self.arrow())
+    }
+
+    /// Whether, though labelled, the values that hold it are its own: Arrow casts them to another type as they are.
+    fn holds_itself(&self) -> bool {
+        false
+    }
+
+    /// The field DuckDB's Arrow reader takes it in, where that is not its own (`Type::duckdb_field`).
+    fn duckdb_field(&self, _name: &str, _nullable: bool) -> Option<Field> {
+        None
+    }
+
+    /// Its values as `duckdb_field` holds them; `None` where that is its own.
+    fn to_duckdb(&self, _values: &ArrayRef) -> Option<Result<ArrayRef, TypeError>> {
+        None
     }
 
     /// Whether a constant of another type may be taken for one of it, where the two are compared.

@@ -114,13 +114,19 @@ pub(super) fn converted(from: &Type, to: &Type, values: &ArrayRef) -> Option<Arr
     if *values.data_type() == to.storage() && (from == to || !to.is_labelled()) {
         return Some(Arc::clone(values));
     }
-    if let DataType::Dictionary(_, held) = values.data_type() {
-        return converted(from, to, &strict(values, held)?);
+    match values.data_type() {
+        DataType::Dictionary(_, held) => return converted(from, to, &strict(values, held)?),
+        DataType::RunEndEncoded(_, held) => return converted(from, to, &strict(values, held.data_type())?),
+        _ => {}
     }
     if *from == Type::Null {
         return strict(values, &to.storage());
     }
-    to.definition().fitted(from, &from.definition().plain(values)?)
+    let plain = from.definition().plain(values)?;
+    if from == to && *plain.data_type() == to.storage() {
+        return Some(plain);
+    }
+    to.definition().fitted(from, &plain)
 }
 
 #[cfg(test)]

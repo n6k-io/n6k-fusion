@@ -4,6 +4,7 @@ mod binary;
 mod boolean;
 mod codec;
 mod date;
+mod date64;
 mod decimal;
 mod describe;
 mod duration;
@@ -25,7 +26,7 @@ use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
-use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Labels, Type};
+use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Labels, Map, Members, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
 pub use codec::{Encoded, decode_rows, encode, encode_plain};
@@ -103,16 +104,27 @@ trait InPostgres {
 
 impl InPostgres for Fields {}
 
+impl InPostgres for Map {}
+
+impl InPostgres for Members {}
+
+/// One Postgres has none like.
+struct Without;
+
+impl InPostgres for Without {}
+
 fn in_postgres(of: &Type) -> &dyn InPostgres {
     match of {
         Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
+        Type::BigNum | Type::Bit | Type::TimeTz | Type::Geometry => &Without,
         Type::Float(float) => float,
         Type::Decimal(size) => size,
         Type::Text => &text::Text,
         Type::Binary => &binary::Binary,
         Type::Date => &date::Date,
+        Type::Date64 => &date64::Date64,
         Type::Time => &time::Time,
         Type::Timestamp(unit) => unit,
         Type::TimestampTz => &timestamp_tz::TimestampTz,
@@ -122,7 +134,9 @@ fn in_postgres(of: &Type) -> &dyn InPostgres {
         Type::Json => &json::Json,
         Type::Enum(labels) => labels,
         Type::List(item) => item,
+        Type::Map(map) => map,
         Type::Struct(fields) => fields,
+        Type::Union(members) => members,
     }
 }
 
