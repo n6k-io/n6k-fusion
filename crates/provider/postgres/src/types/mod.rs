@@ -1,6 +1,8 @@
 //! What each type is in Postgres. Each has a file of its own, as in `n6k_fusion_core::types`.
 
+mod bignum;
 mod binary;
+mod bit;
 mod boolean;
 mod codec;
 mod date;
@@ -20,6 +22,7 @@ mod text;
 mod time;
 mod timestamp;
 mod timestamp_tz;
+mod timetz;
 mod uuid;
 
 use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
@@ -118,7 +121,10 @@ fn in_postgres(of: &Type) -> &dyn InPostgres {
         Type::Null => &null::Null,
         Type::Boolean => &boolean::Boolean,
         Type::Int(int) => int,
-        Type::BigNum | Type::Bit | Type::TimeTz | Type::Geometry => &Without,
+        Type::BigNum => &bignum::BigNum,
+        Type::Bit => &bit::Bit,
+        Type::TimeTz => &timetz::TimeTz,
+        Type::Geometry => &Without,
         Type::Float(float) => float,
         Type::Decimal(size) => size,
         Type::Text => &text::Text,
@@ -147,8 +153,10 @@ const KNOWN: &[Known] = &[
     Known::of::<Decimal>(),
     Known::of::<text::Text>(),
     Known::of::<binary::Binary>(),
+    Known::of::<bit::Bit>(),
     Known::of::<date::Date>(),
     Known::of::<time::Time>(),
+    Known::of::<timetz::TimeTz>(),
     Known::of::<TimeUnit>(),
     Known::of::<timestamp_tz::TimestampTz>(),
     Known::of::<interval::Interval>(),

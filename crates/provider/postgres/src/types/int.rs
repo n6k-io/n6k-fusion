@@ -36,7 +36,7 @@ impl InPostgres for Int {
             Self::U16 | Self::I32 => Type::Int(Self::I32),
             Self::U32 | Self::I64 => Type::Int(Self::I64),
             Self::U64 => Type::Decimal(Decimal::new(20, 0).expect("a size there is")),
-            Self::I128 | Self::U128 => return None,
+            Self::I128 | Self::U128 => Type::Decimal(Decimal::new(39, 0).expect("a size there is")),
         })
     }
 
