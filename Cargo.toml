@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 
-members = ["crates/cli", "crates/core", "crates/crossing", "crates/executor/datafusion", "crates/provider/duckdb", "crates/provider/files", "crates/provider/n6k", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/sql", "crates/testing"]
+members = ["crates/cli", "crates/core", "crates/crossing", "crates/executor/datafusion", "crates/provider/duckdb", "crates/provider/files", "crates/provider/mysql", "crates/provider/n6k", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/sql", "crates/testing"]
 
 [workspace.package]
 version = "0.0.1"
@@ -14,6 +14,7 @@ n6k-fusion-crossing = { path = "crates/crossing" }
 n6k-fusion-executor-datafusion = { path = "crates/executor/datafusion" }
 n6k-fusion-provider-duckdb = { path = "crates/provider/duckdb" }
 n6k-fusion-provider-files = { path = "crates/provider/files" }
+n6k-fusion-provider-mysql = { path = "crates/provider/mysql" }
 n6k-fusion-provider-n6k = { path = "crates/provider/n6k" }
 n6k-fusion-provider-postgres = { path = "crates/provider/postgres" }
 n6k-fusion-provider-python = { path = "crates/provider/python" }

@@ -153,6 +153,7 @@ mod tests {
 
     use super::*;
     use crate::kinds::files::Files;
+    use crate::kinds::mysql::MySql;
     use crate::kinds::n6k::N6k;
     use crate::kinds::postgres::{Postgres, Refresh};
 
@@ -379,11 +380,30 @@ mod tests {
     }
 
     #[test]
+    fn mysql() {
+        let connection = one("a: { mysql: 'mysql://u:${PW}@h:3306' }").unwrap();
+        assert_eq!(of::<MySql>(&connection).unwrap().url, "mysql://u:p%40ss%20w%2Frd@h:3306");
+        for (text, error) in [
+            ("a: { mysql: 'postgres://u@h' }", "catalogs.a.mysql: its URL must start with mysql://"),
+            ("a: { mysql: { host: h } }", "catalogs.a.mysql must be a mysql:// URL"),
+            (
+                "a: { mysql: 'mysql://u@h', max_downtime: 10m }",
+                "catalogs.a cannot have a max_downtime: nothing watches MySQL",
+            ),
+        ] {
+            assert_eq!(one(text).err().as_deref(), Some(error), "{text}");
+        }
+    }
+
+    #[test]
     fn refuses() {
         for (text, error) in [
             ("a: 1", "catalogs.a must be a mapping"),
-            ("a: {}", "catalogs.a must have one of postgres, files, n6k or duckdb"),
-            ("a: { files: { t: t }, n6k: 'n6k://h' }", "catalogs.a must have one of postgres, files, n6k or duckdb"),
+            ("a: {}", "catalogs.a must have one of postgres, files, n6k, duckdb or mysql"),
+            (
+                "a: { files: { t: t }, n6k: 'n6k://h' }",
+                "catalogs.a must have one of postgres, files, n6k, duckdb or mysql",
+            ),
             (
                 "a: { files: { t: t }, schema_refresh: off }",
                 "catalogs.a: \"schema_refresh\" is not one of files, max_downtime",
