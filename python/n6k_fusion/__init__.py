@@ -1,5 +1,6 @@
 from n6k_fusion._context import context, session
 from n6k_fusion._event import Event
+from n6k_fusion._host_sql import HostSession
 from n6k_fusion._members import Rpc, Table, View, catalogs
 from n6k_fusion._rows import Rows
 from n6k_fusion._text import TextSession
@@ -17,6 +18,7 @@ __all__ = [
     "DuckDB",
     "Event",
     "Files",
+    "HostSession",
     "N6kRemote",
     "Postgres",
     "Provider",

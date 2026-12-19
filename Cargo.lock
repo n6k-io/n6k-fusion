@@ -3790,6 +3790,7 @@ dependencies = [
  "log",
  "n6k-fusion-core",
  "n6k-fusion-crossing",
+ "n6k-fusion-host-sql",
  "n6k-fusion-provider-duckdb",
  "n6k-fusion-provider-files",
  "n6k-fusion-provider-n6k",

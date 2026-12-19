@@ -13,6 +13,7 @@ from n6k_fusion import _core
 from n6k_fusion._backend import Backend, ServingLoop, log_unserved, why_of
 from n6k_fusion._client import Authenticate, Client
 from n6k_fusion._event import OnEvent, event_of
+from n6k_fusion._host_sql import HostSession
 from n6k_fusion._text import TextHandler
 from n6k_fusion.grants import Grants, Specs, specs_of
 from n6k_fusion.provider import Provider
@@ -197,6 +198,19 @@ class Server:
                     if not of._core.lists(as_name):
                         of._databases.pop(as_name, None)
 
+    def session(self, context: dict[str, object] | None = None) -> HostSession:
+        """SQL from the host, run as a client with ``context`` (as ``handle`` takes it) would run it. See
+        ``HostSession``."""
+        return HostSession(self, context or {})
+
+    def _serve_here(self) -> None:
+        """Serves on the running event loop: what is async asks for it, and ``on_event`` is called on it."""
+        loop = self._serving.loop = asyncio.get_running_loop()
+        if self._on_event is not None and (
+            self._delivering is None or self._delivering.done() or self._delivering.get_loop() is not loop
+        ):
+            self._delivering = loop.create_task(_deliver_events(self._core, self._on_event))
+
     def _entry(self, name: str) -> _Served:
         if name not in self._databases:
             raise ValueError(f"no database named {name} is served")
@@ -231,11 +245,7 @@ class Server:
         handlers = list((text or {}).values())
         if any(handler != handlers[0] for handler in handlers):
             raise ValueError("text has one handler: a frame does not say whether it is for 'mcp' or 'jsonrpc'")
-        loop = self._serving.loop = asyncio.get_running_loop()
-        if self._on_event is not None and (
-            self._delivering is None or self._delivering.done() or self._delivering.get_loop() is not loop
-        ):
-            self._delivering = loop.create_task(_deliver_events(self._core, self._on_event))
+        self._serve_here()
         address = "{}:{}".format(*(websocket.client or ("?", "?")))
         client = Client(
             self._core,
