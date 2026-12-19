@@ -14,7 +14,6 @@ use mysql_async::{Opts, OptsBuilder, Pool};
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
-use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_sql::to_sql;
 
@@ -117,9 +116,5 @@ impl Database for MySqlDatabase {
         let (now, problems) = Self::open(self.pool.clone(), self.asked.clone()).await?;
         let same = now.described == self.described && now.tables.iter().map(keys).eq(self.tables.iter().map(keys));
         Ok((!same).then(|| (Arc::new(now) as _, problems)))
-    }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        n6k_fusion_executor_datafusion::functions::has_function(name, args)
     }
 }

@@ -2,7 +2,7 @@
 //! thread of its own.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,7 +10,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
-use duckdb::Connection;
+use duckdb::{Connection, InterruptHandle};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
@@ -41,11 +41,14 @@ fn lost(e: impl std::fmt::Display) -> DataFusionError {
 struct Held {
     connection: Mutex<Connection>,
     wanted: AtomicUsize,
+    /// Stops what runs on it, which ends its transaction: once the connection is gone it does nothing.
+    interrupt: Arc<InterruptHandle>,
 }
 
 impl Held {
     fn new(connection: Connection) -> Arc<Self> {
-        Arc::new(Self { connection: Mutex::new(connection), wanted: AtomicUsize::new(0) })
+        let interrupt = connection.interrupt_handle();
+        Arc::new(Self { connection: Mutex::new(connection), wanted: AtomicUsize::new(0), interrupt })
     }
 
     /// Blocks until it is free.
@@ -103,6 +106,15 @@ async fn blocking(
     tokio::task::spawn_blocking(move || statement(&held.lock()).map_err(duck_error)).await.map_err(lost)?
 }
 
+impl Drop for Transaction {
+    /// Rolled back, or committed: a statement still running on the connection was abandoned, and would hold it.
+    fn drop(&mut self) {
+        if let Some(held) = self.begun.as_ref().and_then(OnceCell::get) {
+            held.interrupt.interrupt();
+        }
+    }
+}
+
 #[async_trait]
 impl transaction::Transaction for Transaction {
     async fn commit(&self) -> Result<()> {
@@ -126,10 +138,14 @@ pub fn stream(
     let (last, rest) = (memory::reservation("rows from duckdb"), memory::reservation("rows read ahead from duckdb"));
     let as_served = Columns::of_table(&schema);
     let (send, receive) = mpsc::channel::<Result<RecordBatch>>(1);
+    let alone = Arc::new(Alone::default());
+    let reading = Arc::clone(&alone);
     tokio::spawn(async move {
         let held = match &transaction.begun {
             Some(_) => transaction.begun().await,
-            None => transaction.connection().map(Held::new),
+            None => transaction.connection().map(Held::new).inspect(|held| {
+                let _ = reading.0.set(Arc::clone(&held.interrupt));
+            }),
         };
         let held = match held {
             Ok(held) => held,
@@ -137,16 +153,28 @@ pub fn stream(
         };
         tokio::task::spawn_blocking(move || read(&held, &sql, &as_served, &send, &rest));
     });
-    futures::stream::unfold((receive, last), |(mut receive, last)| async move {
+    futures::stream::unfold((receive, last, alone), |(mut receive, last, alone)| async move {
         let batch = receive.recv().await?;
         last.free();
         let batch = batch.and_then(|batch| {
             last.try_grow(batch.get_array_memory_size())?;
             Ok(batch)
         });
-        Some((batch, (receive, last)))
+        Some((batch, (receive, last, alone)))
     })
     .boxed()
+}
+
+/// The connection of a read that has one of its own, which nothing else needs once the read is dropped.
+#[derive(Default)]
+struct Alone(OnceLock<Arc<InterruptHandle>>);
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        if let Some(interrupt) = self.0.get() {
+            interrupt.interrupt();
+        }
+    }
 }
 
 /// Sends each batch while the reader keeps up, or until another statement waits for the connection: then the rest are

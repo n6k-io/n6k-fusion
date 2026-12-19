@@ -9,9 +9,8 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
 
 use crate::error::LinkError;
-use crate::reader::Name;
-use crate::session::{SEAMS, Seam};
-use n6k_fusion_core::database::Database;
+use crate::session::{Name, SEAMS, Seam};
+use n6k_fusion_core::functions;
 use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::types::Type;
 use n6k_fusion_executor_datafusion::functions::undeclared;
@@ -64,10 +63,10 @@ pub fn check_logical(plan: &LogicalPlan, named: &[Name], seams: &[Arc<Seam>]) ->
     refusal.map_or(Ok(()), Err)
 }
 
-/// Every call in `expr` is one `database`, whose link the plan came on, says it has, and every type one of fusion's.
-pub fn check_calls(expr: &Expr, schema: &DFSchema, database: &dyn Database) -> Result<(), LinkError> {
+/// Every call in `expr` is one the server runs, and every type one of fusion's.
+pub fn check_calls(expr: &Expr, schema: &DFSchema) -> Result<(), LinkError> {
     check_types(expr)?;
-    match undeclared(expr, schema, |name, args| database.has_function(name, args))? {
+    match undeclared(expr, schema, functions::allows)? {
         Some(call) => Err(LinkError::refused(format!("the function {call}"))),
         None => Ok(()),
     }
@@ -94,7 +93,7 @@ fn check_types(expr: &Expr) -> Result<(), LinkError> {
 }
 
 /// `check_calls` of every expression in the plan.
-pub fn check_functions(plan: &LogicalPlan, database: &dyn Database) -> Result<(), LinkError> {
+pub fn check_functions(plan: &LogicalPlan) -> Result<(), LinkError> {
     let mut refusal = Ok(());
     plan.apply_with_subqueries(|node| {
         let mut schema = DFSchema::empty();
@@ -102,7 +101,7 @@ pub fn check_functions(plan: &LogicalPlan, database: &dyn Database) -> Result<()
             schema.merge(input.schema());
         }
         node.apply_expressions(|expr| {
-            refusal = check_calls(expr, &schema, database);
+            refusal = check_calls(expr, &schema);
             Ok(if refusal.is_err() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })
     })?;

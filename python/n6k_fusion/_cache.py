@@ -8,8 +8,11 @@ from n6k_fusion import _context, _core
 class Source:
     """The function of a table, and what it returned last, if that is kept."""
 
-    def __init__(self, what: str, fn: Callable[[], Any], returns: Any, *, keep: bool, parent: Source | None) -> None:
+    def __init__(
+        self, what: str, fn: Callable[..., Any], returns: Any, *, keep: bool, parent: Source | None, scans: bool = False
+    ) -> None:
         self._what = what
+        self.scans = scans
         self._fn = fn
         self._returns = None if returns is None else _core.Schema(returns)
         self._keep = keep
@@ -32,6 +35,8 @@ class Source:
         return self._returns
 
     def value(self) -> Any:
+        if self.scans:
+            raise TypeError(f"{self._what} has scan=True: only a client's scan has its rows")
         return self._load()[0]
 
     def rows(self) -> Any:

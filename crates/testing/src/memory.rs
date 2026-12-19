@@ -13,9 +13,8 @@ use futures::StreamExt;
 use n6k_fusion_core::database::{Answer, Deleter, Grant, Inserter, Rpc, RpcFunction, TableInfo, Updater};
 use n6k_fusion_core::memory::RowReservation;
 use n6k_fusion_core::store::{ScannedRows, Store};
-use n6k_fusion_core::types::{Columns, Type};
+use n6k_fusion_core::types::Columns;
 use n6k_fusion_core::write::{self, Action, Plan, Source, Write};
-use n6k_fusion_executor_datafusion::functions;
 
 /// `(id, name, price, cat)`
 pub type Row = (i64, Option<String>, Option<f64>, Option<String>);
@@ -166,10 +165,6 @@ impl Store for Memory {
 
     fn deleter(&self, schema: &str, table: &str) -> Option<Arc<dyn Deleter>> {
         Some(self.writer(schema, table)?)
-    }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        functions::has_function(name, args)
     }
 }
 

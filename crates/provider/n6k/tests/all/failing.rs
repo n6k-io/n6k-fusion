@@ -11,7 +11,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::transaction::Transaction;
-use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
@@ -65,10 +64,6 @@ impl Database for FailsLater {
         });
         let rows = futures::stream::iter([Ok(batch(&[row(1, "a", 1.0, "x")]))]).chain(failure);
         Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(items(), rows))))
-    }
-
-    fn has_function(&self, _: &str, _: &[Type]) -> bool {
-        true
     }
 }
 
@@ -202,10 +197,6 @@ impl Database for WritesNothing {
 
     async fn execute(&self, _: Arc<dyn Transaction>, _: Plan) -> Result<Output> {
         Ok(Output::Count(0))
-    }
-
-    fn has_function(&self, _: &str, _: &[Type]) -> bool {
-        true
     }
 }
 

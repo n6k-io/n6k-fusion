@@ -19,6 +19,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Phy
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use datafusion_federation::FederatedPlanner;
 
+use crate::functions;
 use crate::split;
 use crate::types::{Float, Type};
 
@@ -223,7 +224,14 @@ pub fn expression_can_fail(expr: &Expr, schema: &DFSchema) -> bool {
             let escape = like.escape_char.unwrap_or('\\');
             matches!(&*like.pattern, Expr::Literal(ScalarValue::Utf8(Some(p)), _) if !p.contains(escape))
         }
-        Expr::ScalarFunction(call) => ["upper", "lower"].contains(&call.name()),
+        Expr::ScalarFunction(call) => {
+            let types: Option<Vec<Type>> = call
+                .args
+                .iter()
+                .map(|a| Type::try_from(a.to_field(schema).ok()?.1.as_ref()).ok())
+                .collect();
+            types.and_then(|types| functions::listed(call.name(), &types)).is_some_and(|f| f.leakproof)
+        }
         Expr::Cast(cast) => {
             let from = cast.expr.to_field(schema).map(|(_, from)| Type::try_from(from.as_ref()));
             match (from, Type::try_from(cast.field.as_ref())) {

@@ -59,6 +59,7 @@ n6k_fusion_testing::provider_contract!(Files:
     reads, select_filter_hides_rows, errors_of_a_read_do_not_tell_of_hidden_rows,
     ungranted_table_is_unreachable, missing_context_refuses_the_open, clients_at_the_same_time_stay_apart,
     undeclared_function_in_a_read_is_refused, undeclared_types_of_a_declared_function_are_refused,
+    integers_are_summed,
 );
 
 #[test]

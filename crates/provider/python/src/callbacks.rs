@@ -12,21 +12,53 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
 
 use crate::convert::{Expected, call, call_for_batches, call_for_scan, logged};
-use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
+use crate::function::{FunctionDatabase, FunctionTable, TableFunction, select};
 use crate::rows::PyRows;
 use crate::rpc::PyRpc;
 use crate::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
 use crate::schema::PySchema;
 
+/// `function()`, or with `scans` `function(columns, filters)`.
 struct PyTableFunction {
     function: Py<PyAny>,
     returns: Expected,
+    scans: bool,
 }
 
 impl TableFunction for PyTableFunction {
-    fn batches(&self) -> Result<ScannedRows, String> {
-        Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| logged(&e))
+    fn batches(&self, columns: &[String], filters: Vec<FilterHint>) -> Result<ScannedRows, String> {
+        if !self.scans {
+            let ScannedRows { batches, shared } =
+                Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| logged(&e))?;
+            return Ok(ScannedRows { batches: select(batches, columns)?, shared });
+        }
+        let expected = self.returns.of(columns)?;
+        Python::attach(|py| {
+            let filters = filters_for_python(py, filters)?;
+            call_for_batches(py, &self.function, (columns.to_vec(), filters), &expected)
+        })
+        .map(ScannedRows::from)
+        .map_err(|e| logged(&e))
     }
+}
+
+/// `(column, op, value)` each.
+fn filters_for_python(
+    py: Python<'_>,
+    filters: Vec<FilterHint>,
+) -> PyResult<Vec<(String, &'static str, Bound<'_, PyAny>)>> {
+    filters
+        .into_iter()
+        .map(|f| {
+            let value = match f.value {
+                HintValue::Int(v) => v.into_pyobject(py)?.into_any(),
+                HintValue::Float(v) => v.into_pyobject(py)?.into_any(),
+                HintValue::Str(v) => PyString::new(py, &v).into_any(),
+                HintValue::Bool(v) => PyBool::new(py, v).to_owned().into_any(),
+            };
+            Ok((f.column, f.op, value))
+        })
+        .collect()
 }
 
 /// `function(rows: Rows)`.
@@ -107,22 +139,9 @@ impl Scanner for PyScanner {
         filters: Vec<FilterHint>,
     ) -> Result<Vec<RecordBatch>, String> {
         let all = self.tables.get(&(schema.to_owned(), table.to_owned())).ok_or("no such table")?;
-        let wanted = columns.iter().map(|c| all.get(c).cloned().ok_or_else(|| format!("no column {c}")));
-        let wanted = Columns::new(wanted.collect::<Result<_, _>>()?);
-        let expected = Expected { what: format!("{schema}.{table}: scan"), columns: wanted };
+        let expected = Expected { what: format!("{schema}.{table}: scan"), columns: all.clone() }.of(&columns)?;
         Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
-            let hints = filters
-                .into_iter()
-                .map(|f| {
-                    let value = match f.value {
-                        HintValue::Int(v) => v.into_pyobject(py)?.into_any(),
-                        HintValue::Float(v) => v.into_pyobject(py)?.into_any(),
-                        HintValue::Str(v) => PyString::new(py, &v).into_any(),
-                        HintValue::Bool(v) => PyBool::new(py, v).to_owned().into_any(),
-                    };
-                    Ok((f.column, f.op, value))
-                })
-                .collect::<PyResult<Vec<_>>>()?;
+            let hints = filters_for_python(py, filters)?;
             call_for_batches(py, &self.scan, (schema, table, columns, hints), &expected)
         })
         .map_err(|e| logged(&e))
@@ -216,7 +235,7 @@ impl PyFunctionDatabase {
         Self { inner: Arc::default() }
     }
 
-    #[pyo3(signature = (schema, name, returns, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None))]
+    #[pyo3(signature = (schema, name, returns, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None, scans = false))]
     #[allow(clippy::too_many_arguments)]
     fn add_table(
         &self,
@@ -229,13 +248,14 @@ impl PyFunctionDatabase {
         on_update: Option<Py<PyAny>>,
         on_delete: Option<Py<PyAny>>,
         on_merge: Option<Py<PyAny>>,
+        scans: bool,
     ) -> PyResult<()> {
         let columns = returns.columns.clone();
         let returns = Expected { what: format!("{schema}.{name}"), columns: columns.clone() };
         let table = FunctionTable {
             columns,
             primary_keys,
-            function: Arc::new(PyTableFunction { function, returns }),
+            function: Arc::new(PyTableFunction { function, returns, scans }),
             inserter: on_insert.map(|function| Arc::new(PyInserter { function }) as Arc<dyn Inserter>),
             updater: on_update.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Updater>),
             deleter: on_delete.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Deleter>),

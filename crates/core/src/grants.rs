@@ -566,10 +566,6 @@ impl Database for Governed {
         rpcs
     }
 
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        self.inner.has_function(name, args)
-    }
-
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Database>>, Unbound> {
         Ok(self.bound(context)?.map(|bound| Arc::new(bound) as Arc<dyn Database>))
     }

@@ -126,6 +126,11 @@ pub struct Expected {
 }
 
 impl Expected {
+    pub fn of(&self, columns: &[String]) -> Result<Expected, String> {
+        let wanted = columns.iter().map(|c| self.columns.get(c).cloned().ok_or_else(|| format!("no column {c}")));
+        Ok(Expected { what: self.what.clone(), columns: Columns::new(wanted.collect::<Result<_, _>>()?) })
+    }
+
     /// Of a dict of columns, or anything with `__arrow_c_stream__`, as far as the client's memory goes. Columns are found
     /// by name, and others left out.
     pub fn batches_of(&self, rows: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {

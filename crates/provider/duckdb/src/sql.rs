@@ -17,7 +17,7 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::DuckDbDialect as ParsedAs;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::unparser::dialect::DuckDBDialect;
-use n6k_fusion_core::types::{Columns, Type};
+use n6k_fusion_core::types::{Columns, Float, Int, Type};
 use n6k_fusion_sql::{Dialect, quoted, unsupported};
 
 use crate::types::{self, Column as DuckColumn};
@@ -48,6 +48,26 @@ impl Dialect for Duck {
 
     fn has(of: &Type) -> bool {
         of.to_string().parse::<Type>().as_ref() == Ok(of)
+    }
+
+    /// Those it was handed before fusion ran calls of its own: answered alike, `upper` and `lower` but for
+    /// docs/differences.md.
+    fn has_function(name: &str, args: &[Type]) -> bool {
+        let floats = [Type::Float(Float::F64), Type::Float(Float::F32)];
+        let integers = [Type::Int(Int::I64), Type::Int(Int::I32), Type::Int(Int::I16), Type::Int(Int::I8)];
+        let same = |of: &[Type]| matches!(args, [x, y] if x == y && of.contains(x));
+        let one = |of: &[Type]| matches!(args, [x] if of.contains(x));
+        match name {
+            "+" | "-" | "*" => same(&floats) || same(&integers),
+            "/" => same(&floats),
+            "~~" => args == [Type::Text, Type::Text],
+            "count" => args.len() == 1,
+            "sum" => one(&floats) || matches!(args, [Type::Decimal(_)]),
+            "avg" => one(&floats),
+            "min" | "max" => one(&floats) || one(&integers) || one(&[Type::Text, Type::Date]),
+            "upper" | "lower" => args == [Type::Text],
+            _ => false,
+        }
     }
 
     fn null_or_empty(column: &str) -> String {
@@ -191,7 +211,7 @@ mod tests {
     use datafusion::common::JoinType;
     use datafusion::common::TableReference;
     use datafusion::functions_aggregate::expr_fn::{count, sum};
-    use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, LogicalTableSource, col};
+    use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, LogicalTableSource, cast, col};
     use datafusion::sql::sqlparser::ast::Value;
     use duckdb::Connection;
     use n6k_fusion_sql::{quoted_expr, to_sql};
@@ -248,6 +268,29 @@ mod tests {
     }
 
     #[test]
+    fn counts_a_scan_of_no_columns() {
+        let (connection, tables) = opened();
+        let schema = types::served(&tables[&("main".to_owned(), "items".to_owned())]).arrow().clone();
+        let source = Arc::new(LogicalTableSource::new(schema));
+        let none = LogicalPlanBuilder::scan(TableReference::partial("main", "items"), source, Some(vec![])).unwrap();
+        let counted = datafusion::functions_aggregate::expr_fn::count(lit(1));
+        let plan = none.aggregate(Vec::<Expr>::new(), [counted]).unwrap().build().unwrap();
+        assert_eq!(ints(&run(&connection, &tables, &plan), 0), [4]);
+    }
+
+    #[test]
+    fn typed_cast_reads_the_column_below() {
+        let (connection, tables) = opened();
+        let wide = Type::Decimal(n6k_fusion_core::types::Decimal::new(38, 0).unwrap());
+        let summed = sum(cast(col("id"), datafusion::arrow::datatypes::DataType::Decimal128(38, 0))).alias("s");
+        let aggregate = items(&tables).aggregate(Vec::<Expr>::new(), [summed]).unwrap();
+        let huge = Type::Int(n6k_fusion_core::types::Int::I128);
+        let plan = aggregate.project([huge.cast(&wide, col("s")).alias("s")]).unwrap().build().unwrap();
+        let found = run(&connection, &tables, &plan);
+        assert_eq!(datafusion::arrow::util::display::array_value_to_string(found[0].column(0), 0).unwrap(), "10");
+    }
+
+    #[test]
     fn plans_run_in_duckdb() {
         let (connection, tables) = opened();
         for (name, id) in [("it's", 1), ("a\\b", 2), ("$n6k0$", 3)] {
@@ -268,7 +311,9 @@ mod tests {
             assert_eq!(ints(&run(&connection, &tables, &plan), 0), [id], "{column}");
         }
         let cheap = items(&tables).filter(col("price").lt(lit(5.0))).unwrap();
-        let by_cat = cheap.aggregate([col("cat")], [count(col("id")), sum(col("id"))]).unwrap();
+        // As fusion sums integers: as DuckDB's HUGEINT.
+        let summed = sum(cast(col("id"), datafusion::arrow::datatypes::DataType::Decimal128(38, 0)));
+        let by_cat = cheap.aggregate([col("cat")], [count(col("id")), summed]).unwrap();
         let by_cat = by_cat.sort([col("cat").sort(true, false)]).unwrap().build().unwrap();
         let found = run(&connection, &tables, &by_cat);
         assert_eq!((ints(&found, 1), ints(&found, 2)), (vec![2, 1], vec![4, 2]));

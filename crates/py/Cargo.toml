@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
+n6k-fusion-host-sql.workspace = true
 n6k-fusion-provider-duckdb.workspace = true
 n6k-fusion-provider-files.workspace = true
 n6k-fusion-provider-n6k.workspace = true

@@ -4,16 +4,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::datafusion_common::ScalarValue;
 use n6k_fusion_core::grants::{GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_core::types::Columns;
 use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
+use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::provided::{ProblemsByServedName, Provided};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
+use n6k_fusion_host_sql::{Local, Ran};
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbDatabase, Settings as DuckDbSettings};
 use n6k_fusion_provider_files::{DropboxSettings, FilesDatabase, S3Settings, Settings, TableSpec};
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
@@ -21,7 +25,7 @@ use n6k_fusion_provider_postgres::PostgresDatabase;
 use n6k_fusion_provider_python::{
     PyFunctionDatabase, PyLoaded, PyRows, PySchema, Session, scalar_to_python, scan_database,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
 use tokio::sync::Mutex;
@@ -497,15 +501,9 @@ impl PyConnection {
     /// `context`: what the host knows of this client after its own auth. `text`: those of `mcp` and `jsonrpc` that
     /// the host answers. `session`: what its callbacks keep for it.
     fn new(server: &PyServer, context: &Bound<'_, PyDict>, text: Vec<String>, session: Py<PyDict>) -> PyResult<Self> {
-        let mut values = BTreeMap::new();
-        for (name, value) in context.iter() {
-            let name: String = name.extract()?;
-            let value = scalar_from_python(&name, &value)?;
-            values.insert(name, value);
-        }
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
-        let connection = Connection::new(Arc::clone(&server.served), Arc::new(values), runtime, sender);
+        let connection = Connection::new(Arc::clone(&server.served), context_from_python(context)?, runtime, sender);
         Ok(Self {
             inner: Some(connection.with_text_capabilities(text).with_kept(Arc::new(Session(session)))),
             outbound: Arc::new(Mutex::new(receiver)),
@@ -539,6 +537,94 @@ impl PyConnection {
     /// Stops every running statement.
     fn close(&mut self) {
         self.inner = None;
+    }
+}
+
+/// The host's context for a client.
+fn context_from_python(context: &Bound<'_, PyDict>) -> PyResult<Context> {
+    let mut values = BTreeMap::new();
+    for (name, value) in context.iter() {
+        let name: String = name.extract()?;
+        let value = scalar_from_python(&name, &value)?;
+        values.insert(name, value);
+    }
+    Ok(Arc::new(values))
+}
+
+fn py_rows(py: Python<'_>, rows: n6k_fusion_core::write::Rows) -> PyResult<Py<PyRows>> {
+    let columns = Columns::try_from(rows.schema.as_ref()).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Py::new(py, PyRows { columns, batches: rows.batches })
+}
+
+fn raised(error: LinkError) -> PyErr {
+    match error.exception_type {
+        "Permission" => PyPermissionError::new_err(error.message),
+        "Not implemented" => PyNotImplementedError::new_err(error.message),
+        _ => PyValueError::new_err(error.message),
+    }
+}
+
+/// SQL from the host, run as a client with `context` would run it, in one transaction until `commit` or `rollback`.
+#[pyclass(name = "Local", frozen)]
+struct PyLocal(Arc<Local>);
+
+#[pymethods]
+impl PyLocal {
+    #[new]
+    /// `session`: what its callbacks keep for it.
+    fn new(server: &PyServer, context: &Bound<'_, PyDict>, session: Py<PyDict>) -> PyResult<Self> {
+        let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
+        let local = Local::new(Arc::clone(&server.served), context_from_python(context)?, runtime);
+        Ok(Self(Arc::new(local.with_kept(Arc::new(Session(session))))))
+    }
+
+    /// Awaits the rows of a statement that writes nothing, as `Rows`.
+    fn query<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let rows = local.query(&sql).await.map_err(raised)?;
+            Python::attach(|py| py_rows(py, rows))
+        })
+    }
+
+    /// Awaits a list: `Rows` for a read, a count for a write, `None` for `BEGIN`, `COMMIT` and `ROLLBACK`.
+    fn run<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let script = local.run(&sql).await;
+            if let Some(error) = script.error {
+                return Err(raised(error));
+            }
+            Python::attach(|py| {
+                let ran = script.ran.into_iter().map(|ran| -> PyResult<Py<PyAny>> {
+                    Ok(match ran {
+                        Ran::Rows(rows) => py_rows(py, rows)?.into_any(),
+                        Ran::Written { count, .. } => count.into_pyobject(py)?.into_any().unbind(),
+                        Ran::Began | Ran::Committed | Ran::RolledBack => py.None(),
+                    })
+                });
+                ran.collect::<PyResult<Vec<_>>>()
+            })
+        })
+    }
+
+    /// Awaits how many rows a statement that writes wrote.
+    fn execute<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { local.execute(&sql).await.map_err(raised) })
+    }
+
+    fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { local.commit().await.map_err(raised) })
+    }
+
+    fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            local.rollback().await;
+            Ok(())
+        })
     }
 }
 
@@ -580,6 +666,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PySchema>()?;
     m.add_class::<PyRows>()?;
+    m.add_class::<PyLocal>()?;
     m.add_class::<PyLoaded>()?;
     m.add_class::<PyConnection>()?;
     m.add_function(wrap_pyfunction!(open_postgres, m)?)?;

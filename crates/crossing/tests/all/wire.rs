@@ -98,8 +98,12 @@ fn offers_only_the_capabilities_it_has() {
 
 #[test]
 fn has_function_answers() {
-    let cases: [(&str, &[&str], bool); 15] = [
+    let cases: [(&str, &[&str], bool); 17] = [
         ("*", &["DOUBLE", "DOUBLE"], true),
+        // DuckDB's gives inf where fusion's raises an error.
+        ("**", &["DOUBLE", "DOUBLE"], false),
+        // DataFusion's alone: DuckDB has no such function.
+        ("iszero", &["DOUBLE"], false),
         ("count_star", &[], true),
         ("sum", &["DOUBLE"], true),
         ("avg", &["DOUBLE"], true),
@@ -109,8 +113,8 @@ fn has_function_answers() {
         ("!~~", &["VARCHAR", "VARCHAR"], false),
         // DuckDB's `/` on integers is float division; DataFusion's truncates.
         ("/", &["INTEGER", "INTEGER"], false),
-        // DuckDB sums integers into HUGEINT and never overflows; DataFusion sums into BIGINT.
-        ("sum", &["BIGINT"], false),
+        // Summed as DECIMAL(38,0), as DuckDB's HUGEINT: it never wraps.
+        ("sum", &["BIGINT"], true),
         ("no_such_function", &[], false),
         ("count", &["TIMESTAMP_NS"], true),
         ("sum", &["UBIGINT"], false),

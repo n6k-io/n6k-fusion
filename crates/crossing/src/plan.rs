@@ -9,6 +9,7 @@ use datafusion::logical_expr::Expr;
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::substrait::proto::rel::RelType;
 use datafusion_substrait::substrait::proto::{self, Expression, PlanRel, Rel, RelRoot, SortField, Type, plan_rel};
+use n6k_fusion_core::functions;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value as Json, json};
@@ -235,7 +236,13 @@ impl ClientPlan {
         let mut details = Vec::new();
         make_readable(&mut json, &mut details, 0)?;
         let plan: proto::Plan = serde_json::from_value(json).map_err(not_a_plan)?;
-        let extensions = Extensions::try_from(&plan.extensions)?;
+        let mut extensions = Extensions::try_from(&plan.extensions)?;
+        for name in extensions.functions.values_mut() {
+            let (called, signature) = name.split_once(':').map_or((name.as_str(), None), |(n, s)| (n, Some(s)));
+            if let Some(runs_as) = functions::datafusion_name(called) {
+                *name = signature.map_or_else(|| runs_as.to_owned(), |signature| format!("{runs_as}:{signature}"));
+            }
+        }
         if !extensions.type_variations.is_empty() {
             return Err(LinkError::not_implemented("n6k-fusion does not serve variations of types"));
         }

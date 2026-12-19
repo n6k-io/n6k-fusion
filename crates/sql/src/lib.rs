@@ -33,6 +33,7 @@ use n6k_fusion_core::split;
 use n6k_fusion_core::types::{Columns, Type, cast_call};
 use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{ROW_ID, SOURCE, TARGET, coerced};
+use n6k_fusion_executor_datafusion::functions::undeclared;
 
 /// A column of a table, as a `Dialect` describes it.
 pub trait Served {
@@ -62,6 +63,9 @@ pub trait Dialect: 'static {
     fn served(columns: &[Self::Column]) -> Columns;
     /// Whether the database reads and writes values of `of` as they are.
     fn has(of: &Type) -> bool;
+    /// Whether it computes `name(args)` as fusion does, by DataFusion's name. A plan that calls another is not written,
+    /// so its rows are read and the call computed after.
+    fn has_function(name: &str, args: &[Type]) -> bool;
     /// `NULL` where `column` is, and an empty text where it is not.
     fn null_or_empty(column: &str) -> String;
     /// A column of the row called `table`, as it is served.
@@ -114,10 +118,26 @@ pub fn to_sql<D: Dialect>(plan: &LogicalPlan, tables: &Tables<D::Column>) -> Res
 }
 
 pub fn relation<D: Dialect>(plan: &LogicalPlan, tables: &Tables<D::Column>) -> Result<Relation> {
+    refuse_unlisted_calls::<D>(plan)?;
     let fence = plan_can_fail(plan, &|scan| reading_can_fail(tables, scan))?;
     let mut renderer = SqlRenderer::<D> { tables, relations: 0, fence };
     let relation = renderer.relation(plan)?;
     Ok(relation.served::<D>(&renderer.next_alias()))
+}
+
+fn refuse_unlisted_calls<D: Dialect>(plan: &LogicalPlan) -> Result<()> {
+    let mut found = None;
+    plan.apply_with_subqueries(|node| {
+        let mut schema = DFSchema::empty();
+        for input in node.inputs() {
+            schema.merge(input.schema());
+        }
+        node.apply_expressions(|expr| {
+            found = undeclared(expr, &schema, D::has_function)?;
+            Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    })?;
+    found.map_or(Ok(()), |call| unsupported::<D, _>(format!("the function {call}")))
 }
 
 pub fn columns_of<'a, C>(tables: &'a Tables<C>, name: &TableReference) -> Result<&'a Vec<C>> {
@@ -195,7 +215,11 @@ impl FromClause {
     }
 }
 
+/// Of no items, a `NULL` that nothing reads: not every database takes a `SELECT` of none.
 fn select(items: &[String]) -> String {
+    if items.is_empty() {
+        return "SELECT NULL".to_owned();
+    }
     let items: Vec<String> = items.iter().enumerate().map(|(i, item)| format!("{item} AS \"c{i}\"")).collect();
     format!("SELECT {}", items.join(", "))
 }
@@ -575,7 +599,14 @@ impl<'a, D: Dialect> Scope<'a, D> {
     }
 
     pub fn expr(&self, expr: &Expr) -> Result<String> {
-        render::<D>(coerced(expr.clone(), &self.schema)?, &self.columns)
+        let expr = coerced(expr.clone(), &self.schema)?;
+        // Refused, not computed elsewhere: a write runs whole in the database. To remove: compute such a value in
+        // DataFusion over the rows the write reaches, and hand the database a write from that source of rows
+        // (`write::Source::Rows`), as an `UPDATE … FROM` arrives on the wire.
+        if let Some(call) = undeclared(&expr, &self.schema, D::has_function)? {
+            return unsupported::<D, _>(format!("the function {call}"));
+        }
+        render::<D>(expr, &self.columns)
     }
 
     pub fn can_fail(&self, expr: &Expr) -> Result<bool> {
@@ -596,45 +627,42 @@ fn find<'a>(columns: &'a [Named], column: &Column) -> Option<&'a Named> {
 }
 
 fn render<D: Dialect>(expr: Expr, columns: &[Named]) -> Result<String> {
-    let expr = expr
-        .unalias_nested()
-        .data
-        .transform_down(|e| {
-            if let Some((input, _, to)) = cast_call(&e) {
-                let raw = match input {
-                    Expr::Column(column) => find(columns, column).filter(|c| c.raw).map(|c| &c.sql),
-                    _ => None,
-                };
-                return D::cast(input, to, raw);
-            }
-            match e {
-                Expr::Column(c) => {
-                    let named = find(columns, &c).ok_or_else(|| DataFusionError::Plan(format!("no column {c}")))?;
-                    let column = Expr::Column(named.sql.clone());
-                    Ok(Transformed::new(
-                        match &named.cast {
-                            Some(cast) => Expr::Cast(Cast::new(Box::new(column), cast.clone())),
-                            None => column,
-                        },
-                        true,
-                        TreeNodeRecursion::Jump,
-                    ))
-                }
-                Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::ScalarSubquery(_) => {
-                    unsupported::<D, _>("a subquery here")
-                }
-                Expr::Literal(value, metadata) if !value.is_null() => D::literal(value, metadata),
-                Expr::Cast(cast) if Type::try_from(cast.field.as_ref()).is_ok_and(|of| !D::has(&of)) => {
-                    unsupported::<D, _>(format!("the type {}", cast.field.data_type()))
-                }
-                Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => {
-                    unsupported::<D, _>(format!("the expression {e}"))
-                }
-                _ => Ok(Transformed::no(e)),
-            }
-        })?
-        .data;
+    let expr = expr.unalias_nested().data.transform_down(|e| rendered::<D>(e, columns))?.data;
     Ok(format!("({})", quote::<D>(Unparser::new(D::unparser()).expr_to_sql(&expr)?, columns)?))
+}
+
+fn rendered<D: Dialect>(e: Expr, columns: &[Named]) -> Result<Transformed<Expr>> {
+    if let Some((input, _, to)) = cast_call(&e) {
+        let raw = match input {
+            Expr::Column(column) => find(columns, column).filter(|c| c.raw).map(|c| &c.sql),
+            _ => None,
+        };
+        let input = input.clone().transform_down(|e| rendered::<D>(e, columns))?.data;
+        return Ok(Transformed::new(D::cast(&input, to, raw)?.data, true, TreeNodeRecursion::Jump));
+    }
+    match e {
+        Expr::Column(c) => {
+            let named = find(columns, &c).ok_or_else(|| DataFusionError::Plan(format!("no column {c}")))?;
+            let column = Expr::Column(named.sql.clone());
+            Ok(Transformed::new(
+                match &named.cast {
+                    Some(cast) => Expr::Cast(Cast::new(Box::new(column), cast.clone())),
+                    None => column,
+                },
+                true,
+                TreeNodeRecursion::Jump,
+            ))
+        }
+        Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::ScalarSubquery(_) => {
+            unsupported::<D, _>("a subquery here")
+        }
+        Expr::Literal(value, metadata) if !value.is_null() => D::literal(value, metadata),
+        Expr::Cast(cast) if Type::try_from(cast.field.as_ref()).is_ok_and(|of| !D::has(&of)) => {
+            unsupported::<D, _>(format!("the type {}", cast.field.data_type()))
+        }
+        Expr::OuterReferenceColumn(..) | Expr::Placeholder(_) => unsupported::<D, _>(format!("the expression {e}")),
+        _ => Ok(Transformed::no(e)),
+    }
 }
 
 /// `expr`, with every value and name made safe to write.

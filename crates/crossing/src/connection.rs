@@ -20,8 +20,9 @@ use crate::event::{self, Ending, Facts, Kind, Outcome};
 use crate::frame::*;
 use crate::idle::{Busy, ClientTransaction, IdleWatcher, OpenLink, Partial};
 use crate::rpc::{Call, bind_arguments};
+use crate::run::{Logged, commit};
 use crate::served::{Attached, Served, ServedDatabase, State};
-use crate::statement::{Logged, Statement, commit};
+use crate::statement::Statement;
 use crate::stream::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, QueuedFrame, Stage,
     Uncredited, carries_rows_to_far, control_error, link_end, parse_plan_frame, slice_stream, split_payload,

@@ -147,6 +147,10 @@ impl Dialect for My {
         types::has(of)
     }
 
+    fn has_function(_: &str, _: &[Type]) -> bool {
+        false
+    }
+
     fn null_or_empty(column: &str) -> String {
         format!("(CASE WHEN {column} IS NULL THEN NULL ELSE '' END)")
     }

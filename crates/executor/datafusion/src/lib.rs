@@ -17,7 +17,10 @@ pub use windows::CountWindows;
 
 /// What runs a plan, in batches of `batch_size` rows.
 pub fn state(batch_size: usize) -> Result<SessionState> {
-    let config = SessionConfig::new().with_batch_size(batch_size).with_option_extension(FederationOptions::default());
+    let config = SessionConfig::new()
+        .with_batch_size(batch_size)
+        .with_round_robin_repartition(false)
+        .with_option_extension(FederationOptions::default());
     // Federation hands each subplan whose tables share an upstream to that upstream, as one SQL statement.
     // It runs after DataFusion's own, so upstreams are given plans already optimised.
     let mut rules = Optimizer::new().rules;

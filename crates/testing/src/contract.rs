@@ -50,6 +50,7 @@ macro_rules! provider_contract {
             errors_of_a_delete_do_not_tell_of_hidden_rows,
             undeclared_function_in_a_read_is_refused, undeclared_function_in_a_condition_is_refused,
             undeclared_function_in_a_new_value_is_refused, undeclared_types_of_a_declared_function_are_refused,
+            integers_are_summed,
         );
     };
     ($provider:ty: $($test:ident),+ $(,)?) => {
@@ -503,9 +504,9 @@ pub async fn errors_of_a_delete_do_not_tell_of_hidden_rows<P: Provider>() {
 // Functions the server does not say it has
 
 fn undeclared(functions: &mut Functions) -> [(&'static str, Json); 2] {
-    let repeated = functions.call("repeat", "string", &[field(1), literal("i64", "3")]);
-    let length = functions.call("character_length", "i64", &[repeated]);
-    [("sqrt", functions.call("sqrt", "fp64", &[field(2)])), ("repeat", cast(length, "fp64"))]
+    let padded = functions.call("lpad", "string", &[field(1), literal("i32", 3), literal("string", "x")]);
+    let length = functions.call("character_length", "i64", &[padded]);
+    [("sqrt", functions.call("sqrt", "fp64", &[field(2)])), ("lpad", cast(length, "fp64"))]
 }
 
 fn assert_refused(outcome: Result<(), String>, name: &str) {
@@ -543,10 +544,23 @@ pub async fn undeclared_function_in_a_new_value_is_refused<P: Provider>() {
     }
 }
 
-/// `sum` is declared over DOUBLE, not BIGINT, where it would wrap and DuckDB's does not.
-pub async fn undeclared_types_of_a_declared_function_are_refused<P: Provider>() {
+/// `sum` over BIGINT, summed as DuckDB's HUGEINT would be.
+pub async fn integers_are_summed<P: Provider>() {
+    use datafusion::arrow::array::AsArray;
     let (_provider, mut client) = made::<P>(&four(), ALL).await;
     let mut functions = Functions::default();
     let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "i64", field(0));
-    assert_refused(client.alone(1, &functions.declared_in(plans::query(total, 1))).await.map(drop), "sum");
+    let found = client.alone(1, &functions.declared_in(plans::query(total, 1))).await.unwrap();
+    let column = found[0].column(0);
+    let bytes = column.as_fixed_size_binary_opt().expect("HUGEINT is 16 bytes on the wire").value(0);
+    assert_eq!(i128::from_le_bytes(bytes.try_into().unwrap()), 10);
+}
+
+/// `+` is declared over two of one type.
+pub async fn undeclared_types_of_a_declared_function_are_refused<P: Provider>() {
+    let (_provider, mut client) = made::<P>(&four(), ALL).await;
+    let mut functions = Functions::default();
+    let mixed = functions.call("add", "fp64", &[field(2), field(0)]);
+    let plan = plans::query(select(plans::table(ITEMS), WIDTH, &[mixed]), 1);
+    assert_refused(client.alone(1, &functions.declared_in(plan)).await.map(drop), "+(DOUBLE, BIGINT)");
 }

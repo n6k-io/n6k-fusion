@@ -1,5 +1,5 @@
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple, overload
+from typing import Any, Literal, NamedTuple, overload
 
 from n6k_fusion import _core
 from n6k_fusion._arguments import Parameters
@@ -8,6 +8,7 @@ from n6k_fusion._cache import Source
 from n6k_fusion._members import Rpc, Table
 from n6k_fusion._rows import Rows
 from n6k_fusion._rpc import AsyncSteps, Steps, is_async
+from n6k_fusion.custom import Filter
 from n6k_fusion.grants import Grants, Verbs, specs_of, split_name
 from n6k_fusion.provider import Provider
 
@@ -15,6 +16,7 @@ InsertFn = Callable[[Rows], object]
 UpdateFn = Callable[[Rows, list[str]], object]
 DeleteFn = Callable[[Rows], object]
 MergeFn = Callable[[Rows, Rows, list[str], Rows], object]
+ScanFn = Callable[[list[str], list[Filter]], object]
 
 
 class _Unopened(NamedTuple):
@@ -78,6 +80,7 @@ class PythonDatabase(Provider):
         returns: Any = None,
         primary_keys: Sequence[str] = (),
         cache: bool = True,
+        scan: Literal[False] = False,
         on_insert: InsertFn | None = None,
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
@@ -95,6 +98,7 @@ class PythonDatabase(Provider):
         returns: Any = None,
         primary_keys: Sequence[str] = (),
         cache: bool = True,
+        scan: Literal[False] = False,
         on_insert: InsertFn | None = None,
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
@@ -103,14 +107,49 @@ class PythonDatabase(Provider):
         replace: bool = False,
     ) -> Callable[[Callable[[], R]], Table[R]]: ...
 
+    @overload
     def table(
         self,
         name: str,
-        fn: Callable[[], Any] | None = None,
+        fn: ScanFn,
+        *,
+        returns: Any,
+        primary_keys: Sequence[str] = (),
+        scan: Literal[True],
+        on_insert: InsertFn | None = None,
+        on_update: UpdateFn | None = None,
+        on_delete: DeleteFn | None = None,
+        on_merge: MergeFn | None = None,
+        grants: Verbs | None = None,
+        replace: bool = False,
+    ) -> Table[Any]: ...
+
+    @overload
+    def table(
+        self,
+        name: str,
+        fn: None = None,
+        *,
+        returns: Any,
+        primary_keys: Sequence[str] = (),
+        scan: Literal[True],
+        on_insert: InsertFn | None = None,
+        on_update: UpdateFn | None = None,
+        on_delete: DeleteFn | None = None,
+        on_merge: MergeFn | None = None,
+        grants: Verbs | None = None,
+        replace: bool = False,
+    ) -> Callable[[ScanFn], Table[Any]]: ...
+
+    def table(
+        self,
+        name: str,
+        fn: Callable[..., Any] | None = None,
         *,
         returns: Any = None,
         primary_keys: Sequence[str] = (),
         cache: bool = True,
+        scan: bool = False,
         on_insert: InsertFn | None = None,
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
@@ -124,6 +163,13 @@ class PythonDatabase(Provider):
 
         With ``cache=False`` it is called for each scan of the table, so twice by a query that joins it to itself. So it is
         if it returns a reader, which is read only as far as the client's memory goes.
+
+        With ``scan=True`` it is ``fn(columns, filters)``, called for each scan as ``CustomProvider.scan`` is: it returns
+        ``columns`` only, and may use ``filters`` to read less. It may be async. It needs ``returns``, and is never
+        cached; a table cannot be derived from it, nor is it called through its ``Table``.
+
+        ``fn`` where it is not cached, and the write hooks, see ``context()`` and ``session()``. A hook may be async; what
+        is async runs on the event loop of a server that serves it.
 
         Without ``returns``, ``fn`` tells the columns: it is first called when a server opens this, or here if one has.
         What is wrong with them is then an error there (``Server.wait_until_open``). Without ``fn``, a decorator.
@@ -145,13 +191,14 @@ class PythonDatabase(Provider):
         called again when next needed; their own columns stay as they are. A ``Table`` given for the old one is of the
         new one too."""
 
-        def add(fn: Callable[[], Any]) -> Table[Any]:
+        def add(fn: Callable[..., Any]) -> Table[Any]:
             return self._add_table(
                 name,
                 fn,
                 returns=returns,
                 primary_keys=primary_keys,
                 cache=cache,
+                scan=scan,
                 on_insert=on_insert,
                 on_update=on_update,
                 on_delete=on_delete,
@@ -165,12 +212,13 @@ class PythonDatabase(Provider):
     def _add_table(
         self,
         name: str,
-        fn: Callable[[], Any],
+        fn: Callable[..., Any],
         *,
         returns: Any,
         primary_keys: Sequence[str],
         cache: bool,
         grants: Verbs | None,
+        scan: bool = False,
         on_insert: InsertFn | None = None,
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
@@ -181,6 +229,10 @@ class PythonDatabase(Provider):
         backend = self._backend
         key = schema, table = split_name(name)
         of = f"{schema}.{table}"
+        if scan and returns is None:
+            raise ValueError(f"{of}: scan=True needs returns")
+        if scan and not cache:
+            raise ValueError(f"{of}: scan=True is never cached: leave cache out")
         hooks = {"insert": on_insert, "update": on_update, "delete": on_delete}
         there = {"select": True, **{verb: True for verb, hook in hooks.items() if hook is not None}}
         for verb, rows in (grants or {}).items():
@@ -194,7 +246,19 @@ class PythonDatabase(Provider):
                 raise ValueError(f"{of} is already registered")
             if parent is not None:
                 self._check_parent(parent, key)
-            source = Source(of, fn, returns, keep=cache, parent=None if parent is None else parent._source)
+            if (
+                scan
+                and before is not None
+                and (
+                    derived := [
+                        f"{t.schema}.{t.name}" for t in backend.tables.values() if t._source.parent is before._source
+                    ]
+                )
+            ):
+                raise ValueError(f"{of}: scan=True, but {', '.join(derived)} is derived from it")
+            source = Source(
+                of, fn, returns, keep=cache and not scan, parent=None if parent is None else parent._source, scans=scan
+            )
             made = before or Table(self, schema, table, source, self._add_table)
 
             def clearing(hook: Callable[..., object] | None) -> Callable[..., None] | None:
@@ -203,7 +267,7 @@ class PythonDatabase(Provider):
 
                 def call(*changes: Any) -> None:
                     try:
-                        hook(*changes)
+                        backend.await_on_server_loop(hook(*changes))
                     finally:
                         # One that raises may have saved some rows.
                         made.clear()
@@ -222,7 +286,14 @@ class PythonDatabase(Provider):
 
             def add_to(core: _core.FunctionDatabase, columns: _core.Schema) -> None:
                 written = map(clearing, (on_insert, on_update, on_delete, on_merge))
-                core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
+                if scan:
+
+                    def rows(columns: list[str], filters: list[Filter]) -> Any:
+                        return backend.await_on_server_loop(fn(columns, filters))
+
+                    core.add_table(schema, table, columns, list(primary_keys), rows, *written, scans=True)
+                else:
+                    core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
 
             is_opened = returns is not None or backend.provided.database() is not None
             # It may call the host's function, which may change the database: before that is copied.

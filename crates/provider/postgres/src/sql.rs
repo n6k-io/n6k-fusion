@@ -16,7 +16,7 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect as ParsedAs;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
-use n6k_fusion_core::types::{Columns, Type};
+use n6k_fusion_core::types::{Columns, Float, Int, Type};
 use n6k_fusion_sql::{Dialect, Served, unsupported};
 
 use crate::types::{self, Column as PgColumn, Constant, Tables};
@@ -81,6 +81,26 @@ impl Dialect for Postgres {
 
     fn has(of: &Type) -> bool {
         types::has(of)
+    }
+
+    /// Those it was handed before fusion ran calls of its own: answered alike, `upper` and `lower` but for
+    /// docs/differences.md.
+    fn has_function(name: &str, args: &[Type]) -> bool {
+        let floats = [Type::Float(Float::F64), Type::Float(Float::F32)];
+        let integers = [Type::Int(Int::I64), Type::Int(Int::I32), Type::Int(Int::I16), Type::Int(Int::I8)];
+        let same = |of: &[Type]| matches!(args, [x, y] if x == y && of.contains(x));
+        let one = |of: &[Type]| matches!(args, [x] if of.contains(x));
+        match name {
+            "+" | "-" | "*" => same(&floats) || same(&integers),
+            "/" => same(&floats),
+            "~~" => args == [Type::Text, Type::Text],
+            "count" => args.len() == 1,
+            "sum" => one(&floats) || matches!(args, [Type::Decimal(_)]),
+            "avg" => one(&floats),
+            "min" | "max" => one(&floats) || one(&integers) || one(&[Type::Text, Type::Date]),
+            "upper" | "lower" => args == [Type::Text],
+            _ => false,
+        }
     }
 
     fn null_or_empty(column: &str) -> String {

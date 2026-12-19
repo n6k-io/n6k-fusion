@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 const NAMED: &[(&str, &[&str])] = &[
     // A number written as a float is taken for the decimal it says, beside a whole number or a decimal.
     ("core/src/align.rs", &["Decimal", "Int", "Text"]),
-    // Which calls DuckDB and DataFusion answer alike, by the types of their arguments.
-    ("executor/datafusion/src/functions.rs", &["Date", "Float", "Int", "Text"]),
+    // Which calls the server runs, by the types of their arguments.
+    ("core/src/functions.rs", &["Date", "Float", "Int", "Text"]),
     // Whole numbers beside doubles fail in ways the fence must know, and a cast to text fails on none.
     ("core/src/fence.rs", &["Float", "Int", "Text"]),
     // A column read as text is cast to text.
@@ -24,8 +24,10 @@ const NAMED: &[(&str, &[&str])] = &[
     ("provider/n6k/src/plan.rs", &["Float", "Int", "Text"]),
     // Any value read from a file is held exactly as text or bytes.
     ("provider/files/src/table.rs", &["Binary", "Text"]),
-    // A cast to text is Postgres's own.
-    ("provider/postgres/src/sql.rs", &["Text"]),
+    // A cast to text is Postgres's own; and which calls it computes as fusion does, by the types of their arguments.
+    ("provider/postgres/src/sql.rs", &["Date", "Decimal", "Float", "Int", "Text"]),
+    // Which calls DuckDB computes as fusion does, by the types of their arguments.
+    ("provider/duckdb/src/sql.rs", &["Date", "Decimal", "Float", "Int", "Text"]),
     // Postgres is sent a list column as its elements, and the rows they are of.
     ("provider/postgres/src/write.rs", &["List"]),
     // Python's `list[...]` names a list type.

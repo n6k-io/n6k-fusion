@@ -1,6 +1,7 @@
 //! Requests: what the catalog holds, and RPCs.
 
 use super::*;
+use n6k_fusion_core::functions;
 use n6k_fusion_core::types::{Type, UNSUPPORTED_NAME};
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
@@ -307,7 +308,7 @@ impl Connection {
                     // Such a column is held as its text: what it may be given to is checked where it is.
                     let of = |name: &String| if name == UNSUPPORTED_NAME { Ok(Type::Text) } else { name.parse() };
                     let types = args.iter().map(of).collect::<Result<Vec<Type>, _>>();
-                    let exists = types.is_ok_and(|types| catalog.has_function(name, &types));
+                    let exists = types.is_ok_and(|types| functions::has_function(name, &types));
                     vec![encode(
                         vec![
                             ("t", FT_RESP_END.into()),

@@ -1,6 +1,6 @@
 [project]
 name = "n6k-fusion"
-version = "0.2.1"
+version = "0.3.0"
 description = "n6k server on DataFusion"
 readme = "README.md"
 license = "MIT"
