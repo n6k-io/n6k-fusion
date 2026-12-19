@@ -18,6 +18,7 @@ jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 minijinja = "3"
 n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
+n6k-fusion-provider-duckdb.workspace = true
 n6k-fusion-provider-files.workspace = true
 n6k-fusion-provider-n6k.workspace = true
 n6k-fusion-provider-postgres.workspace = true
@@ -32,7 +33,6 @@ tokio = { workspace = true, features = ["macros", "net", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
-n6k-fusion-workspace-hack.workspace = true
 dotenvy = "0.15.7"
 jsonschema = { version = "0.66.1", default-features = false }
 sha2 = "0.11"

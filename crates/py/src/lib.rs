@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -13,6 +14,7 @@ use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::provided::{ProblemsByServedName, Provided};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
+use n6k_fusion_provider_duckdb::{DuckDb, DuckDbDatabase, Settings as DuckDbSettings};
 use n6k_fusion_provider_files::{DropboxSettings, FilesDatabase, S3Settings, Settings, TableSpec};
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::PostgresDatabase;
@@ -282,6 +284,33 @@ fn open_postgres(
     block_on_open(py, PostgresDatabase::connect(params, tables)).map(PyDatabase::of)
 }
 
+/// A DuckDB database, open in this process; each of its catalogs is opened on its own.
+#[pyclass(name = "DuckDb", frozen)]
+struct PyDuckDb(Arc<DuckDb>);
+
+#[pymethods]
+impl PyDuckDb {
+    /// `secrets`: `(name, [(parameter, value)])`s.
+    #[new]
+    #[pyo3(signature = (path, read_only, sql, secrets))]
+    fn new(
+        py: Python<'_>,
+        path: Option<PathBuf>,
+        read_only: bool,
+        sql: Option<PathBuf>,
+        secrets: Vec<(String, Vec<(String, String)>)>,
+    ) -> PyResult<Self> {
+        let settings = DuckDbSettings { path, read_only, sql, secrets };
+        py.detach(|| DuckDb::open(&settings)).map(Self).map_err(PyValueError::new_err)
+    }
+
+    /// `catalog`: one attached to it; `None` for the database itself.
+    #[pyo3(signature = (catalog))]
+    fn open(&self, py: Python<'_>, catalog: Option<String>) -> PyResult<PyDatabase> {
+        block_on_open(py, DuckDbDatabase::open(Arc::clone(&self.0), catalog)).map(PyDatabase::of)
+    }
+}
+
 /// A remote n6k server. It is connected to when something is opened.
 #[pyclass(name = "Remote", frozen)]
 struct PyRemote {
@@ -547,6 +576,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyProvided>()?;
     m.add_class::<PyDatabase>()?;
     m.add_class::<PyRemote>()?;
+    m.add_class::<PyDuckDb>()?;
     m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PySchema>()?;
     m.add_class::<PyRows>()?;

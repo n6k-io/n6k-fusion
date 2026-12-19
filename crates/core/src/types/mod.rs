@@ -224,7 +224,8 @@ impl Known {
     }
 }
 
-/// None of these says a value: the client may not see the row it is of.
+/// None of these but `NoConversion` says a value: the client may not see the row it is of. `NoConversion` says a
+/// constant of the client's own.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TypeError {
     #[error("{0} is not a type n6k-fusion supports")]
@@ -233,6 +234,8 @@ pub enum TypeError {
     NoCast { from: Type, to: Type },
     #[error("a value does not fit exactly in a {0}")]
     DoesNotFit(Type),
+    #[error("could not convert {value} to {to}")]
+    NoConversion { value: String, to: Type },
     #[error("a {0} and a {1} cannot be compared without a cast")]
     NoCommon(Type, Type),
     #[error("{0} values cannot be compared, sorted or grouped")]
@@ -245,6 +248,19 @@ pub enum TypeError {
     Null,
     #[error("it is missing")]
     Missing,
+}
+
+/// The most of a constant's text an error says.
+const MOST_SAID: usize = 64;
+
+impl TypeError {
+    pub fn no_conversion(text: &str, to: Type) -> Self {
+        let mut said: String = text.chars().take(MOST_SAID).collect();
+        if said.len() < text.len() {
+            said.push('…');
+        }
+        Self::NoConversion { value: format!("'{}'", said.replace('\'', "''")), to }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

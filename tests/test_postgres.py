@@ -31,7 +31,7 @@ def test_grant_for_missing_table_fails_at_opening(reset_postgres: None, server: 
 
 def test_unreachable_server_fails_at_opening(server: Server) -> None:
     bad = Postgres(host=PG["host"], port=1, user=PG["user"], database=PG["database"], sslmode="disable", grants={})
-    with pytest.raises(ValueError, match="cannot connect to postgres"):
+    with pytest.raises(ValueError, match=r"cannot connect to postgres \(sslmode=disable\)"):
         server.add("pg", bad, grants={})
         wait_until_open(server)
 
@@ -41,3 +41,10 @@ def test_why_a_connection_fails_is_told(reset_postgres: None, server: Server) ->
     with pytest.raises(ValueError, match='database "n6k_nowhere" does not exist'):
         server.add("pg", bad, grants={})
         wait_until_open(server)
+
+
+def test_what_postgres_says_is_told_as_its_own(pg: duckdb.DuckDBPyConnection) -> None:
+    said = r"pg \(public.orders\): postgres said: division by zero \(SQLSTATE 22012\)"
+    with pytest.raises(duckdb.Error, match=said) as raised:
+        run_within(pg, "SELECT total / 0 FROM pg.public.orders")
+    assert type(raised.value) is duckdb.Error

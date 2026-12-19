@@ -31,6 +31,80 @@ fn not_a_plan(error: impl std::fmt::Display) -> LinkError {
     LinkError::invalid_input(format!("plan: {error}"))
 }
 
+/// Expressions and relations inside one another, as DuckDB's `max_expression_depth`.
+pub const MAX_LEVELS: usize = 1000;
+/// A level is at most ~5 in JSON: `{"scalarFunction":{"arguments":[{"value":…`.
+const MAX_JSON_LEVELS: usize = 8 * MAX_LEVELS;
+
+const LEVELS: &[&str] = &[
+    "literal",
+    "selection",
+    "scalarFunction",
+    "windowFunction",
+    "ifThen",
+    "switchExpression",
+    "singularOrList",
+    "multiOrList",
+    "cast",
+    "subquery",
+    "nested",
+    "enum",
+    "dynamicParameter",
+    "read",
+    "filter",
+    "fetch",
+    "aggregate",
+    "sort",
+    "join",
+    "project",
+    "set",
+    "cross",
+    "reference",
+    "write",
+    "ddl",
+    "update",
+    "extensionSingle",
+    "extensionMulti",
+    "extensionLeaf",
+    "hashJoin",
+    "mergeJoin",
+    "nestedLoopJoin",
+    "window",
+    "exchange",
+    "expand",
+];
+
+fn too_deep() -> LinkError {
+    LinkError::invalid_input(format!("a plan nests deeper than {MAX_LEVELS} levels"))
+}
+
+fn json_deeper_than(text: &str, most: usize) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > most {
+                    return true;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// What one of crossing's own relations says of itself.
 pub enum Detail {
     Slice(extension::Slice),
@@ -39,6 +113,21 @@ pub enum Detail {
     MaterializedCte(CteDetail),
     CteRef(CteDetail),
     DistinctOn(DistinctDetail),
+    Compat(CompatDetail),
+}
+
+/// Which reading a relation means, where engines read it differently (IMPLEMENTING.md, Function options).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct CompatDetail {
+    pub options: Vec<CompatOption>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct CompatOption {
+    pub name: String,
+    pub preference: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -66,6 +155,7 @@ fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
         "MaterializedCte" => serde_json::from_value(body).map(Detail::MaterializedCte),
         "CteRef" => serde_json::from_value(body).map(Detail::CteRef),
         "DistinctOn" => serde_json::from_value(body).map(Detail::DistinctOn),
+        "Compat" => serde_json::from_value(body).map(Detail::Compat),
         _ => return Err(LinkError::not_implemented(format!("n6k-fusion does not serve crossing.{name} yet"))),
     }
     .map_err(|e| LinkError::invalid_input(format!("a {name}: {e}")))
@@ -76,26 +166,41 @@ fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
 /// Substrait's takes a relation's `detail` only as bytes: its place in `details`, where it is put.
 ///
 /// A type that `types::unread` tells of. An untyped null: it has no such type.
-fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>) -> Result<(), LinkError> {
+fn make_readable(node: &mut Json, details: &mut Vec<Option<Detail>>, levels: usize) -> Result<(), LinkError> {
     if let Some(unread) = types::unread(node) {
         *node = types::readable(&unread?);
         return Ok(());
     }
     let map = match node {
         Json::Object(map) => map,
-        Json::Array(items) => return items.iter_mut().try_for_each(|item| make_readable(item, details)),
+        Json::Array(items) => return items.iter_mut().try_for_each(|item| make_readable(item, details, levels)),
         _ => return Ok(()),
     };
+    let levels = match map.keys().next() {
+        Some(key) if map.len() == 1 && LEVELS.contains(&key.as_str()) => levels + 1,
+        _ => levels,
+    };
+    if levels > MAX_LEVELS {
+        return Err(too_deep());
+    }
     if map.get("null").and_then(|t| t.pointer("/userDefined/typeParameters/0/string")) == Some(&json!("\"NULL\"")) {
         map.insert("null".to_owned(), json!({ "string": { "nullability": "NULLABILITY_NULLABLE" } }));
     }
-    map.values_mut().try_for_each(|value| make_readable(value, details))?;
-    if let Some(body) = map.get_mut("detail") {
-        let body = body.take();
-        let kind = body.get("@type").and_then(Json::as_str).unwrap_or_default().to_owned();
-        let place = base64::engine::general_purpose::STANDARD.encode(details.len().to_le_bytes());
-        details.push(Some(detail(&kind, body)?));
-        map.insert("detail".to_owned(), json!({ "typeUrl": kind, "value": place }));
+    // Only a join reads an enhancement; what any other relation has would go unread.
+    for (relation, body) in map.iter().filter(|(relation, _)| *relation != "join") {
+        if body.pointer("/advancedExtension/enhancement").is_some() {
+            return Err(LinkError::not_implemented(format!("n6k-fusion reads no enhancement of a {relation}")));
+        }
+    }
+    map.values_mut().try_for_each(|value| make_readable(value, details, levels))?;
+    for key in ["detail", "enhancement"] {
+        if let Some(body) = map.get_mut(key) {
+            let body = body.take();
+            let kind = body.get("@type").and_then(Json::as_str).unwrap_or_default().to_owned();
+            let place = base64::engine::general_purpose::STANDARD.encode(details.len().to_le_bytes());
+            details.push(Some(detail(&kind, body)?));
+            map.insert(key.to_owned(), json!({ "typeUrl": kind, "value": place }));
+        }
     }
     Ok(())
 }
@@ -120,9 +225,15 @@ pub enum Work {
 
 impl ClientPlan {
     pub fn parse(text: &str) -> Result<Self, LinkError> {
-        let mut json: Json = serde_json::from_str(text).map_err(not_a_plan)?;
+        if json_deeper_than(text, MAX_JSON_LEVELS) {
+            return Err(too_deep());
+        }
+        let mut reading = serde_json::Deserializer::from_str(text);
+        reading.disable_recursion_limit();
+        let mut json = Json::deserialize(&mut reading).map_err(not_a_plan)?;
+        reading.end().map_err(not_a_plan)?;
         let mut details = Vec::new();
-        make_readable(&mut json, &mut details)?;
+        make_readable(&mut json, &mut details, 0)?;
         let plan: proto::Plan = serde_json::from_value(json).map_err(not_a_plan)?;
         let extensions = Extensions::try_from(&plan.extensions)?;
         if !extensions.type_variations.is_empty() {
@@ -351,5 +462,42 @@ mod tests {
     fn write_wider_than_its_plan_is_refused() {
         let wide = fixture("insert").replace("\"sourceWidth\":4", "\"sourceWidth\":1000000000000");
         assert!(error(&wide).message.contains("more columns"), "{}", error(&wide).message);
+    }
+
+    fn on_worker_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(work).unwrap().join().unwrap()
+    }
+
+    /// `project_filter` with its `multiply` nested `n` deep: `n + 4` levels.
+    fn multiplies(n: usize) -> String {
+        let head = r#"{"scalarFunction":{"functionReference":4,"outputType":{"fp64":{"nullability":"NULLABILITY_NULLABLE"}},"arguments":[{"value":"#;
+        let leaf = r#"{"selection":{"directReference":{"structField":{"field":0}},"rootReference":{}}}"#;
+        let tail = r#"},{"value":{"cast":{"type":{"fp64":{"nullability":"NULLABILITY_NULLABLE"}},"input":{"literal":{"i32":2}},"failureBehavior":"FAILURE_BEHAVIOR_THROW_EXCEPTION"}}}]}}"#;
+        let plan = fixture("project_filter");
+        let call = format!("{head}{leaf}{tail}");
+        assert!(plan.contains(&call));
+        plan.replace(&call, &format!("{}{leaf}{}", head.repeat(n), tail.repeat(n)))
+    }
+
+    #[test]
+    fn plan_as_deep_as_the_limit_is_read() {
+        let plan = multiplies(MAX_LEVELS - 4);
+        if let Err(e) = on_worker_stack(move || ClientPlan::parse(&plan).map(drop)) {
+            panic!("{}", e.message);
+        }
+    }
+
+    #[test]
+    fn plan_deeper_than_the_limit_is_refused() {
+        let plan = multiplies(MAX_LEVELS - 3);
+        let e = on_worker_stack(move || error(&plan));
+        assert_eq!(e.exception_type, "Invalid Input");
+        assert!(e.message.contains("deeper than 1000"), "{}", e.message);
+    }
+
+    #[test]
+    fn json_nested_without_end_is_refused() {
+        let e = error(&"[".repeat(1_000_000));
+        assert_eq!(e.exception_type, "Invalid Input");
     }
 }

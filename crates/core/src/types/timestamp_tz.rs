@@ -3,7 +3,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 
-use super::definition::{Definition, exact, strict};
+use super::definition::{Definition, exact, shown, strict};
 use super::{Type, TypeError, moments};
 
 pub(super) struct TimestampTz;
@@ -43,5 +43,9 @@ impl Definition for TimestampTz {
             Type::Text => moments::from_text(values, &self.arrow(), |text| moments::digits(text) <= 6),
             _ => exact(values, &self.arrow(), values.data_type()),
         }
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        Some(shown(value)?.replace('T', " "))
     }
 }

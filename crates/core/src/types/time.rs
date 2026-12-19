@@ -1,7 +1,7 @@
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 
-use super::definition::{Definition, exact};
+use super::definition::{Definition, exact, shown};
 use super::{Type, TypeError, moments};
 
 pub(super) struct Time;
@@ -28,5 +28,9 @@ impl Definition for Time {
             Type::Text => moments::from_text(values, &self.arrow(), |text| moments::digits(text) <= 6),
             _ => exact(values, &self.arrow(), values.data_type()),
         }
+    }
+
+    fn write_constant(&self, value: &ArrayRef) -> Option<String> {
+        shown(value)
     }
 }

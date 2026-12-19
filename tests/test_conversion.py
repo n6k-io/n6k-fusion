@@ -206,11 +206,11 @@ def test_length_of_time_finer_than_a_client_holds_is_an_error(
 ) -> None:
     """A client holds microseconds: it would drop the rest without a word."""
     database.table("t", lambda: pa.table({"id": [1, 2], "d": pa.array([1000, 1], pa.duration("ns"))}))
+    held = pa.table({"id": [1], "i": pa.array([(0, 0, 1)], pa.month_day_nano_interval())})
+    database.table("u", lambda: held)
     assert run_within(db, "SELECT d FROM db.t WHERE id = 1") == [(timedelta(microseconds=1),)]
     with pytest.raises(duckdb.Error, match="column 1 of the result: a value does not fit exactly in a INTERVAL"):
         run_within(db, "SELECT d FROM db.t")
-    held = pa.table({"id": [1], "i": pa.array([(0, 0, 1)], pa.month_day_nano_interval())})
-    database.table("u", lambda: held)
     with pytest.raises(duckdb.Error, match="column 1 of the result: a value does not fit exactly in a INTERVAL"):
         run_within(db, "SELECT i FROM db.u")
 
@@ -366,3 +366,15 @@ def test_error_of_the_hosts_is_logged_with_its_traceback(
     with pytest.raises(duckdb.Error, match="KeyError"):
         run_within(db, "INSERT INTO db.t VALUES (1)")
     assert "deep_in_the_host" in caplog.text
+
+
+def test_text_that_is_not_a_number(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
+    database.table("t", lambda: pa.table({"id": pa.array([1], pa.int64())}))
+    with pytest.raises(duckdb.ConversionException, match="could not convert 'abc' to BIGINT"):
+        run_within(db, "SELECT id + 'abc' FROM db.t")
+
+
+def test_a_value_its_cast_cannot_hold(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
+    database.table("t", lambda: pa.table({"v": pa.array([1 << 40], pa.int64())}))
+    with pytest.raises(duckdb.ConversionException, match="1099511627776"):
+        run_within(db, "SELECT CAST(v AS INTEGER) FROM db.t")

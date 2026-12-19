@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Not those of a shared secret: an issuer's keys are public.
 const ALGORITHMS: [Algorithm; 9] = [
@@ -42,7 +42,8 @@ pub enum Auth {
 
 #[derive(Debug, PartialEq)]
 pub enum Refused {
-    Unauthorized,
+    /// Why, for the host's log alone.
+    Unauthorized(String),
     /// It cannot be told who the client is.
     Broken,
 }
@@ -75,7 +76,7 @@ impl Auth {
         match self {
             Self::None => Ok(Context::default()),
             Self::ApiKey(key) if bool::from(key.as_bytes().ct_eq(token.as_bytes())) => Ok(Context::default()),
-            Self::ApiKey(_) => Err(Refused::Unauthorized),
+            Self::ApiKey(_) => Err(Refused::Unauthorized("it is not the API key".to_owned())),
             Self::Oidc(oidc) => oidc.context(token).await,
         }
     }
@@ -158,10 +159,7 @@ impl Oidc {
     async fn context(&self, token: &str) -> Result<Context, Refused> {
         match self.verified(token, true).await {
             Ok(claims) => Ok(Arc::new(scalars(claims))),
-            Err(Rejected::Token(why)) => {
-                debug!("a token was refused: {why}");
-                Err(Refused::Unauthorized)
-            }
+            Err(Rejected::Token(why)) => Err(Refused::Unauthorized(why)),
             Err(Rejected::Keys(why)) => {
                 warn!("no client can sign in: the issuer's keys could not be read: {why}");
                 Err(Refused::Broken)
@@ -171,9 +169,9 @@ impl Oidc {
 
     /// The claims of `token`, if the issuer signed it, and it is for the audience unless `of_audience` is false.
     pub async fn verified(&self, token: &str, of_audience: bool) -> Result<Map<String, Value>, Rejected> {
-        let header = decode_header(token).map_err(|e| Rejected::Token(e.to_string()))?;
+        let header = decode_header(token).map_err(|e| Rejected::Token(format!("its header cannot be read: {e}")))?;
         if !ALGORITHMS.contains(&header.alg) {
-            return Err(Rejected::Token("its algorithm is not allowed".to_owned()));
+            return Err(Rejected::Token(format!("its algorithm {:?} is not allowed", header.alg)));
         }
         let keys = self.keys(header.kid.as_deref(), Instant::now()).await.map_err(Rejected::Keys)?;
         let mut validation = Validation::new(header.alg);
@@ -190,16 +188,19 @@ impl Oidc {
             let named = header.kid.is_none() || key.common.key_id == header.kid;
             named && key.common.public_key_use != Some(PublicKeyUse::Encryption)
         });
-        let mut refused = Rejected::Token("the issuer has no such key".to_owned());
+        let mut refused = None;
         for key in signs {
             let decoded =
                 DecodingKey::from_jwk(key).and_then(|key| decode::<Map<String, Value>>(token, &key, &validation));
             match decoded {
                 Ok(decoded) => return Ok(decoded.claims),
-                Err(why) => refused = Rejected::Token(why.to_string()),
+                Err(why) => refused = Some(why.to_string()),
             }
         }
-        Err(refused)
+        Err(Rejected::Token(refused.unwrap_or_else(|| match &header.kid {
+            Some(kid) => format!("the issuer has no key {kid:?}"),
+            None => "the issuer has no key to check it with".to_owned(),
+        })))
     }
 }
 
@@ -274,7 +275,8 @@ mod tests {
         let auth = Auth::ApiKey("key".to_owned());
         assert!(auth.context("key").await.is_ok());
         for token in ["", "ke", "keys", "Key"] {
-            assert_eq!(auth.context(token).await.err(), Some(Refused::Unauthorized));
+            let refused = Refused::Unauthorized("it is not the API key".to_owned());
+            assert_eq!(auth.context(token).await.err(), Some(refused));
         }
     }
 }

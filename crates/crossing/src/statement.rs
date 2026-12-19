@@ -30,7 +30,7 @@ use crate::stream::{
     split_payload, stream_credit, stream_data_frames, stream_end, stream_payload,
 };
 use n6k_fusion_core::database::Database;
-use n6k_fusion_core::error::unavailable;
+use n6k_fusion_core::error::of_database;
 use n6k_fusion_core::memory::{self, RowReservation};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transactions;
@@ -473,7 +473,8 @@ impl Statement {
             // Only now: the statement's own reads, on other links, have fed the rows.
             self.transactions.claim_write(catalog, database.commits())?;
         }
-        let named = |error| unavailable(catalog, error);
+        let tables = [write.name()];
+        let named = |error| of_database(catalog, &tables, error);
         let transaction = self.transactions.get_or_begin(catalog, database).await.map_err(named)?;
         self.wrote.store(true, Ordering::SeqCst);
         match database.execute(transaction, Plan::Write(Box::new(write))).await.map_err(named)? {
@@ -483,7 +484,7 @@ impl Statement {
             }
             Output::Rows(rows) => {
                 let (schema, name) = (rows.schema(), catalog.to_owned());
-                let rows = rows.map_err(move |error| unavailable(&name, error));
+                let rows = rows.map_err(move |error| of_database(&name, &tables, error));
                 let rows = Box::pin(RecordBatchStreamAdapter::new(schema, rows));
                 self.send_rows(slice, rows, &self.facts.written).await
             }

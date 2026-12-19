@@ -299,6 +299,31 @@ fn catalogs_of_one_source_are_served() {
 }
 
 #[test]
+fn catalogs_of_one_duckdb_are_served_and_written() {
+    let boot = "CREATE TABLE main.items (id BIGINT PRIMARY KEY, name VARCHAR, price DOUBLE, cat VARCHAR);
+                INSERT INTO main.items VALUES (1, 'a', 1, 'x'), (2, 'b', 2, 'y');
+                ATTACH ':memory:' AS other;
+                CREATE TABLE other.main.items (id BIGINT PRIMARY KEY, name VARCHAR, price DOUBLE, cat VARCHAR);
+                INSERT INTO other.main.items VALUES (7, 'c', 3, 'x');";
+    let connections = "sources: { lake: { duckdb: { sql: boot.sql } } }\ncatalogs: { a: lake, b: lake.other }";
+    let all = "{ tables: { '*': { select: true, insert: true } } }";
+    let folder = Folder::new(connections, &format!("catalogs: {{ a: {all}, b: {all} }}"));
+    folder.write("boot.sql", boot);
+    let exe = folder.start(&["--no-auth"]);
+    run(async {
+        assert_eq!(exe.read("", "a").await, Ok(vec![1, 2]));
+        assert_eq!(exe.read("", "b").await, Ok(vec![7]));
+        let database: Arc<dyn Database> = Arc::new(exe.open("", "b").await.unwrap());
+        let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
+        let link = client.link(1, None);
+        client.insert(link, "", &batch(&[row(8, "d", 4.0, "y")])).await.unwrap();
+        client.end(link, "COMMIT").await.unwrap();
+        assert_eq!(exe.read("", "b").await, Ok(vec![7, 8]));
+        assert_eq!(exe.read("", "a").await, Ok(vec![1, 2]));
+    });
+}
+
+#[test]
 fn stops_when_told_to() {
     let folder = Folder::new(FILES, ALL);
     let mut exe = folder.start(&["--no-auth"]);
@@ -342,6 +367,12 @@ fn checks() {
             "\"selct\" is not one of",
         ),
         (FILES, "catalogs: { lake: { tables: { gone: { select: true } } } }", &["--no-auth"], "no such table to grant"),
+        (
+            FILES,
+            "catalogs: { lake: { tables: { 'main.\"items\"': { select: true } } } }",
+            &["--no-auth"],
+            "no such table to grant; grants name tables without SQL quotes: write \"main.items\"",
+        ),
         ("catalogs: { lake: { files: { items: '${N6K_GONE}' } } }", ALL, &["--no-auth"], "N6K_GONE is not set"),
         ("catalogs: { lake: { files: { items: gone.parquet } } }", ALL, &["--no-auth"], "gone.parquet"),
         (FILES, ALL, &["--oidc-issuer-url", "http://127.0.0.1:1", "--oidc-audience", "us"], "the issuer's keys"),
@@ -449,22 +480,34 @@ catalogs:
         assert_eq!(exe.read(&ann, "lake").await, Ok(vec![1, 2]));
         assert_eq!(exe.read(&token(ours, "one", json!({ "tenant": "y" })), "lake").await, Ok(vec![3]));
         for (what, refused) in [
-            ("expired", token(ours, "one", json!({ "exp": now - 600 }))),
-            ("not yet", token(ours, "one", json!({ "nbf": now + 600 }))),
-            ("for others", token(ours, "one", json!({ "aud": "them" }))),
-            ("of another issuer", token(ours, "one", json!({ "iss": "http://them" }))),
-            ("signed by another", token(other, "one", json!({}))),
-            ("of an unknown key", token(ours, "two", json!({}))),
-            ("no token", "ann".to_owned()),
-            ("nothing", String::new()),
+            ("ExpiredSignature", token(ours, "one", json!({ "exp": now - 600 }))),
+            ("ImmatureSignature", token(ours, "one", json!({ "nbf": now + 600 }))),
+            ("InvalidAudience", token(ours, "one", json!({ "aud": "them" }))),
+            ("InvalidIssuer", token(ours, "one", json!({ "iss": "http://them" }))),
+            ("InvalidSignature", token(other, "one", json!({}))),
+            ("the issuer has no key \"two\"", token(ours, "two", json!({}))),
+            ("its header cannot be read", "ann".to_owned()),
         ] {
             assert_eq!(exe.open(&refused, "lake").await.err().as_deref(), Some("unauthorized"), "{what}");
+            let logged = exe.says("refused: unauthorized");
+            assert!(logged.contains(&format!("refused: unauthorized: {what}")), "{logged}");
         }
+        assert_eq!(exe.open("", "lake").await.err().as_deref(), Some("unauthorized"), "nothing");
         for tenant in [json!(null), json!(["x"])] {
             let without = exe.open(&token(ours, "one", json!({ "tenant": tenant })), "lake").await;
-            let why = "no \"tenant\" that is text, a number or a boolean";
-            assert!(without.err().unwrap().contains(why));
-            assert!(exe.says("a client may not open lake").contains(why));
+            let told = without.err().unwrap();
+            assert!(
+                told.ends_with(
+                    "select needs a \"tenant\" in the connection's context that is text, a number or a boolean"
+                ),
+                "{told}"
+            );
+            assert!(!told.contains("$tenant"), "{told}");
+            let logged = exe.says("a client may not open lake");
+            assert!(
+                logged.contains("filter \"cat = $tenant\": the connection's context has no \"tenant\""),
+                "{logged}"
+            );
         }
 
         mcp(&exe, &ann).await;

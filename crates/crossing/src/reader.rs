@@ -40,7 +40,7 @@ use datafusion_substrait::substrait::proto::{JoinRel, join_rel};
 use crate::error::LinkError;
 use crate::extension;
 use crate::like;
-use crate::plan::{ClientPlan, CteDetail, Detail, DistinctDetail};
+use crate::plan::{ClientPlan, CompatDetail, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{SEAMS, Seam, Session};
 use crate::types::{honours, readable, to_client};
@@ -54,11 +54,13 @@ use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
 
 /// How deep relations may be once a plan's CTEs stand where they are read: more could overflow the stack, which kills the
-/// process. Text holds no more: it may be 128 deep, and each takes two of those.
-const DEEPEST: usize = 64;
+/// process.
+const DEEPEST: usize = crate::plan::MAX_LEVELS;
 /// How many relations and expressions the CTEs may then stand for: one that reads another twice, and so on, doubles with
 /// each.
 const MOST_OF_CTES: usize = 100_000;
+
+use crate::connection::COMPAT_SINGLE_ROWS as SINGLE_ROWS;
 
 /// Numbers the left rows of a single join.
 const SINGLE_ROW: &str = "__n6k_single_row";
@@ -110,8 +112,39 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn compat_of(&self, join: &JoinRel) -> Result<Option<&'a CompatDetail>> {
+        let Some(enhancement) = join.advanced_extension.as_ref().and_then(|a| a.enhancement.as_ref()) else {
+            return Ok(None);
+        };
+        match self.detail(Some(&enhancement.value))? {
+            Detail::Compat(compat) => Ok(Some(compat)),
+            _ => Err(invalid("a join's enhancement is crossing.Compat or nothing")),
+        }
+    }
+
+    /// `compat_single_rows`: whether any one of the right rows a left row meets will do, as with DuckDB's
+    /// `scalar_subquery_error_on_multiple_rows = false`, in place of an error.
+    fn any_single_row(&self, join: &JoinRel) -> Result<bool> {
+        let mut any = false;
+        for option in self.compat_of(join)?.into_iter().flat_map(|compat| &compat.options) {
+            if option.name != SINGLE_ROWS {
+                return Err(invalid(format!("a single join takes no option {:?}", option.name)));
+            }
+            any = match &option.preference[..] {
+                [value] if value == "error" => false,
+                [value] if value == "any" => true,
+                values => {
+                    let said = format!("n6k-fusion does not do {SINGLE_ROWS} {}", values.join(", "));
+                    return Err(ProviderError::of(ErrorKind::NotImplemented, said));
+                }
+            };
+        }
+        Ok(any)
+    }
+
     /// DuckDB's single join, as a left join whose left rows are numbered, and may each be met once at most.
     async fn single(&self, join: &JoinRel) -> Result<LogicalPlan> {
+        let any = self.any_single_row(join)?;
         let (Some(left), Some(right)) = (&join.left, &join.right) else {
             return Err(invalid("a join without both its inputs"));
         };
@@ -126,7 +159,7 @@ impl<'a> Reader<'a> {
         let joined = numbered.join_on(right.build()?, JoinType::Left, vec![condition])?.build()?;
         let kept: Vec<Expr> =
             joined.schema().columns().into_iter().filter(|c| c.name != SINGLE_ROW).map(Expr::Column).collect();
-        let checked = AtMostOne::over(joined, datafusion::common::Column::from_name(SINGLE_ROW));
+        let checked = AtMostOne::over(joined, datafusion::common::Column::from_name(SINGLE_ROW), any);
         LogicalPlanBuilder::from(checked).project(kept)?.build()
     }
 
@@ -373,6 +406,10 @@ impl SubstraitConsumer for Reader<'_> {
     async fn consume_join(&self, join: &JoinRel) -> Result<LogicalPlan> {
         if join.r#type() == join_rel::JoinType::LeftSingle {
             return self.single(join).await;
+        }
+        if let Some(compat) = self.compat_of(join)? {
+            let names: Vec<&str> = compat.options.iter().map(|option| option.name.as_str()).collect();
+            return Err(invalid(format!("only a single join takes {}", names.join(", "))));
         }
         if join.expression.is_some() || join.r#type() == join_rel::JoinType::Inner {
             return from_join_rel(self, join).await;

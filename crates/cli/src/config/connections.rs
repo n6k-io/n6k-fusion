@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use n6k_fusion_core::types::Type;
+use n6k_fusion_provider_duckdb::Settings as DuckDbSettings;
 use n6k_fusion_provider_files::{DropboxSettings, S3Settings, Settings, TableSpec};
 use percent_encoding::percent_decode_str;
 use serde_yaml_ng::Value;
@@ -36,6 +37,11 @@ pub enum Connection {
         url: String,
         token: String,
         catalog: String,
+    },
+    DuckDb {
+        settings: DuckDbSettings,
+        /// One attached to it; `None` for the database itself.
+        catalog: Option<String>,
     },
 }
 
@@ -112,6 +118,7 @@ fn referenced(at: &str, reference: &str, sources: &BTreeMap<String, Connected>) 
             return Err(format!("{at}: {source} has no database: name one, as {source}.<database>"));
         }
         (Connection::N6k { catalog, .. }, Some(of)) => *catalog = of.to_owned(),
+        (Connection::DuckDb { catalog, .. }, Some(of)) => *catalog = Some(of.to_owned()),
         (Connection::N6k { catalog, .. }, None) if catalog.is_empty() => {
             return Err(format!("{at}: {source} has no catalog: name one, as {source}.<catalog>"));
         }
@@ -141,6 +148,7 @@ impl Reading<'_> {
         let connection = self.connection(at, name, fields)?;
         let unnoticed = match &connection {
             Connection::Files { .. } => Some("files are never down"),
+            Connection::DuckDb { .. } => Some("this server holds it"),
             Connection::Postgres { refresh: Refresh::Off, .. } => {
                 Some("with schema_refresh: off, nothing would notice")
             }
@@ -153,9 +161,9 @@ impl Reading<'_> {
     }
 
     fn connection(&self, at: &str, name: Option<&str>, mut fields: Fields) -> Result<Connection, String> {
-        let kinds = (fields.take("postgres"), fields.take("files"), fields.take("n6k"));
+        let kinds = (fields.take("postgres"), fields.take("files"), fields.take("n6k"), fields.take("duckdb"));
         let (connection, known) = match kinds {
-            (Some(value), None, None) => {
+            (Some(value), None, None, None) => {
                 let of = fields.at("postgres");
                 let needs_database = name.is_some();
                 let params = match value {
@@ -170,13 +178,17 @@ impl Reading<'_> {
                 };
                 (Connection::Postgres { params, refresh }, "postgres, schema_refresh, max_downtime")
             }
-            (None, Some(value), None) => {
+            (None, Some(value), None, None) => {
                 let of = fields.at("files");
                 let tables = files_of(&of, Fields::new(&of, value)?, self.base)?;
                 (Connection::Files { tables, settings: self.auth.clone() }, "files, max_downtime")
             }
-            (None, None, Some(value)) => (n6k_of(name, &fields.at("n6k"), value)?, "n6k, max_downtime"),
-            _ => return Err(format!("{at} must have one of postgres, files or n6k")),
+            (None, None, Some(value), None) => (n6k_of(name, &fields.at("n6k"), value)?, "n6k, max_downtime"),
+            (None, None, None, Some(value)) => {
+                let settings = duckdb_of(&fields.at("duckdb"), value, self.base)?;
+                (Connection::DuckDb { settings, catalog: None }, "duckdb")
+            }
+            _ => return Err(format!("{at} must have one of postgres, files, n6k or duckdb")),
         };
         fields.finish(known)?;
         Ok(connection)
@@ -329,6 +341,39 @@ fn columns_of(at: &str, fields: Fields) -> Result<Vec<(String, Type)>, String> {
         Ok((column, of))
     });
     columns.collect()
+}
+
+/// A path alone, or a mapping of `path`, `read_only`, `sql` and `secrets`.
+fn duckdb_of(at: &str, value: Value, base: &Path) -> Result<DuckDbSettings, String> {
+    let beside = |path: String| Some(base.join(path));
+    let mut fields = match value {
+        Value::String(path) => return Ok(DuckDbSettings { path: beside(path), ..Default::default() }),
+        value => Fields::new(at, value)?,
+    };
+    let read_only = match fields.take("read_only") {
+        None => false,
+        Some(Value::Bool(is)) => is,
+        Some(_) => return Err(format!("{at}.read_only must be true or false")),
+    };
+    let mut settings = DuckDbSettings {
+        path: fields.text("path")?.and_then(beside),
+        read_only,
+        sql: fields.text("sql")?.and_then(beside),
+        secrets: Vec::new(),
+    };
+    if let Some(secrets) = fields.take("secrets") {
+        let at = fields.at("secrets");
+        for (name, params) in Fields::new(&at, secrets)?.rest()? {
+            let at = format!("{at}.{name}");
+            let params = Fields::new(&at, params)?.rest()?.into_iter().map(|(key, value)| match value {
+                Value::String(text) => Ok((key, text)),
+                _ => Err(format!("{at}.{key} must be a string, in quotes if it looks like something else")),
+            });
+            settings.secrets.push((name, params.collect::<Result<_, _>>()?));
+        }
+    }
+    fields.finish("path, read_only, sql, secrets")?;
+    Ok(settings)
 }
 
 fn n6k_of(name: Option<&str>, at: &str, value: Value) -> Result<Connection, String> {
@@ -570,8 +615,8 @@ mod tests {
     fn refuses() {
         for (text, error) in [
             ("a: 1", "catalogs.a must be a mapping"),
-            ("a: {}", "catalogs.a must have one of postgres, files or n6k"),
-            ("a: { files: { t: t }, n6k: 'n6k://h' }", "catalogs.a must have one of postgres, files or n6k"),
+            ("a: {}", "catalogs.a must have one of postgres, files, n6k or duckdb"),
+            ("a: { files: { t: t }, n6k: 'n6k://h' }", "catalogs.a must have one of postgres, files, n6k or duckdb"),
             (
                 "a: { files: { t: t }, schema_refresh: off }",
                 "catalogs.a: \"schema_refresh\" is not one of files, max_downtime",

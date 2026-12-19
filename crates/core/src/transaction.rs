@@ -10,7 +10,7 @@ use datafusion::error::{DataFusionError, Result};
 use tokio::sync::OnceCell;
 
 use crate::database::{Commits, Database};
-use crate::error::unavailable;
+use crate::error::of_database;
 
 /// One database's part of a client transaction. Dropped without `commit`, it rolls back.
 #[async_trait]
@@ -110,7 +110,7 @@ impl Transactions {
 
     pub async fn commit(&self) -> Result<()> {
         for (name, transaction) in self.take() {
-            transaction.commit().await.map_err(|error| unavailable(&name, error))?;
+            transaction.commit().await.map_err(|error| of_database(&name, &[], error))?;
         }
         Ok(())
     }
