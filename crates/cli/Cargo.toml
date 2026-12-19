@@ -34,6 +34,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 dotenvy = "0.15.7"
+jsonschema = { version = "0.66.1", default-features = false }
+sha2 = "0.11"
+base64 = "0.23"
+getrandom = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # native-tls uses it: the exe then needs no libssl of the host's version.

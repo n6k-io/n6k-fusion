@@ -389,6 +389,52 @@ fn checks() {
     }
 }
 
+#[test]
+fn checks_every_problem_of_both_files() {
+    let connections = "catalogs: { lake: { files: { items: { sheet: S } } }, more: { n6k: 'n6k://h', nope: 1 } }";
+    let perms = "catalogs: { lake: { tables: { items: { selct: true } } } }";
+    let (fine, said) = Folder::new(connections, perms).checked(&["--no-auth"]);
+    assert!(!fine);
+    for why in [
+        "connections.yml: catalogs.lake.files.items.path is missing",
+        "connections.yml: catalogs.more: \"nope\" is not one of n6k, max_downtime",
+        "perms.yml: catalogs.lake.tables.items: \"selct\" is not one of",
+    ] {
+        assert!(said.contains(why), "{why}\n{said}");
+    }
+}
+
+#[test]
+fn schema() {
+    for (which, embedded) in
+        [("connections", include_str!("../schema/connections.json")), ("perms", include_str!("../schema/perms.json"))]
+    {
+        let done = Command::new(env!("CARGO_BIN_EXE_n6k-fusion")).args(["schema", which]).output().unwrap();
+        assert!(done.status.success());
+        let printed: Value = serde_json::from_slice(&done.stdout).unwrap();
+        assert_eq!(printed, serde_json::from_str::<Value>(embedded).unwrap(), "{which}");
+    }
+}
+
+#[test]
+fn inspects() {
+    let connections = "catalogs: { lake: { files: { items: items.parquet } }, gone: { files: { t: gone.parquet } } }";
+    let folder = Folder::new(connections, ALL);
+    let done = Command::new(env!("CARGO_BIN_EXE_n6k-fusion"))
+        .arg("inspect")
+        .arg("--connections")
+        .arg(folder.path().join("connections.yml"))
+        .output()
+        .unwrap();
+    let (printed, said) = (String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap());
+    assert!(!done.status.success());
+    assert!(said.contains("gone: ") && said.contains("gone.parquet"), "{said}");
+    assert!(printed.starts_with("lake\n  main.items\n"), "{printed}");
+    for column in ["    id BIGINT\n", "    name VARCHAR\n", "    price DOUBLE\n", "    cat VARCHAR\n"] {
+        assert!(printed.contains(column), "{column}{printed}");
+    }
+}
+
 fn key(pem: &[u8]) -> EncodingKey {
     EncodingKey::from_ec_pem(pem).unwrap()
 }
