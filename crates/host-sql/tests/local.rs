@@ -7,7 +7,7 @@ use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
 use n6k_fusion_crossing::served::Served;
-use n6k_fusion_host_sql::Local;
+use n6k_fusion_host_sql::{Local, Ran};
 use n6k_fusion_testing::memory::{self, Memory, Row, row};
 use n6k_fusion_testing::{run, serving};
 use tokio::runtime::Handle;
@@ -209,5 +209,86 @@ fn functions_only_datafusion_has_run() {
         let local = local(&served);
         assert_eq!(one(&local, "SELECT power(price, 2.0) FROM db.main.items WHERE id = 3").await, "9.0");
         assert_eq!(one(&local, "SELECT iszero(price) FROM db.main.items WHERE id = 1").await, "false");
+    });
+}
+
+fn shape(ran: &[Ran]) -> Vec<String> {
+    ran.iter()
+        .map(|ran| match ran {
+            Ran::Rows(rows) => format!("rows {}", rows.count()),
+            Ran::Written { verb, count } => format!("{verb} {count}"),
+            Ran::Began => "begin".to_owned(),
+            Ran::Committed => "commit".to_owned(),
+            Ran::RolledBack => "rollback".to_owned(),
+        })
+        .collect()
+}
+
+#[test]
+fn run_gives_each_statement_its_result() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let local = local(&served);
+        let script = local
+            .run("SELECT * FROM db.main.items; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z'); SELECT * FROM db.main.items")
+            .await;
+        assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
+        assert_eq!(shape(&script.ran), ["rows 3", "insert 1", "rows 4"]);
+    });
+}
+
+#[test]
+fn run_begin_and_commit() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let local = local(&served);
+        let script = local.run("BEGIN; DELETE FROM db.main.items WHERE id = 2; COMMIT").await;
+        assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
+        assert_eq!(shape(&script.ran), ["begin", "delete 1", "commit"]);
+        assert_eq!(memory.stored(), vec![three()[0].clone(), three()[2].clone()]);
+    });
+}
+
+#[test]
+fn run_stops_at_an_error_and_aborts_until_rollback() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let local = local(&served);
+        let script = local
+            .run("SELECT 1; SELECT * FROM db.main.nothing; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z')")
+            .await;
+        assert_eq!(shape(&script.ran), ["rows 1"]);
+        assert!(script.error.is_some());
+        let after = local.run("SELECT 1").await;
+        let error = after.error.expect("aborted");
+        assert!(error.message.contains("rolled back"), "{}", said(&error));
+        let script = local.run("ROLLBACK; SELECT 1").await;
+        assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
+        assert_eq!(shape(&script.ran), ["rollback", "rows 1"]);
+        assert_eq!(memory.stored(), three());
+    });
+}
+
+#[test]
+fn run_refuses_savepoints_and_ddl() {
+    run(async {
+        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        for sql in ["SAVEPOINT a", "ROLLBACK TO a", "CREATE TABLE t (a INT)", "COMMIT AND CHAIN"] {
+            let local = local(&served);
+            let error = local.run(sql).await.error.unwrap_or_else(|| panic!("{sql} ran"));
+            assert!(error.exception_type == "Not implemented" || error.exception_type == "Permission", "{sql}: {}", said(&error));
+        }
+    });
+}
+
+#[test]
+fn query_takes_one_statement() {
+    run(async {
+        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        let local = local(&served);
+        refusal(&local, "SELECT 1; SELECT 2").await;
     });
 }

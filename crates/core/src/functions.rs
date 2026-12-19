@@ -127,7 +127,9 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             Args::Of(vec![vec![Type::Float(Float::F32)], vec![Type::Float(Float::F64)], vec![Type::Int(Int::I64)]]),
             false,
         ),
-        function("factorial", &["factorial"], Args::Of(vec![vec![Type::Int(Int::I32)]]), false),
+        function("factorial", &["factorial"], singles(&[Type::Int(Int::I32)]), false),
+        // DataFusion's own takes BIGINT alone; DuckDB has no such call.
+        function("factorial", &[], singles(&[Type::Int(Int::I64)]), false),
         function("sin", &["sin"], Args::Of(vec![vec![Type::Float(Float::F32)], vec![Type::Float(Float::F64)]]), false),
         function("tan", &["tan"], Args::Of(vec![vec![Type::Float(Float::F32)], vec![Type::Float(Float::F64)]]), false),
         function(

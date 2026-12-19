@@ -13,9 +13,23 @@ use n6k_fusion_core::database::{DatabaseError, Deleter, Inserter, Merger, Rpc, T
 use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
 use n6k_fusion_core::types::Columns;
 
-/// Called for each scan of the table, so more than once by a query that joins it to itself; blocking.
+use crate::scan::{FilterHint, hint};
+
+/// Called for each scan of the table, so more than once by a query that joins it to itself; blocking. Returns `columns`
+/// only, in that order; `filters` may be used to read less, and the rows are filtered again.
 pub trait TableFunction: Send + Sync {
-    fn batches(&self) -> Result<ScannedRows, String>;
+    fn batches(&self, columns: &[String], filters: Vec<FilterHint>) -> Result<ScannedRows, String>;
+}
+
+/// `columns` of rows that have more.
+pub fn select(batches: Vec<RecordBatch>, columns: &[String]) -> Result<Vec<RecordBatch>, String> {
+    batches
+        .into_iter()
+        .map(|batch| {
+            let wanted = columns.iter().map(|c| batch.schema().index_of(c)).collect::<Result<Vec<_>, _>>();
+            batch.project(&wanted.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        })
+        .collect()
 }
 
 pub struct FunctionTable {
@@ -116,21 +130,23 @@ impl Store for FunctionDatabase {
             .collect()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
+    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<ScannedRows> {
         let table = self
             .function_table(schema, table)
             .ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{table}")))?;
         let function = Arc::clone(&table.function);
-        let ScannedRows { batches, shared } = blocking(move || function.batches())
+        let hints: Vec<FilterHint> = filters.iter().filter_map(hint).collect();
+        let wanted = columns.to_vec();
+        let ScannedRows { batches, shared } = blocking(move || function.batches(&wanted, hints))
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .map_err(DataFusionError::Execution)?;
-        let schema = table.columns.arrow();
+        let all = table.columns.arrow();
+        let indices = columns.iter().map(|c| all.index_of(c)).collect::<Result<Vec<_>, _>>()?;
+        let schema = Arc::new(all.project(&indices)?);
         let batches = batches.iter().map(|batch| {
             // Checks the types a function returned against those it declared.
-            let batch = RecordBatch::try_new(Arc::clone(schema), batch.columns().to_vec())?;
-            let wanted = columns.iter().map(|c| schema.index_of(c)).collect::<Result<Vec<_>, _>>()?;
-            Ok(batch.project(&wanted)?)
+            Ok(RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec())?)
         });
         Ok(ScannedRows { batches: batches.collect::<Result<_>>()?, shared })
     }

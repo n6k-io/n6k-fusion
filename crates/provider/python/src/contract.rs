@@ -10,7 +10,7 @@ use n6k_fusion_core::write::Rows;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Memory, Row, SECRET, batch, row};
 
-use crate::function::{FunctionDatabase, FunctionTable, TableFunction};
+use crate::function::{FunctionDatabase, FunctionTable, TableFunction, select};
 use crate::scan::{FilterHint, ScanDatabase, ScanTable, Scanner, Writes};
 
 fn hidden() -> RecordBatch {
@@ -20,16 +20,16 @@ fn hidden() -> RecordBatch {
 struct Held(Arc<Memory>);
 
 impl TableFunction for Held {
-    fn batches(&self) -> Result<ScannedRows, String> {
-        Ok(vec![batch(&self.0.stored())].into())
+    fn batches(&self, columns: &[String], _: Vec<FilterHint>) -> Result<ScannedRows, String> {
+        Ok(select(vec![batch(&self.0.stored())], columns)?.into())
     }
 }
 
 struct Hidden;
 
 impl TableFunction for Hidden {
-    fn batches(&self) -> Result<ScannedRows, String> {
-        Ok(vec![hidden()].into())
+    fn batches(&self, columns: &[String], _: Vec<FilterHint>) -> Result<ScannedRows, String> {
+        Ok(select(vec![hidden()], columns)?.into())
     }
 }
 

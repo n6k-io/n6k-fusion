@@ -190,7 +190,7 @@ impl Merger for ScanWriter {
     }
 }
 
-fn hint(filter: &Expr) -> Option<FilterHint> {
+pub(crate) fn hint(filter: &Expr) -> Option<FilterHint> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = filter else {
         return None;
     };

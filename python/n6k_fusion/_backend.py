@@ -1,14 +1,16 @@
 """What servers use of a ``Provider``, and those who subclass one do not see."""
 
 import asyncio
+import inspect
 import logging
 import threading
 import weakref
 from collections.abc import Iterator
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
+from typing import Any
 
-from n6k_fusion import _core
+from n6k_fusion import _context, _core
 from n6k_fusion.grants import Grants, specs_of
 
 log = logging.getLogger(__name__)
@@ -109,6 +111,13 @@ class Backend:
             raise RuntimeError("what is async ran before its server served")
         return loop
 
+    def await_on_server_loop(self, value: Any) -> Any:
+        """``value``, awaited on the event loop of a server that serves if it is awaitable. Runs off that loop."""
+        if not inspect.isawaitable(value):
+            return value
+        current = _context.current.get()
+        return asyncio.run_coroutine_threadsafe(_await_in_context(value, current), self.running_loop()).result()
+
     def fail(self, exc: BaseException) -> None:
         with self.lock:
             self.provided.fail(why_of(exc))
@@ -128,3 +137,9 @@ class Backend:
                 return
             database, gone = self.reopen(before)
             self.replace(database, gone)
+
+
+async def _await_in_context(value: Any, current: _context.Current | str) -> Any:
+    """On the serving loop the caller's context is not current."""
+    with _context.current_set_to(current):
+        return await value

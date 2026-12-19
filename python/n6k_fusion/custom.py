@@ -1,10 +1,8 @@
-import asyncio
-import inspect
 import weakref
 from collections.abc import Awaitable, Mapping
 from typing import Any
 
-from n6k_fusion import _context, _core
+from n6k_fusion import _core
 from n6k_fusion._backend import Backend, Problems
 from n6k_fusion._rows import Rows
 from n6k_fusion.grants import Grants, split_name
@@ -21,13 +19,6 @@ class _CustomBackend(Backend):
 
     def reopen(self, database: _core.Database) -> tuple[_core.Database, Problems]:
         return self.open(), []
-
-    def await_on_server_loop(self, value: Any) -> Any:
-        """``value``, awaited on the event loop of a server that serves if it is awaitable. Runs off that loop."""
-        if not inspect.isawaitable(value):
-            return value
-        current = _context.current.get()
-        return asyncio.run_coroutine_threadsafe(_await_in_context(value, current), self.running_loop()).result()
 
     def open(self) -> _core.Database:
         provider = self.provider()
@@ -74,12 +65,6 @@ def _schema_of(table: str, declared: Any) -> _core.Schema:
         raise ValueError(f"{table}: {exc}") from exc
 
 
-async def _await_in_context(value: Any, current: _context.Current | str) -> Any:
-    """On the serving loop the caller's context is not current."""
-    with _context.current_set_to(current):
-        return await value
-
-
 class CustomProvider(Provider):
     """Tables you compute yourself, in a subclass that overrides ``tables`` and ``scan``, and optionally
     ``primary_keys`` and the writes. Any but ``tables`` and ``primary_keys`` may be async: it runs on the event loop of a
@@ -96,7 +81,9 @@ class CustomProvider(Provider):
 
     def scan(self, table: str, columns: list[str], filters: list[Filter]) -> Any:
         """``table``'s rows, ``columns`` only, as a ``PythonDatabase`` table's function returns them. ``filters`` (``(column, op, value)``) may be used to
-        read less; every row returned is filtered again, so ignoring them is correct. May be async.
+        read less; every row returned is filtered again, so ignoring them is correct. ``op`` is ``=``, ``!=``, ``<``,
+        ``<=``, ``>`` or ``>=``, and ``value`` an ``int``, ``float``, ``str`` or ``bool``; other conditions are not
+        given. May be async.
         A reader is read only as far as the client's memory goes (``Server(client_memory_limit=...)``)."""
         raise NotImplementedError
 

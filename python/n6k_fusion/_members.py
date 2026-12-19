@@ -96,7 +96,10 @@ class Table[R](Member):
         """A decorator of a function that makes another table of what this one's returns. It is cached if this one is, and
         cleared with it. Clients only read it. ``replace`` is as ``PythonDatabase.table`` says.
 
-        **The filters of this table's grants do not apply to it**: without ``grants``, every client reads all of it."""
+        **The filters of this table's grants do not apply to it**: without ``grants``, every client reads all of it.
+        ``ValueError`` if this one has ``scan=True``."""
+        if self._source.scans:
+            raise ValueError(f"{self.schema}.{self.name} has scan=True: no table can be derived from it")
 
         def add(fn: Callable[[R], S]) -> Table[S]:
             return self._add_table(

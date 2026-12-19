@@ -317,3 +317,54 @@ async def test_a_call_duckdb_lacks_runs_on_the_server(tmp_path: Path) -> None:
             (1, False),
             (2, False),
         ]
+
+
+# The grant hides the first; each condition fails on it alone.
+HELD: list[Row] = [(1, "HIDDEN", 1.0, "x"), (2, "5", 2.0, "y"), (3, "7", 3.0, "y")]
+FAILING_ON_THE_HIDDEN = {
+    "CAST(name AS BIGINT) = 5": [(2,)],
+    # 30! overflows; 20! and 10! do not.
+    "factorial(CAST(40 - 10 * price AS INTEGER)) > 0": [(2,), (3,)],
+}
+
+
+@pytest.mark.parametrize("condition", FAILING_ON_THE_HIDDEN)
+async def test_a_call_never_sees_a_hidden_row(provider: Provider, condition: str) -> None:
+    server = await serving(provider.make(HELD), {**READ, "select": "cat = 'y'"})  # type: ignore[dict-item]
+    async with server.session() as s:
+        found = await s.query(f"SELECT id FROM d.main.items WHERE {condition} ORDER BY id")
+    assert rows_of(found) == FAILING_ON_THE_HIDDEN[condition]
+
+
+@pytest.mark.parametrize("condition", FAILING_ON_THE_HIDDEN)
+async def test_a_call_never_sees_a_hidden_row_in_duckdb(tmp_path: Path, condition: str) -> None:
+    boot = tmp_path / "boot.sql"
+    boot.write_text(
+        "CREATE TABLE main.items (id BIGINT, name VARCHAR, price DOUBLE, cat VARCHAR);"
+        "INSERT INTO main.items VALUES (1, 'HIDDEN', 1.0, 'x'), (2, '5', 2.0, 'y'), (3, '7', 3.0, 'y');"
+    )
+    server = Server()
+    server.add("d", DuckDB(sql=boot).provider(grants={"main.items": {"select": "cat = 'y'"}}))
+    await server.wait_until_open()
+    async with server.session() as s:
+        found = await s.query(f"SELECT id FROM d.main.items WHERE {condition} ORDER BY id")
+    assert rows_of(found) == FAILING_ON_THE_HIDDEN[condition]
+
+
+@pytest.mark.parametrize("condition", FAILING_ON_THE_HIDDEN)
+def test_a_client_call_never_sees_a_hidden_row(
+    provider: Provider, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, condition: str
+) -> None:
+    server.add("d", provider.make(HELD), grants={"main.items": {"select": "cat = 'y'"}})
+    client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k, catalog 'd')")
+    found = run_within(client, f"SELECT id FROM d.main.items WHERE {condition} ORDER BY id")
+    assert found == FAILING_ON_THE_HIDDEN[condition]
+
+
+@pytest.mark.parametrize("provider", ["functions"], indirect=True)
+@pytest.mark.parametrize("condition", FAILING_ON_THE_HIDDEN)
+async def test_each_condition_fails_on_the_hidden_row(provider: Provider, condition: str) -> None:
+    server = await serving(provider.make(HELD), READ)
+    async with server.session() as s:
+        with pytest.raises(ValueError):
+            await s.query(f"SELECT id FROM d.main.items WHERE {condition}")

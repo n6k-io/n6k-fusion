@@ -8,11 +8,14 @@ use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{CatalogProvider, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{Column, DFSchema, TableReference};
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::dml::InsertOp;
+use datafusion::sql::parser::{DFParserBuilder, Statement};
+use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Projection, WriteOp, col};
 
 use n6k_fusion_core::align::{aligned, aligned_expr};
@@ -54,15 +57,29 @@ impl Written {
     }
 }
 
-/// `sql`, one statement. `default` is the catalog of a name without one. Also the tables it reads, which the client may
-/// read.
-pub async fn plan(session: &Session, default: Option<&str>, sql: &str) -> Result<(Planned, Vec<Name>), LinkError> {
+/// The statements of `sql`, in the dialect they are planned in.
+pub fn statements(sql: &str) -> Result<Vec<Statement>, LinkError> {
+    let options = ConfigOptions::default();
+    let named = options.sql_parser.dialect;
+    let dialect = dialect_from_str(named)
+        .ok_or_else(|| LinkError::invalid_input(format!("the SQL dialect {named} is not known")))?;
+    let parser = DFParserBuilder::new(sql)
+        .with_dialect(dialect.as_ref())
+        .with_recursion_limit(options.sql_parser.recursion_limit.get())
+        .build()?;
+    Ok(parser.parse_statements()?.into())
+}
+
+/// `default` is the catalog of a name without one. Also the tables it reads, which the client may read.
+pub async fn plan(
+    session: &Session,
+    default: Option<&str>,
+    statement: Statement,
+) -> Result<(Planned, Vec<Name>), LinkError> {
     let mut state = session.context.state();
     let options = state.config_mut().options_mut();
     options.catalog.default_catalog = default.unwrap_or_default().to_owned();
     options.catalog.default_schema = SCHEMA.to_owned();
-    let dialect = state.config().options().sql_parser.dialect;
-    let statement = state.sql_to_statement(sql, &dialect)?;
     let mut named = Vec::new();
     let mut catalogs: HashMap<String, Arc<MemoryCatalogProvider>> = HashMap::new();
     for reference in state.resolve_table_references(&statement)? {
