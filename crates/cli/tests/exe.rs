@@ -542,3 +542,159 @@ async fn mcp(exe: &Exe, token: &str) {
     assert_eq!(answer["result"]["messages"][0]["content"]["text"], "Things of ann");
     assert!(ask(6, "prompts/get", json!({ "name": "lake_of" })).await["error"].is_object());
 }
+
+const BOOT: &str = "CREATE TABLE main.items (id BIGINT PRIMARY KEY, name VARCHAR, price DOUBLE, cat VARCHAR);
+                    INSERT INTO main.items VALUES (1, 'a', 1, 'x'), (2, 'b', 2, 'y');";
+
+fn duckdb_folder() -> Folder {
+    let connections = "sources: { lake: { duckdb: { sql: boot.sql } } }\ncatalogs: { a: lake }";
+    let folder = Folder::new(connections, "catalogs: { a: { tables: { '*': { select: true, insert: true } } } }");
+    folder.write("boot.sql", BOOT);
+    folder
+}
+
+/// The `--pg-addr` it serves at.
+fn pg_at(exe: &mut Exe) -> String {
+    exe.says("pg wire on ").rsplit(' ').next().unwrap().to_owned()
+}
+
+async fn pg(at: &str, password: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (host, port) = at.rsplit_once(':').unwrap();
+    let config = format!("host={host} port={port} user=ann dbname=n6k password='{password}'");
+    let (client, connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+/// Rows as text, and each statement's command tag count.
+fn said(messages: &[tokio_postgres::SimpleQueryMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => {
+                Some((0..row.len()).map(|i| row.get(i).unwrap_or("NULL")).collect::<Vec<_>>().join(","))
+            }
+            tokio_postgres::SimpleQueryMessage::CommandComplete(count) => Some(format!("#{count}")),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn ids(client: &tokio_postgres::Client) -> Vec<String> {
+    said(&client.simple_query("SELECT id FROM a.main.items ORDER BY id").await.unwrap())
+}
+
+#[test]
+fn pg_wire_runs_simple_queries() {
+    let folder = duckdb_folder();
+    let mut exe = folder.start(&["--no-auth", "--pg-addr", "127.0.0.1:0"]);
+    let at = pg_at(&mut exe);
+    run(async {
+        let client = pg(&at, "").await.unwrap();
+        let sql = "SELECT id, name FROM a.main.items ORDER BY id; INSERT INTO a.main.items VALUES (3, 'c', 3, 'x')";
+        assert_eq!(said(&client.simple_query(sql).await.unwrap()), ["1,a", "2,b", "#2", "#1"]);
+        // Outside BEGIN, each query is a transaction of its own.
+        assert_eq!(ids(&pg(&at, "").await.unwrap()).await, ["1", "2", "3", "#3"]);
+
+        client.simple_query("BEGIN; INSERT INTO a.main.items VALUES (4, 'd', 4, 'x')").await.unwrap();
+        client.simple_query("ROLLBACK").await.unwrap();
+        assert_eq!(ids(&client).await, ["1", "2", "3", "#3"]);
+
+        let failed =
+            client.simple_query("INSERT INTO a.main.items VALUES (5, 'e', 5, 'x'); SELECT * FROM a.main.nothing");
+        let error = failed.await.unwrap_err();
+        assert!(error.as_db_error().is_some(), "{error}");
+        // The query's transaction was rolled back, and the next begins anew.
+        assert_eq!(ids(&client).await, ["1", "2", "3", "#3"]);
+
+        client.simple_query("BEGIN").await.unwrap();
+        assert!(client.simple_query("SELECT * FROM a.main.nothing").await.is_err());
+        let aborted = client.simple_query("SELECT 1").await.unwrap_err();
+        assert!(format!("{aborted:?}").contains("rolled back"), "{aborted:?}");
+        client.simple_query("ROLLBACK").await.unwrap();
+        assert_eq!(said(&client.simple_query("SELECT 1").await.unwrap()), ["1", "#1"]);
+    });
+}
+
+#[test]
+fn pg_wire_takes_the_api_key_as_password() {
+    let folder = duckdb_folder();
+    let mut exe = folder.start(&["--api-key", "s3cret", "--pg-addr", "127.0.0.1:0"]);
+    let at = pg_at(&mut exe);
+    run(async {
+        assert!(pg(&at, "wrong").await.is_err());
+        assert_eq!(ids(&pg(&at, "s3cret").await.unwrap()).await, ["1", "2", "#2"]);
+    });
+}
+
+/// A pg wire message: its type, and what follows its length.
+async fn message(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let kind = stream.read_u8().await.unwrap();
+    let length = stream.read_u32().await.unwrap() as usize;
+    let mut body = vec![0; length - 4];
+    stream.read_exact(&mut body).await.unwrap();
+    (kind, body)
+}
+
+/// Signs in by OAUTHBEARER with `token`; then, if it may, how many rows `sql` gives.
+async fn bearer(at: &str, token: &str, sql: &str) -> Result<usize, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = TcpStream::connect(at).await.unwrap();
+    let mut startup = 196_608u32.to_be_bytes().to_vec();
+    startup.extend(b"user\0ann\0database\0n6k\0\0");
+    let mut sent = ((startup.len() + 4) as u32).to_be_bytes().to_vec();
+    sent.extend(startup);
+    stream.write_all(&sent).await.unwrap();
+    let (kind, body) = message(&mut stream).await;
+    assert_eq!((kind, &body[..4]), (b'R', &10u32.to_be_bytes()[..]), "AuthenticationSASL");
+    assert!(String::from_utf8_lossy(&body).contains("OAUTHBEARER"));
+    let initial = format!("n,,\x01auth=Bearer {token}\x01\x01");
+    let mut response = b"OAUTHBEARER\0".to_vec();
+    response.extend((initial.len() as u32).to_be_bytes());
+    response.extend(initial.as_bytes());
+    let mut sent = vec![b'p'];
+    sent.extend(((response.len() + 4) as u32).to_be_bytes());
+    sent.extend(response);
+    stream.write_all(&sent).await.unwrap();
+    loop {
+        match message(&mut stream).await {
+            (b'E', body) => return Err(String::from_utf8_lossy(&body).into_owned()),
+            (b'Z', _) => break,
+            _ => {}
+        }
+    }
+    let mut query = vec![b'Q'];
+    query.extend(((sql.len() + 5) as u32).to_be_bytes());
+    query.extend(sql.as_bytes());
+    query.push(0);
+    stream.write_all(&query).await.unwrap();
+    let mut rows = 0;
+    loop {
+        match message(&mut stream).await {
+            (b'D', _) => rows += 1,
+            (b'E', body) => return Err(String::from_utf8_lossy(&body).into_owned()),
+            (b'Z', _) => return Ok(rows),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn pg_wire_takes_an_oidc_token_by_oauthbearer() {
+    let perms = "catalogs: { lake: { tables: { items: { select: cat = $tenant } } } }";
+    run(async {
+        let issuer = issuer().await;
+        let folder = Folder::new(FILES, perms);
+        let mut exe =
+            folder.start(&["--oidc-issuer-url", &issuer, "--oidc-audience", "us", "--pg-addr", "127.0.0.1:0"]);
+        let at = pg_at(&mut exe);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let claims = json!({ "iss": issuer, "aud": "us", "exp": now + 600, "sub": "ann", "tenant": "x" });
+        let header = Header { kid: Some("one".to_owned()), ..Header::new(Algorithm::ES256) };
+        let token = encode(&header, &claims, &key(include_bytes!("keys/issuer.pem"))).unwrap();
+        assert_eq!(bearer(&at, &token, "SELECT id FROM lake.main.items").await, Ok(2));
+        let other = encode(&header, &claims, &key(include_bytes!("keys/other.pem"))).unwrap();
+        assert!(bearer(&at, &other, "SELECT 1").await.is_err());
+    });
+}

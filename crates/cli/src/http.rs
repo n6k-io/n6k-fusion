@@ -26,6 +26,8 @@ pub struct Web {
     pub connected: Arc<AtomicUsize>,
     /// RFC 9728's, for those that sign in by OIDC.
     pub resource: Option<Value>,
+    /// Where `--pg-addr` listens.
+    pub pg_port: Option<u16>,
 }
 
 pub fn router(web: Arc<Web>) -> Router {
@@ -57,7 +59,11 @@ impl Web {
 }
 
 async fn auth(State(web): State<Arc<Web>>, headers: HeaderMap) -> Response {
-    web.public(&headers, json!({ "mode": web.host.auth.mode() }))
+    let mut told = json!({ "mode": web.host.auth.mode() });
+    if let Some(port) = web.pg_port {
+        told["pg_port"] = port.into();
+    }
+    web.public(&headers, told)
 }
 
 async fn resource(State(web): State<Arc<Web>>, headers: HeaderMap) -> Response {
@@ -67,7 +73,8 @@ async fn resource(State(web): State<Arc<Web>>, headers: HeaderMap) -> Response {
     }
 }
 
-struct Connected(Arc<AtomicUsize>);
+/// Counts a client until it leaves.
+pub struct Connected(pub Arc<AtomicUsize>);
 
 impl Drop for Connected {
     fn drop(&mut self) {

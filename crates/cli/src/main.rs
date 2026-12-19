@@ -6,6 +6,7 @@ mod http;
 mod kinds;
 mod login;
 mod mcp;
+mod pg;
 mod socket;
 mod sql;
 mod whats_next;
@@ -58,6 +59,10 @@ struct Flags {
     /// Address to listen on [default: :8080, or :$PORT]
     #[arg(long, value_name = "HOST:PORT")]
     addr: Option<String>,
+
+    /// Address to serve Postgres's wire protocol on, for psql and its kind [default: not served]
+    #[arg(long, value_name = "HOST:PORT")]
+    pg_addr: Option<String>,
 
     /// Token that clients must present
     #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
@@ -436,6 +441,11 @@ async fn run(flags: Flags) -> Result<(), String> {
     }
     let listener = bound(flags.addr.as_deref()).await?;
     let at = listener.local_addr().map_err(|e| e.to_string())?;
+    let pg_listener = match &flags.pg_addr {
+        Some(addr) => Some(bound(Some(addr)).await?),
+        None => None,
+    };
+    let pg_at = pg_listener.as_ref().map(TcpListener::local_addr).transpose().map_err(|e| e.to_string())?;
 
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
     let served = Arc::new(Served::within(memory, flags.idle_transaction_timeout, Events::default()));
@@ -446,12 +456,14 @@ async fn run(flags: Flags) -> Result<(), String> {
 
     let (close, mut closing) = watch::channel(false);
     let connected = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(Host { served, catalogs: Arc::clone(&catalogs), auth, closing: closing.clone() });
     let web = Web {
-        host: Arc::new(Host { served, catalogs: Arc::clone(&catalogs), auth, closing: closing.clone() }),
+        host: Arc::clone(&host),
         origins,
         max_connections: flags.max_connections,
         connected: Arc::clone(&connected),
         resource: resource(&flags),
+        pg_port: pg_at.map(|at| at.port()),
     };
     let signs_in = resource(&flags).is_some();
     let service = http::router(Arc::new(web)).into_make_service_with_connect_info::<SocketAddr>();
@@ -460,6 +472,10 @@ async fn run(flags: Flags) -> Result<(), String> {
     });
     let mut serving = tokio::spawn(async move { serving.await });
     info!("listening on {at}");
+    if let (Some(listener), Some(pg_at)) = (pg_listener, pg_at) {
+        tokio::spawn(pg::serve(listener, host, Arc::clone(&connected), flags.max_connections));
+        info!("pg wire on {pg_at}");
+    }
     eprint!("{}", attach_with(&dialable(at), &names, signs_in));
 
     let stopped_by = tokio::select! {

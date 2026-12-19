@@ -57,6 +57,13 @@ impl Auth {
         }
     }
 
+    pub fn issuer(&self) -> Option<&str> {
+        match self {
+            Self::Oidc(oidc) => Some(&oidc.issuer),
+            Self::None | Self::ApiKey(_) => None,
+        }
+    }
+
     /// Reads what it takes to tell who a client is.
     pub async fn ready(&self) -> Result<(), String> {
         match self {
