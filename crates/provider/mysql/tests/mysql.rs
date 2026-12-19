@@ -1,4 +1,4 @@
-//! Needs a MySQL on localhost that `root` signs in to without a password.
+//! Needs the MySQL of `N6K_FUSION_MYSQL_URL`, or one on localhost that `root` signs in to without a password.
 
 use std::sync::Arc;
 
@@ -18,13 +18,15 @@ use n6k_fusion_testing::memory::{Row, SECRET};
 use n6k_fusion_testing::run;
 use tokio::sync::{Mutex, MutexGuard};
 
-const URL: &str = "mysql://root@localhost:3306";
+fn url() -> String {
+    std::env::var("N6K_FUSION_MYSQL_URL").unwrap_or_else(|_| "mysql://root@localhost:3306".to_owned())
+}
 
 /// Every test uses the same database.
 static TABLES: Mutex<()> = Mutex::const_new(());
 
 async fn admin() -> Conn {
-    Conn::new(Opts::from_url(URL).unwrap()).await.expect("these tests need a MySQL on localhost")
+    Conn::new(Opts::from_url(&url()).unwrap()).await.expect("these tests need a MySQL on localhost")
 }
 
 /// `sql` run in a fresh `main`, and it opened with `tables` of it.
@@ -35,7 +37,7 @@ async fn made(sql: &str, tables: &[&str]) -> (Conn, MySqlDatabase, MutexGuard<'s
     admin.query_drop(reset).await.unwrap();
     admin.query_drop(sql).await.unwrap();
     let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
-    (admin, MySqlDatabase::connect(URL, Some(tables)).await.unwrap(), alone)
+    (admin, MySqlDatabase::connect(&url(), Some(tables)).await.unwrap(), alone)
 }
 
 struct InMySql {

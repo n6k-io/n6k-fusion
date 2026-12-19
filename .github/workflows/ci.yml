@@ -70,6 +70,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: ./.github/actions/postgres
+      - uses: ./.github/actions/mysql
       # `extension-module` leaves Python's symbols undefined, which Linux will not link into a test binary.
       - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python
       - uses: astral-sh/setup-uv@v10.4.2
@@ -128,8 +129,8 @@ jobs:
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: Swatinem/rust-cache@v2.9.3
-      # The Postgres action only works on Linux.
-      - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python --exclude n6k-fusion-provider-postgres
+      # The Postgres and MySQL actions only work on Linux.
+      - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python --exclude n6k-fusion-provider-postgres --exclude n6k-fusion-provider-mysql
       - run: uv sync --locked --no-default-groups
       - run: uv run --no-sync python scripts/smoke.py
 
