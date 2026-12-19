@@ -36,10 +36,11 @@ use crate::socket::Host;
 /// Planning recurses into a client's plan, as in `crates/py`.
 const WORKER_STACK: usize = 64 * 1024 * 1024;
 const GRACE: Duration = Duration::from_secs(10);
+const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("N6K_FUSION_BUILD"), ")");
 
 /// Serve Postgres, files and other n6k servers to n6k clients.
 #[derive(Parser)]
-#[command(name = "n6k-fusion", version, subcommand_negates_reqs = true)]
+#[command(name = "n6k-fusion", version, long_version = LONG_VERSION, subcommand_negates_reqs = true)]
 struct Flags {
     #[command(subcommand)]
     command: Option<Command>,

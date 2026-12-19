@@ -7,6 +7,8 @@ use mysql_async::prelude::Queryable;
 use n6k_fusion_core::types::{self, Columns, Type};
 use n6k_fusion_sql::Served;
 
+use super::of_mysql;
+
 /// Databases of MySQL's own.
 const SYSTEM: &str = "'mysql', 'sys', 'information_schema', 'performance_schema'";
 
@@ -50,29 +52,6 @@ pub fn served(columns: &[Column]) -> Columns {
     Columns::new(columns.iter().map(column).collect())
 }
 
-/// What a column of `data_type` (`int`), as `column_type` (`int unsigned`) has it, is served as.
-fn type_of(data_type: &str, column_type: &str, precision: Option<u64>, scale: Option<u64>) -> Option<Type> {
-    let unsigned = column_type.contains("unsigned");
-    let int = |signed: &str| Some(if unsigned { format!("U{signed}") } else { signed.to_owned() });
-    let name = match data_type {
-        "tinyint" => int("TINYINT")?,
-        "smallint" | "year" => int("SMALLINT")?,
-        "mediumint" | "int" => int("INTEGER")?,
-        "bigint" => int("BIGINT")?,
-        "float" => "FLOAT".to_owned(),
-        "double" => "DOUBLE".to_owned(),
-        "decimal" => format!("DECIMAL({},{})", precision?, scale?),
-        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" => "VARCHAR".to_owned(),
-        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => "BLOB".to_owned(),
-        "date" => "DATE".to_owned(),
-        "datetime" => "TIMESTAMP".to_owned(),
-        "timestamp" => "TIMESTAMPTZ".to_owned(),
-        "json" => "JSON".to_owned(),
-        _ => return None,
-    };
-    name.parse().ok()
-}
-
 pub struct Described {
     pub schema: String,
     pub name: String,
@@ -93,7 +72,7 @@ pub async fn describe(conn: &mut Conn) -> mysql_async::Result<Vec<Described>> {
         ))
         .await?;
     for (schema, name, column, data_type, column_type, precision, scale, nullable) in columns {
-        let parsed = type_of(&data_type, &column_type, precision, scale);
+        let parsed = of_mysql(&data_type, &column_type, precision, scale);
         let column = Column {
             name: column,
             is_supported: parsed.is_some(),

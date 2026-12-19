@@ -19,6 +19,24 @@ env:
   PROTOC_VERSION: "34.1"
 
 jobs:
+  version-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: |
+          py="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          rs="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [ "$py" != "$rs" ]; then
+            echo "::error::pyproject version $py does not match Cargo version $rs"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$py")" ]; then
+            echo "::error::tag v$py already exists. Bump the version."
+            exit 1
+          fi
+
   rust-lint:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -210,7 +228,7 @@ jobs:
 
       - name: Archive
         run: |
-          version="$(target/release/n6k-fusion --version)"
+          version="$(target/release/n6k-fusion -V)"
           name="n6k-fusion-v${version#n6k-fusion }-${{ matrix.name }}"
           mkdir -p "dist/$name"
           cp target/release/n6k-fusion LICENSE "dist/$name/"

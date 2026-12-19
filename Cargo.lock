@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-cli"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3734,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-core"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -3749,7 +3749,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-crossing"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3770,7 +3770,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-executor-datafusion"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "datafusion",
  "datafusion-federation",
@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-duckdb"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -3796,7 +3796,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-files"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-mysql"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-n6k"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -3858,7 +3858,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-postgres"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -3880,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-python"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3896,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-py"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "log",
  "n6k-fusion-core",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-sql"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "datafusion",
  "futures",
@@ -3923,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-testing"
-version = "0.0.1"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "datafusion",

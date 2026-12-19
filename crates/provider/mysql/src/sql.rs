@@ -21,7 +21,7 @@ use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
     CharacterLengthStyle, DateFieldExtractStyle, Dialect as Unparsing, DistinctFromStyle, IntervalStyle, MySqlDialect,
 };
-use n6k_fusion_core::types::{Columns, Int, Type};
+use n6k_fusion_core::types::{Columns, Type};
 use n6k_fusion_sql::{Dialect, quoted, unsupported};
 
 use crate::types::{self, Column as MyColumn};
@@ -125,20 +125,6 @@ impl Unparsing for Unparsed {
 
 static UNPARSER: Unparsed = Unparsed(MySqlDialect {});
 
-/// What MySQL's `CAST` calls `of`.
-fn cast_name(of: &Type) -> Option<String> {
-    Some(match of {
-        Type::Text => "CHAR".to_owned(),
-        Type::Int(Int::I8 | Int::I16 | Int::I32 | Int::I64) => "SIGNED".to_owned(),
-        Type::Int(Int::U8 | Int::U16 | Int::U32 | Int::U64) => "UNSIGNED".to_owned(),
-        Type::Float(_) => "DOUBLE".to_owned(),
-        Type::Decimal(_) => of.to_string(),
-        Type::Date => "DATE".to_owned(),
-        Type::Timestamp(_) | Type::TimestampTz => "DATETIME(6)".to_owned(),
-        _ => return None,
-    })
-}
-
 impl Dialect for My {
     type Column = MyColumn;
     const NAME: &'static str = "mysql";
@@ -158,19 +144,7 @@ impl Dialect for My {
     }
 
     fn has(of: &Type) -> bool {
-        matches!(
-            of,
-            Type::Boolean
-                | Type::Int(_)
-                | Type::Float(_)
-                | Type::Decimal(_)
-                | Type::Text
-                | Type::Binary
-                | Type::Date
-                | Type::Timestamp(_)
-                | Type::TimestampTz
-                | Type::Json
-        )
+        types::has(of)
     }
 
     fn null_or_empty(column: &str) -> String {
@@ -183,7 +157,7 @@ impl Dialect for My {
     }
 
     fn assigned(value: &str, column: &MyColumn) -> String {
-        match cast_name(&column.data_type) {
+        match types::cast_as(&column.data_type) {
             Some(name) => format!("CAST({value} AS {name})"),
             None => value.to_owned(),
         }
@@ -198,7 +172,7 @@ impl Dialect for My {
     }
 
     fn cast(input: &Expr, to: &Type, _raw: Option<&Column>) -> Result<Transformed<Expr>> {
-        let Some(name) = cast_name(to) else {
+        let Some(name) = types::cast_as(to) else {
             return unsupported::<Self, _>(format!("a cast to {to}"));
         };
         let call = ScalarUDF::new_from_impl(MyCast::new()).call(vec![input.clone(), lit(name)]);
@@ -213,10 +187,10 @@ impl Dialect for My {
             None => field,
         };
         let of = Type::try_from(&field).ok();
-        if let Some(Type::Boolean | Type::Int(_) | Type::Float(_) | Type::Decimal(_) | Type::Text) = &of {
+        if of.as_ref().is_some_and(types::literal_as_is) {
             return Ok(Transformed::no(Expr::Literal(value, metadata)));
         }
-        let cast = of.and_then(|of| Some((of.write_constant(&value.to_array().ok()?)?, cast_name(&of)?)));
+        let cast = of.and_then(|of| Some((of.write_constant(&value.to_array().ok()?)?, types::cast_as(&of)?)));
         match cast {
             Some((text, name)) => {
                 // The session's time zone is UTC.
