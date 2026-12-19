@@ -16,6 +16,8 @@ const NAMED: &[(&str, &[&str])] = &[
     // A column read as text is cast to text.
     ("core/src/unsupported.rs", &["Text"]),
     ("crossing/src/connection/request.rs", &["Text"]),
+    // A Postgres client is sent each labelled value as text.
+    ("cli/src/pg.rs", &["Text"]),
     // The rows a write answers with have a text column of what it did.
     ("provider/n6k/src/write.rs", &["Text"]),
     // A remote's double may not hold all a numeric's digits.

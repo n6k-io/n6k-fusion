@@ -19,6 +19,7 @@ use futures::TryStreamExt;
 use crate::connector::{Connector, postgres_error};
 use crate::sql::to_sql;
 use crate::transaction::{Transaction, stream};
+pub use crate::types::pg_type;
 use crate::types::{Described, PRIVILEGES, Tables, describe};
 pub use crate::watch::{CHANNEL, Changes, TRIGGER, WatchError};
 use crate::write::Writer;

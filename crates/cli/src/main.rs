@@ -6,6 +6,7 @@ mod http;
 mod kinds;
 mod login;
 mod mcp;
+mod pg;
 mod socket;
 mod sql;
 mod whats_next;
@@ -58,6 +59,10 @@ struct Flags {
     /// Address to listen on [default: :8080, or :$PORT]
     #[arg(long, value_name = "HOST:PORT")]
     addr: Option<String>,
+
+    /// Address to serve Postgres's wire protocol on, for psql and its kind [default: not served]
+    #[arg(long, value_name = "HOST:PORT")]
+    pg_addr: Option<String>,
 
     /// Token that clients must present
     #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
@@ -152,6 +157,20 @@ enum Command {
         /// For a server that takes an API key
         #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
+    },
+    /// Open psql on a running server's pg wire, signing in as its users do
+    Psql {
+        /// The server, as host:port, n6k://host:port or n6ks://host:port
+        #[arg(long, value_name = "URL")]
+        server: String,
+
+        /// For a server that takes an API key: given to psql as its password
+        #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+
+        /// Print psql's connection string, and run nothing
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -287,6 +306,17 @@ fn main() -> ExitCode {
                 })
                 .await
             }
+            Some(Command::Psql { server, api_key, print }) => {
+                tokio::spawn(async move {
+                    let told = sql::psql_of(&sql::n6k_url(&server)).await?;
+                    match print {
+                        true => println!("{told}"),
+                        false => psql(&told, api_key.as_deref())?,
+                    }
+                    Ok(())
+                })
+                .await
+            }
             Some(Command::Auth(AuthCommand::Login { server, duckdb, redirect })) => {
                 tokio::spawn(auth_login(server, duckdb, redirect, env_file)).await
             }
@@ -415,6 +445,26 @@ async fn auth_login(server: String, duckdb: bool, redirect: Redirect, env_file: 
     Ok(())
 }
 
+/// Becomes psql, where it can.
+fn psql(connection: &str, password: Option<&str>) -> Result<(), String> {
+    let mut command = std::process::Command::new("psql");
+    command.arg(connection);
+    if let Some(password) = password {
+        command.env("PGPASSWORD", password);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!("psql: {}", command.exec()))
+    }
+    #[cfg(not(unix))]
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("psql: {status}")),
+        Err(why) => Err(format!("psql: {why}")),
+    }
+}
+
 async fn run(flags: Flags) -> Result<(), String> {
     let (auth, origins) = (auth(&flags)?, origins(&flags)?);
     let knows_clients = matches!(auth, Auth::Oidc(_));
@@ -436,6 +486,11 @@ async fn run(flags: Flags) -> Result<(), String> {
     }
     let listener = bound(flags.addr.as_deref()).await?;
     let at = listener.local_addr().map_err(|e| e.to_string())?;
+    let pg_listener = match &flags.pg_addr {
+        Some(addr) => Some(bound(Some(addr)).await?),
+        None => None,
+    };
+    let pg_at = pg_listener.as_ref().map(TcpListener::local_addr).transpose().map_err(|e| e.to_string())?;
 
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
     let served = Arc::new(Served::within(memory, flags.idle_transaction_timeout, Events::default()));
@@ -446,12 +501,14 @@ async fn run(flags: Flags) -> Result<(), String> {
 
     let (close, mut closing) = watch::channel(false);
     let connected = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(Host { served, catalogs: Arc::clone(&catalogs), auth, closing: closing.clone() });
     let web = Web {
-        host: Arc::new(Host { served, catalogs: Arc::clone(&catalogs), auth, closing: closing.clone() }),
+        host: Arc::clone(&host),
         origins,
         max_connections: flags.max_connections,
         connected: Arc::clone(&connected),
         resource: resource(&flags),
+        pg_port: pg_at.map(|at| at.port()),
     };
     let signs_in = resource(&flags).is_some();
     let service = http::router(Arc::new(web)).into_make_service_with_connect_info::<SocketAddr>();
@@ -460,6 +517,10 @@ async fn run(flags: Flags) -> Result<(), String> {
     });
     let mut serving = tokio::spawn(async move { serving.await });
     info!("listening on {at}");
+    if let (Some(listener), Some(pg_at)) = (pg_listener, pg_at) {
+        tokio::spawn(pg::serve(listener, host, Arc::clone(&connected), flags.max_connections));
+        info!("pg wire on {pg_at}");
+    }
     eprint!("{}", attach_with(&dialable(at), &names, signs_in));
 
     let stopped_by = tokio::select! {
