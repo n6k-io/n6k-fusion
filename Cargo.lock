@@ -3810,6 +3810,7 @@ dependencies = [
  "datafusion",
  "futures",
  "n6k-fusion-core",
+ "n6k-fusion-executor-datafusion",
 ]
 
 [[package]]

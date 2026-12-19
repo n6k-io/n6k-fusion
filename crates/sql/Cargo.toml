@@ -8,3 +8,4 @@ license.workspace = true
 datafusion.workspace = true
 futures.workspace = true
 n6k-fusion-core.workspace = true
+n6k-fusion-executor-datafusion.workspace = true

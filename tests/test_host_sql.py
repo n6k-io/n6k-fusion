@@ -292,3 +292,28 @@ async def test_server_sql_runs_datafusion_functions() -> None:
     async with server.session() as s:
         assert rows_of(await s.query("SELECT sum(id) FROM d.main.items")) == [(6,)]
         assert rows_of(await s.query("SELECT power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2")) == [(0.0, True)]
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_a_call_postgres_lacks_runs_on_the_server(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session() as s:
+        assert rows_of(await s.query("SELECT id, iszero(price - 1.0) FROM d.main.items ORDER BY id")) == [
+            (1, True),
+            (2, False),
+            (3, False),
+        ]
+
+
+async def test_a_call_duckdb_lacks_runs_on_the_server(tmp_path: Path) -> None:
+    boot = tmp_path / "boot.sql"
+    boot.write_text("CREATE TABLE main.items AS SELECT range AS id, CAST(range AS DOUBLE) AS price FROM range(3);")
+    server = Server()
+    server.add("d", DuckDB(sql=boot).provider(grants={"main.items": READ}))
+    await server.wait_until_open()
+    async with server.session() as s:
+        assert rows_of(await s.query("SELECT id, iszero(price) FROM d.main.items ORDER BY id")) == [
+            (0, True),
+            (1, False),
+            (2, False),
+        ]

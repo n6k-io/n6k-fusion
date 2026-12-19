@@ -33,6 +33,7 @@ use n6k_fusion_core::split;
 use n6k_fusion_core::types::{Columns, Type, cast_call};
 use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{ROW_ID, SOURCE, TARGET, coerced};
+use n6k_fusion_executor_datafusion::functions::undeclared;
 
 /// A column of a table, as a `Dialect` describes it.
 pub trait Served {
@@ -62,6 +63,9 @@ pub trait Dialect: 'static {
     fn served(columns: &[Self::Column]) -> Columns;
     /// Whether the database reads and writes values of `of` as they are.
     fn has(of: &Type) -> bool;
+    /// Whether it computes `name(args)` as fusion does, by DataFusion's name. A plan that calls another is not written,
+    /// so its rows are read and the call computed after.
+    fn has_function(name: &str, args: &[Type]) -> bool;
     /// `NULL` where `column` is, and an empty text where it is not.
     fn null_or_empty(column: &str) -> String;
     /// A column of the row called `table`, as it is served.
@@ -94,10 +98,26 @@ pub fn to_sql<D: Dialect>(plan: &LogicalPlan, tables: &Tables<D::Column>) -> Res
 }
 
 pub fn relation<D: Dialect>(plan: &LogicalPlan, tables: &Tables<D::Column>) -> Result<Relation> {
+    refuse_unlisted_calls::<D>(plan)?;
     let fence = plan_can_fail(plan, &|scan| reading_can_fail(tables, scan))?;
     let mut renderer = SqlRenderer::<D> { tables, relations: 0, fence };
     let relation = renderer.relation(plan)?;
     Ok(relation.served::<D>(&renderer.next_alias()))
+}
+
+fn refuse_unlisted_calls<D: Dialect>(plan: &LogicalPlan) -> Result<()> {
+    let mut found = None;
+    plan.apply_with_subqueries(|node| {
+        let mut schema = DFSchema::empty();
+        for input in node.inputs() {
+            schema.merge(input.schema());
+        }
+        node.apply_expressions(|expr| {
+            found = undeclared(expr, &schema, D::has_function)?;
+            Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    })?;
+    found.map_or(Ok(()), |call| unsupported::<D, _>(format!("the function {call}")))
 }
 
 pub fn columns_of<'a, C>(tables: &'a Tables<C>, name: &TableReference) -> Result<&'a Vec<C>> {
@@ -563,7 +583,14 @@ impl<'a, D: Dialect> Scope<'a, D> {
     }
 
     pub fn expr(&self, expr: &Expr) -> Result<String> {
-        render::<D>(coerced(expr.clone(), &self.schema)?, &self.columns)
+        let expr = coerced(expr.clone(), &self.schema)?;
+        // Refused, not computed elsewhere: a write runs whole in the database. To remove: compute such a value in
+        // DataFusion over the rows the write reaches, and hand the database a write from that source of rows
+        // (`write::Source::Rows`), as an `UPDATE … FROM` arrives on the wire.
+        if let Some(call) = undeclared(&expr, &self.schema, D::has_function)? {
+            return unsupported::<D, _>(format!("the function {call}"));
+        }
+        render::<D>(expr, &self.columns)
     }
 
     pub fn can_fail(&self, expr: &Expr) -> Result<bool> {
