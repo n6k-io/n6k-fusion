@@ -193,7 +193,8 @@ fn either(words: &[String]) -> String {
 mod tests {
     use super::*;
 
-    const CONNECTIONS_GIVEN: [&str; 10] = [
+    const CONNECTIONS_GIVEN: [&str; 11] = [
+        "catalogs: { a: { mysql: 'mysql://u:${PW}@h:3306' } }",
         "catalogs: { a: { duckdb: a.duckdb } }",
         "sources: { lake: { duckdb: { sql: boot.sql, read_only: true, secrets: { s: { type: s3, key_id: '${PW}' } } } } }\n\
          catalogs: { a: lake, b: lake.other }",
@@ -256,7 +257,7 @@ catalogs:
                 "catalogs.a.files.t.path is missing",
                 "catalogs.b.postgres.user is missing",
                 "catalogs.b: \"files\" is not one of postgres, schema_refresh, max_downtime",
-                "catalogs.c must have one of postgres, files, n6k or duckdb",
+                "catalogs.c must have one of postgres, files, n6k, duckdb or mysql",
                 "catalogs.d: \"schema_refresh\" is not one of n6k, max_downtime",
                 "catalogs.e must be a mapping",
             ]

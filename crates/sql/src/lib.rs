@@ -83,6 +83,26 @@ pub trait Dialect: 'static {
     fn quote_value(value: &mut ValueWithSpan) -> ControlFlow<String>;
     /// `value`, as `column` takes it.
     fn assigned(value: &str, column: &Self::Column) -> String;
+    /// Whether it takes a `FULL JOIN`.
+    const FULL_JOIN: bool = true;
+    /// What follows a query to return `fetch` rows, or all, after the first `skip`.
+    fn limit(fetch: Option<usize>, skip: usize) -> String {
+        let mut sql = fetch.map(|fetch| format!(" LIMIT {fetch}")).unwrap_or_default();
+        if skip > 0 {
+            sql += &format!(" OFFSET {skip}");
+        }
+        sql
+    }
+    /// What follows a query that is to be run apart from what reads it.
+    fn fence() -> &'static str {
+        " OFFSET 0"
+    }
+    /// An `ORDER BY` key.
+    fn sort_key(expr: &str, asc: bool, nulls_first: bool) -> String {
+        let direction = if asc { "ASC" } else { "DESC" };
+        let nulls = if nulls_first { "FIRST" } else { "LAST" };
+        format!("{expr} {direction} NULLS {nulls}")
+    }
     /// What the unparser wrote, where the database needs it otherwise.
     fn rewritten(_expr: &SqlExpr) -> Option<Result<SqlExpr, String>> {
         None
@@ -269,29 +289,23 @@ impl<D: Dialect> SqlRenderer<'_, D> {
                 let mut keys = Vec::new();
                 for key in &sort.expr {
                     let expr = self.item(&key.expr, &mut from)?;
-                    let direction = if key.asc { "ASC" } else { "DESC" };
-                    let nulls = if key.nulls_first { "FIRST" } else { "LAST" };
-                    keys.push(format!("{expr} {direction} NULLS {nulls}"));
+                    keys.push(D::sort_key(&expr, key.asc, key.nulls_first));
                 }
                 let mut sql = format!("{} FROM {} ORDER BY {}", select(&from.all()), from.sql, keys.join(", "));
-                if let Some(fetch) = sort.fetch {
-                    sql += &format!(" LIMIT {fetch}");
-                }
+                sql += &D::limit(sort.fetch, 0);
                 Ok(Relation::of(sql, from.raw()))
             }
             LogicalPlan::Limit(limit) => {
                 let from = self.aliased_subquery(&limit.input)?;
-                let mut sql = format!("{} FROM {}", select(&from.all()), from.sql);
-                match limit.get_fetch_type()? {
-                    FetchType::Literal(Some(fetch)) => sql += &format!(" LIMIT {fetch}"),
-                    FetchType::Literal(None) => {}
+                let fetch = match limit.get_fetch_type()? {
+                    FetchType::Literal(fetch) => fetch,
                     FetchType::UnsupportedExpr => return unsupported::<D, _>("a computed LIMIT"),
-                }
-                match limit.get_skip_type()? {
-                    SkipType::Literal(0) => {}
-                    SkipType::Literal(skip) => sql += &format!(" OFFSET {skip}"),
+                };
+                let skip = match limit.get_skip_type()? {
+                    SkipType::Literal(skip) => skip,
                     SkipType::UnsupportedExpr => return unsupported::<D, _>("a computed OFFSET"),
-                }
+                };
+                let sql = format!("{} FROM {}{}", select(&from.all()), from.sql, D::limit(fetch, skip));
                 Ok(Relation::of(sql, from.raw()))
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
@@ -347,7 +361,7 @@ impl<D: Dialect> SqlRenderer<'_, D> {
             LogicalPlan::Join(join) => self.join(join),
             LogicalPlan::Extension(node) if let Some(fence) = Fence::of(node) => {
                 let from = self.aliased_subquery(&fence.input)?;
-                Ok(Relation::of(format!("{} FROM {} OFFSET 0", select(&from.all()), from.sql), from.raw()))
+                Ok(Relation::of(format!("{} FROM {}{}", select(&from.all()), from.sql, D::fence()), from.raw()))
             }
             other => unsupported::<D, _>(format!("a {} node", other.display())),
         }
@@ -395,7 +409,7 @@ impl<D: Dialect> SqlRenderer<'_, D> {
         );
         if let Some(visible) = visible {
             let visible = row_expression::<D>(&typed(visible, D::served(served).arrow())?, &table, served)?;
-            let fence = if self.fence { " OFFSET 0" } else { "" };
+            let fence = if self.fence { D::fence() } else { "" };
             read += &format!(" WHERE {visible}{fence}");
         }
         if scan.filters.is_empty() && scan.fetch.is_none() && scan.skip.is_none() {
@@ -407,12 +421,7 @@ impl<D: Dialect> SqlRenderer<'_, D> {
         if !filters.is_empty() {
             sql += &format!(" WHERE {filters}");
         }
-        if let Some(fetch) = scan.fetch {
-            sql += &format!(" LIMIT {fetch}");
-        }
-        if let Some(skip) = scan.skip {
-            sql += &format!(" OFFSET {skip}");
-        }
+        sql += &D::limit(scan.fetch, scan.skip.unwrap_or(0));
         Ok(Relation::of(sql, from.raw()[..projected].to_vec()))
     }
 
@@ -465,6 +474,9 @@ impl<D: Dialect> SqlRenderer<'_, D> {
         };
         let sql = match join.join_type {
             JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                if join.join_type == JoinType::Full && !D::FULL_JOIN {
+                    return unsupported::<D, _>("a FULL JOIN");
+                }
                 if join.join_type == JoinType::Full && join.on.is_empty() {
                     return unsupported::<D, _>("a FULL JOIN without an equality");
                 }

@@ -1,0 +1,21 @@
+[package]
+name = "n6k-fusion-provider-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+log.workspace = true
+mysql_async = { version = "0.37", default-features = false, features = ["minimal", "native-tls-tls"] }
+n6k-fusion-core.workspace = true
+n6k-fusion-executor-datafusion.workspace = true
+n6k-fusion-sql.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+n6k-fusion-crossing.workspace = true
+n6k-fusion-testing.workspace = true
+tokio = { workspace = true, features = ["macros"] }

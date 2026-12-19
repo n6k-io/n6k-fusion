@@ -1,0 +1,10 @@
+name: MySQL
+description: The runner's MySQL on localhost:3306, its URL in N6K_FUSION_MYSQL_URL
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo systemctl start mysql.service
+        echo "N6K_FUSION_MYSQL_URL=mysql://root:root@localhost:3306" >> "$GITHUB_ENV"
