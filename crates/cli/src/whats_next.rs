@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use crate::{Flags, catalogs, config, given, run};
 
 const AGENT: &str = "\
-You are setting up an n6k-fusion server with the user, in this folder. After each step, run
-`n6k-fusion whats-next --agent` again, until it says Done.
+You are setting up an n6k-fusion server with the user. After each step, run `n6k-fusion whats-next --agent` again,
+until it says Done.
 - Be brief. Ask one short question at a time, in plain words. Don't repeat options from --help or the schemas.
 - Learn fields and flags from `n6k-fusion <command> --help`, `n6k-fusion schema connections` and
   `n6k-fusion schema perms`. Don't guess them.
@@ -33,6 +33,14 @@ impl Step {
 fn connect() -> Step {
     Step::new(
         "\
+Setting up n6k-fusion takes three steps:
+
+1. connections.yml: the data to serve (databases, files, other n6k servers) and how to reach it
+2. sign-in: how users prove who they are (your company's single sign-on, a shared key, or none)
+3. perms.yml: what each user may see or change (which tables, and which rows)
+
+These go in one folder, with a .env of settings.
+---
 Create connections.yml: the data sources to serve.
 
 Run: n6k-fusion schema connections   to see its fields
@@ -41,7 +49,9 @@ Run: n6k-fusion inspect              to test the connections
 Add to .env: N6K_FUSION_CONNECTIONS=connections.yml
 ",
         "\
-Ask the user: What data do you want to connect?
+If you have not yet: tell the user the overview above, in these words, then ask which folder to set up in, and run
+whats-next again from that folder.
+Then ask the user: What data do you want to connect?
 Never ask for a secret's value: ask which environment variable holds it, and write ${NAME}.
 Show the user connections.yml before you write it, and wait for their approval.
 ",

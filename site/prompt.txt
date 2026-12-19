@@ -6,4 +6,4 @@ Install and set up the n6k-fusion server on this machine. Take responsibility fo
    `curl -fsSL https://n6k-io.github.io/n6k-fusion/get.sh | sh`
 
    It installs to `~/.local/bin`, or `$N6K_FUSION_BIN_DIR` if set. Make sure that directory is on PATH. Don't claim it is installed unless `n6k-fusion --version` succeeds.
-3. Ask me which folder to set up the server in, then run `n6k-fusion whats-next --agent` there and follow what it says.
+3. Run `n6k-fusion whats-next --agent` and follow it.
