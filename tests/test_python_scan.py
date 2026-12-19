@@ -143,6 +143,13 @@ def test_replace(server: Server, host: str) -> None:
 
 if TYPE_CHECKING:
 
+    def async_with_typed_rows() -> None:
+        async def scan(columns: list[str], filters: list[Filter]) -> dict[str, list[int]]:
+            return {"id": [1]}
+
+        PythonDatabase().table("people", scan, returns={"id": int}, scan=True)
+        PythonDatabase().table("people", returns={"id": int}, scan=True)(scan)
+
     def wrong_arity() -> None:
         PythonDatabase().table("people", lambda: ROWS, returns=PEOPLE, scan=True)  # type: ignore[call-overload]
 

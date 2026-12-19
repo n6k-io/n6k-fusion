@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal, NamedTuple, overload
 
 from n6k_fusion import _core
@@ -16,6 +16,7 @@ InsertFn = Callable[[Rows], object]
 UpdateFn = Callable[[Rows, list[str]], object]
 DeleteFn = Callable[[Rows], object]
 MergeFn = Callable[[Rows, Rows, list[str], Rows], object]
+ScanFn = Callable[[list[str], list[Filter]], object]
 
 
 class _Unopened(NamedTuple):
@@ -107,10 +108,10 @@ class PythonDatabase(Provider):
     ) -> Callable[[Callable[[], R]], Table[R]]: ...
 
     @overload
-    def table[R](
+    def table(
         self,
         name: str,
-        fn: Callable[[list[str], list[Filter]], R | Awaitable[R]],
+        fn: ScanFn,
         *,
         returns: Any,
         primary_keys: Sequence[str] = (),
@@ -121,10 +122,10 @@ class PythonDatabase(Provider):
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
         replace: bool = False,
-    ) -> Table[R]: ...
+    ) -> Table[Any]: ...
 
     @overload
-    def table[R](
+    def table(
         self,
         name: str,
         fn: None = None,
@@ -138,7 +139,7 @@ class PythonDatabase(Provider):
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
         replace: bool = False,
-    ) -> Callable[[Callable[[list[str], list[Filter]], R | Awaitable[R]]], Table[R]]: ...
+    ) -> Callable[[ScanFn], Table[Any]]: ...
 
     def table(
         self,
