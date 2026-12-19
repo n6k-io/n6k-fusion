@@ -1,0 +1,9 @@
+Install and set up the n6k-fusion server on this machine. Take responsibility for diagnosing and resolving problems; don't stop at the first error or ask me to troubleshoot something you can inspect yourself.
+
+1. Check the platform. Releases exist for Linux x86_64 and aarch64 (glibc 2.36 or later) and macOS arm64.
+2. Install:
+
+   `curl -fsSL https://n6k-io.github.io/n6k-fusion/get.sh | sh`
+
+   It installs to `~/.local/bin`, or `$N6K_FUSION_BIN_DIR` if set. Make sure that directory is on PATH. Don't claim it is installed unless `n6k-fusion --version` succeeds.
+3. Ask me which folder to set up the server in, then run `n6k-fusion whats-next --agent` there and follow what it says.

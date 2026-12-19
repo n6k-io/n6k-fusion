@@ -65,16 +65,54 @@ pub async fn given(config: &Config) -> Givens {
 
 /// What each catalog's source has, before grants, and what is wrong with each that does not open.
 pub async fn described(connections: &BTreeMap<String, Connected>) -> (String, Vec<String>) {
+    each_opened(connections, describe).await
+}
+
+/// A perms.yml of every table and RPC that opens, none of them granted.
+pub async fn perms_template(connections: &BTreeMap<String, Connected>) -> (String, Vec<String>) {
+    let (grants, problems) = each_opened(connections, ungranted).await;
+    (format!("catalogs:\n{grants}"), problems)
+}
+
+async fn each_opened(
+    connections: &BTreeMap<String, Connected>,
+    write: fn(&mut String, &str, &dyn Database),
+) -> (String, Vec<String>) {
     let opening =
         connections.iter().map(async |(name, connected)| (name, open(name, &*connected.connection, None).await));
     let (mut out, mut problems) = (String::new(), Vec::new());
     for (name, opened) in join_all(opening).await {
         match opened {
-            Ok(opened) => describe(&mut out, name, &*opened.database),
+            Ok(opened) => write(&mut out, name, &*opened.database),
             Err(why) => problems.push(format!("{name}: {why}")),
         }
     }
     (out, problems)
+}
+
+fn ungranted(out: &mut String, name: &str, database: &dyn Database) {
+    let _ = writeln!(out, "  {}:\n    tables:", yaml_key(name));
+    let mut any = false;
+    for table in database.tables() {
+        let columns: Vec<String> = table.columns.iter().map(|c| format!("{} {}", c.name, c.data_type)).collect();
+        let _ = writeln!(out, "      # {}", columns.join(", "));
+        let _ =
+            writeln!(out, "      {}:\n        select: false", yaml_key(&format!("{}.{}", table.schema, table.name)));
+        any = true;
+    }
+    for (schema, rpc_name, _) in database.rpcs() {
+        let _ = writeln!(out, "      {}:\n        call: false", yaml_key(&format!("{schema}.{rpc_name}")));
+        any = true;
+    }
+    if !any {
+        let _ = writeln!(out, "      \"*\": {{}}");
+    }
+}
+
+fn yaml_key(key: &str) -> String {
+    let plain = key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        && key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if plain { key.to_owned() } else { serde_json::to_string(key).unwrap_or_default() }
 }
 
 pub fn describe(out: &mut String, name: &str, database: &dyn Database) {
