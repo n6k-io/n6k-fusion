@@ -1,13 +1,16 @@
 //! Walks plans for the calls in them: which the server's list (`n6k_fusion_core::functions`) lacks, and running those
 //! the list says run otherwise as it says.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use datafusion::arrow::datatypes::Field;
-use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
+use datafusion::common::{Column, DFSchema};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction, WindowFunctionDefinition};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator};
+use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Projection};
 
 use n6k_fusion_core::functions::listed;
 use n6k_fusion_core::types::Type;
@@ -16,7 +19,8 @@ fn types_of(args: &[Expr], schema: &DFSchema) -> Option<Vec<Type>> {
     args.iter().map(|a| Type::try_from(a.to_field(schema).ok()?.1.as_ref()).ok()).collect()
 }
 
-/// `plan` with each call whose arguments are to be cast first, cast: run as the list says it runs.
+/// `plan` with each call whose arguments are to be cast first, cast, and each aggregate whose answer is to be cast,
+/// cast after: run as the list says it runs.
 pub fn as_listed(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let mut schema = DFSchema::empty();
@@ -24,25 +28,50 @@ pub fn as_listed(plan: LogicalPlan) -> Result<LogicalPlan> {
             schema.merge(input.schema());
         }
         let names = NamePreserver::new(&node);
+        let mut returned = HashMap::new();
         let node = node.map_expressions(|expr| {
             let saved = names.save(&expr);
-            let cast = expr.transform_up(|e| cast_args(e, &schema))?;
-            Ok(cast.update_data(|e| saved.restore(e)))
+            let mut returns = None;
+            let cast = expr.transform_up(|e| cast_args(e, &schema, &mut returns))?;
+            let cast = cast.update_data(|e| saved.restore(e));
+            if let Some(of) = returns.filter(|_| matches!(cast.data.clone().unalias(), Expr::AggregateFunction(_))) {
+                returned.insert(cast.data.schema_name().to_string(), of);
+            }
+            Ok(cast)
         })?;
-        if node.transformed { node.data.recompute_schema().map(Transformed::yes) } else { Ok(node) }
+        if !node.transformed {
+            return Ok(node);
+        }
+        let node = node.data.recompute_schema()?;
+        if returned.is_empty() {
+            return Ok(Transformed::yes(node));
+        }
+        let columns = node.schema().iter().map(|(qualifier, field)| {
+            let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+            let Some(to) = returned.get(field.name()) else { return Ok(column) };
+            let from = Type::try_from(field.as_ref()).map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            Ok(to.cast(&from, column).alias_qualified(qualifier.cloned(), field.name()))
+        });
+        let columns = columns.collect::<Result<Vec<_>>>()?;
+        Projection::try_new(columns, Arc::new(node)).map(|p| Transformed::yes(LogicalPlan::Projection(p)))
     })
     .map(|t| t.data)
 }
 
-fn cast_args(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+/// `returns`: what the list says the call's answer is cast to, of the last call cast.
+fn cast_args(expr: Expr, schema: &DFSchema, returns: &mut Option<Type>) -> Result<Transformed<Expr>> {
     let (name, args) = match &expr {
         Expr::ScalarFunction(ScalarFunction { func, args }) => (func.name(), args),
         Expr::AggregateFunction(AggregateFunction { func, params }) => (func.name(), &params.args),
         _ => return Ok(Transformed::no(expr)),
     };
-    let Some(to) = types_of(args, schema).and_then(|types| listed(name, &types)?.cast_args.clone()) else {
+    let Some(function) = types_of(args, schema).and_then(|types| listed(name, &types)) else {
         return Ok(Transformed::no(expr));
     };
+    let Some(to) = function.cast_args.clone() else {
+        return Ok(Transformed::no(expr));
+    };
+    *returns = function.returns.clone();
     let cast = |args: Vec<Expr>| args.into_iter().map(|a| a.cast_to(&to, schema)).collect::<Result<Vec<_>>>();
     Ok(Transformed::yes(match expr {
         Expr::ScalarFunction(mut call) => {

@@ -268,6 +268,29 @@ mod tests {
     }
 
     #[test]
+    fn counts_a_scan_of_no_columns() {
+        let (connection, tables) = opened();
+        let schema = types::served(&tables[&("main".to_owned(), "items".to_owned())]).arrow().clone();
+        let source = Arc::new(LogicalTableSource::new(schema));
+        let none = LogicalPlanBuilder::scan(TableReference::partial("main", "items"), source, Some(vec![])).unwrap();
+        let counted = datafusion::functions_aggregate::expr_fn::count(lit(1));
+        let plan = none.aggregate(Vec::<Expr>::new(), [counted]).unwrap().build().unwrap();
+        assert_eq!(ints(&run(&connection, &tables, &plan), 0), [4]);
+    }
+
+    #[test]
+    fn typed_cast_reads_the_column_below() {
+        let (connection, tables) = opened();
+        let wide = Type::Decimal(n6k_fusion_core::types::Decimal::new(38, 0).unwrap());
+        let summed = sum(cast(col("id"), datafusion::arrow::datatypes::DataType::Decimal128(38, 0))).alias("s");
+        let aggregate = items(&tables).aggregate(Vec::<Expr>::new(), [summed]).unwrap();
+        let huge = Type::Int(n6k_fusion_core::types::Int::I128);
+        let plan = aggregate.project([huge.cast(&wide, col("s")).alias("s")]).unwrap().build().unwrap();
+        let found = run(&connection, &tables, &plan);
+        assert_eq!(datafusion::arrow::util::display::array_value_to_string(found[0].column(0), 0).unwrap(), "10");
+    }
+
+    #[test]
     fn plans_run_in_duckdb() {
         let (connection, tables) = opened();
         for (name, id) in [("it's", 1), ("a\\b", 2), ("$n6k0$", 3)] {
