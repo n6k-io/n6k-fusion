@@ -57,7 +57,7 @@
   "additionalProperties": false,
   "$defs": {
     "connection": {
-      "description": "Exactly one of postgres, files or n6k.",
+      "description": "Exactly one of postgres, files, n6k or duckdb.",
       "type": "object",
       "if": { "required": ["postgres"] },
       "then": {
@@ -91,7 +91,21 @@
             "additionalProperties": false
           },
           "else": {
-            "anyOf": [{ "required": ["postgres"] }, { "required": ["files"] }, { "required": ["n6k"] }]
+            "if": { "required": ["duckdb"] },
+            "then": {
+              "properties": {
+                "duckdb": { "$ref": "#/$defs/duckdb" }
+              },
+              "additionalProperties": false
+            },
+            "else": {
+              "anyOf": [
+                { "required": ["postgres"] },
+                { "required": ["files"] },
+                { "required": ["n6k"] },
+                { "required": ["duckdb"] }
+              ]
+            }
           }
         }
       }
@@ -139,6 +153,27 @@
           "required": ["path"],
           "additionalProperties": false
         }
+      }
+    },
+    "duckdb": {
+      "description": "A DuckDB database that this server holds: its file's path (relative to the folder of connections.yml), or its fields. As a source, a catalog may name one of its catalogs as source.name.",
+      "if": { "type": "string" },
+      "else": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "The database file. Without it, the database is in memory." },
+          "read_only": { "type": "boolean", "description": "Default false." },
+          "sql": { "type": "string", "description": "Path of a SQL file run once it is open, after its secrets are made." },
+          "secrets": {
+            "description": "DuckDB secrets to make, by name: each its parameters, such as type and key_id.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
+        "additionalProperties": false
       }
     },
     "n6k": {
