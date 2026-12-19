@@ -97,6 +97,8 @@ catalogs:
   billing:
     postgres: { host: billing, database: billing, user: n6k, password: "${BILLING_PASSWORD}" }
     schema_refresh: 30s
+  legacy:
+    mysql: "mysql://n6k:${MYSQL_PASSWORD}@legacy:3306"
 ```
 
 A catalog is written in place, or names a source and its catalog there: a Postgres database, a catalog of an n6k
@@ -107,6 +109,9 @@ alone. Files read `s3://` and `dropbox://` with the credentials in `auth`.
 only. Its `secrets` are made, then `sql` is run as it is: it may `ATTACH` other databases, which are its other
 catalogs. Named alone, as `sales` is, it is the catalog of `path`. DuckDB runs what is read and written of it, in a
 transaction of its own for each client's.
+
+`mysql` is a MySQL server, served for reading only: each database the user may see is a schema of the catalog, so
+`legacy.shop.orders` is the table `orders` of its database `shop`. Its schema is read once, when the server starts.
 
 `perms.yml` says what clients may do with it, and names the same catalogs:
 

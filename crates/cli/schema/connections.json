@@ -57,7 +57,7 @@
   "additionalProperties": false,
   "$defs": {
     "connection": {
-      "description": "Exactly one of postgres, files, n6k or duckdb.",
+      "description": "Exactly one of postgres, files, n6k, duckdb or mysql.",
       "type": "object",
       "if": { "required": ["postgres"] },
       "then": {
@@ -99,12 +99,22 @@
               "additionalProperties": false
             },
             "else": {
-              "anyOf": [
-                { "required": ["postgres"] },
-                { "required": ["files"] },
-                { "required": ["n6k"] },
-                { "required": ["duckdb"] }
-              ]
+              "if": { "required": ["mysql"] },
+              "then": {
+                "properties": {
+                  "mysql": { "$ref": "#/$defs/mysql" }
+                },
+                "additionalProperties": false
+              },
+              "else": {
+                "anyOf": [
+                  { "required": ["postgres"] },
+                  { "required": ["files"] },
+                  { "required": ["n6k"] },
+                  { "required": ["duckdb"] },
+                  { "required": ["mysql"] }
+                ]
+              }
             }
           }
         }
@@ -175,6 +185,10 @@
         },
         "additionalProperties": false
       }
+    },
+    "mysql": {
+      "description": "A MySQL server: its mysql:// URL. Each of its databases the user may see is a schema of the catalog. Only read, for now.",
+      "type": "string"
     },
     "n6k": {
       "description": "Another n6k server: its n6k:// or n6ks:// URL, or its fields.",

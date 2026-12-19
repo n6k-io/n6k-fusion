@@ -19,6 +19,24 @@ env:
   PROTOC_VERSION: "34.1"
 
 jobs:
+  version-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: |
+          py="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          rs="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [ "$py" != "$rs" ]; then
+            echo "::error::pyproject version $py does not match Cargo version $rs"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$py")" ]; then
+            echo "::error::tag v$py already exists. Bump the version."
+            exit 1
+          fi
+
   rust-lint:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -52,6 +70,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: ./.github/actions/postgres
+      - uses: ./.github/actions/mysql
       # `extension-module` leaves Python's symbols undefined, which Linux will not link into a test binary.
       - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python
       - uses: astral-sh/setup-uv@v10.4.2
@@ -110,8 +129,8 @@ jobs:
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: Swatinem/rust-cache@v2.9.3
-      # The Postgres action only works on Linux.
-      - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python --exclude n6k-fusion-provider-postgres
+      # The Postgres and MySQL actions only work on Linux.
+      - run: cargo test --locked --workspace --exclude n6k-fusion-py --exclude n6k-fusion-provider-python --exclude n6k-fusion-provider-postgres --exclude n6k-fusion-provider-mysql
       - run: uv sync --locked --no-default-groups
       - run: uv run --no-sync python scripts/smoke.py
 
@@ -210,7 +229,7 @@ jobs:
 
       - name: Archive
         run: |
-          version="$(target/release/n6k-fusion --version)"
+          version="$(target/release/n6k-fusion -V)"
           name="n6k-fusion-v${version#n6k-fusion }-${{ matrix.name }}"
           mkdir -p "dist/$name"
           cp target/release/n6k-fusion LICENSE "dist/$name/"
