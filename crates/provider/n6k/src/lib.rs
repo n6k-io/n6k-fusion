@@ -9,7 +9,6 @@ mod transaction;
 mod types;
 mod write;
 
-use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -332,10 +331,7 @@ impl Database for N6kDatabase {
     }
 
     async fn execute(&self, transaction: Arc<dyn Part>, plan: Plan) -> Result<Output> {
-        let transaction: Arc<dyn Any + Send + Sync> = transaction;
-        let transaction = transaction.downcast::<Transaction>();
-        let transaction =
-            transaction.map_err(|_| DataFusionError::Internal("another database's transaction".to_owned()))?;
+        let transaction = n6k_fusion_core::transaction::of::<Transaction>(transaction)?;
         match plan {
             Plan::Read(plan) => Ok(Output::Rows(self.read(transaction, plan).await?)),
             Plan::Write(write) => self.write(transaction, *write).await,

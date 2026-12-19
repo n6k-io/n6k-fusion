@@ -10,6 +10,8 @@
 //! value would run as SQL, and `'a''b'` is `a'b`. Values come from clients, so every one is rewritten
 //! by `Dialect::quote_value` before it becomes text.
 
+pub mod write;
+
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
@@ -75,6 +77,8 @@ pub trait Dialect: 'static {
     fn literal(value: ScalarValue, metadata: Option<FieldMetadata>) -> Result<Transformed<Expr>>;
     /// A value, made safe to write as it is; a refusal says why it cannot be.
     fn quote_value(value: &mut ValueWithSpan) -> ControlFlow<String>;
+    /// `value`, as `column` takes it.
+    fn assigned(value: &str, column: &Self::Column) -> String;
     /// What the unparser wrote, where the database needs it otherwise.
     fn rewritten(_expr: &SqlExpr) -> Option<Result<SqlExpr, String>> {
         None

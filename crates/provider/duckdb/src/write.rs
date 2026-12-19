@@ -6,30 +6,22 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBat
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Expr;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use duckdb::Connection;
 use n6k_fusion_core::error::ProviderError;
 use n6k_fusion_core::memory::RowReservation;
 use n6k_fusion_core::types::{Columns, Type};
-use n6k_fusion_core::write::{Action, MERGE_ACTION, Matched, Output, Source, Then, When, Write, typed};
-use n6k_fusion_sql::{Scope as AnyScope, quoted, relation, row_expression};
+use n6k_fusion_core::write::{Action, Matched, Output, Source, Then, When, Write};
+use n6k_fusion_sql::write::{FROM, ROW, Writer as SqlWriter, numbered, refused};
+use n6k_fusion_sql::{Dialect, Scope as AnyScope, quoted, relation};
 
 use crate::sql::Duck;
 use crate::transaction::{Transaction, duck_error};
-use crate::types::{Column, Tables, served};
+use crate::types::Tables;
 
 type Scope<'a> = AnyScope<'a, Duck>;
 
-/// What UPDATE and DELETE call the row they write, and what a statement calls its source.
-const ROW: &str = "n6k_row";
-const FROM: &str = "n6k_from";
 /// Where given rows are put for a statement to read.
 const GIVEN: &str = "n6k_given";
-
-fn refused(e: String) -> DataFusionError {
-    DataFusionError::Execution(e)
-}
 
 /// The rows a write is given, as a `SELECT` of `c0, c1, …`.
 struct Given {
@@ -46,51 +38,30 @@ struct Statement {
 }
 
 pub struct Writer<'a> {
-    tables: &'a Tables,
-    write: &'a Write,
+    of: SqlWriter<'a, Duck>,
     source: Option<Source>,
-    columns: &'a Vec<Column>,
 }
 
 impl<'a> Writer<'a> {
     /// `source` is the write's: it is let go once its rows are ready to be sent.
     pub fn new(tables: &'a Tables, write: &'a Write, source: Option<Source>) -> Result<Self> {
-        let columns = tables
-            .get(&(write.schema.clone(), write.table.clone()))
-            .ok_or_else(|| DataFusionError::Plan(format!("{} is not served", write.name())))?;
-        Ok(Self { tables, write, source, columns })
-    }
-
-    fn column(&self, name: &str) -> Result<&Column> {
-        self.columns
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or_else(|| DataFusionError::Plan(format!("{} has no column {name:?}", self.write.name())))
-    }
-
-    fn target(&self) -> String {
-        format!("{}.{}", quoted(&self.write.schema), quoted(&self.write.table))
+        Ok(Self { of: SqlWriter::new(tables, write)?, source })
     }
 
     /// What an INSERT's RETURNING calls the row: DuckDB takes no alias there.
     fn inserted(&self) -> &str {
-        &self.write.table
-    }
-
-    /// A grant's filter on the row a statement calls `row`; `None` for all.
-    fn granted(&self, filter: Option<&Expr>, row: &str) -> Result<Option<String>> {
-        filter.map(|f| row_expression::<Duck>(&typed(f, served(self.columns).arrow())?, row, self.columns)).transpose()
+        &self.of.write.table
     }
 
     fn take_source(&mut self) -> Result<Option<Given>> {
-        let of_insert = match &self.write.action {
+        let of_insert = match &self.of.write.action {
             Action::Insert(columns) => Some(columns),
             _ => None,
         };
         Ok(match self.source.take() {
             None => None,
             Some(Source::Plan(plan)) => {
-                let relation = relation::<Duck>(&plan, self.tables)?;
+                let relation = relation::<Duck>(&plan, self.of.tables)?;
                 let schema = numbered(plan.schema().as_arrow().fields().iter().map(|f| f.as_ref().clone()));
                 Some(Given { sql: relation.sql, schema, rows: None })
             }
@@ -105,7 +76,7 @@ impl<'a> Writer<'a> {
                     let given = rows.schema.field(i);
                     let (name, duck_type, to) = match of_insert {
                         Some(columns) => {
-                            let column = self.column(&columns[i])?;
+                            let column = self.of.column(&columns[i])?;
                             (column.name.clone(), column.duck_type.clone(), column.data_type.clone())
                         }
                         None => {
@@ -145,63 +116,20 @@ impl<'a> Writer<'a> {
         })
     }
 
-    fn scope(&self, row: &str, given: Option<&Given>) -> Result<Scope<'a>> {
-        Scope::new(self.columns, row, given.map(|g| (FROM, &g.schema)))
-    }
-
-    /// Rows that meet the client's `condition` and that it may reach; a part that can fail waits for the rest.
-    fn reached(&self, scope: &Scope<'_>, condition: Option<&Expr>, grants: &[Option<&Expr>]) -> Result<String> {
-        let reachable = grants.iter().filter_map(|g| self.granted(*g, ROW).transpose()).collect::<Result<Vec<_>>>()?;
-        let reachable = reachable.join(" AND ");
-        let Some(condition) = condition else {
-            return Ok(if reachable.is_empty() { "TRUE".to_owned() } else { reachable });
-        };
-        let can_fail = scope.can_fail(condition)?;
-        let condition = scope.expr(condition)?;
-        Ok(match (reachable.is_empty(), can_fail) {
-            (true, _) => condition,
-            (false, false) => format!("{reachable} AND {condition}"),
-            (false, true) => format!("CASE WHEN {reachable} THEN {condition} ELSE FALSE END"),
-        })
-    }
-
-    /// What a write answers of each row, called `row`: the row, if it is asked back, then whether it keeps to
-    /// `policy`, and whether the client may see it.
-    fn returning(&self, row: &str, policy: Option<&Expr>, new: bool) -> Result<String> {
-        let mut items = Vec::new();
-        if self.write.returning {
-            items.extend(self.columns.iter().map(|c| <Duck as n6k_fusion_sql::Dialect>::served_column(row, c)));
-        }
-        let shown = if self.write.returning && new { self.write.select.filter() } else { None };
-        for filter in [policy, shown] {
-            let keeps = self.granted(filter, row)?;
-            items.push(keeps.map_or_else(|| "TRUE".to_owned(), |k| format!("({k}) IS TRUE")));
-        }
-        Ok(items.join(", "))
-    }
-
-    fn assignments(&self, scope: &Scope<'_>, set: &[(String, Expr)]) -> Result<Vec<(String, String)>> {
-        set.iter()
-            .map(|(name, value)| {
-                Ok((quoted(name), format!("CAST({} AS {})", scope.expr(value)?, self.column(name)?.duck_type)))
-            })
-            .collect()
-    }
-
     pub async fn run(mut self, transaction: &Transaction) -> Result<Output> {
         let given = self.take_source()?;
-        let target = self.target();
+        let target = self.of.table();
         let from = given.as_ref().map(|g| format!("({}) AS {FROM}", g.sql));
-        let write = self.write;
+        let write = self.of.write;
         let (prepare, statements) = match &write.action {
             Action::Insert(columns) => {
-                let returning = self.returning(self.inserted(), write.insert_check.filter(), true)?;
+                let returning = self.of.returning(self.inserted(), write.insert_check.filter(), true)?;
                 let sql = match &from {
                     None => format!("INSERT INTO {target} DEFAULT VALUES RETURNING {returning}"),
                     Some(from) => {
                         let mut items = Vec::new();
                         for (i, name) in columns.iter().enumerate() {
-                            items.push(format!("CAST({FROM}.c{i} AS {})", self.column(name)?.duck_type));
+                            items.push(Duck::assigned(&format!("{FROM}.c{i}"), self.of.column(name)?));
                         }
                         let names: Vec<String> = columns.iter().map(|c| quoted(c)).collect();
                         let (names, items) = (names.join(", "), items.join(", "));
@@ -211,25 +139,33 @@ impl<'a> Writer<'a> {
                 (Vec::new(), vec![Statement { sql, verb: "insert" }])
             }
             Action::Update(set) => {
-                let scope = self.scope(ROW, given.as_ref())?;
-                let set = self.assignments(&scope, set)?;
+                let scope = self.of.scope(ROW, given.as_ref().map(|g| &g.schema))?;
+                let set = self.of.assignments(&scope, set)?;
                 let set: Vec<String> = set.into_iter().map(|(name, value)| format!("{name} = {value}")).collect();
                 let sql = format!(
                     "UPDATE {target} AS {ROW} SET {}{} WHERE {} RETURNING {}",
                     set.join(", "),
                     from.map(|f| format!(" FROM {f}")).unwrap_or_default(),
-                    self.reached(&scope, write.condition.as_ref(), &[write.select.filter(), write.update.filter()])?,
-                    self.returning(ROW, write.update_check.filter(), true)?,
+                    self.of.reached(
+                        &scope,
+                        write.condition.as_ref(),
+                        &[write.select.filter(), write.update.filter()]
+                    )?,
+                    self.of.returning(ROW, write.update_check.filter(), true)?,
                 );
                 (Vec::new(), vec![Statement { sql, verb: "update" }])
             }
             Action::Delete => {
-                let scope = self.scope(ROW, given.as_ref())?;
+                let scope = self.of.scope(ROW, given.as_ref().map(|g| &g.schema))?;
                 let sql = format!(
                     "DELETE FROM {target} AS {ROW}{} WHERE {} RETURNING {}",
                     from.map(|f| format!(" USING {f}")).unwrap_or_default(),
-                    self.reached(&scope, write.condition.as_ref(), &[write.select.filter(), write.delete.filter()])?,
-                    self.returning(ROW, None, false)?,
+                    self.of.reached(
+                        &scope,
+                        write.condition.as_ref(),
+                        &[write.select.filter(), write.delete.filter()]
+                    )?,
+                    self.of.returning(ROW, None, false)?,
                 );
                 (Vec::new(), vec![Statement { sql, verb: "delete" }])
             }
@@ -237,14 +173,14 @@ impl<'a> Writer<'a> {
                 let Some(given) = &given else {
                     return Err(DataFusionError::Plan("a MERGE has no source".to_owned()));
                 };
-                let scope = self.scope(ROW, Some(given))?;
+                let scope = self.of.scope(ROW, Some(&given.schema))?;
                 self.merge_sql(&scope, &given.sql, whens)?
             }
         };
         if statements.is_empty() {
-            return Ok(if write.returning { self.rows(Vec::new()) } else { Output::Count(0) });
+            return Ok(if write.returning { self.of.rows(Vec::new()) } else { Output::Count(0) });
         }
-        let width = if write.returning { self.columns.len() } else { 0 };
+        let width = if write.returning { self.of.columns.len() } else { 0 };
         let is_merge = matches!(write.action, Action::Merge(_));
         let rows = given.and_then(|g| g.rows);
         let answered = transaction
@@ -288,7 +224,7 @@ impl<'a> Writer<'a> {
         if !write.returning {
             return Ok(Output::Count(count));
         }
-        let answer = self.returning_schema();
+        let answer = self.of.returning_schema();
         let as_served = Columns::of_table(&Schema::new(answer.fields()[..width].to_vec()));
         let mut batches = Vec::new();
         for (verb, batch) in kept {
@@ -302,30 +238,16 @@ impl<'a> Writer<'a> {
             counted.add(&batch)?;
             batches.push((batch, counted));
         }
-        Ok(self.rows(batches))
-    }
-
-    /// The columns of what RETURNING answers.
-    fn returning_schema(&self) -> SchemaRef {
-        let mut fields = served(self.columns).arrow().fields().to_vec();
-        if matches!(self.write.action, Action::Merge(_)) {
-            fields.push(Arc::new(Field::new(MERGE_ACTION, DataType::Utf8, true)));
-        }
-        Arc::new(Schema::new(fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect::<Vec<_>>()))
-    }
-
-    fn rows(&self, batches: Vec<(RecordBatch, RowReservation)>) -> Output {
-        let batches = futures::stream::iter(batches.into_iter().map(|(batch, _)| Ok(batch)));
-        Output::Rows(Box::pin(RecordBatchStreamAdapter::new(self.returning_schema(), batches)))
+        Ok(self.of.rows(batches))
     }
 
     /// Which clause takes each pair, kept in `n6k_pair` by the row's id, then a statement for each clause: none sees
     /// a row another clause took, since each takes only its own.
     fn merge_sql(&self, scope: &Scope<'_>, source: &str, whens: &[When]) -> Result<(Vec<String>, Vec<Statement>)> {
-        let (target, write) = (self.target(), self.write);
+        let (target, write) = (self.of.table(), self.of.write);
         let visible = write.select.filter();
-        let on = self.reached(scope, write.condition.as_ref(), &[visible])?;
-        let seen = self.granted(visible, ROW)?.unwrap_or_else(|| "TRUE".to_owned());
+        let on = self.of.reached(scope, write.condition.as_ref(), &[visible])?;
+        let seen = self.of.granted(visible, ROW)?.unwrap_or_else(|| "TRUE".to_owned());
         // Of the clauses for `matched`, the one that takes a row; null where it may not reach it, or does nothing.
         let taken = |matched: Matched| -> Result<Option<String>> {
             let mut cases = String::new();
@@ -335,8 +257,8 @@ impl<'a> Writer<'a> {
                     None => "TRUE".to_owned(),
                 };
                 let reach = match when.then {
-                    Then::Update(_) => self.granted(write.update.filter(), ROW)?,
-                    Then::Delete => self.granted(write.delete.filter(), ROW)?,
+                    Then::Update(_) => self.of.granted(write.update.filter(), ROW)?,
+                    Then::Delete => self.of.granted(write.delete.filter(), ROW)?,
                     Then::Insert(_) | Then::Nothing => None,
                 };
                 let then = match (&when.then, reach) {
@@ -375,12 +297,12 @@ impl<'a> Writer<'a> {
             let statement = match &when.then {
                 Then::Nothing => continue,
                 Then::Insert(set) => {
-                    let set = self.assignments(scope, set)?;
+                    let set = self.of.assignments(scope, set)?;
                     let (names, values): (Vec<_>, Vec<_>) = set.into_iter().unzip();
                     if names.is_empty() {
                         return Err(DataFusionError::NotImplemented("a MERGE that inserts only defaults".to_owned()));
                     }
-                    let returning = self.returning(self.inserted(), write.insert_check.filter(), true)?;
+                    let returning = self.of.returning(self.inserted(), write.insert_check.filter(), true)?;
                     let into = format!("({}) SELECT {}", names.join(", "), values.join(", "));
                     Statement {
                         sql: format!(
@@ -390,9 +312,9 @@ impl<'a> Writer<'a> {
                     }
                 }
                 Then::Update(set) => {
-                    let set = self.assignments(scope, set)?;
+                    let set = self.of.assignments(scope, set)?;
                     let set: Vec<String> = set.into_iter().map(|(name, value)| format!("{name} = {value}")).collect();
-                    let returning = self.returning(ROW, write.update_check.filter(), true)?;
+                    let returning = self.of.returning(ROW, write.update_check.filter(), true)?;
                     let set = set.join(", ");
                     Statement {
                         sql: format!(
@@ -402,7 +324,7 @@ impl<'a> Writer<'a> {
                     }
                 }
                 Then::Delete => {
-                    let returning = self.returning(ROW, None, false)?;
+                    let returning = self.of.returning(ROW, None, false)?;
                     Statement {
                         sql: format!(
                             "DELETE FROM {target} AS {ROW} USING {with_source} WHERE {this} RETURNING {returning}"
@@ -465,9 +387,4 @@ fn write_all(
         }
     }
     Ok(Answered::Rows(answered))
-}
-
-fn numbered(fields: impl Iterator<Item = Field>) -> SchemaRef {
-    let fields = fields.enumerate().map(|(i, field)| field.with_name(format!("c{i}")).with_nullable(true));
-    Arc::new(Schema::new(fields.collect::<Vec<_>>()))
 }
