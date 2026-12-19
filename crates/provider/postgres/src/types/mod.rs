@@ -201,11 +201,23 @@ pub fn sent_as(of: &Type) -> CodecResult<String> {
     if let Type::List(item) = of {
         return Ok(format!("{}[]", sent_as(item)?));
     }
+    Ok(element(of)?.name().to_owned())
+}
+
+fn element(of: &Type) -> CodecResult<PgType> {
     let array = encode(&new_empty_array(&of.storage()), of)?.data_type;
     match array.kind() {
-        Kind::Array(element) => Ok(element.name().to_owned()),
+        Kind::Array(element) => Ok(element.clone()),
         _ => Err(format!("{array} is not an array")),
     }
+}
+
+/// The Postgres type a value of `of` is sent to a Postgres client as; `None` if Postgres has none like it.
+pub fn pg_type(of: &Type) -> Option<PgType> {
+    if let Type::List(_) = of {
+        return None;
+    }
+    element(&sendable(of)?).ok()
 }
 
 pub fn sendable(of: &Type) -> Option<Type> {

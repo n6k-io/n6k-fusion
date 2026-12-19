@@ -10,6 +10,7 @@ use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use futures::{Sink, SinkExt, stream};
 use n6k_fusion_core::context::Context;
+use n6k_fusion_core::types::{Cast, Type};
 use n6k_fusion_core::write::Rows;
 use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_host_sql::{Local, Ran};
@@ -23,7 +24,7 @@ use pgwire::api::auth::{
 };
 use pgwire::api::query::{SimpleQueryHandler, send_execution_response, send_query_response, send_ready_for_query};
 use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
-use pgwire::api::{ClientInfo, ClientPortalStore, PgWireConnectionState, PgWireServerHandlers, Type};
+use pgwire::api::{ClientInfo, ClientPortalStore, PgWireConnectionState, PgWireServerHandlers, Type as PgType};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::response::{EmptyQueryResponse, NoticeResponse, TransactionStatus};
 use pgwire::messages::simplequery::Query;
@@ -321,34 +322,26 @@ fn errored(error: &LinkError) -> ErrorInfo {
     ErrorInfo::new("ERROR".to_owned(), code.to_owned(), error.message.clone())
 }
 
-fn pg_type(data_type: &DataType) -> Type {
-    match data_type {
-        DataType::Boolean => Type::BOOL,
-        DataType::Int8 | DataType::Int16 | DataType::UInt8 => Type::INT2,
-        DataType::Int32 | DataType::UInt16 => Type::INT4,
-        DataType::Int64 | DataType::UInt32 => Type::INT8,
-        DataType::UInt64 | DataType::Decimal32(..) | DataType::Decimal64(..) => Type::NUMERIC,
-        DataType::Decimal128(..) | DataType::Decimal256(..) => Type::NUMERIC,
-        DataType::Float16 | DataType::Float32 => Type::FLOAT4,
-        DataType::Float64 => Type::FLOAT8,
-        DataType::Date32 | DataType::Date64 => Type::DATE,
-        DataType::Time32(_) | DataType::Time64(_) => Type::TIME,
-        DataType::Timestamp(_, None) => Type::TIMESTAMP,
-        DataType::Timestamp(_, Some(_)) => Type::TIMESTAMPTZ,
-        DataType::Interval(_) | DataType::Duration(_) => Type::INTERVAL,
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => Type::BYTEA,
-        _ => Type::TEXT,
-    }
-}
-
 /// In Postgres's text format: what psql shows.
 fn response(rows: Rows) -> PgWireResult<QueryResponse> {
-    let fields = Arc::new(fields(&rows.schema));
+    let types = rows.schema.fields().iter().map(|f| Type::try_from(f.as_ref())).collect::<Result<Vec<_>, _>>();
+    let types = types.map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+    let fields = Arc::new(fields(&rows.schema, &types));
     let options = FormatOptions::new().with_null("");
     let mut encoder = DataRowEncoder::new(Arc::clone(&fields));
     let mut encoded = Vec::new();
     for batch in &rows.batches {
-        let columns = batch.columns();
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(&types)
+            .map(
+                |(column, of)| {
+                    if of.is_labelled() { Cast::new(of, &Type::Text)?.apply(column) } else { Ok(Arc::clone(column)) }
+                },
+            )
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         let formatters = columns
             .iter()
             .map(|column| ArrayFormatter::try_new(column.as_ref(), &options))
@@ -371,10 +364,11 @@ fn response(rows: Rows) -> PgWireResult<QueryResponse> {
     Ok(QueryResponse::new(fields, stream::iter(encoded)))
 }
 
-fn fields(schema: &Schema) -> Vec<FieldInfo> {
-    let field = |f: &Arc<_>| {
+fn fields(schema: &Schema, types: &[Type]) -> Vec<FieldInfo> {
+    let field = |(f, of): (&Arc<_>, &Type)| {
         let f: &datafusion::arrow::datatypes::Field = f;
-        FieldInfo::new(f.name().clone(), None, None, pg_type(f.data_type()), FieldFormat::Text)
+        let pg = n6k_fusion_provider_postgres::pg_type(of).unwrap_or(PgType::TEXT);
+        FieldInfo::new(f.name().clone(), None, None, pg, FieldFormat::Text)
     };
-    schema.fields().iter().map(field).collect()
+    schema.fields().iter().zip(types).map(field).collect()
 }

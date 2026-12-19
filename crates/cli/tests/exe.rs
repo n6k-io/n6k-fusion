@@ -627,6 +627,72 @@ fn pg_wire_takes_the_api_key_as_password() {
     });
 }
 
+/// The type oid of each column `sql` gives, and its rows as text.
+async fn described(at: &str, sql: &str) -> (Vec<u32>, Vec<Vec<Option<String>>>) {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = TcpStream::connect(at).await.unwrap();
+    let mut startup = 196_608u32.to_be_bytes().to_vec();
+    startup.extend(b"user\0ann\0database\0n6k\0\0");
+    let mut sent = ((startup.len() + 4) as u32).to_be_bytes().to_vec();
+    sent.extend(startup);
+    stream.write_all(&sent).await.unwrap();
+    while message(&mut stream).await.0 != b'Z' {}
+    let mut query = vec![b'Q'];
+    query.extend(((sql.len() + 5) as u32).to_be_bytes());
+    query.extend(sql.as_bytes());
+    query.push(0);
+    stream.write_all(&query).await.unwrap();
+    let (mut oids, mut rows) = (Vec::new(), Vec::new());
+    loop {
+        match message(&mut stream).await {
+            (b'T', body) => {
+                let mut at = 2;
+                for _ in 0..u16::from_be_bytes([body[0], body[1]]) {
+                    at += body[at..].iter().position(|&b| b == 0).unwrap() + 1 + 6;
+                    oids.push(u32::from_be_bytes(body[at..at + 4].try_into().unwrap()));
+                    at += 12;
+                }
+            }
+            (b'D', body) => {
+                let mut at = 2;
+                let mut row = Vec::new();
+                for _ in 0..u16::from_be_bytes([body[0], body[1]]) {
+                    let length = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    at += 4;
+                    row.push((length >= 0).then(|| {
+                        let text = String::from_utf8(body[at..at + length as usize].to_vec()).unwrap();
+                        at += length as usize;
+                        text
+                    }));
+                }
+                rows.push(row);
+            }
+            (b'E', body) => panic!("{}", String::from_utf8_lossy(&body)),
+            (b'Z', _) => return (oids, rows),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn pg_wire_says_each_type_as_postgres_does() {
+    let connections = "sources: { lake: { duckdb: { sql: boot.sql } } }\ncatalogs: { a: lake }";
+    let folder = Folder::new(connections, "catalogs: { a: { tables: { '*': { select: true } } } }");
+    folder.write(
+        "boot.sql",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+         CREATE TABLE main.things (id UUID, mood mood);
+         INSERT INTO main.things VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'happy');",
+    );
+    let mut exe = folder.start(&["--no-auth", "--pg-addr", "127.0.0.1:0"]);
+    let at = pg_at(&mut exe);
+    run(async {
+        let (oids, rows) = described(&at, "SELECT id, mood FROM a.main.things").await;
+        assert_eq!(rows, [[Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_owned()), Some("happy".to_owned())]]);
+        assert_eq!(oids, [2950, 25]);
+    });
+}
+
 /// A pg wire message: its type, and what follows its length.
 async fn message(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     use tokio::io::AsyncReadExt;
