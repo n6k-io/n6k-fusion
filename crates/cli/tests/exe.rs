@@ -698,3 +698,34 @@ fn pg_wire_takes_an_oidc_token_by_oauthbearer() {
         assert!(bearer(&at, &other, "SELECT 1").await.is_err());
     });
 }
+
+fn psql_print(server: &str) -> (bool, String) {
+    let done = Command::new(env!("CARGO_BIN_EXE_n6k-fusion"))
+        .args(["psql", "--server", server, "--print"])
+        .env_remove("N6K_FUSION_API_KEY")
+        .output()
+        .unwrap();
+    let said = if done.status.success() { done.stdout } else { done.stderr };
+    (done.status.success(), String::from_utf8(said).unwrap())
+}
+
+#[test]
+fn psql_prints_how_to_connect() {
+    let folder = duckdb_folder();
+    let mut exe = folder.start(&["--no-auth", "--pg-addr", "127.0.0.1:0"]);
+    let port = pg_at(&mut exe).rsplit(':').next().unwrap().to_owned();
+    assert_eq!(psql_print(&exe.at), (true, format!("host=127.0.0.1 port={port} dbname=n6k\n")));
+
+    let without = folder.start(&["--no-auth"]);
+    let (fine, said) = psql_print(&without.at);
+    assert!(!fine && said.contains("--pg-addr"), "{said}");
+
+    run(async {
+        let issuer = issuer().await;
+        let flags = ["--oidc-issuer-url", &issuer, "--oidc-audience", "us", "--oidc-client-id", "cli"];
+        let mut exe = folder.start(&[&flags[..], &["--pg-addr", "127.0.0.1:0"]].concat());
+        let port = pg_at(&mut exe).rsplit(':').next().unwrap().to_owned();
+        let told = format!("host=127.0.0.1 port={port} dbname=n6k oauth_issuer={issuer} oauth_client_id=cli\n");
+        assert_eq!(tokio::task::spawn_blocking(move || psql_print(&exe.at)).await.unwrap(), (true, told));
+    });
+}

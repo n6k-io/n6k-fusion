@@ -158,6 +158,20 @@ enum Command {
         #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
     },
+    /// Open psql on a running server's pg wire, signing in as its users do
+    Psql {
+        /// The server, as host:port, n6k://host:port or n6ks://host:port
+        #[arg(long, value_name = "URL")]
+        server: String,
+
+        /// For a server that takes an API key: given to psql as its password
+        #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+
+        /// Print psql's connection string, and run nothing
+        #[arg(long)]
+        print: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -292,6 +306,17 @@ fn main() -> ExitCode {
                 })
                 .await
             }
+            Some(Command::Psql { server, api_key, print }) => {
+                tokio::spawn(async move {
+                    let told = sql::psql_of(&sql::n6k_url(&server)).await?;
+                    match print {
+                        true => println!("{told}"),
+                        false => psql(&told, api_key.as_deref())?,
+                    }
+                    Ok(())
+                })
+                .await
+            }
             Some(Command::Auth(AuthCommand::Login { server, duckdb, redirect })) => {
                 tokio::spawn(auth_login(server, duckdb, redirect, env_file)).await
             }
@@ -418,6 +443,26 @@ async fn auth_login(server: String, duckdb: bool, redirect: Redirect, env_file: 
         eprintln!("{}", duckdb_login::store(&server, &client, &signed_in)?);
     }
     Ok(())
+}
+
+/// Becomes psql, where it can.
+fn psql(connection: &str, password: Option<&str>) -> Result<(), String> {
+    let mut command = std::process::Command::new("psql");
+    command.arg(connection);
+    if let Some(password) = password {
+        command.env("PGPASSWORD", password);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!("psql: {}", command.exec()))
+    }
+    #[cfg(not(unix))]
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("psql: {status}")),
+        Err(why) => Err(format!("psql: {why}")),
+    }
 }
 
 async fn run(flags: Flags) -> Result<(), String> {

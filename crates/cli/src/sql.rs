@@ -15,6 +15,8 @@ const ANSWERS: Duration = Duration::from_secs(10);
 #[derive(Deserialize)]
 struct Mode {
     mode: String,
+    /// Where it serves pg wire, if it does.
+    pg_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -110,4 +112,44 @@ pub async fn connected(server: &str, api_key: Option<&str>, env_file: &Path) -> 
         }
     }
     Ok(out)
+}
+
+/// How psql connects to `server`, an n6k URL: at its pg wire port, signing in with its issuer if it has one.
+pub async fn psql_of(server: &str) -> Result<String, String> {
+    let base = http_of(server)?;
+    let http = reqwest::Client::builder().timeout(ANSWERS).build().map_err(|e| e.to_string())?;
+    let at = base.join(".well-known/n6k-auth").map_err(|e| e.to_string())?;
+    let mode: Mode = got(&http, &at).await?.ok_or_else(|| format!("{at}: not found: is --server an n6k server?"))?;
+    let port = mode.pg_port.ok_or_else(|| format!("{server} serves no pg wire: it is to be started with --pg-addr"))?;
+    let host = base.host_str().ok_or_else(|| format!("{server} names no host"))?;
+    let signs_in = match mode.mode.as_str() {
+        "oidc" => Some(resource(&http, &base).await?),
+        _ => None,
+    };
+    Ok(connection_string(host, port, signs_in.as_ref()))
+}
+
+fn connection_string(host: &str, port: u16, signs_in: Option<&(String, String)>) -> String {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let mut told = format!("host={host} port={port} dbname=n6k");
+    if let Some((issuer, client)) = signs_in {
+        let _ = write!(told, " oauth_issuer={issuer} oauth_client_id={client}");
+    }
+    told
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_string;
+
+    #[test]
+    fn connection_strings() {
+        assert_eq!(connection_string("db.example.com", 5432, None), "host=db.example.com port=5432 dbname=n6k");
+        assert_eq!(connection_string("[::1]", 5432, None), "host=::1 port=5432 dbname=n6k");
+        let signs_in = ("https://issuer.example.com".to_owned(), "cli".to_owned());
+        assert_eq!(
+            connection_string("h", 1, Some(&signs_in)),
+            "host=h port=1 dbname=n6k oauth_issuer=https://issuer.example.com oauth_client_id=cli"
+        );
+    }
 }
