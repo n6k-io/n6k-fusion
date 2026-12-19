@@ -2,6 +2,7 @@
 
 pub mod duckdb;
 pub mod files;
+pub mod mysql;
 pub mod n6k;
 pub mod postgres;
 
@@ -92,4 +93,4 @@ pub struct Kind {
     pub parse: fn(&Reading<'_>, &str, Option<&str>, Value, &mut Fields) -> Result<Arc<dyn Connection>, String>,
 }
 
-pub const KINDS: &[Kind] = &[postgres::KIND, files::KIND, n6k::KIND, duckdb::KIND];
+pub const KINDS: &[Kind] = &[postgres::KIND, files::KIND, n6k::KIND, duckdb::KIND, mysql::KIND];
