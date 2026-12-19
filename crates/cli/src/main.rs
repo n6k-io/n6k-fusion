@@ -1,12 +1,14 @@
 mod auth;
 mod catalogs;
 mod config;
+mod duckdb_login;
 mod http;
 mod kinds;
 mod login;
 mod mcp;
 mod socket;
 mod sql;
+mod whats_next;
 
 use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
@@ -61,8 +63,8 @@ struct Flags {
     #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
-    /// OIDC issuer whose JWTs clients must present; their claims are $name in perms.yml. `n6k-fusion oidc` finds what
-    /// else it takes
+    /// OIDC issuer whose JWTs clients must present; their claims are $name in perms.yml. `n6k-fusion oidc discover` finds
+    /// what else it takes
     #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
     oidc_issuer_url: Option<String>,
 
@@ -75,7 +77,7 @@ struct Flags {
     oidc_client_id: Option<String>,
 
     /// Serve anyone who can reach the port
-    #[arg(long)]
+    #[arg(long, env = "N6K_FUSION_NO_AUTH")]
     no_auth: bool,
 
     /// Browser origin that may connect; may be repeated [default: any]
@@ -120,48 +122,120 @@ enum Command {
         /// YAML file of what to serve, and how to reach it
         #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS")]
         connections: PathBuf,
+
+        /// Print a perms.yml of every table and RPC instead, none of them granted
+        #[arg(long)]
+        perms_template: bool,
     },
-    /// Find what it takes to sign in with an OIDC issuer: give its URL, and it says what to give next
-    Oidc {
-        /// The OIDC issuer's URL
-        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
-        oidc_issuer_url: String,
+    /// Say what is left to set up in this folder, and what to ask to do it
+    WhatsNext {
+        /// Begin with how an agent is to set it up
+        #[arg(long)]
+        agent: bool,
 
-        /// A public client of the issuer: with it, sign in and print the token's claims
-        #[arg(long, value_name = "ID", env = "N6K_FUSION_OIDC_CLIENT_ID")]
-        oidc_client_id: Option<String>,
-
-        /// The audience the server is to be given: with it, check the token as the server would
-        #[arg(long, value_name = "AUD", env = "N6K_FUSION_OIDC_AUDIENCE", requires = "oidc_client_id")]
-        oidc_audience: Option<String>,
-
-        /// Where browser sign-in comes back: a redirect URI the client allows, which reaches this machine; it is
-        /// listened at in plain HTTP [default: http://127.0.0.1/_n6k/callback, on any port]
-        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
-        oidc_redirect_uri: Option<String>,
-
-        /// With --perms: say which claims perms.yml reads, and which catalogs this user would be served
-        #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS", requires_all = ["perms", "oidc_client_id"])]
-        connections: Option<PathBuf>,
-
-        /// With --connections
-        #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS", requires = "connections")]
-        perms: Option<PathBuf>,
+        /// Print every step, between lines of ---, in place of the next one
+        #[arg(long)]
+        all: bool,
     },
-    /// Connect to a running server as a user, signing in as it says, and print the catalogs and tables it serves them
+    /// Sign in with an OIDC issuer, and see what the server would make of it
+    #[command(subcommand)]
+    Oidc(OidcCommand),
+    /// Sign in to a running server, as its users do
+    #[command(subcommand)]
+    Auth(AuthCommand),
+    /// Connect to a running server as a user, with the saved token, and print the catalogs and tables it serves them
     Sql {
-        /// The server, as n6k://host:port or n6ks://host:port
+        /// The server, as host:port, n6k://host:port or n6ks://host:port
         #[arg(long, value_name = "URL")]
         server: String,
 
         /// For a server that takes an API key
         #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
-
-        /// Where browser sign-in comes back, if device sign-in is refused [default: http://127.0.0.1/_n6k/callback]
-        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
-        oidc_redirect_uri: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Sign in with the issuer and client the server names, and save the tokens to .env
+    Login {
+        /// The server, as host:port, n6k://host:port or n6ks://host:port
+        server: String,
+
+        /// Also store the login as a DuckDB secret, with the duckdb on PATH, so that ATTACH signs in by itself
+        #[arg(long)]
+        duckdb: bool,
+
+        #[command(flatten)]
+        redirect: Redirect,
+    },
+}
+
+#[derive(Subcommand)]
+enum OidcCommand {
+    /// Find what the issuer offers a CLI, and the client to create there
+    Discover {
+        #[command(flatten)]
+        issuer: Issuer,
+
+        #[command(flatten)]
+        redirect: Redirect,
+    },
+    /// Sign in, save the token to .env, and print its claims
+    Login {
+        #[command(flatten)]
+        issuer: Issuer,
+
+        #[command(flatten)]
+        client: Client,
+
+        /// The audience the server is to be given: with it, check the token as the server would
+        #[arg(long, value_name = "AUD", env = "N6K_FUSION_OIDC_AUDIENCE")]
+        oidc_audience: Option<String>,
+
+        #[command(flatten)]
+        redirect: Redirect,
+    },
+    /// With the saved token: which claims perms.yml reads, and which catalogs this user would be served
+    Perms {
+        #[command(flatten)]
+        issuer: Issuer,
+
+        #[command(flatten)]
+        client: Client,
+
+        /// The audience the server is to be given: with it, check the token as the server would
+        #[arg(long, value_name = "AUD", env = "N6K_FUSION_OIDC_AUDIENCE")]
+        oidc_audience: Option<String>,
+
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS")]
+        connections: PathBuf,
+
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS")]
+        perms: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
+struct Issuer {
+    /// The OIDC issuer's URL
+    #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
+    oidc_issuer_url: String,
+}
+
+#[derive(clap::Args)]
+struct Client {
+    /// A public client of the issuer
+    #[arg(long, value_name = "ID", env = "N6K_FUSION_OIDC_CLIENT_ID")]
+    oidc_client_id: String,
+}
+
+#[derive(clap::Args)]
+struct Redirect {
+    /// Where browser sign-in comes back: a redirect URI the client allows, which reaches this machine; it is
+    /// listened at in plain HTTP [default: http://127.0.0.1/_n6k/callback, on any port]
+    #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
+    oidc_redirect_uri: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -173,17 +247,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     log_to_stderr(&flags);
-    let env_file = match dotenv {
-        Ok(path) => {
-            info!("read {}", path.display());
-            path
-        }
-        Err(why) if why.not_found() => PathBuf::from(".env"),
+    match dotenv {
+        Ok(path) => info!("read {}", path.display()),
+        Err(why) if why.not_found() => {}
         Err(why) => {
             error!(".env: {why}");
             return ExitCode::FAILURE;
         }
-    };
+    }
+    // Not the one read, which may be of a folder above.
+    let env_file = PathBuf::from(".env");
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK).build();
     let runtime = match runtime {
         Ok(runtime) => runtime,
@@ -194,29 +267,30 @@ fn main() -> ExitCode {
     };
     let done = runtime.block_on(async {
         match flags.command {
-            Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
-            Some(Command::Sql { server, api_key, oidc_redirect_uri }) => {
+            Some(Command::Inspect { connections, perms_template }) => {
+                tokio::spawn(inspect(connections, perms_template)).await
+            }
+            Some(Command::WhatsNext { agent, all }) => {
                 tokio::spawn(async move {
-                    print!(
-                        "{}",
-                        sql::connected(&server, api_key.as_deref(), oidc_redirect_uri.as_deref(), &env_file).await?
-                    );
+                    match all {
+                        true => print!("{}", whats_next::all(agent)),
+                        false => print!("{}", whats_next::whats_next(flags, agent).await?),
+                    }
                     Ok(())
                 })
                 .await
             }
-            Some(Command::Oidc {
-                oidc_issuer_url,
-                oidc_client_id,
-                oidc_audience,
-                oidc_redirect_uri,
-                connections,
-                perms,
-            }) => {
-                let files = connections.zip(perms);
-                let asked = (oidc_issuer_url, oidc_client_id, oidc_audience, oidc_redirect_uri);
-                tokio::spawn(oidc(asked, files, env_file)).await
+            Some(Command::Sql { server, api_key }) => {
+                tokio::spawn(async move {
+                    print!("{}", sql::connected(&sql::n6k_url(&server), api_key.as_deref(), &env_file).await?);
+                    Ok(())
+                })
+                .await
             }
+            Some(Command::Auth(AuthCommand::Login { server, duckdb, redirect })) => {
+                tokio::spawn(auth_login(server, duckdb, redirect, env_file)).await
+            }
+            Some(Command::Oidc(command)) => tokio::spawn(oidc(command, env_file)).await,
             _ => tokio::spawn(run(flags)).await,
         }
     });
@@ -296,30 +370,49 @@ async fn bound(addr: Option<&str>) -> Result<TcpListener, String> {
     listener.map_err(|e| format!("cannot listen on {addr}: {e}"))
 }
 
-async fn inspect(connections: PathBuf) -> Result<(), String> {
-    let (described, problems) = catalogs::described(&config::load_connections(&connections)?).await;
+async fn inspect(connections: PathBuf, perms_template: bool) -> Result<(), String> {
+    let connections = config::load_connections(&connections)?;
+    let (described, problems) = match perms_template {
+        true => catalogs::perms_template(&connections).await,
+        false => catalogs::described(&connections).await,
+    };
     print!("{described}");
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
 
-async fn oidc(
-    (issuer, client, audience, redirect): (String, Option<String>, Option<String>, Option<String>),
-    files: Option<(PathBuf, PathBuf)>,
-    env_file: PathBuf,
-) -> Result<(), String> {
-    let Some(client) = client else {
-        print!("{}", login::report(&issuer, redirect.as_deref()).await?);
-        return Ok(());
+async fn oidc(command: OidcCommand, env_file: PathBuf) -> Result<(), String> {
+    let (told, refusal) = match command {
+        OidcCommand::Discover { issuer, redirect } => {
+            print!("{}", login::report(&issuer.oidc_issuer_url, redirect.oidc_redirect_uri.as_deref()).await?);
+            return Ok(());
+        }
+        OidcCommand::Login { issuer, client, oidc_audience, redirect } => {
+            let (issuer, client, redirect) =
+                (issuer.oidc_issuer_url, client.oidc_client_id, redirect.oidc_redirect_uri);
+            let signed_in = login::login(&issuer, &client, redirect.as_deref(), &env_file).await?;
+            login::signed_in(&issuer, &signed_in.tokens.access_token, oidc_audience.as_deref(), None).await?
+        }
+        OidcCommand::Perms { issuer, client, oidc_audience, connections, perms } => {
+            let config = config::load(&connections, &perms)?;
+            let token = login::saved_token(&issuer.oidc_issuer_url, &client.oidc_client_id, &env_file).await?;
+            login::signed_in(&issuer.oidc_issuer_url, &token, oidc_audience.as_deref(), Some(&config)).await?
+        }
     };
-    let config = files.map(|(connections, perms)| config::load(&connections, &perms)).transpose()?;
-    let (told, refusal) =
-        login::signed_in(&issuer, &client, redirect.as_deref(), audience.as_deref(), config.as_ref(), &env_file)
-            .await?;
     print!("{told}");
     match refusal {
         Some(why) => Err(format!("the server would refuse this token: {why}")),
         None => Ok(()),
     }
+}
+
+async fn auth_login(server: String, duckdb: bool, redirect: Redirect, env_file: PathBuf) -> Result<(), String> {
+    let server = sql::n6k_url(&server);
+    let (issuer, client) = sql::signs_in_with(&server).await?;
+    let signed_in = login::login(&issuer, &client, redirect.oidc_redirect_uri.as_deref(), &env_file).await?;
+    if duckdb {
+        eprintln!("{}", duckdb_login::store(&server, &client, &signed_in)?);
+    }
+    Ok(())
 }
 
 async fn run(flags: Flags) -> Result<(), String> {
@@ -360,15 +453,14 @@ async fn run(flags: Flags) -> Result<(), String> {
         connected: Arc::clone(&connected),
         resource: resource(&flags),
     };
+    let signs_in = resource(&flags).is_some();
     let service = http::router(Arc::new(web)).into_make_service_with_connect_info::<SocketAddr>();
     let serving = axum::serve(listener, service).with_graceful_shutdown(async move {
         let _ = closing.wait_for(|closing| *closing).await;
     });
     let mut serving = tokio::spawn(async move { serving.await });
     info!("listening on {at}");
-    for name in names {
-        info!("attach with: ATTACH 'n6k://{}' AS {name} (TYPE n6k);", dialable(at));
-    }
+    eprint!("{}", attach_with(&dialable(at), &names, signs_in));
 
     let stopped_by = tokio::select! {
         signalled = signalled() => signalled,
@@ -393,6 +485,22 @@ async fn run(flags: Flags) -> Result<(), String> {
         warn!("stopped with clients still connected");
     }
     stopped_by
+}
+
+/// How clients sign in and attach, to copy.
+fn attach_with(at: &str, names: &[String], signs_in: bool) -> String {
+    let mut out = String::from("\n");
+    if signs_in {
+        let exe = std::env::args().next().unwrap_or_else(|| "n6k-fusion".to_owned());
+        out.push_str(&format!("  sign in once:\n\n    {exe} auth login --duckdb {at}\n\n  then attach with:\n\n"));
+    } else {
+        out.push_str("  attach with:\n\n");
+    }
+    for name in names {
+        out.push_str(&format!("    ATTACH 'n6k://{at}' AS \"{name}\" (TYPE n6k, CATALOG '{name}');\n"));
+    }
+    out.push('\n');
+    out
 }
 
 fn dialable(at: SocketAddr) -> String {

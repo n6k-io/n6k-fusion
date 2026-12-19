@@ -27,12 +27,14 @@ const REDIRECT: &str = "http://127.0.0.1/_n6k/callback";
 /// What the issuer refuses device sign-in with when the client may not use it, rather than when it is wrong.
 /// The access token last signed in with, kept in the .env file and taken while the issuer still would.
 const SAVED: &str = "N6K_FUSION_OIDC_ACCESS_TOKEN";
+/// What `SAVED` is made again from once it expires.
+const SAVED_REFRESH: &str = "N6K_FUSION_OIDC_REFRESH_TOKEN";
 const NOT_FOR_THIS_CLIENT: [&str; 2] = ["unauthorized_client", "unsupported_grant_type"];
 /// How long a browser sign-in may take.
 const SIGN_IN: Duration = Duration::from_secs(300);
 const WIDTH: usize = 80;
 const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const SCOPES: [&str; 2] = ["openid", "email"];
+const SCOPES: [&str; 3] = ["openid", "email", "offline_access"];
 /// How much longer to wait between polls when told to slow down, as RFC 8628 says.
 const SLOWER: u64 = 5;
 
@@ -121,7 +123,7 @@ pub async fn report(issuer: &str, redirect: Option<&str>) -> Result<String, Stri
     if let Some(endpoint) = &found.registration_endpoint {
         let _ = writeln!(out, "  by API:        the provider also registers clients at {endpoint}");
     }
-    let _ = writeln!(out, "Then run again with --oidc-issuer-url {} --oidc-client-id <id>.", found.issuer);
+    let _ = writeln!(out, "Then: n6k-fusion oidc login --oidc-issuer-url {} --oidc-client-id <id>", found.issuer);
     Ok(out)
 }
 
@@ -170,8 +172,15 @@ struct Refusal {
 }
 
 #[derive(Deserialize)]
-struct Tokens {
-    access_token: String,
+pub struct Tokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
+
+/// Tokens from signing in, and where to refresh them.
+pub struct SignedIn {
+    pub tokens: Tokens,
+    pub token_endpoint: String,
 }
 
 /// The answer to a form posted to `url`, or the OAuth error it answered with.
@@ -218,19 +227,15 @@ fn random() -> Result<String, String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Signs in, by the device flow unless the issuer has none or refuses it to the client, else in a browser by way of
-/// `redirect`, and tells what the token's claims are. Of `audience`, also why the server would refuse the token.
+/// What `token`'s claims are. Of `audience`, also why the server would refuse the token.
 pub async fn signed_in(
     issuer: &str,
-    client: &str,
-    redirect: Option<&str>,
+    token: &str,
     audience: Option<&str>,
     config: Option<&Config>,
-    env_file: &Path,
 ) -> Result<(String, Option<String>), String> {
     let checker = Oidc::new(issuer.to_owned(), String::new())?;
-    let token = token(issuer, client, redirect, env_file).await?;
-    let claims = checker.verified(&token, false).await.map_err(|rejected| match rejected {
+    let claims = checker.verified(token, false).await.map_err(|rejected| match rejected {
         Rejected::Token(why) => format!("the issuer's token is not one the server would take: {why}"),
         Rejected::Keys(why) => format!("the issuer's keys could not be read: {why}"),
     })?;
@@ -240,7 +245,7 @@ pub async fn signed_in(
         Some(audience) if !audiences.iter().any(|aud| aud == audience) => {
             Some(format!("its aud is {audiences:?}, not {audience:?}"))
         }
-        Some(audience) => match Oidc::new(issuer.to_owned(), audience.to_owned())?.verified(&token, true).await {
+        Some(audience) => match Oidc::new(issuer.to_owned(), audience.to_owned())?.verified(token, true).await {
             Ok(_) => None,
             Err(Rejected::Token(why) | Rejected::Keys(why)) => Some(why),
         },
@@ -252,16 +257,40 @@ pub async fn signed_in(
     Ok((told(claims, &audiences, audience, refusal.as_deref(), config), refusal))
 }
 
-/// A token of `client`: the saved one while the issuer still would take it, else one signed in for, then saved.
-pub async fn token(issuer: &str, client: &str, redirect: Option<&str>, env_file: &Path) -> Result<String, String> {
+/// Tokens of `client`, signed in for, then saved to `env_file`.
+pub async fn login(issuer: &str, client: &str, redirect: Option<&str>, env_file: &Path) -> Result<SignedIn, String> {
+    let signed_in = new_token(issuer, client, redirect).await?;
+    save(env_file, &signed_in.tokens)?;
+    Ok(signed_in)
+}
+
+/// The saved token of `client` while the issuer still would take it, else one refreshed from the saved refresh token,
+/// then saved.
+pub async fn saved_token(issuer: &str, client: &str, env_file: &Path) -> Result<String, String> {
     let checker = Oidc::new(issuer.to_owned(), String::new())?;
     if let Some(token) = saved(&checker, client).await {
         return Ok(token);
     }
-    let token = new_token(issuer, client, redirect).await?;
-    saving(env_file, &token)?;
-    eprintln!("Saved the token to {} as {SAVED}", env_file.display());
-    Ok(token)
+    let signed_out = || "not signed in: run n6k-fusion oidc login".to_owned();
+    let refresh = std::env::var(SAVED_REFRESH).ok().filter(|token| !token.is_empty()).ok_or_else(signed_out)?;
+    let found = discovered(issuer).await?;
+    let token_endpoint = found.token_endpoint.as_deref().ok_or("this issuer names no token_endpoint")?;
+    let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client)];
+    let tokens: Tokens = match posted(&http()?, token_endpoint, &form).await? {
+        Ok(tokens) => tokens,
+        Err(refusal) => return Err(format!("{}: {}", refused(client, "refresh", &refusal), signed_out())),
+    };
+    save(env_file, &tokens)?;
+    Ok(tokens.access_token)
+}
+
+fn save(env_file: &Path, tokens: &Tokens) -> Result<(), String> {
+    let mut saved = vec![(SAVED, tokens.access_token.as_str())];
+    saved.extend(tokens.refresh_token.as_deref().map(|refresh| (SAVED_REFRESH, refresh)));
+    saving(env_file, &saved)?;
+    let names: Vec<&str> = saved.iter().map(|(name, _)| *name).collect();
+    eprintln!("Saved to {}: {}", env_file.display(), names.join(", "));
+    Ok(())
 }
 
 /// The saved token, if the issuer still would take it, of `client`.
@@ -277,17 +306,22 @@ async fn saved(checker: &Oidc, client: &str) -> Option<String> {
     Some(token)
 }
 
-/// `env_file` with `SAVED` set to `token`, and its other lines as they were.
-fn saving(env_file: &Path, token: &str) -> Result<(), String> {
+/// `env_file` with each of `saved` set, and its other lines as they were.
+fn saving(env_file: &Path, saved: &[(&str, &str)]) -> Result<(), String> {
     let was = match std::fs::read_to_string(env_file) {
         Ok(text) => text,
         Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(why) => return Err(format!("{}: {why}", env_file.display())),
     };
-    let prefix = format!("{SAVED}=");
-    let mut text: String =
-        was.lines().filter(|line| !line.starts_with(&prefix)).map(|line| format!("{line}\n")).collect();
-    text.push_str(&format!("{prefix}{token}\n"));
+    let prefixes: Vec<String> = saved.iter().map(|(name, _)| format!("{name}=")).collect();
+    let mut text: String = was
+        .lines()
+        .filter(|line| !prefixes.iter().any(|prefix| line.starts_with(prefix)))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    for (name, value) in saved {
+        text.push_str(&format!("{name}={value}\n"));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -298,7 +332,7 @@ fn saving(env_file: &Path, token: &str) -> Result<(), String> {
 
 /// A token from signing in, by the device flow unless the issuer has none or refuses it to the client, else in a
 /// browser by way of `redirect`.
-async fn new_token(issuer: &str, client: &str, redirect: Option<&str>) -> Result<String, String> {
+async fn new_token(issuer: &str, client: &str, redirect: Option<&str>) -> Result<SignedIn, String> {
     let found = discovered(issuer).await?;
     let token_endpoint = found.token_endpoint.as_deref().ok_or("this issuer names no token_endpoint")?;
     let scopes = SCOPES
@@ -320,15 +354,16 @@ async fn new_token(issuer: &str, client: &str, redirect: Option<&str>) -> Result
             Err(refusal) => return Err(refused(client, "device", &refusal)),
         },
     };
-    Ok(match by_device {
-        Some(token) => token,
+    let tokens = match by_device {
+        Some(tokens) => tokens,
         None => {
             let authorize =
                 found.authorization_endpoint.as_deref().ok_or("this issuer has no sign-in a CLI can use")?;
             let redirect = Url::parse(redirect.unwrap_or(REDIRECT)).map_err(|e| format!("--oidc-redirect-uri: {e}"))?;
             in_browser(&http, authorize, token_endpoint, client, &scope, &pkce, redirect).await?
         }
-    })
+    };
+    Ok(SignedIn { tokens, token_endpoint: token_endpoint.to_owned() })
 }
 
 fn audiences(claims: &Map<String, Value>) -> Vec<String> {
@@ -371,7 +406,7 @@ async fn by_device(
     client: &str,
     scope: &str,
     pkce: &Pkce,
-) -> Result<Result<String, Refusal>, String> {
+) -> Result<Result<Tokens, Refusal>, String> {
     let mut form = vec![("client_id", client), ("scope", scope)];
     form.extend(pkce.challenge());
     let started: Started = match posted(http, device, &form).await? {
@@ -390,7 +425,7 @@ async fn by_device(
         }
         sleep(every).await;
         match posted::<Tokens>(http, token_endpoint, &form).await? {
-            Ok(tokens) => return Ok(Ok(tokens.access_token)),
+            Ok(tokens) => return Ok(Ok(tokens)),
             Err(refusal) if refusal.error == "authorization_pending" => {}
             Err(refusal) if refusal.error == "slow_down" => every += Duration::from_secs(SLOWER),
             Err(refusal) => return Err(refused(client, "device", &refusal)),
@@ -408,7 +443,7 @@ async fn in_browser(
     scope: &str,
     pkce: &Pkce,
     mut redirect: Url,
-) -> Result<String, String> {
+) -> Result<Tokens, String> {
     let host = redirect.host_str().ok_or("--oidc-redirect-uri has no host")?.to_owned();
     let loopback = ["127.0.0.1", "localhost", "[::1]"].contains(&host.as_str());
     let port = match (redirect.port(), loopback) {
@@ -456,9 +491,7 @@ async fn in_browser(
         ("client_id", client),
     ];
     form.extend(pkce.verifier());
-    let tokens: Tokens =
-        posted(http, token_endpoint, &form).await?.map_err(|refusal| refused(client, "browser", &refusal))?;
-    Ok(tokens.access_token)
+    posted(http, token_endpoint, &form).await?.map_err(|refusal| refused(client, "browser", &refusal))
 }
 
 /// The query of the first request to `path`, answered with a page that says to go back to the terminal.
