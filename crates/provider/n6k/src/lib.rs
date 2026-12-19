@@ -347,8 +347,4 @@ impl Database for N6kDatabase {
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         self.rpcs.clone()
     }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        functions::has_function(name, args)
-    }
 }

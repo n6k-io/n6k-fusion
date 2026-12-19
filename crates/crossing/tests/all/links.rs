@@ -13,7 +13,6 @@ use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_core::transaction::Transaction;
-use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::*;
@@ -73,10 +72,6 @@ impl Database for SlowToCommit {
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let none = futures::stream::iter([Ok(RecordBatch::new_empty(Arc::clone(&schema)))]);
         Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, none))))
-    }
-
-    fn has_function(&self, _: &str, _: &[Type]) -> bool {
-        true
     }
 }
 

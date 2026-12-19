@@ -13,7 +13,7 @@ use futures::stream::BoxStream;
 
 use crate::context::Context;
 use crate::transaction::Transaction;
-use crate::types::{Columns, Type};
+use crate::types::Columns;
 use crate::write::{Output, Plan, ROW_ID, Rows};
 
 #[derive(Debug, thiserror::Error)]
@@ -228,11 +228,6 @@ pub trait Database: Any + Send + Sync {
     /// its later statements and requests.
     fn bind(&self, _context: &Context) -> Result<Option<Arc<dyn Database>>, Unbound> {
         Ok(None)
-    }
-
-    /// Whether a client may push `name(args)` to this database (`HAS_FUNCTION`).
-    fn has_function(&self, _name: &str, _args: &[Type]) -> bool {
-        false
     }
 
     fn schemas(&self) -> Vec<String> {

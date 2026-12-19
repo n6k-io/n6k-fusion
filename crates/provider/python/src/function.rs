@@ -11,8 +11,7 @@ use datafusion::logical_expr::Expr;
 use n6k_fusion_core::context::blocking;
 use n6k_fusion_core::database::{DatabaseError, Deleter, Inserter, Merger, Rpc, TableInfo, Updater};
 use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
-use n6k_fusion_core::types::{Columns, Type};
-use n6k_fusion_executor_datafusion::functions;
+use n6k_fusion_core::types::Columns;
 
 /// Called for each scan of the table, so more than once by a query that joins it to itself; blocking.
 pub trait TableFunction: Send + Sync {
@@ -159,9 +158,5 @@ impl Store for FunctionDatabase {
 
     fn merger(&self, schema: &str, table: &str) -> Option<Arc<dyn Merger>> {
         self.function_table(schema, table)?.merger.clone()
-    }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        functions::has_function(name, args)
     }
 }

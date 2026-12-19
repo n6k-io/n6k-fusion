@@ -323,10 +323,6 @@ impl Database for Viewed {
         Ok(bound
             .map(|inner| Arc::new(Self { inner, views: Arc::clone(&self.views), unfit: unfit() }) as Arc<dyn Database>))
     }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        self.inner.has_function(name, args)
-    }
 }
 
 /// Plans views over the tables it has been given.

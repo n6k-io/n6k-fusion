@@ -10,7 +10,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
-use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 use n6k_fusion_sql::to_sql;
 
@@ -108,10 +107,6 @@ impl Database for DuckDbDatabase {
                 Writer::new(&self.described, &write, source)?.run(&transaction).await
             }
         }
-    }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        n6k_fusion_executor_datafusion::functions::has_function(name, args)
     }
 }
 

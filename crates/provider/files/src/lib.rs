@@ -172,8 +172,4 @@ impl Database for FilesDatabase {
         let (opened, problems) = Self::open_reporting_problems(self.settings.clone(), self.asked.clone()).await?;
         Ok(Some((Arc::new(opened), problems)))
     }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        n6k_fusion_executor_datafusion::functions::has_function(name, args)
-    }
 }

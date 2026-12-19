@@ -21,8 +21,9 @@ use n6k_fusion_core::unsupported;
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::{Action, ROW_ID, TARGET, coerced};
 use n6k_fusion_crossing::error::LinkError;
-use n6k_fusion_crossing::security::{HasFunction, check_calls_by, check_functions_by, check_logical};
+use n6k_fusion_crossing::security::{check_calls, check_functions, check_logical};
 use n6k_fusion_crossing::session::{Name, Session};
+use n6k_fusion_executor_datafusion::functions;
 
 /// The schema a name without one is of.
 const SCHEMA: &str = "main";
@@ -103,24 +104,19 @@ pub async fn plan(session: &Session, default: Option<&str>, sql: &str) -> Result
         }
     }
     let plan = state.statement_to_plan(statement).await?;
-    let has = |function: &str, args: &[_]| session.databases().any(|database| database.has_function(function, args));
     let planned = match plan {
-        LogicalPlan::Dml(dml) => Planned::Write(Box::new(write(&state, session, default, dml, &named, &has)?)),
-        read => Planned::Read(checked(&state, read, &named, &has)?),
+        LogicalPlan::Dml(dml) => Planned::Write(Box::new(write(&state, session, default, dml, &named)?)),
+        read => Planned::Read(checked(&state, read, &named)?),
     };
     Ok((planned, named))
 }
 
 /// What a client's read is held to, once typed as DataFusion runs it.
-fn checked(
-    state: &SessionState,
-    plan: LogicalPlan,
-    named: &[Name],
-    has: &HasFunction<'_>,
-) -> Result<LogicalPlan, LinkError> {
+fn checked(state: &SessionState, plan: LogicalPlan, named: &[Name]) -> Result<LogicalPlan, LinkError> {
     check_logical(&plan, named, &[])?;
     let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
-    check_functions_by(&plan, has)?;
+    check_functions(&plan)?;
+    let plan = functions::as_listed(plan)?;
     unsupported::refuse_any(plan.schema())?;
     Ok(view::expanded(aligned(plan)?)?)
 }
@@ -131,7 +127,6 @@ fn write(
     default: Option<&str>,
     dml: DmlStatement,
     named: &[Name],
-    has: &HasFunction<'_>,
 ) -> Result<Written, LinkError> {
     let resolved = dml.table_name.clone().resolve(default.unwrap_or_default(), SCHEMA);
     let (part, table) = session
@@ -139,14 +134,13 @@ fn write(
         .ok_or_else(|| LinkError::refused(format!("the table {}", dml.table_name)))?;
     let (catalog, database) = (part.name.clone(), Arc::clone(&part.database));
     let whole = TableReference::full(catalog.as_str(), table.schema.as_str(), table.name.as_str());
-    let has_own = |function: &str, args: &[_]| database.has_function(function, args);
     let target = Arc::new(target_schema(&table)?);
-    let expr = |expr: Expr| own_expr(expr, &target, &has_own);
+    let expr = |expr: Expr| own_expr(expr, &target);
     let input = Arc::unwrap_or_clone(dml.input);
     let (action, condition, source) = match dml.op {
         WriteOp::Insert(InsertOp::Append) => {
             let (columns, source) = inserted(input, &table)?;
-            (Action::Insert(columns), None, Some(checked(state, source, named, has)?))
+            (Action::Insert(columns), None, Some(checked(state, source, named)?))
         }
         WriteOp::Update => {
             let LogicalPlan::Projection(Projection { expr: values, input, .. }) = input else {
@@ -183,7 +177,7 @@ fn target_schema(table: &TableInfo) -> Result<DFSchema, LinkError> {
 }
 
 /// `expr`, over the table a write names, as a client's write would give it.
-fn own_expr(expr: Expr, target: &Arc<DFSchema>, has: &HasFunction<'_>) -> Result<Expr, LinkError> {
+fn own_expr(expr: Expr, target: &Arc<DFSchema>) -> Result<Expr, LinkError> {
     let reads_more =
         expr.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::InSubquery(_) | Expr::Exists(_))))?;
     if reads_more {
@@ -196,7 +190,7 @@ fn own_expr(expr: Expr, target: &Arc<DFSchema>, has: &HasFunction<'_>) -> Result
         })?
         .data;
     let expr = coerced(expr.unalias(), target)?;
-    check_calls_by(&expr, target, has)?;
+    check_calls(&expr, target)?;
     unsupported::check_expr(&expr, target)?;
     Ok(aligned_expr(expr, target)?.data)
 }

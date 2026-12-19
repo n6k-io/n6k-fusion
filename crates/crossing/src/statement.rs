@@ -188,7 +188,7 @@ impl Statement {
         let written = written.collect();
         let sliced = std::mem::take(&mut plan.slices);
         let state = session.context.state();
-        let reader = Reader::new(plan, &state, Some(session), &*self.database);
+        let reader = Reader::new(plan, &state, Some(session));
         let slices = async {
             let mut slices = Vec::new();
             for plan::Slice { id, work } in sliced {
@@ -364,7 +364,7 @@ impl Statement {
                 };
                 let columns = source.as_ref().map(|(_, schema)| schema);
                 let state = session.context.state();
-                let reader = Reader::new(plan, &state, None, &*self.database);
+                let reader = Reader::new(plan, &state, None);
                 let (action, condition) = write.action(&table, columns, &reader).await?;
                 let returning = write.returning();
                 let mut write = granted_write(&*database, write.schema, write.table, action, condition);

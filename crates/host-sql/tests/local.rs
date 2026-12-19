@@ -178,3 +178,36 @@ fn query_runs_no_write_and_execute_no_read() {
         assert_eq!(memory.stored(), three());
     });
 }
+
+fn text_of(rows: &n6k_fusion_core::write::Rows) -> Vec<String> {
+    let batch = datafusion::arrow::compute::concat_batches(&rows.schema, &rows.batches).unwrap();
+    (0..batch.num_rows())
+        .map(|i| datafusion::arrow::util::display::array_value_to_string(batch.column(0), i).unwrap())
+        .collect()
+}
+
+async fn one(local: &Local, sql: &str) -> String {
+    let rows = local.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    text_of(&rows).join(",")
+}
+
+#[test]
+fn integers_sum_without_wrapping() {
+    run(async {
+        let big = i64::MAX - 1;
+        let served =
+            serving([("db", Arc::new(Memory::new(&[row(big, "a", 1.0, "x"), row(big - 1, "b", 2.0, "y")])) as _)]);
+        let local = local(&served);
+        assert_eq!(one(&local, "SELECT sum(id) FROM db.main.items").await, "18446744073709551611");
+    });
+}
+
+#[test]
+fn functions_only_datafusion_has_run() {
+    run(async {
+        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        let local = local(&served);
+        assert_eq!(one(&local, "SELECT power(price, 2.0) FROM db.main.items WHERE id = 3").await, "9.0");
+        assert_eq!(one(&local, "SELECT iszero(price) FROM db.main.items WHERE id = 1").await, "false");
+    });
+}

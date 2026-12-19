@@ -45,13 +45,13 @@ use crate::security::{check_calls, check_functions, check_logical};
 use crate::session::{Name, SEAMS, Seam, Session};
 use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
-use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::types::{self, Column, Columns, TypeError};
 use n6k_fusion_core::unsupported;
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::ROW_ID;
+use n6k_fusion_executor_datafusion::functions;
 
 /// How deep relations may be once a plan's CTEs stand where they are read: more could overflow the stack, which kills the
 /// process.
@@ -103,8 +103,6 @@ pub struct Reader<'a> {
     inner: DefaultSubstraitConsumer<'a>,
     /// `None` reaches no table.
     session: Option<&'a Session>,
-    /// The link's, which the client asks which functions there are.
-    database: &'a dyn Database,
     progress: Mutex<Progress>,
 }
 
@@ -160,14 +158,9 @@ impl<'a> Reader<'a> {
         LogicalPlanBuilder::from(checked).project(kept)?.build()
     }
 
-    pub fn new(
-        plan: &'a ClientPlan,
-        state: &'a SessionState,
-        session: Option<&'a Session>,
-        database: &'a dyn Database,
-    ) -> Self {
+    pub fn new(plan: &'a ClientPlan, state: &'a SessionState, session: Option<&'a Session>) -> Self {
         let inner = DefaultSubstraitConsumer::new(&plan.extensions, state);
-        Self { plan, inner, session, database, progress: Mutex::default() }
+        Self { plan, inner, session, progress: Mutex::default() }
     }
 
     fn progress(&self) -> MutexGuard<'_, Progress> {
@@ -188,7 +181,8 @@ impl<'a> Reader<'a> {
             (progress.named.clone(), std::mem::take(&mut progress.seams))
         };
         check_logical(&logical, &named, &seams)?;
-        check_functions(&logical, self.database)?;
+        check_functions(&logical)?;
+        let logical = functions::as_listed(logical)?;
         unsupported::refuse_any(logical.schema())?;
         let logical = like::plan_backslashed(logical)?;
         Ok((view::expanded(null_aware_in(aligned(logical)?)?)?, seams))
@@ -198,7 +192,7 @@ impl<'a> Reader<'a> {
     pub async fn expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr, LinkError> {
         let expr = self.consume_expression(expression, schema).await?;
         unsupported::check_expr(&expr, schema)?;
-        check_calls(&expr, schema, self.database)?;
+        check_calls(&expr, schema)?;
         let expr = like::expr_backslashed(expr)?.data;
         Ok(aligned_expr(expr.unalias(), schema)?.data)
     }

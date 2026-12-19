@@ -12,7 +12,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 use n6k_fusion_core::context::blocking;
 use n6k_fusion_core::database::{Deleter, Inserter, Merger, TableInfo, Updater};
 use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
-use n6k_fusion_core::types::{Columns, Type};
+use n6k_fusion_core::types::Columns;
 use n6k_fusion_core::write::Rows;
 
 /// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
@@ -157,10 +157,6 @@ impl Store for ScanDatabase {
 
     fn merger(&self, schema: &str, table: &str) -> Option<Arc<dyn Merger>> {
         self.writer(schema, table, self.writes.merge).map(|w| w as Arc<dyn Merger>)
-    }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        n6k_fusion_executor_datafusion::functions::has_function(name, args)
     }
 }
 

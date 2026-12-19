@@ -26,7 +26,6 @@ use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo, Unservab
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
-use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan, ROW_ID};
 
 const VERBS: &[&str] = &["select", "insert", "update", "delete"];
@@ -172,9 +171,5 @@ impl Database for PostgresDatabase {
 
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
         Ok(self.refreshed().await?.map(|(now, problems)| (Arc::new(now) as _, problems)))
-    }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        n6k_fusion_executor_datafusion::functions::has_function(name, args)
     }
 }

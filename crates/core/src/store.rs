@@ -28,7 +28,7 @@ use crate::error::{ErrorKind, ProviderError};
 use crate::memory::{self, RowReservation};
 use crate::split;
 use crate::transaction::Transaction;
-use crate::types::{ColumnError, Columns, Type};
+use crate::types::{ColumnError, Columns};
 use crate::write::{Action, Matched, Output, Plan, ROW_ID, Rows, Source, Then, When, Write, typed};
 
 /// What a `Store` reads.
@@ -71,10 +71,6 @@ pub trait Store: Send + Sync + 'static {
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         Vec::new()
-    }
-
-    fn has_function(&self, _name: &str, _args: &[Type]) -> bool {
-        false
     }
 }
 
@@ -219,10 +215,6 @@ impl<S: Store> Database for S {
 
     fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
         Store::rpcs(self)
-    }
-
-    fn has_function(&self, name: &str, args: &[Type]) -> bool {
-        Store::has_function(self, name, args)
     }
 }
 
