@@ -2,12 +2,20 @@
 tested in Rust: `crates/host-sql`."""
 
 import asyncio
+import contextlib
+import threading
+import time
+from collections.abc import Awaitable
+from pathlib import Path
 from typing import Any
 
+import duckdb
 import n6k_fusion
+import psycopg
 import pyarrow as pa
 import pytest
-from n6k_fusion import Event, PythonDatabase, Server
+from helpers import PG, PG_DATABASE
+from n6k_fusion import DuckDB, Event, PythonDatabase, Server
 from providers import Provider, Row
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y"), (3, "cy", 3.0, "x")]
@@ -82,7 +90,7 @@ async def test_an_error_while_running_rolls_back(provider: Provider) -> None:
     async with server.session() as s:
         await s.execute("DELETE FROM d.main.items WHERE id = 1")
         with pytest.raises(ValueError):
-            await s.execute("UPDATE d.main.items SET price = 1 / (id - 2)")
+            await s.execute("INSERT INTO d.main.items VALUES (2, 'again', 1.0, 'x')")
         with pytest.raises(ValueError, match="rolled back"):
             await s.query("SELECT * FROM d.main.items")
         await s.rollback()
@@ -147,3 +155,126 @@ async def test_memory_limit_holds() -> None:
     async with server.session() as s:
         with pytest.raises(ValueError, match="memory"):
             await s.query("SELECT * FROM d.main.items")
+
+
+# DuckDB counts its rows for minutes, on every core.
+SLOW = "SELECT n FROM d.main.slow"
+SLOW_GRANTS = {"main.slow": READ, "main.items": READ}
+
+
+def duckdb_with_slow_view(tmp_path: Path) -> DuckDB:
+    boot = tmp_path / "boot.sql"
+    boot.write_text(
+        "CREATE VIEW main.slow AS SELECT count(*) AS n FROM range(1000000) a, range(1000000) b;"
+        "CREATE TABLE main.items AS SELECT range AS id FROM range(10);"
+    )
+    return DuckDB(sql=boot)
+
+
+def busy_seconds(over: float) -> float:
+    """CPU time this process takes, all its threads, while waiting ``over`` seconds."""
+    start = time.process_time()
+    time.sleep(over)
+    return time.process_time() - start
+
+
+async def cancelled(work: Awaitable[object]) -> None:
+    task = asyncio.ensure_future(work)
+    await asyncio.sleep(0.5)
+    assert not task.done(), task
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def test_cancel_rolls_back_and_stops_duckdb(tmp_path: Path) -> None:
+    events: list[Event] = []
+    server = Server(on_event=events.append)
+    server.add("d", duckdb_with_slow_view(tmp_path).provider(grants=SLOW_GRANTS))
+    await server.wait_until_open()
+    async with server.session() as s:
+        await cancelled(s.query(SLOW))
+        assert busy_seconds(1) < 0.3
+        with pytest.raises(ValueError, match="rolled back"):
+            await s.query("SELECT id FROM d.main.items WHERE id = 1")
+        await s.rollback()
+        assert len(await s.query("SELECT id FROM d.main.items WHERE id = 1")) == 1
+    statements = [e for e in events if e.kind == "statement"]
+    assert statements[0].outcome == "cancelled"
+
+
+def test_a_client_interrupt_stops_duckdb(
+    tmp_path: Path, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
+    server.add("d", duckdb_with_slow_view(tmp_path).provider(grants=SLOW_GRANTS))
+    client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k, catalog 'd')")
+    reading = threading.Thread(target=read_until_interrupted, args=(client,))
+    reading.start()
+    time.sleep(0.5)
+    client.interrupt()
+    reading.join(5)
+    assert not reading.is_alive()
+    assert busy_seconds(1) < 0.3
+
+
+def read_until_interrupted(client: duckdb.DuckDBPyConnection) -> None:
+    with contextlib.suppress(duckdb.Error):
+        client.execute(SLOW).fetchall()
+
+
+def pg_connection(autocommit: bool = False) -> psycopg.Connection:
+    return psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=autocommit)
+
+
+def waiting_on_locks(admin: psycopg.Connection) -> int:
+    sql = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+    (count,) = admin.execute(sql).fetchone() or (0,)
+    return int(count)
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_cancel_stops_postgres(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    with pg_connection() as blocker, pg_connection(autocommit=True) as admin:
+        blocker.execute("LOCK TABLE main.items IN ACCESS EXCLUSIVE MODE")
+        async with server.session() as s:
+            task = asyncio.ensure_future(s.execute("DELETE FROM d.main.items WHERE id = 1"))
+            for _ in range(100):
+                if waiting_on_locks(admin):
+                    break
+                await asyncio.sleep(0.05)
+            assert waiting_on_locks(admin) == 1
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            for _ in range(100):
+                if not waiting_on_locks(admin):
+                    break
+                await asyncio.sleep(0.05)
+            assert waiting_on_locks(admin) == 0
+        blocker.rollback()
+    assert provider.stored() == ROWS
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_cancel_during_commit_lets_it_end(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    with pg_connection(autocommit=True) as admin:
+        admin.execute("""
+            CREATE OR REPLACE FUNCTION main.slowly() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$;
+            CREATE CONSTRAINT TRIGGER at_commit AFTER DELETE ON main.items
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION main.slowly();
+        """)
+    async with server.session() as s:
+        await s.execute("DELETE FROM d.main.items WHERE id = 1")
+        committing = asyncio.ensure_future(s.commit())
+        await asyncio.sleep(0.3)
+        committing.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await committing
+        for _ in range(100):
+            if provider.stored() == ROWS[1:]:
+                break
+            await asyncio.sleep(0.05)
+    assert provider.stored() == ROWS[1:]

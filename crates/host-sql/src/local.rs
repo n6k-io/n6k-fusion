@@ -90,20 +90,27 @@ impl Local {
         }
     }
 
+    /// Once begun it ends, if its caller stops waiting too.
     pub async fn commit(&self) -> Result<(), LinkError> {
         let transaction = std::mem::replace(&mut *self.current.lock().await, Current::fresh()).transaction;
-        let _busy = transaction.begin_work()?;
+        let busy = transaction.begin_work()?;
         let committing = transaction.begin_commit();
-        let done = context::scope(self.scope(), commit(&transaction.transactions)).await;
-        if done.is_err() {
-            transaction.transactions.roll_back();
-        }
-        transaction.log.end(match &done {
-            Ok(()) => Ending::committed(),
-            Err(error) => Ending { verb: "commit", outcome: Outcome::Error, error: Some(error.message.clone()) },
-        });
-        drop(committing);
-        done
+        let ending = async move {
+            let done = commit(&transaction.transactions).await;
+            if done.is_err() {
+                transaction.transactions.roll_back();
+            }
+            transaction.log.end(match &done {
+                Ok(()) => Ending::committed(),
+                Err(error) => Ending { verb: "commit", outcome: Outcome::Error, error: Some(error.message.clone()) },
+            });
+            drop((committing, busy));
+            done
+        };
+        tokio::spawn(context::scope(self.scope(), ending)).await.unwrap_or_else(|panic| {
+            log_panic("a COMMIT", &*panic.into_panic());
+            Err(LinkError::invalid_input("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
+        })
     }
 
     pub async fn rollback(&self) {
@@ -122,6 +129,7 @@ impl Local {
         let facts = Arc::<Facts>::default();
         let entry = self.served.events.start(Kind::Statement, &self.context);
         let mut logged = Logged { entry, facts: Arc::clone(&facts), transaction: Arc::clone(&transaction) };
+        let mut stopped = Stopped(Some(Arc::clone(&transaction)));
         let transactions = &transaction.transactions;
         let work = async {
             let (session, planned, read) = self.prepare(sql, writes, transactions).await.map_err(|e| (e, false))?;
@@ -131,6 +139,7 @@ impl Local {
             log_panic("a statement", &*panic);
             Err((LinkError::invalid_input("n6k-fusion failed on this statement"), true))
         });
+        stopped.0 = None;
         match ran {
             Ok(ran) => {
                 logged.end(Outcome::Ok, None);
@@ -234,6 +243,17 @@ impl Local {
                 facts.written.fetch_add(count, Ordering::SeqCst);
                 Ok(Ran::Count(count))
             }
+        }
+    }
+}
+
+/// Rolls back the transaction of a statement whose caller stopped waiting for it.
+struct Stopped(Option<Arc<ClientTransaction>>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        if let Some(transaction) = self.0.take() {
+            transaction.roll_back_unless_committing(Ending::rolled_back(Outcome::Cancelled, None));
         }
     }
 }
