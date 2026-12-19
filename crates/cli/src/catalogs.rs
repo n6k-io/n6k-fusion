@@ -83,7 +83,7 @@ async fn each_opened(
     let (mut out, mut problems) = (String::new(), Vec::new());
     for (name, opened) in join_all(opening).await {
         match opened {
-            Ok(opened) => describe(&mut out, name, &*opened.database),
+            Ok(opened) => write(&mut out, name, &*opened.database),
             Err(why) => problems.push(format!("{name}: {why}")),
         }
     }
