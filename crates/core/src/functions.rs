@@ -43,10 +43,12 @@ pub struct Function {
     pub leakproof: bool,
     /// Its arguments are cast to this first, so that it answers as DuckDB's does.
     pub cast_args: Option<DataType>,
+    /// What its answer is cast to, as DuckDB types it.
+    pub returns: Option<Type>,
 }
 
 fn function(datafusion: &'static str, duckdb: &'static [&'static str], args: Args, leakproof: bool) -> Function {
-    Function { datafusion, duckdb, args, leakproof, cast_args: None }
+    Function { datafusion, duckdb, args, leakproof, cast_args: None, returns: None }
 }
 
 fn pairs(types: &[Type]) -> Args {
@@ -78,6 +80,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         // As DuckDB's HUGEINT: DataFusion's own sum of integers wraps.
         Function {
             cast_args: Some(DataType::Decimal128(38, 0)),
+            returns: Some(Type::Int(Int::I128)),
             ..function("sum", &["sum"], singles(&INTEGERS), false)
         },
         function("avg", &["avg"], singles(&FLOATS), true),

@@ -546,12 +546,14 @@ pub async fn undeclared_function_in_a_new_value_is_refused<P: Provider>() {
 
 /// `sum` over BIGINT, summed as DuckDB's HUGEINT would be.
 pub async fn integers_are_summed<P: Provider>() {
+    use datafusion::arrow::array::AsArray;
     let (_provider, mut client) = made::<P>(&four(), ALL).await;
     let mut functions = Functions::default();
     let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "i64", field(0));
     let found = client.alone(1, &functions.declared_in(plans::query(total, 1))).await.unwrap();
-    let value = datafusion::arrow::util::display::array_value_to_string(found[0].column(0), 0).unwrap();
-    assert_eq!(value, "10");
+    let column = found[0].column(0);
+    let bytes = column.as_fixed_size_binary_opt().expect("HUGEINT is 16 bytes on the wire").value(0);
+    assert_eq!(i128::from_le_bytes(bytes.try_into().unwrap()), 10);
 }
 
 /// `+` is declared over two of one type.

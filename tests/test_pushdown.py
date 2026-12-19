@@ -29,6 +29,7 @@ QUERIES = {
     "project_filter": "SELECT name, price*2 AS p2 FROM db.main.items WHERE price > 2 AND cat = 'x'",
     "limit_sort": "SELECT * FROM db.main.items ORDER BY price DESC LIMIT 2",
     "agg": "SELECT cat, count(*), sum(price), avg(price) FROM db.main.items GROUP BY cat",
+    "int_sum": "SELECT cat, sum(id), sum(id) > 2 FROM db.main.items GROUP BY cat",
     "join": "SELECT i.name, o.qty FROM db.main.items i JOIN db.main.orders o ON o.item_id = i.id",
     "in_like_case": (
         "SELECT CASE WHEN price > 3 THEN 'hi' ELSE 'lo' END, upper(name) FROM db.main.items "

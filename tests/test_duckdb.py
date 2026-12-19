@@ -30,6 +30,7 @@ def test_catalogs_of_one_duckdb_are_read_and_written(
     assert run_within(client, "UPDATE a.main.items SET name = 'c' WHERE id = 2") == [(1,)]
     assert run_within(client, "SELECT x FROM b.main.things ORDER BY x") == [(5,), (6,)]
     assert run_within(client, "SELECT id, name FROM a.main.items ORDER BY id") == [(1, "it's"), (2, "c")]
+    assert run_within(client, "SELECT count(*) FROM a.main.items") == [(2,)]
 
 
 async def test_a_catalog_it_lacks_is_said(server: Server) -> None:
