@@ -290,6 +290,5 @@ def test_a_client_sums_integers_past_bigint(server: Server, server_url: str, cli
 async def test_server_sql_runs_datafusion_functions() -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1, 2, 3], "x": [4.0, 0.0, 9.0]})), READ)
     async with server.session() as s:
-        assert rows_of(await s.query("SELECT sum(id), power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2")) == [
-            (2, 0.0, True)
-        ]
+        assert rows_of(await s.query("SELECT sum(id) FROM d.main.items")) == [(6,)]
+        assert rows_of(await s.query("SELECT power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2")) == [(0.0, True)]
