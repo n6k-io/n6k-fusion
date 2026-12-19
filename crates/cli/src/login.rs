@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use n6k_fusion_core::grants::named;
+use n6k_fusion_core::grants::{Given, bound_sql, named};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 
 use crate::auth::{Oidc, Rejected, scalars};
+use crate::catalogs::{self, Givens};
 use crate::config::Config;
 
 const ANSWERS: Duration = Duration::from_secs(10);
@@ -228,15 +229,7 @@ pub async fn signed_in(
     env_file: &Path,
 ) -> Result<(String, Option<String>), String> {
     let checker = Oidc::new(issuer.to_owned(), String::new())?;
-    let token = match saved(&checker, client).await {
-        Some(token) => token,
-        None => {
-            let token = new_token(issuer, client, redirect).await?;
-            saving(env_file, &token)?;
-            eprintln!("Saved the token to {} as {SAVED}", env_file.display());
-            token
-        }
-    };
+    let token = token(issuer, client, redirect, env_file).await?;
     let claims = checker.verified(&token, false).await.map_err(|rejected| match rejected {
         Rejected::Token(why) => format!("the issuer's token is not one the server would take: {why}"),
         Rejected::Keys(why) => format!("the issuer's keys could not be read: {why}"),
@@ -252,7 +245,23 @@ pub async fn signed_in(
             Err(Rejected::Token(why) | Rejected::Keys(why)) => Some(why),
         },
     };
+    let config = match config {
+        Some(config) => Some((config, catalogs::given(config).await)),
+        None => None,
+    };
     Ok((told(claims, &audiences, audience, refusal.as_deref(), config), refusal))
+}
+
+/// A token of `client`: the saved one while the issuer still would take it, else one signed in for, then saved.
+pub async fn token(issuer: &str, client: &str, redirect: Option<&str>, env_file: &Path) -> Result<String, String> {
+    let checker = Oidc::new(issuer.to_owned(), String::new())?;
+    if let Some(token) = saved(&checker, client).await {
+        return Ok(token);
+    }
+    let token = new_token(issuer, client, redirect).await?;
+    saving(env_file, &token)?;
+    eprintln!("Saved the token to {} as {SAVED}", env_file.display());
+    Ok(token)
 }
 
 /// The saved token, if the issuer still would take it, of `client`.
@@ -480,7 +489,7 @@ fn told(
     audiences: &[String],
     audience: Option<&str>,
     refusal: Option<&str>,
-    config: Option<&Config>,
+    config: Option<(&Config, Givens)>,
 ) -> String {
     let usable = scalars(claims.clone());
     let widest = usable.keys().map(String::len).max().unwrap_or(0);
@@ -532,7 +541,7 @@ fn told(
         }
     }
     match config {
-        Some(config) => next.extend(perms_told(&mut out, &claims, &usable, config)),
+        Some((config, given)) => next.extend(perms_told(&mut out, &claims, &usable, config, &given)),
         None => next.push(
             "Use the claims above as $name in perms.yml (`n6k-fusion schema perms` describes it), then run again \
              with --connections <file> --perms <file>."
@@ -551,6 +560,36 @@ fn told(
     out
 }
 
+/// Each verb of each table and RPC granted, its filter and check with the user's claims in them.
+fn granted_told(
+    out: &mut String,
+    given: &[Given],
+    usable: &BTreeMap<String, n6k_fusion_core::datafusion_common::ScalarValue>,
+) -> std::fmt::Result {
+    let context = std::sync::Arc::new(usable.clone());
+    let bound = |sql: &str| bound_sql(sql, &context).unwrap_or_else(|_| sql.to_owned());
+    let names: Vec<String> = given.iter().map(|of| format!("{}.{}", of.schema, of.name)).collect();
+    let widest = names.iter().map(String::len).max().unwrap_or(0);
+    if given.is_empty() {
+        writeln!(out, "    nothing is granted")?;
+    }
+    for (of, name) in given.iter().zip(&names) {
+        for (verb, filter, check) in &of.verbs {
+            let mut line = format!("    {name:<widest$}   {verb:<6}");
+            let reaches = matches!(*verb, "select" | "update" | "delete");
+            if let Some(filter) = filter.as_deref().filter(|_| reaches) {
+                line.push_str(&format!("  WHERE {}", bound(filter)));
+            }
+            let writes = *verb == "insert" || (*verb == "update" && check != filter);
+            if let Some(check) = check.as_deref().filter(|_| writes) {
+                line.push_str(&format!("  CHECK {}", bound(check)));
+            }
+            writeln!(out, "{}", line.trim_end())?;
+        }
+    }
+    Ok(())
+}
+
 fn shown(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -564,6 +603,7 @@ fn perms_told(
     claims: &Map<String, Value>,
     usable: &BTreeMap<String, n6k_fusion_core::datafusion_common::ScalarValue>,
     config: &Config,
+    given: &Givens,
 ) -> Vec<String> {
     let mut read: BTreeMap<&str, Result<BTreeSet<String>, String>> = BTreeMap::new();
     for (catalog, granted) in config {
@@ -597,9 +637,14 @@ fn perms_told(
                 let missing: Vec<String> =
                     names.iter().filter(|name| !usable.contains_key(*name)).map(|name| format!("${name}")).collect();
                 lacking.extend(missing.iter().cloned());
-                match missing.is_empty() {
-                    true => writeln!(out, "  {catalog:<widest$}   served"),
-                    false => writeln!(out, "  {catalog:<widest$}   not served: no usable {}", missing.join(", ")),
+                match (missing.is_empty(), given.get(*catalog)) {
+                    (false, _) => writeln!(out, "  {catalog:<widest$}   not served: no usable {}", missing.join(", ")),
+                    (true, Some(Err(why))) => writeln!(out, "  {catalog:<widest$}   cannot be opened: {why}"),
+                    (true, Some(Ok(given))) => {
+                        let _ = writeln!(out, "  {catalog:<widest$}   served");
+                        granted_told(out, given, usable)
+                    }
+                    (true, None) => writeln!(out, "  {catalog:<widest$}   served"),
                 }
             }
         };

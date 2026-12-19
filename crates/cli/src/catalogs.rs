@@ -10,7 +10,7 @@ use futures::FutureExt;
 use futures::future::join_all;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Database, Problems};
-use n6k_fusion_core::grants::{Governed, GrantSpec};
+use n6k_fusion_core::grants::{Given, Governed, GrantSpec};
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_crossing::error::log_panic;
 use n6k_fusion_crossing::served::Served;
@@ -194,6 +194,20 @@ async fn open(
     timeout(OPENS, opening).await.unwrap_or_else(|_| Err(format!("it did not open within {}s", OPENS.as_secs())))
 }
 
+/// Per catalog, what its grants give of what its source has, or why it cannot be opened or governed.
+pub type Givens = BTreeMap<String, Result<Vec<Given>, String>>;
+
+pub async fn given(config: &Config) -> Givens {
+    let opening = config.iter().map(async |(name, catalog)| {
+        let given = match open(name, &catalog.connection, None).await {
+            Ok((base, ..)) => Governed::new(base.database(), catalog.grants.clone()).map(|governed| governed.given()),
+            Err(why) => Err(why),
+        };
+        (name.clone(), given)
+    });
+    join_all(opening).await.into_iter().collect()
+}
+
 /// What each catalog's source has, before grants, and what is wrong with each that does not open.
 pub async fn described(connections: &BTreeMap<String, Connected>) -> (String, Vec<String>) {
     let opening =
@@ -208,7 +222,7 @@ pub async fn described(connections: &BTreeMap<String, Connected>) -> (String, Ve
     (out, problems)
 }
 
-fn describe(out: &mut String, name: &str, database: &dyn Database) {
+pub fn describe(out: &mut String, name: &str, database: &dyn Database) {
     let _ = writeln!(out, "{name}");
     for table in database.tables() {
         let _ = writeln!(out, "  {}.{}", table.schema, table.name);

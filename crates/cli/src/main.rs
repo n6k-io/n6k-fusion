@@ -5,6 +5,7 @@ mod http;
 mod login;
 mod mcp;
 mod socket;
+mod sql;
 
 use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
@@ -145,6 +146,20 @@ enum Command {
         #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS", requires = "connections")]
         perms: Option<PathBuf>,
     },
+    /// Connect to a running server as a user, signing in as it says, and print the catalogs and tables it serves them
+    Sql {
+        /// The server, as n6k://host:port or n6ks://host:port
+        #[arg(long, value_name = "URL")]
+        server: String,
+
+        /// For a server that takes an API key
+        #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+
+        /// Where browser sign-in comes back, if device sign-in is refused [default: http://127.0.0.1/_n6k/callback]
+        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
+        oidc_redirect_uri: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -178,6 +193,16 @@ fn main() -> ExitCode {
     let done = runtime.block_on(async {
         match flags.command {
             Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
+            Some(Command::Sql { server, api_key, oidc_redirect_uri }) => {
+                tokio::spawn(async move {
+                    print!(
+                        "{}",
+                        sql::connected(&server, api_key.as_deref(), oidc_redirect_uri.as_deref(), &env_file).await?
+                    );
+                    Ok(())
+                })
+                .await
+            }
             Some(Command::Oidc {
                 oidc_issuer_url,
                 oidc_client_id,
