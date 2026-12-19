@@ -2,6 +2,7 @@
 //! Filters are SQL expressions written by the server's owner, never by a client.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -12,6 +13,9 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast::{self, Value, visit_expressions, visit_expressions_mut};
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::parser::Parser;
 
 use crate::align::aligned_expr;
 use crate::context::Context;
@@ -34,6 +38,13 @@ enum Rows {
 }
 
 impl Rows {
+    fn sql(&self) -> Option<String> {
+        match self {
+            Self::All => None,
+            Self::Where { sql, .. } => Some(sql.clone()),
+        }
+    }
+
     fn new(ctx: &SessionContext, table: &TableInfo, sql: Option<String>) -> Result<Self, String> {
         let Some(sql) = sql else {
             return Ok(Self::All);
@@ -85,6 +96,56 @@ fn checked(ctx: &SessionContext, expr: Expr, schema: &DFSchema) -> Result<Expr, 
 
 fn has_placeholders(expr: &Expr) -> bool {
     expr.exists(|e| Ok(matches!(e, Expr::Placeholder(_)))).unwrap_or(true)
+}
+
+/// The names of the `$name`s in `sql`, a filter, as `Rows` would read them from the context; without its table.
+pub fn named(sql: &str) -> Result<BTreeSet<String>, String> {
+    let parsed = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut parser| parser.parse_expr());
+    let expr = parsed.map_err(|e| format!("filter {sql:?}: {e}"))?;
+    let mut names = BTreeSet::new();
+    let _ = visit_expressions(&expr, |e| {
+        if let ast::Expr::Value(value) = e
+            && let Value::Placeholder(name) = &value.value
+        {
+            names.insert(name.trim_start_matches('$').to_owned());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(names)
+}
+
+/// `sql`, a filter, with each `$name` that `context` has as a literal of its value, as SQL text; for people to read.
+pub fn bound_sql(sql: &str, context: &Context) -> Result<String, String> {
+    let parsed = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut parser| parser.parse_expr());
+    let mut expr = parsed.map_err(|e| format!("filter {sql:?}: {e}"))?;
+    let _ = visit_expressions_mut(&mut expr, |e| {
+        if let ast::Expr::Value(value) = e
+            && let Value::Placeholder(name) = &value.value
+            && let Some(literal) = context.get(name.trim_start_matches('$')).and_then(literal)
+        {
+            value.value = literal;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(expr.to_string())
+}
+
+fn literal(value: &ScalarValue) -> Option<Value> {
+    Some(match value {
+        ScalarValue::Utf8(Some(text)) => Value::SingleQuotedString(text.clone()),
+        ScalarValue::Boolean(Some(is)) => Value::Boolean(*is),
+        ScalarValue::Int64(Some(n)) => Value::Number(n.to_string(), false),
+        ScalarValue::Float64(Some(n)) => Value::Number(n.to_string(), false),
+        _ => return None,
+    })
+}
+
+/// What grants give of one table or RPC: each verb, with the filter of the rows it reaches and the check of those it
+/// writes, as written.
+pub struct Given {
+    pub schema: String,
+    pub name: String,
+    pub verbs: Vec<(&'static str, Option<String>, Option<String>)>,
 }
 
 /// `name` as SQL means it, were it quoted.
@@ -284,6 +345,24 @@ fn known(specs: &[VerbSpec]) -> Result<(), String> {
 }
 
 impl Governed {
+    /// Each table and RPC that some verb of is granted, by name.
+    pub fn given(&self) -> Vec<Given> {
+        let tables = self.grants.iter().filter(|(_, verbs)| !verbs.is_empty()).map(|((schema, name), verbs)| {
+            let mut verbs: Vec<_> =
+                verbs.iter().map(|(verb, granted)| (*verb, granted.filter.sql(), granted.check.sql())).collect();
+            verbs.sort_by_key(|(verb, ..)| VERBS.iter().position(|known| known == verb));
+            Given { schema: schema.clone(), name: name.clone(), verbs }
+        });
+        let calls = self.calls.iter().map(|(schema, name)| Given {
+            schema: schema.clone(),
+            name: name.clone(),
+            verbs: vec![(CALL, None, None)],
+        });
+        let mut given: Vec<Given> = tables.chain(calls).collect();
+        given.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+        given
+    }
+
     fn granted(&self, schema: &str, table: &str, verb: &str) -> Option<&Granted> {
         self.grants.get(&(schema.to_owned(), table.to_owned()))?.get(verb)
     }
@@ -497,5 +576,27 @@ impl Database for Governed {
 
     fn table(&self, schema: &str, name: &str) -> Option<TableInfo> {
         self.tables().into_iter().find(|t| t.schema == schema && t.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_what_a_filter_reads() {
+        let names = named("cat = $tenant AND (region = $region OR note = '$not' OR owner = $tenant)").unwrap();
+        assert_eq!(names, BTreeSet::from(["region".to_owned(), "tenant".to_owned()]));
+        assert!(named("cat =").is_err());
+    }
+
+    #[test]
+    fn binds_for_people_to_read() {
+        let context: Context = Arc::new(BTreeMap::from([
+            ("region".to_owned(), ScalarValue::Utf8(Some("North 'A'".to_owned()))),
+            ("n".to_owned(), ScalarValue::Int64(Some(7))),
+        ]));
+        let bound = bound_sql("region = $region AND n > $n AND t = $tenant", &context).unwrap();
+        assert_eq!(bound, "region = 'North ''A''' AND n > 7 AND t = $tenant");
     }
 }

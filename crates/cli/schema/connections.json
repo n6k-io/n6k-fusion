@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "connections.yml",
+  "description": "What n6k-fusion serves, and how to reach it. Each catalog here needs an entry of the same name in perms.yml. Any string may hold ${NAME}, replaced by the environment variable NAME (and percent-encoded inside a URL); $${ is a literal ${. Keep secrets in the environment this way.",
+  "type": "object",
+  "properties": {
+    "auth": {
+      "description": "Credentials for files read remotely. A field not given is taken from the environment: AWS_* and AWS profiles for s3, DROPBOX_* for dropbox.",
+      "type": "object",
+      "properties": {
+        "s3": {
+          "description": "For s3:// paths.",
+          "type": "object",
+          "properties": {
+            "profile": { "type": "string", "description": "A profile of ~/.aws/credentials or ~/.aws/config. Default: AWS_PROFILE, else default." },
+            "region": { "type": "string" },
+            "endpoint": { "type": "string", "description": "For S3-compatible stores: their URL." },
+            "access_key_id": { "type": "string" },
+            "secret_access_key": { "type": "string" },
+            "session_token": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "dropbox": {
+          "description": "For dropbox:// paths. Give refresh_token with app_key (and app_secret), or a short-lived access_token.",
+          "type": "object",
+          "properties": {
+            "app_key": { "type": "string" },
+            "app_secret": { "type": "string" },
+            "refresh_token": { "type": "string" },
+            "access_token": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "sources": {
+      "description": "Connections that catalogs share by name. A Postgres source may leave out its database and an n6k source its catalog: each catalog that refers to it names one, as source.name.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/connection" }
+    },
+    "catalogs": {
+      "description": "Each catalog served, by name: a connection of its own, or a reference to a source.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "if": { "type": "string" },
+        "then": {
+          "description": "A source by name, or source.name: the database of a Postgres source, or the catalog of an n6k source. Files are one catalog, named by the source alone."
+        },
+        "else": { "$ref": "#/$defs/connection" }
+      }
+    }
+  },
+  "required": ["catalogs"],
+  "additionalProperties": false,
+  "$defs": {
+    "connection": {
+      "description": "Exactly one of postgres, files, n6k or duckdb.",
+      "type": "object",
+      "if": { "required": ["postgres"] },
+      "then": {
+        "properties": {
+          "postgres": { "$ref": "#/$defs/postgres" },
+          "schema_refresh": {
+            "description": "How changes to the database's schema are noticed: listen (the default), hearing of them on channel n6k_schema from an event trigger the database's owner has made; off; or how often to check, such as 30s.",
+            "type": ["string", "boolean"],
+            "if": { "type": "boolean" },
+            "then": { "const": false }
+          },
+          "max_downtime": { "$ref": "#/$defs/max_downtime" }
+        },
+        "additionalProperties": false
+      },
+      "else": {
+        "if": { "required": ["files"] },
+        "then": {
+          "properties": {
+            "files": { "$ref": "#/$defs/files" }
+          },
+          "additionalProperties": false
+        },
+        "else": {
+          "if": { "required": ["n6k"] },
+          "then": {
+            "properties": {
+              "n6k": { "$ref": "#/$defs/n6k" },
+              "max_downtime": { "$ref": "#/$defs/max_downtime" }
+            },
+            "additionalProperties": false
+          },
+          "else": {
+            "if": { "required": ["duckdb"] },
+            "then": {
+              "properties": {
+                "duckdb": { "$ref": "#/$defs/duckdb" }
+              },
+              "additionalProperties": false
+            },
+            "else": {
+              "anyOf": [
+                { "required": ["postgres"] },
+                { "required": ["files"] },
+                { "required": ["n6k"] },
+                { "required": ["duckdb"] }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "max_downtime": {
+      "description": "How long the connection may be down before the server stops, such as 10m; at least 1s. Without it, the server waits for it forever. Not with files, or with schema_refresh: off.",
+      "type": "string"
+    },
+    "postgres": {
+      "description": "A Postgres database: a postgres:// URL (only sslmode and sslrootcert in its query), or its fields.",
+      "if": { "type": "string" },
+      "else": {
+        "type": "object",
+        "properties": {
+          "host": { "type": "string" },
+          "port": { "type": ["integer", "string"], "description": "Default 5432." },
+          "database": { "type": "string", "description": "Required, unless this is a source whose catalogs name their databases." },
+          "user": { "type": "string" },
+          "password": { "type": "string" },
+          "sslmode": { "type": "string", "description": "disable, prefer, require, verify-ca or verify-full (the default)." },
+          "sslrootcert": { "type": "string", "description": "Path of the CA certificate to verify the server with." }
+        },
+        "required": ["host", "user"],
+        "additionalProperties": false
+      }
+    },
+    "files": {
+      "description": "Tables read from files, by table name or schema.name (schema main when not given). A path is a file, a directory, or a directory's files by a glob of the file name; a relative one is from the folder of connections.yml. s3://, dropbox://, http:// and https:// paths are read remotely, with the credentials of auth (http and https take no directory or glob). Files are .parquet, .csv or .xlsx.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "if": { "type": "string" },
+        "then": { "description": "The file's path." },
+        "else": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" },
+            "sheet": { "type": "string", "description": "The sheet of an Excel file." },
+            "columns": {
+              "description": "Types of columns, by name, such as BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP, where they are not to be guessed.",
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          },
+          "required": ["path"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "duckdb": {
+      "description": "A DuckDB database that this server holds: its file's path (relative to the folder of connections.yml), or its fields. As a source, a catalog may name one of its catalogs as source.name.",
+      "if": { "type": "string" },
+      "else": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "The database file. Without it, the database is in memory." },
+          "read_only": { "type": "boolean", "description": "Default false." },
+          "sql": { "type": "string", "description": "Path of a SQL file run once it is open, after its secrets are made." },
+          "secrets": {
+            "description": "DuckDB secrets to make, by name: each its parameters, such as type and key_id.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "n6k": {
+      "description": "Another n6k server: its n6k:// or n6ks:// URL, or its fields.",
+      "if": { "type": "string" },
+      "else": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string", "description": "n6k:// or n6ks://." },
+          "token": { "type": "string", "description": "What that server asks clients for." },
+          "catalog": { "type": "string", "description": "Its catalog to serve. Default: this catalog's name." }
+        },
+        "required": ["url"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

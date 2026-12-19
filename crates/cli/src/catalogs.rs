@@ -1,6 +1,7 @@
 //! What is served: all of it opened before the server listens, and kept as its source is now.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use futures::FutureExt;
 use futures::future::join_all;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Database, Problems};
-use n6k_fusion_core::grants::{Governed, GrantSpec};
+use n6k_fusion_core::grants::{Given, Governed, GrantSpec};
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_crossing::error::log_panic;
 use n6k_fusion_crossing::served::Served;
@@ -23,7 +24,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
-use crate::config::connections::{Connection, Refresh};
+use crate::config::connections::{Connected, Connection, Refresh};
 use crate::config::perms::{Docs, split_name};
 use crate::config::{Catalog, Config};
 
@@ -202,6 +203,61 @@ async fn open(name: &str, connection: &Connection, shared: Option<Shared>) -> Re
         }
     };
     timeout(OPENS, opening).await.unwrap_or_else(|_| Err(format!("it did not open within {}s", OPENS.as_secs())))
+}
+
+/// Per catalog, what its grants give of what its source has, or why it cannot be opened or governed.
+pub type Givens = BTreeMap<String, Result<Vec<Given>, String>>;
+
+pub async fn given(config: &Config) -> Givens {
+    let opening = config.iter().map(async |(name, catalog)| {
+        let given = match open(name, &catalog.connection, None).await {
+            Ok((base, ..)) => Governed::new(base.database(), catalog.grants.clone()).map(|governed| governed.given()),
+            Err(why) => Err(why),
+        };
+        (name.clone(), given)
+    });
+    join_all(opening).await.into_iter().collect()
+}
+
+/// What each catalog's source has, before grants, and what is wrong with each that does not open.
+pub async fn described(connections: &BTreeMap<String, Connected>) -> (String, Vec<String>) {
+    let opening =
+        connections.iter().map(async |(name, connected)| (name, open(name, &connected.connection, None).await));
+    let (mut out, mut problems) = (String::new(), Vec::new());
+    for (name, opened) in join_all(opening).await {
+        match opened {
+            Ok((base, ..)) => describe(&mut out, name, &*base.database()),
+            Err(why) => problems.push(format!("{name}: {why}")),
+        }
+    }
+    (out, problems)
+}
+
+pub fn describe(out: &mut String, name: &str, database: &dyn Database) {
+    let _ = writeln!(out, "{name}");
+    for table in database.tables() {
+        let _ = writeln!(out, "  {}.{}", table.schema, table.name);
+        for column in table.columns.iter() {
+            let _ = match &column.unsupported {
+                Some(why) => writeln!(out, "    {} unsupported: {why}", column.name),
+                None if column.nullable => writeln!(out, "    {} {}", column.name, column.data_type),
+                None => writeln!(out, "    {} {} NOT NULL", column.name, column.data_type),
+            };
+        }
+        if !table.primary_keys.is_empty() {
+            let _ = writeln!(out, "    PRIMARY KEY ({})", table.primary_keys.join(", "));
+        }
+    }
+    for (schema, rpc_name, rpc) in database.rpcs() {
+        let params = rpc.params.iter().map(|param| match &param.default {
+            Some(default) => format!("{} {} = {default}", param.name, param.type_name),
+            None => format!("{} {}", param.name, param.type_name),
+        });
+        let _ = writeln!(out, "  {schema}.{rpc_name}({})", params.collect::<Vec<_>>().join(", "));
+    }
+    for unservable in database.unservable() {
+        let _ = writeln!(out, "  {}.{} cannot be served: {}", unservable.schema, unservable.name, unservable.why);
+    }
 }
 
 async fn open_duckdb(settings: n6k_fusion_provider_duckdb::Settings) -> Result<Arc<DuckDb>, String> {

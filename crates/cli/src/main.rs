@@ -2,8 +2,10 @@ mod auth;
 mod catalogs;
 mod config;
 mod http;
+mod login;
 mod mcp;
 mod socket;
+mod sql;
 
 use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
@@ -13,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_crossing::event::Events;
 use n6k_fusion_crossing::served::Served;
@@ -26,6 +28,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::auth::{Auth, Oidc};
 use crate::catalogs::Catalogs;
+use crate::config::schema::Which;
 use crate::http::Web;
 use crate::socket::Host;
 
@@ -35,15 +38,18 @@ const GRACE: Duration = Duration::from_secs(10);
 
 /// Serve Postgres, files and other n6k servers to n6k clients.
 #[derive(Parser)]
-#[command(name = "n6k-fusion", version)]
+#[command(name = "n6k-fusion", version, subcommand_negates_reqs = true)]
 struct Flags {
-    /// YAML file of what to serve, and how to reach it
-    #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS")]
-    connections: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
 
-    /// YAML file of what clients may do with it
-    #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS")]
-    perms: PathBuf,
+    /// YAML file of what to serve, and how to reach it; `n6k-fusion schema connections` describes it
+    #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS", required = true)]
+    connections: Option<PathBuf>,
+
+    /// YAML file of what clients may do with it; `n6k-fusion schema perms` describes it
+    #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS", required = true)]
+    perms: Option<PathBuf>,
 
     /// Address to listen on [default: :8080, or :$PORT]
     #[arg(long, value_name = "HOST:PORT")]
@@ -53,7 +59,8 @@ struct Flags {
     #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
-    /// OIDC issuer whose JWTs clients must present; their claims are $name in perms.yml
+    /// OIDC issuer whose JWTs clients must present; their claims are $name in perms.yml. `n6k-fusion oidc` finds what
+    /// else it takes
     #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
     oidc_issuer_url: Option<String>,
 
@@ -102,19 +109,79 @@ struct Flags {
     json_logging: bool,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Print the JSON Schema that connections.yml or perms.yml is checked against
+    Schema { which: Which },
+    /// Open each catalog of connections.yml and print what it has: tables, columns and RPCs, before any grant
+    Inspect {
+        /// YAML file of what to serve, and how to reach it
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS")]
+        connections: PathBuf,
+    },
+    /// Find what it takes to sign in with an OIDC issuer: give its URL, and it says what to give next
+    Oidc {
+        /// The OIDC issuer's URL
+        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_ISSUER_URL")]
+        oidc_issuer_url: String,
+
+        /// A public client of the issuer: with it, sign in and print the token's claims
+        #[arg(long, value_name = "ID", env = "N6K_FUSION_OIDC_CLIENT_ID")]
+        oidc_client_id: Option<String>,
+
+        /// The audience the server is to be given: with it, check the token as the server would
+        #[arg(long, value_name = "AUD", env = "N6K_FUSION_OIDC_AUDIENCE", requires = "oidc_client_id")]
+        oidc_audience: Option<String>,
+
+        /// Where browser sign-in comes back: a redirect URI the client allows, which reaches this machine; it is
+        /// listened at in plain HTTP [default: http://127.0.0.1/_n6k/callback, on any port]
+        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
+        oidc_redirect_uri: Option<String>,
+
+        /// With --perms: say which claims perms.yml reads, and which catalogs this user would be served
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS", requires_all = ["perms", "oidc_client_id"])]
+        connections: Option<PathBuf>,
+
+        /// With --connections
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS", requires = "connections")]
+        perms: Option<PathBuf>,
+    },
+    /// Connect to a running server as a user, signing in as it says, and print the catalogs and tables it serves them
+    Sql {
+        /// The server, as n6k://host:port or n6ks://host:port
+        #[arg(long, value_name = "URL")]
+        server: String,
+
+        /// For a server that takes an API key
+        #[arg(long, value_name = "KEY", env = "N6K_FUSION_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+
+        /// Where browser sign-in comes back, if device sign-in is refused [default: http://127.0.0.1/_n6k/callback]
+        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
+        oidc_redirect_uri: Option<String>,
+    },
+}
+
 fn main() -> ExitCode {
     // Variables already set are kept.
     let dotenv = dotenvy::dotenv();
     let flags = Flags::parse();
+    if let Some(Command::Schema { which }) = flags.command {
+        print!("{}", which.text());
+        return ExitCode::SUCCESS;
+    }
     log_to_stderr(&flags);
-    match dotenv {
-        Ok(path) => info!("read {}", path.display()),
-        Err(why) if why.not_found() => {}
+    let env_file = match dotenv {
+        Ok(path) => {
+            info!("read {}", path.display());
+            path
+        }
+        Err(why) if why.not_found() => PathBuf::from(".env"),
         Err(why) => {
             error!(".env: {why}");
             return ExitCode::FAILURE;
         }
-    }
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK).build();
     let runtime = match runtime {
         Ok(runtime) => runtime,
@@ -123,7 +190,34 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let done = runtime.block_on(async { tokio::spawn(run(flags)).await });
+    let done = runtime.block_on(async {
+        match flags.command {
+            Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
+            Some(Command::Sql { server, api_key, oidc_redirect_uri }) => {
+                tokio::spawn(async move {
+                    print!(
+                        "{}",
+                        sql::connected(&server, api_key.as_deref(), oidc_redirect_uri.as_deref(), &env_file).await?
+                    );
+                    Ok(())
+                })
+                .await
+            }
+            Some(Command::Oidc {
+                oidc_issuer_url,
+                oidc_client_id,
+                oidc_audience,
+                oidc_redirect_uri,
+                connections,
+                perms,
+            }) => {
+                let files = connections.zip(perms);
+                let asked = (oidc_issuer_url, oidc_client_id, oidc_audience, oidc_redirect_uri);
+                tokio::spawn(oidc(asked, files, env_file)).await
+            }
+            _ => tokio::spawn(run(flags)).await,
+        }
+    });
     runtime.shutdown_background();
     match done.unwrap_or_else(|why| Err(why.to_string())) {
         Ok(()) => ExitCode::SUCCESS,
@@ -200,10 +294,39 @@ async fn bound(addr: Option<&str>) -> Result<TcpListener, String> {
     listener.map_err(|e| format!("cannot listen on {addr}: {e}"))
 }
 
+async fn inspect(connections: PathBuf) -> Result<(), String> {
+    let (described, problems) = catalogs::described(&config::load_connections(&connections)?).await;
+    print!("{described}");
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+}
+
+async fn oidc(
+    (issuer, client, audience, redirect): (String, Option<String>, Option<String>, Option<String>),
+    files: Option<(PathBuf, PathBuf)>,
+    env_file: PathBuf,
+) -> Result<(), String> {
+    let Some(client) = client else {
+        print!("{}", login::report(&issuer, redirect.as_deref()).await?);
+        return Ok(());
+    };
+    let config = files.map(|(connections, perms)| config::load(&connections, &perms)).transpose()?;
+    let (told, refusal) =
+        login::signed_in(&issuer, &client, redirect.as_deref(), audience.as_deref(), config.as_ref(), &env_file)
+            .await?;
+    print!("{told}");
+    match refusal {
+        Some(why) => Err(format!("the server would refuse this token: {why}")),
+        None => Ok(()),
+    }
+}
+
 async fn run(flags: Flags) -> Result<(), String> {
     let (auth, origins) = (auth(&flags)?, origins(&flags)?);
     let knows_clients = matches!(auth, Auth::Oidc(_));
-    let config = config::load(&flags.connections, &flags.perms)?;
+    let (Some(connections), Some(perms)) = (&flags.connections, &flags.perms) else {
+        unreachable!("clap requires them without a command");
+    };
+    let config = config::load(connections, perms)?;
     let names: Vec<String> = config.keys().cloned().collect();
     let (ready, opened) = tokio::join!(auth.ready(), catalogs::open_all(config, knows_clients));
     let opened = match (ready, opened) {
