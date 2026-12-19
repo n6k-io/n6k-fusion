@@ -7,7 +7,6 @@ mod types;
 mod watch;
 mod write;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -153,10 +152,7 @@ impl Database for PostgresDatabase {
     }
 
     async fn execute(&self, transaction: Arc<dyn Part>, plan: Plan) -> Result<Output, DataFusionError> {
-        let transaction: Arc<dyn Any + Send + Sync> = transaction;
-        let transaction = transaction
-            .downcast::<Transaction>()
-            .map_err(|_| DataFusionError::Internal("another database's transaction".to_owned()))?;
+        let transaction = n6k_fusion_core::transaction::of::<Transaction>(transaction)?;
         match plan {
             Plan::Read(plan) => {
                 let schema = Arc::new(plan.schema().as_arrow().clone());
@@ -175,8 +171,7 @@ impl Database for PostgresDatabase {
     }
 
     async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
-        let (opened, problems) = Self::open(Arc::clone(&self.connector), self.asked.clone()).await?;
-        Ok(Some((Arc::new(opened), problems)))
+        Ok(self.refreshed().await?.map(|(now, problems)| (Arc::new(now) as _, problems)))
     }
 
     fn has_function(&self, name: &str, args: &[Type]) -> bool {

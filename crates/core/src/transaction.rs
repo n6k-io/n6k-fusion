@@ -18,6 +18,12 @@ pub trait Transaction: Any + Send + Sync {
     async fn commit(&self) -> Result<()>;
 }
 
+/// `transaction` as the database that began it made it.
+pub fn of<T: Transaction>(transaction: Arc<dyn Transaction>) -> Result<Arc<T>> {
+    let transaction: Arc<dyn Any + Send + Sync> = transaction;
+    transaction.downcast::<T>().map_err(|_| DataFusionError::Internal("another database's transaction".to_owned()))
+}
+
 /// A database's, once it has begun.
 type Part = OnceCell<Arc<dyn Transaction>>;
 

@@ -36,16 +36,6 @@ pub fn relation(plan: &LogicalPlan, tables: &Tables) -> Result<Relation> {
     n6k_fusion_sql::relation::<Postgres>(plan, tables)
 }
 
-/// `expr`, a grant's, over the columns of `table`, on its row called `name`: columns are read as they are served, but
-/// a numeric is rounded to its double, since an error would tell of a hidden row.
-pub fn row_expression(expr: &Expr, name: &str, table: &[PgColumn]) -> Result<String> {
-    n6k_fusion_sql::row_expression::<Postgres>(expr, name, table)
-}
-
-pub fn served_column(table: &str, column: &PgColumn) -> String {
-    Postgres::served_column(table, column)
-}
-
 impl Served for PgColumn {
     fn name(&self) -> &str {
         &self.name
@@ -107,6 +97,10 @@ impl Dialect for Postgres {
         }
         let cast = column.cast.map(|cast| format!("::{cast}")).unwrap_or_default();
         format!("\"{table}\".{}{cast}", quoted(&column.name))
+    }
+
+    fn assigned(value: &str, column: &PgColumn) -> String {
+        format!("{value}::{}", column.assigned_as())
     }
 
     fn narrowed(table: &str, column: &str) -> String {
@@ -306,9 +300,10 @@ mod tests {
             nullable: true,
         }];
         let u = Expr::Column(Column::from_name("u"));
-        let to_text = row_expression(&Type::Text.cast(&Type::Uuid, u.clone()), "t", &table).unwrap();
+        let to_text =
+            n6k_fusion_sql::row_expression::<Postgres>(&Type::Text.cast(&Type::Uuid, u.clone()), "t", &table).unwrap();
         assert_eq!(to_text, "(CAST(\"t\".\"u\" AS VARCHAR))");
-        assert!(row_expression(&Type::Uuid.cast(&Type::Text, u), "t", &table).is_err());
+        assert!(n6k_fusion_sql::row_expression::<Postgres>(&Type::Uuid.cast(&Type::Text, u), "t", &table).is_err());
     }
 
     /// Reads `SELECT <string> AS <name>` by Postgres's lexical rules.

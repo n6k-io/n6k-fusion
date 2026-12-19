@@ -1,7 +1,6 @@
 //! One catalog of a DuckDB database: DuckDB runs what is read of it, and what is written, in a transaction of its own
 //! for each client's.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -96,10 +95,7 @@ impl Database for DuckDbDatabase {
     }
 
     async fn execute(&self, transaction: Arc<dyn Part>, plan: Plan) -> Result<Output, DataFusionError> {
-        let transaction: Arc<dyn Any + Send + Sync> = transaction;
-        let transaction = transaction
-            .downcast::<Transaction>()
-            .map_err(|_| DataFusionError::Internal("another database's transaction".to_owned()))?;
+        let transaction = n6k_fusion_core::transaction::of::<Transaction>(transaction)?;
         match plan {
             Plan::Read(plan) => {
                 let schema = Arc::new(plan.schema().as_arrow().clone());

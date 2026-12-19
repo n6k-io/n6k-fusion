@@ -2,6 +2,7 @@ mod auth;
 mod catalogs;
 mod config;
 mod http;
+mod kinds;
 mod login;
 mod mcp;
 mod socket;

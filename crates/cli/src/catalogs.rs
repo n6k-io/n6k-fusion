@@ -11,126 +11,24 @@ use futures::future::join_all;
 use n6k_fusion_core::context::Context;
 use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::grants::{Given, Governed, GrantSpec};
-use n6k_fusion_core::outage::Outage;
 use n6k_fusion_crossing::error::log_panic;
 use n6k_fusion_crossing::served::Served;
-use n6k_fusion_provider_duckdb::{DuckDb, DuckDbDatabase};
-use n6k_fusion_provider_files::FilesDatabase;
-use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
-use n6k_fusion_provider_postgres::{CHANNEL, Changes, PostgresDatabase, TRIGGER, WatchError};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
-use crate::config::connections::{Connected, Connection, Refresh};
+use crate::config::connections::Connected;
 use crate::config::perms::{Docs, split_name};
 use crate::config::{Catalog, Config};
+use crate::kinds::{self, Connection, Reached, Shared, Watch};
 
 const OPENS: Duration = Duration::from_secs(60);
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// How often an outage is looked at.
 const LOOKS: Duration = Duration::from_millis(500);
-
-/// What the source has, before its grants.
-#[derive(Clone)]
-enum Base {
-    Postgres(Arc<PostgresDatabase>),
-    Other(Arc<dyn Database>),
-}
-
-impl Base {
-    fn database(&self) -> Arc<dyn Database> {
-        match self {
-            Self::Postgres(database) => Arc::clone(database) as _,
-            Self::Other(database) => Arc::clone(database),
-        }
-    }
-
-    /// `None` if it is as it was.
-    async fn refreshed(&self) -> Result<Option<(Self, Problems)>, String> {
-        Ok(match self {
-            Self::Postgres(database) => {
-                database.refreshed().await?.map(|(now, problems)| (Self::Postgres(Arc::new(now)), problems))
-            }
-            Self::Other(database) => database.reopened().await?.map(|(now, problems)| (Self::Other(now), problems)),
-        })
-    }
-}
-
-enum Source {
-    Still,
-    Polled(Duration),
-    Postgres(Changes),
-    /// `listener` is `None` while it is started again.
-    N6k {
-        remote: Arc<Remote>,
-        catalog: String,
-        listener: Option<Arc<Listener>>,
-    },
-}
-
-impl Source {
-    /// Waits until it may have changed. An error says why a change would now go unheard; the next call waits until it
-    /// would be heard again.
-    async fn changed(&mut self, name: &str) -> Result<(), String> {
-        match self {
-            Self::Still => std::future::pending().await,
-            Self::Polled(every) => {
-                sleep(*every).await;
-                Ok(())
-            }
-            Self::Postgres(changes) => changes.next().await.map_err(|why| cannot_watch(name, &why)),
-            Self::N6k { remote, catalog, listener } => {
-                if let Some(heard) = listener {
-                    if heard.next().await.is_some() {
-                        return Ok(());
-                    }
-                    *listener = None;
-                    return Err("what listens for its schema changes has stopped, and is started again".to_owned());
-                }
-                let mut wait = FIRST_WAIT;
-                loop {
-                    let again = Arc::new(Listener::new(remote));
-                    match again.add(catalog).await {
-                        Ok(()) => {
-                            *listener = Some(again);
-                            return Ok(());
-                        }
-                        Err(why) => debug!("{name}: what listens for its schema changes cannot start again: {why}"),
-                    }
-                    sleep(wait).await;
-                    wait = (wait * 2).min(LONGEST_WAIT);
-                }
-            }
-        }
-    }
-}
-
-fn cannot_watch(name: &str, why: &WatchError) -> String {
-    let poll = format!("with schema_refresh: 30s beside the postgres of {name} in connections.yml\n");
-    match why {
-        WatchError::NoTrigger => {
-            let trigger = TRIGGER.replace('\n', "\n  ");
-            format!(
-                "no event trigger notifies {CHANNEL:?}, so schema changes would be missed.\n\n\
-                 Run this in the database as an admin:\n\n  {trigger}\n\nOr poll instead, {poll}"
-            )
-        }
-        WatchError::Disabled(trigger) => {
-            let trigger = trigger.replace('"', "\"\"");
-            format!(
-                "{why}, so schema changes would be missed.\n\n\
-                 Run this in the database as an admin:\n\n  ALTER EVENT TRIGGER \"{trigger}\" ENABLE;\n\n\
-                 Or poll instead, {poll}"
-            )
-        }
-        WatchError::NotHeard(_) => format!("{why}.\n\nPoll for schema changes instead, {poll}"),
-        WatchError::Lost(_) => why.to_string(),
-    }
-}
 
 fn unreadable(name: &str) -> String {
     format!(
@@ -146,62 +44,8 @@ fn unheard(name: &str) -> String {
     )
 }
 
-/// What it has to be reached at, if anything, tells whether it can be.
-type Reached = Option<Arc<Outage>>;
-
-/// What catalogs of one source share.
-#[derive(Clone)]
-enum Shared {
-    Remote(Arc<Remote>),
-    DuckDb(Arc<DuckDb>),
-}
-
-async fn open(name: &str, connection: &Connection, shared: Option<Shared>) -> Result<(Base, Source, Reached), String> {
-    let opening = async {
-        match connection {
-            Connection::Postgres { params, refresh } => {
-                let mut database = PostgresDatabase::connect(params.clone(), None).await?;
-                let source = match refresh {
-                    Refresh::Off => Source::Still,
-                    Refresh::Poll(every) => Source::Polled(*every),
-                    Refresh::Listen => {
-                        let changes = database.changes().await.map_err(|why| cannot_watch(name, &why))?;
-                        // It may have changed before anyone listened.
-                        if let Some((now, _)) = database.refreshed().await? {
-                            database = now;
-                        }
-                        Source::Postgres(changes)
-                    }
-                };
-                let outage = database.outage();
-                Ok((Base::Postgres(Arc::new(database)), source, Some(outage)))
-            }
-            Connection::Files { tables, settings } => {
-                let database = FilesDatabase::open(settings.clone(), tables.clone()).await?;
-                Ok((Base::Other(Arc::new(database)), Source::Still, None))
-            }
-            Connection::N6k { url, token, catalog } => {
-                let remote = match shared {
-                    Some(Shared::Remote(remote)) => remote,
-                    _ => Remote::new(WebSocket::new(url)?, token),
-                };
-                let listener = Listener::new(&remote);
-                listener.add(catalog).await.map_err(|e| e.to_string())?;
-                let database = N6kDatabase::open(&remote, catalog).await.map_err(|e| e.to_string())?;
-                let outage = database.outage();
-                let source = Source::N6k { remote, catalog: catalog.clone(), listener: Some(Arc::new(listener)) };
-                Ok((Base::Other(Arc::new(database)), source, Some(outage)))
-            }
-            Connection::DuckDb { settings, catalog } => {
-                let db = match shared {
-                    Some(Shared::DuckDb(db)) => db,
-                    _ => open_duckdb(settings.clone()).await?,
-                };
-                let database = DuckDbDatabase::open(db, catalog.clone()).await?;
-                Ok((Base::Other(Arc::new(database)), Source::Still, None))
-            }
-        }
-    };
+async fn open(name: &str, connection: &dyn Connection, shared: Option<Shared>) -> Result<kinds::Opened, String> {
+    let opening = connection.open(name, shared);
     timeout(OPENS, opening).await.unwrap_or_else(|_| Err(format!("it did not open within {}s", OPENS.as_secs())))
 }
 
@@ -210,8 +54,8 @@ pub type Givens = BTreeMap<String, Result<Vec<Given>, String>>;
 
 pub async fn given(config: &Config) -> Givens {
     let opening = config.iter().map(async |(name, catalog)| {
-        let given = match open(name, &catalog.connection, None).await {
-            Ok((base, ..)) => Governed::new(base.database(), catalog.grants.clone()).map(|governed| governed.given()),
+        let given = match open(name, &*catalog.connection, None).await {
+            Ok(opened) => Governed::new(opened.database, catalog.grants.clone()).map(|governed| governed.given()),
             Err(why) => Err(why),
         };
         (name.clone(), given)
@@ -222,11 +66,11 @@ pub async fn given(config: &Config) -> Givens {
 /// What each catalog's source has, before grants, and what is wrong with each that does not open.
 pub async fn described(connections: &BTreeMap<String, Connected>) -> (String, Vec<String>) {
     let opening =
-        connections.iter().map(async |(name, connected)| (name, open(name, &connected.connection, None).await));
+        connections.iter().map(async |(name, connected)| (name, open(name, &*connected.connection, None).await));
     let (mut out, mut problems) = (String::new(), Vec::new());
     for (name, opened) in join_all(opening).await {
         match opened {
-            Ok((base, ..)) => describe(&mut out, name, &*base.database()),
+            Ok(opened) => describe(&mut out, name, &*opened.database),
             Err(why) => problems.push(format!("{name}: {why}")),
         }
     }
@@ -260,10 +104,6 @@ pub fn describe(out: &mut String, name: &str, database: &dyn Database) {
     }
 }
 
-async fn open_duckdb(settings: n6k_fusion_provider_duckdb::Settings) -> Result<Arc<DuckDb>, String> {
-    tokio::task::spawn_blocking(move || DuckDb::open(&settings)).await.map_err(|e| e.to_string())?
-}
-
 /// Of what `name` served `before`, and what it does `now`.
 fn log_changes(name: &str, before: &dyn Database, now: &dyn Database, problems: &Problems) {
     let of = |schema: &str, table: &str| format!("{schema}.{table}");
@@ -283,8 +123,8 @@ fn log_changes(name: &str, before: &dyn Database, now: &dyn Database, problems: 
 }
 
 /// `knows_clients`: whether a client has a context for `$name` in a grant to read.
-fn governed(base: &Base, grants: &[GrantSpec], knows_clients: bool) -> Result<Arc<dyn Database>, String> {
-    let governed = Governed::new(base.database(), grants.to_vec())?;
+fn governed(base: &Arc<dyn Database>, grants: &[GrantSpec], knows_clients: bool) -> Result<Arc<dyn Database>, String> {
+    let governed = Governed::new(Arc::clone(base), grants.to_vec())?;
     if !knows_clients {
         governed
             .bind(&Context::default())
@@ -297,8 +137,7 @@ fn governed(base: &Base, grants: &[GrantSpec], knows_clients: bool) -> Result<Ar
 }
 
 /// The columns that `docs` has and its tables do not. A table that is not there is for its grant to tell of.
-fn misdocumented(base: &Base, docs: &Docs) -> Vec<String> {
-    let database = base.database();
+fn misdocumented(database: &Arc<dyn Database>, docs: &Docs) -> Vec<String> {
     let mut wrong = Vec::new();
     for (of, docs) in docs.tables.iter().filter(|(_, docs)| !docs.columns.is_empty()) {
         let table = split_name(of).ok().and_then(|(schema, table)| database.table(&schema, &table));
@@ -311,14 +150,15 @@ fn misdocumented(base: &Base, docs: &Docs) -> Vec<String> {
     wrong
 }
 
-fn documented(base: &Base, docs: &Docs) -> Result<(), String> {
+fn documented(base: &Arc<dyn Database>, docs: &Docs) -> Result<(), String> {
     let wrong = misdocumented(base, docs);
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
 }
 
 struct Opened {
-    base: Base,
-    source: Source,
+    /// What the source has, before its grants.
+    base: Arc<dyn Database>,
+    watch: Box<dyn Watch>,
     outage: Reached,
     database: Arc<dyn Database>,
 }
@@ -329,10 +169,10 @@ async fn open_governed(
     shared: Option<Shared>,
     knows_clients: bool,
 ) -> Result<Opened, String> {
-    let (base, source, outage) = open(name, &catalog.connection, shared).await?;
+    let kinds::Opened { database: base, watch, outage } = open(name, &*catalog.connection, shared).await?;
     let database = governed(&base, &catalog.grants, knows_clients)?;
     documented(&base, &catalog.docs)?;
-    Ok(Opened { base, source, outage, database })
+    Ok(Opened { base, watch, outage, database })
 }
 
 /// What a `Config` says to serve, open.
@@ -345,14 +185,10 @@ pub async fn open_all(config: Config, knows_clients: bool) -> Result<AllOpened, 
         let Some(source) = catalog.source.as_ref().filter(|source| !shared.contains_key(*source)) else {
             continue;
         };
-        let opened = match &catalog.connection {
-            Connection::N6k { url, token, .. } => {
-                WebSocket::new(url).map(|dial| Shared::Remote(Remote::new(dial, token)))
-            }
-            Connection::DuckDb { settings, .. } => open_duckdb(settings.clone()).await.map(Shared::DuckDb),
-            _ => continue,
-        };
-        shared.insert(source.clone(), opened.map_err(|why| vec![format!("{source}: {why}")])?);
+        let made = catalog.connection.share().await.map_err(|why| vec![format!("{source}: {why}")])?;
+        if let Some(made) = made {
+            shared.insert(source.clone(), made);
+        }
     }
     let opening = config.into_iter().map(async |(name, catalog)| {
         let of = catalog.source.as_ref().and_then(|source| shared.get(source)).cloned();
@@ -372,7 +208,7 @@ pub async fn open_all(config: Config, knows_clients: bool) -> Result<AllOpened, 
 struct State {
     grants: Vec<GrantSpec>,
     docs: Docs,
-    base: Base,
+    base: Arc<dyn Database>,
     /// `base`, under its grants.
     database: Arc<dyn Database>,
 }
@@ -387,7 +223,7 @@ struct One {
 }
 
 impl One {
-    fn publish(&self, state: &mut State, base: Base, database: Arc<dyn Database>) {
+    fn publish(&self, state: &mut State, base: Arc<dyn Database>, database: Arc<dyn Database>) {
         (state.base, state.database) = (base, Arc::clone(&database));
         self.served.replace(&self.name, database).expect("a catalog is served until the server stops");
     }
@@ -395,11 +231,10 @@ impl One {
     /// `failed`: it is not served now, and is served again even if its schema is as it was.
     async fn refresh(&self, failed: bool) -> Result<(), String> {
         let mut state = self.state.lock().await;
-        match state.base.refreshed().await? {
+        match state.base.reopened().await? {
             Some((base, mut problems)) => {
                 let before = Arc::clone(&state.database);
-                let (governed, unfit) =
-                    Governed::of_those_that_fit(&base.database(), state.grants.clone(), Some(&*before));
+                let (governed, unfit) = Governed::of_those_that_fit(&base, state.grants.clone(), Some(&*before));
                 problems.extend(unfit);
                 log_changes(&self.name, &*before, &governed, &problems);
                 for wrong in misdocumented(&base, &state.docs) {
@@ -409,7 +244,7 @@ impl One {
                 info!("{}: its schema was read again", self.name);
             }
             None if failed => {
-                let (base, database) = (state.base.clone(), Arc::clone(&state.database));
+                let (base, database) = (Arc::clone(&state.base), Arc::clone(&state.database));
                 self.publish(&mut state, base, database);
             }
             None => {}
@@ -445,10 +280,10 @@ impl One {
         }
     }
 
-    async fn run(self: Arc<Self>, source: Source, outage: Reached) {
+    async fn run(self: Arc<Self>, watch: Box<dyn Watch>, outage: Reached) {
         let follows = async {
             tokio::select! {
-                () = self.follow(source, outage.clone()) => {}
+                () = self.follow(watch, outage.clone()) => {}
                 why = self.down_for_too_long(outage.clone()) => drop(self.failures.send(why)),
             }
         };
@@ -458,10 +293,10 @@ impl One {
         }
     }
 
-    async fn follow(&self, mut source: Source, outage: Reached) {
+    async fn follow(&self, mut watch: Box<dyn Watch>, outage: Reached) {
         let mut failed = false;
         loop {
-            if let Err(why) = source.changed(&self.name).await {
+            if let Err(why) = watch.changed(&self.name).await {
                 if !failed {
                     failed = self.fail(&outage, unheard(&self.name));
                 }
@@ -544,7 +379,7 @@ fn serve(
     catalog: Catalog,
     opened: Opened,
 ) -> Result<Running, String> {
-    let Opened { base, source, outage, database } = opened;
+    let Opened { base, watch, outage, database } = opened;
     let entry = served.add(name, Vec::new()).map_err(|e| e.to_string())?;
     served.finish_opening(name, &entry, Arc::clone(&database));
     let state = State { grants: catalog.grants, docs: catalog.docs, base, database };
@@ -555,7 +390,7 @@ fn serve(
         max_downtime: catalog.max_downtime,
         failures: failures.clone(),
     });
-    Ok(Running(tokio::spawn(one.run(source, outage))))
+    Ok(Running(tokio::spawn(one.run(watch, outage))))
 }
 
 #[cfg(test)]
@@ -569,7 +404,7 @@ mod tests {
     use n6k_fusion_core::transaction::Transaction;
     use n6k_fusion_core::write::{Output, Plan};
     use n6k_fusion_crossing::frame::OP_CATALOG_INVALIDATED;
-    use n6k_fusion_provider_n6k::{Dial, Wire};
+    use n6k_fusion_provider_n6k::{Dial, Listener, N6kDatabase, Remote, Wire};
     use n6k_fusion_testing::client::Client;
     use n6k_fusion_testing::memory::Memory;
     use n6k_fusion_testing::plans::all_of;
@@ -577,6 +412,9 @@ mod tests {
 
     use super::*;
     use crate::config::perms;
+    use crate::kinds::Polled;
+    use crate::kinds::files::Files;
+    use crate::kinds::n6k::N6kWatch;
 
     /// `Memory`, whose schema cannot be read again while `fails`.
     struct Flaky {
@@ -619,7 +457,7 @@ mod tests {
         let perms::Catalog { grants, docs } =
             perms::parse("catalogs: { shop: { tables: { '*': { select: true } } } }").unwrap().remove("shop").unwrap();
         Catalog {
-            connection: Connection::Files { tables: Vec::new(), settings: Default::default() },
+            connection: Arc::new(Files { tables: Vec::new(), settings: Default::default() }),
             max_downtime: None,
             source: None,
             grants,
@@ -628,21 +466,15 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_trigger_is_told_to_be_enabled() {
-        let said = cannot_watch("shop", &WatchError::Disabled("n6k_ddl".to_owned()));
-        assert!(said.contains("ALTER EVENT TRIGGER \"n6k_ddl\" ENABLE;"), "{said}");
-        assert!(!said.contains("CREATE"), "{said}");
-    }
-
-    #[test]
     fn a_schema_that_cannot_be_read_again_is_not_served_until_it_can() {
         run(async {
             let fails = Arc::new(AtomicBool::new(false));
             let flaky = Flaky { inner: Arc::new(Memory::new(&[])), fails: Arc::clone(&fails) };
-            let base = Base::Other(Arc::new(flaky));
+            let base: Arc<dyn Database> = Arc::new(flaky);
             let catalog = catalog();
             let database = governed(&base, &catalog.grants, false).unwrap();
-            let opened = Opened { base, source: Source::Polled(Duration::from_millis(10)), outage: None, database };
+            let watch = Box::new(Polled(Duration::from_millis(10)));
+            let opened = Opened { base, watch, outage: None, database };
             let served = serving([]);
             let (failures, _failed) = unbounded_channel();
             let _running = serve(&served, &failures, "shop", catalog, opened).unwrap();
@@ -709,11 +541,12 @@ mod tests {
             listener.add("lake").await.unwrap();
             let database = N6kDatabase::open(&remote, "lake").await.unwrap();
             let outage = Some(database.outage());
-            let base = Base::Other(Arc::new(database));
+            let base: Arc<dyn Database> = Arc::new(database);
             let catalog = catalog();
             let database = governed(&base, &catalog.grants, false).unwrap();
-            let source = Source::N6k { remote, catalog: "lake".to_owned(), listener: Some(Arc::clone(&listener)) };
-            let opened = Opened { base, source, outage, database };
+            let watch =
+                Box::new(N6kWatch { remote, catalog: "lake".to_owned(), listener: Some(Arc::clone(&listener)) });
+            let opened = Opened { base, watch, outage, database };
             let served = serving([]);
             let (failures, _failed) = unbounded_channel();
             let _running = serve(&served, &failures, "shop", catalog, opened).unwrap();

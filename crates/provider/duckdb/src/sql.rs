@@ -111,6 +111,10 @@ impl Dialect for Duck {
         }
     }
 
+    fn assigned(value: &str, column: &DuckColumn) -> String {
+        format!("CAST({value} AS {})", column.duck_type)
+    }
+
     fn rewritten(expr: &SqlExpr) -> Option<Result<SqlExpr, String>> {
         duck_cast(expr)
     }

@@ -1,22 +1,24 @@
 pub mod connections;
 mod env;
-mod fields;
+pub mod fields;
 pub mod perms;
 pub mod schema;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use n6k_fusion_core::grants::GrantSpec;
 
-use crate::config::connections::{Connected, Connection};
+use crate::config::connections::Connected;
 use crate::config::perms::Docs;
 use crate::config::schema::Which;
+use crate::kinds::Connection;
 
 #[derive(Clone)]
 pub struct Catalog {
-    pub connection: Connection,
+    pub connection: Arc<dyn Connection>,
     /// How long it may be down before the server stops.
     pub max_downtime: Option<Duration>,
     /// The entry of `sources` it is of, which it shares with others.

@@ -206,9 +206,7 @@ impl<S: Store> Database for S {
     }
 
     async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output> {
-        let transaction: Arc<dyn std::any::Any + Send + Sync> = transaction;
-        let held = transaction.downcast::<Held>();
-        let held = held.map_err(|_| DataFusionError::Internal("another database's transaction".to_owned()))?;
+        let held = crate::transaction::of::<Held>(transaction)?;
         match plan {
             Plan::Read(plan) => {
                 let schema = Arc::new(plan.schema().as_arrow().clone());
