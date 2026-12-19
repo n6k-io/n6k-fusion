@@ -18,6 +18,9 @@ use n6k_fusion_core::types::Columns;
 use n6k_fusion_core::view;
 use n6k_fusion_core::write::Rows;
 
+/// `(catalog, schema, table)`
+pub type Name = (String, String, String);
+
 /// The catalog, then the schema, of the rows a client sends, which are tables named by their seam.
 pub const SEAMS: (&str, &str) = ("n6k seams", "main");
 
@@ -47,6 +50,10 @@ impl Session {
         };
         let parts = databases.into_iter().map(part).collect();
         Ok(Self { context: SessionContext::new_with_state(state), parts, gone })
+    }
+
+    pub fn databases(&self) -> impl Iterator<Item = &Arc<dyn Database>> {
+        self.parts.iter().map(|part| &part.database)
     }
 
     pub fn why_gone(&self, catalog: &str) -> Option<&str> {

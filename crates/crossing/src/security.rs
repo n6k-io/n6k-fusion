@@ -9,12 +9,14 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
 
 use crate::error::LinkError;
-use crate::reader::Name;
-use crate::session::{SEAMS, Seam};
+use crate::session::{Name, SEAMS, Seam};
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::types::Type;
 use n6k_fusion_executor_datafusion::functions::undeclared;
+
+/// Whether a function of these arguments is there.
+pub type HasFunction<'a> = dyn Fn(&str, &[Type]) -> bool + 'a;
 
 /// Only plain relational nodes, scanning only tables the reader has `named` or the rows of its `seams`.
 pub fn check_logical(plan: &LogicalPlan, named: &[Name], seams: &[Arc<Seam>]) -> Result<(), LinkError> {
@@ -66,8 +68,13 @@ pub fn check_logical(plan: &LogicalPlan, named: &[Name], seams: &[Arc<Seam>]) ->
 
 /// Every call in `expr` is one `database`, whose link the plan came on, says it has, and every type one of fusion's.
 pub fn check_calls(expr: &Expr, schema: &DFSchema, database: &dyn Database) -> Result<(), LinkError> {
+    check_calls_by(expr, schema, &|name, args| database.has_function(name, args))
+}
+
+/// `check_calls`, of what `has` says there is.
+pub fn check_calls_by(expr: &Expr, schema: &DFSchema, has: &HasFunction<'_>) -> Result<(), LinkError> {
     check_types(expr)?;
-    match undeclared(expr, schema, |name, args| database.has_function(name, args))? {
+    match undeclared(expr, schema, has)? {
         Some(call) => Err(LinkError::refused(format!("the function {call}"))),
         None => Ok(()),
     }
@@ -95,6 +102,11 @@ fn check_types(expr: &Expr) -> Result<(), LinkError> {
 
 /// `check_calls` of every expression in the plan.
 pub fn check_functions(plan: &LogicalPlan, database: &dyn Database) -> Result<(), LinkError> {
+    check_functions_by(plan, &|name, args| database.has_function(name, args))
+}
+
+/// `check_functions`, of what `has` says there is.
+pub fn check_functions_by(plan: &LogicalPlan, has: &HasFunction<'_>) -> Result<(), LinkError> {
     let mut refusal = Ok(());
     plan.apply_with_subqueries(|node| {
         let mut schema = DFSchema::empty();
@@ -102,7 +114,7 @@ pub fn check_functions(plan: &LogicalPlan, database: &dyn Database) -> Result<()
             schema.merge(input.schema());
         }
         node.apply_expressions(|expr| {
-            refusal = check_calls(expr, &schema, database);
+            refusal = check_calls_by(expr, &schema, has);
             Ok(if refusal.is_err() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })
     })?;

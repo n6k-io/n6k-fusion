@@ -42,7 +42,7 @@ use crate::extension;
 use crate::like;
 use crate::plan::{ClientPlan, CompatDetail, CteDetail, Detail, DistinctDetail};
 use crate::security::{check_calls, check_functions, check_logical};
-use crate::session::{SEAMS, Seam, Session};
+use crate::session::{Name, SEAMS, Seam, Session};
 use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::Database;
@@ -64,9 +64,6 @@ use crate::connection::COMPAT_SINGLE_ROWS as SINGLE_ROWS;
 
 /// Numbers the left rows of a single join.
 const SINGLE_ROW: &str = "__n6k_single_row";
-
-/// `(catalog, schema, table)`
-pub type Name = (String, String, String);
 
 fn invalid(message: impl Into<String>) -> DataFusionError {
     ProviderError::of(ErrorKind::Other, message)

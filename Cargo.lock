@@ -3673,6 +3673,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "n6k-fusion-host-sql"
+version = "0.0.1"
+dependencies = [
+ "datafusion",
+ "futures",
+ "n6k-fusion-core",
+ "n6k-fusion-crossing",
+ "n6k-fusion-testing",
+ "tokio",
+]
+
+[[package]]
 name = "n6k-fusion-provider-duckdb"
 version = "0.0.1"
 dependencies = [

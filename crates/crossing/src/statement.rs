@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::ipc::reader::StreamDecoder;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -20,11 +20,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 
 use crate::error::{LinkError, log_panic};
-use crate::event::{Ending, Facts, Outcome, PendingEvent};
+use crate::event::{Ending, Facts, Outcome};
 use crate::idle::{Busy, ClientTransaction};
 use crate::plan::{self, ClientPlan};
-use crate::reader::{Name, Reader};
-use crate::session::{Seam, Session, why_broken};
+use crate::reader::Reader;
+use crate::run::{Logged, begin_write, collected, commit, granted_write, noted, source_within};
+use crate::session::{Name, Seam, Session, why_broken};
 use crate::stream::{
     CONTROL_STREAM, CROSSING_DONE, Incoming, LinkOut, PlanFrame, Uncredited, frame_rows, link_end, slice_stream,
     split_payload, stream_credit, stream_data_frames, stream_end, stream_payload,
@@ -32,9 +33,8 @@ use crate::stream::{
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::error::of_database;
 use n6k_fusion_core::memory::{self, RowReservation};
-use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transactions;
-use n6k_fusion_core::write::{Action, Output, Plan, Rows, Source, Then, Write};
+use n6k_fusion_core::write::{Output, Plan, Rows, Source, Write};
 
 /// Crossing names result columns by position.
 fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
@@ -47,18 +47,6 @@ fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
         .collect();
     RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
         .map_err(|e| LinkError::invalid_input(e.to_string()))
-}
-
-/// A transaction some link has rolled back cannot commit: what others did is gone.
-pub async fn commit(transactions: &Transactions) -> Result<(), LinkError> {
-    transactions.ensure_not_rolled_back()?;
-    match AssertUnwindSafe(transactions.commit()).catch_unwind().await {
-        Ok(done) => Ok(done?),
-        Err(panic) => {
-            log_panic("a COMMIT", &*panic);
-            Err(LinkError::invalid_input("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
-        }
-    }
 }
 
 /// What the client has sent on a statement's streams into here.
@@ -95,32 +83,6 @@ impl Arriving {
 
 /// The memory a plan takes once read, for each byte of its text: an empty list is two, and a value of 32 or more.
 const PLAN_BYTES: usize = 32;
-
-/// The write is of what its grants allow; which rows is for the database to apply.
-fn check_granted(write: &Write) -> Result<(), LinkError> {
-    let refuse = |what: &str| Err(LinkError::permission(format!("{} does not take {what}", write.name())));
-    let does =
-        |test: fn(&Then) -> bool| matches!(&write.action, Action::Merge(whens) if whens.iter().any(|w| test(&w.then)));
-    for (asks, grant, what) in [
-        (
-            matches!(write.action, Action::Insert(_)) || does(|t| matches!(t, Then::Insert(_))),
-            &write.insert_check,
-            "inserts",
-        ),
-        (matches!(write.action, Action::Update(_)) || does(|t| matches!(t, Then::Update(_))), &write.update, "updates"),
-        (matches!(write.action, Action::Delete) || does(|t| matches!(t, Then::Delete)), &write.delete, "deletes"),
-    ] {
-        if asks && !grant.given() {
-            return refuse(what);
-        }
-    }
-    // All but an INSERT tell which rows their condition holds for.
-    let reads = write.returning || !matches!(write.action, Action::Insert(_));
-    if reads && !write.select.given() {
-        return refuse("this without the select grant");
-    }
-    Ok(())
-}
 
 /// One of a statement's slices: what runs here as a pipeline, its rows the client's.
 struct Slice {
@@ -166,35 +128,6 @@ pub struct Statement {
     pub outbound: LinkOut,
 }
 
-/// What the host is told of a statement.
-pub struct Logged {
-    pub entry: PendingEvent,
-    pub facts: Arc<Facts>,
-    pub transaction: Arc<ClientTransaction>,
-}
-
-impl Logged {
-    fn end(&mut self, outcome: Outcome, error: Option<String>) {
-        self.entry.note(|event| {
-            event.verb = self.facts.verb.get().copied();
-            event.tables = self.facts.tables.get().cloned().unwrap_or_default();
-            event.rows = self.facts.rows();
-        });
-        self.entry.end(outcome, error);
-    }
-}
-
-impl Drop for Logged {
-    /// It was stopped, if it has not ended: by what ended its transaction, or by the client.
-    fn drop(&mut self) {
-        let ending = self.transaction.log.ending().filter(|ending| ending.outcome != Outcome::Ok).cloned();
-        match ending {
-            Some(ending) => self.end(ending.outcome, ending.error),
-            None => self.end(Outcome::Cancelled, None),
-        }
-    }
-}
-
 impl Statement {
     pub async fn run(self, mut logged: Logged) {
         let (ns, link) = (self.ns, self.link);
@@ -223,23 +156,8 @@ impl Statement {
         self.outbound.send(frame)
     }
 
-    /// `written`: the name and the verb of each write.
     fn note(&self, written: Vec<(String, &'static str)>, read: &[Name]) {
-        let mut verbs: Vec<&'static str> = written.iter().map(|(_, verb)| *verb).collect();
-        verbs.dedup();
-        let mut tables: Vec<String> = Vec::new();
-        let read = read.iter().map(|(catalog, schema, table)| format!("{catalog}.{schema}.{table}"));
-        for table in written.into_iter().map(|(table, _)| table).chain(read) {
-            if !tables.contains(&table) {
-                tables.push(table);
-            }
-        }
-        let _ = self.facts.tables.set(tables);
-        let _ = self.facts.verb.set(match verbs[..] {
-            [] => "select",
-            [verb] => verb,
-            _ => "merge",
-        });
+        noted(&self.facts, written, read);
     }
 
     /// Own database first.
@@ -436,30 +354,22 @@ impl Statement {
                     None => None,
                     Some(source) => Some(match source_within(&catalog, &source, session)? {
                         Some(pushed_down) => pushed_down,
-                        None => self.collect_source(source, &seams, session).await?,
+                        None => {
+                            let kept = seams.iter().filter_map(|seam| seam.rows()).flat_map(|rows| rows.kept.clone());
+                            let rows = collected(source, kept.collect(), session).await?;
+                            let schema = Arc::clone(&rows.schema);
+                            (Source::Rows(rows), schema)
+                        }
                     }),
                 };
                 let columns = source.as_ref().map(|(_, schema)| schema);
                 let state = session.context.state();
                 let reader = Reader::new(plan, &state, None, &*self.database);
                 let (action, condition) = write.action(&table, columns, &reader).await?;
-                let grant = |verb| database.grant(&write.schema, &write.table, verb);
-                let check = |verb| database.write_policy(&write.schema, &write.table, verb);
-                let write = Write {
-                    continues: part.0,
-                    more: part.1,
-                    action,
-                    condition,
-                    source: source.map(|(source, _)| source),
-                    returning: write.returning(),
-                    select: grant("select"),
-                    update: grant("update"),
-                    delete: grant("delete"),
-                    insert_check: check("insert"),
-                    update_check: check("update"),
-                    schema: write.schema,
-                    table: write.table,
-                };
+                let returning = write.returning();
+                let mut write = granted_write(&*database, write.schema, write.table, action, condition);
+                (write.continues, write.more, write.returning) = (part.0, part.1, returning);
+                write.source = source.map(|(source, _)| source);
                 self.write(id, write, &catalog, &*database).await
             }
         }
@@ -468,14 +378,9 @@ impl Statement {
     /// Hands a write to the database it is of. Its rows go with it: as a plan, where that database can read them all
     /// itself, and otherwise read here.
     async fn write(&self, slice: i64, write: Write, catalog: &str, database: &dyn Database) -> Result<(), LinkError> {
-        check_granted(&write)?;
-        if !write.continues {
-            // Only now: the statement's own reads, on other links, have fed the rows.
-            self.transactions.claim_write(catalog, database.commits())?;
-        }
+        let transaction = begin_write(&self.transactions, catalog, database, &write).await?;
         let tables = [write.name()];
         let named = |error| of_database(catalog, &tables, error);
-        let transaction = self.transactions.get_or_begin(catalog, database).await.map_err(named)?;
         self.wrote.store(true, Ordering::SeqCst);
         match database.execute(transaction, Plan::Write(Box::new(write))).await.map_err(named)? {
             Output::Count(count) => {
@@ -489,28 +394,6 @@ impl Statement {
                 self.send_rows(slice, rows, &self.facts.written).await
             }
         }
-    }
-
-    async fn collect_source(
-        &self,
-        logical: LogicalPlan,
-        seams: &[Arc<Seam>],
-        session: &Session,
-    ) -> Result<(Source, SchemaRef), LinkError> {
-        let schema = Arc::new(logical.schema().as_arrow().clone());
-        let mut kept: Vec<Arc<RowReservation>> =
-            seams.iter().filter_map(|seam| seam.rows()).flat_map(|rows| rows.kept.clone()).collect();
-        let mut read = RowReservation::beside(&kept);
-        let mut rows = session.context.execute_logical_plan(logical).await?.execute_stream().await?;
-        let mut batches = Vec::new();
-        while let Some(batch) = rows.next().await {
-            let batch = batch?;
-            read.add(&batch)?;
-            batches.push(batch);
-        }
-        kept.push(Arc::new(read));
-        let schema = batches.first().map_or(schema, RecordBatch::schema);
-        Ok((Source::Rows(Rows { schema: Arc::clone(&schema), batches, kept }), schema))
     }
 
     async fn send_count(&self, slice: i64, count: usize) -> Result<(), LinkError> {
@@ -564,17 +447,6 @@ impl Statement {
         self.outbound.end(link_end(self.ns, self.link, None));
         Ok(())
     }
-}
-
-/// `source` as a plan for the database of `catalog`, if that can read all of it itself.
-fn source_within(
-    catalog: &str,
-    source: &LogicalPlan,
-    session: &Session,
-) -> Result<Option<(Source, SchemaRef)>, LinkError> {
-    let optimised = session.context.state().optimize(source)?;
-    let piece = split::piece(&optimised)?.filter(|(name, _)| name == catalog);
-    Ok(piece.map(|(_, piece)| (Source::Plan(piece), Arc::new(source.schema().as_arrow().clone()))))
 }
 
 /// Rows far → near on a slice's first result stream, in frames of `frame_rows`, each taking a credit.
