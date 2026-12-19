@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use datafusion::prelude::SessionContext;
 use duckdb::Connection;
+use n6k_fusion_core::functions::{self, Args};
 use n6k_fusion_core::types::Type;
-use n6k_fusion_executor_datafusion::functions::{self, Args};
-use n6k_fusion_testing::run;
 
 /// Answered otherwise on purpose: docs/differences.md.
 const DIFFERENT: &[&str] = &["upper", "lower"];
@@ -101,7 +100,7 @@ async fn in_datafusion(context: &SessionContext, sql: &str) -> Outcome {
     let Ok(plan) = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {}) else {
         return Outcome::Unbound;
     };
-    let Ok(plan) = functions::as_listed(plan) else { return Outcome::Unbound };
+    let Ok(plan) = n6k_fusion_executor_datafusion::functions::as_listed(plan) else { return Outcome::Unbound };
     let Ok(frame) = context.execute_logical_plan(plan).await else { return Outcome::Unbound };
     let Ok(batches) = frame.collect().await else { return Outcome::Failed };
     let mut rows = Vec::new();
@@ -158,6 +157,11 @@ async fn compare(
     Some(Ok(()))
 }
 
+/// On this thread: a DuckDB connection stays on the one it was opened on.
+fn block_on<F: Future>(work: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work)
+}
+
 fn context() -> SessionContext {
     SessionContext::new_with_state(n6k_fusion_executor_datafusion::state(8192).unwrap())
 }
@@ -177,7 +181,7 @@ fn sql_type(of: &Type) -> &'static str {
 
 #[test]
 fn listed_functions_answer_as_duckdb() {
-    run(async {
+    block_on(async {
         let (context, duckdb) = (context(), duckdb());
         let mut differ = Vec::new();
         for function in functions::functions().iter().filter(|f| !f.duckdb.is_empty()) {
@@ -205,11 +209,11 @@ fn listed_functions_answer_as_duckdb() {
     });
 }
 
-/// `cargo test -p n6k-fusion-provider-duckdb --test functions discover -- --ignored --nocapture`
+/// `cargo test -p n6k-fusion-testing --test functions discover -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn discover() {
-    run(async {
+    block_on(async {
         let (context, duckdb) = (context(), duckdb());
         let state = context.state();
         let mut datafusion: BTreeMap<String, String> = BTreeMap::new();

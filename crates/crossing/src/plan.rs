@@ -9,7 +9,7 @@ use datafusion::logical_expr::Expr;
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::substrait::proto::rel::RelType;
 use datafusion_substrait::substrait::proto::{self, Expression, PlanRel, Rel, RelRoot, SortField, Type, plan_rel};
-use n6k_fusion_executor_datafusion::functions;
+use n6k_fusion_core::functions;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value as Json, json};

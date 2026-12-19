@@ -30,6 +30,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::checked::with_overflow_errors;
 use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo, Unservable};
+use n6k_fusion_core::functions;
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
@@ -37,7 +38,6 @@ use n6k_fusion_core::types::{ColumnError, Columns, Float, Type};
 use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_executor_datafusion::functions;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
 use crate::client::{Opened, Socket};

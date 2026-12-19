@@ -1,8 +1,8 @@
 //! Requests: what the catalog holds, and RPCs.
 
 use super::*;
+use n6k_fusion_core::functions;
 use n6k_fusion_core::types::{Type, UNSUPPORTED_NAME};
-use n6k_fusion_executor_datafusion::functions;
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
 fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
