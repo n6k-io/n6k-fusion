@@ -1,4 +1,4 @@
-name: Publish to PyPI
+name: Publish
 
 on:
   push:
@@ -49,6 +49,35 @@ jobs:
         with:
           run-id: ${{ needs.check.outputs.run-id }}
           github-token: ${{ github.token }}
+          pattern: "{wheel-*,sdist}"
           path: dist/
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ needs.check.outputs.run-id }}
+          github-token: ${{ github.token }}
+          pattern: "{wheel-*,sdist,cli-*}"
+          path: dist
+          merge-multiple: true
+      - name: Verify exe archives match tag
+        working-directory: dist
+        run: |
+          for platform in linux-amd64 linux-arm64 darwin-arm64; do
+            f="n6k-fusion-$GITHUB_REF_NAME-$platform.tar.gz"
+            [ -f "$f" ] || { echo "::error::missing $f"; ls; exit 1; }
+          done
+      - working-directory: dist
+        run: sha256sum -- * > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
