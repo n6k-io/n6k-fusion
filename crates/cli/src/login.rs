@@ -1,8 +1,12 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use n6k_fusion_core::grants::named;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -13,12 +17,15 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 
 use crate::auth::{Oidc, Rejected, scalars};
+use crate::config::Config;
 
 const ANSWERS: Duration = Duration::from_secs(10);
 const AUTHORIZATION_CODE: &str = "authorization_code";
 /// Without a port: any is taken, as RFC 8252 says an issuer is to for 127.0.0.1.
 const REDIRECT: &str = "http://127.0.0.1/_n6k/callback";
 /// What the issuer refuses device sign-in with when the client may not use it, rather than when it is wrong.
+/// The access token last signed in with, kept in the .env file and taken while the issuer still would.
+const SAVED: &str = "N6K_FUSION_OIDC_ACCESS_TOKEN";
 const NOT_FOR_THIS_CLIENT: [&str; 2] = ["unauthorized_client", "unsupported_grant_type"];
 /// How long a browser sign-in may take.
 const SIGN_IN: Duration = Duration::from_secs(300);
@@ -123,11 +130,20 @@ fn code_grant(pkce: bool) -> String {
 
 /// `words`, two spaces apart, in lines no longer than `width` unless one word is.
 fn wrapped(words: &[String], width: usize) -> Vec<String> {
+    joined(words, "  ", width)
+}
+
+/// `words`, one space apart, in lines no longer than `width` unless one word is.
+fn spaced(words: &[String], width: usize) -> Vec<String> {
+    joined(words, " ", width)
+}
+
+fn joined(words: &[String], between: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in words {
         match lines.last_mut() {
-            Some(line) if line.len() + 2 + word.len() <= width => {
-                line.push_str("  ");
+            Some(line) if line.len() + between.len() + word.len() <= width => {
+                line.push_str(between);
                 line.push_str(word);
             }
             _ => lines.push(word.clone()),
@@ -208,7 +224,72 @@ pub async fn signed_in(
     client: &str,
     redirect: Option<&str>,
     audience: Option<&str>,
+    config: Option<&Config>,
+    env_file: &Path,
 ) -> Result<(String, Option<String>), String> {
+    let checker = Oidc::new(issuer.to_owned(), String::new())?;
+    let token = match saved(&checker, client).await {
+        Some(token) => token,
+        None => {
+            let token = new_token(issuer, client, redirect).await?;
+            saving(env_file, &token)?;
+            eprintln!("Saved the token to {} as {SAVED}", env_file.display());
+            token
+        }
+    };
+    let claims = checker.verified(&token, false).await.map_err(|rejected| match rejected {
+        Rejected::Token(why) => format!("the issuer's token is not one the server would take: {why}"),
+        Rejected::Keys(why) => format!("the issuer's keys could not be read: {why}"),
+    })?;
+    let audiences = audiences(&claims);
+    let refusal = match audience {
+        None => None,
+        Some(audience) if !audiences.iter().any(|aud| aud == audience) => {
+            Some(format!("its aud is {audiences:?}, not {audience:?}"))
+        }
+        Some(audience) => match Oidc::new(issuer.to_owned(), audience.to_owned())?.verified(&token, true).await {
+            Ok(_) => None,
+            Err(Rejected::Token(why) | Rejected::Keys(why)) => Some(why),
+        },
+    };
+    Ok((told(claims, &audiences, audience, refusal.as_deref(), config), refusal))
+}
+
+/// The saved token, if the issuer still would take it, of `client`.
+async fn saved(checker: &Oidc, client: &str) -> Option<String> {
+    let token = std::env::var(SAVED).ok().filter(|token| !token.is_empty())?;
+    let claims = checker.verified(&token, false).await.ok()?;
+    if claims.get("azp").is_some_and(|azp| azp != client) {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let left = claims.get("exp").and_then(Value::as_u64).unwrap_or(now).saturating_sub(now);
+    eprintln!("Using the saved {SAVED}, good for {left}s more");
+    Some(token)
+}
+
+/// `env_file` with `SAVED` set to `token`, and its other lines as they were.
+fn saving(env_file: &Path, token: &str) -> Result<(), String> {
+    let was = match std::fs::read_to_string(env_file) {
+        Ok(text) => text,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(why) => return Err(format!("{}: {why}", env_file.display())),
+    };
+    let prefix = format!("{SAVED}=");
+    let mut text: String =
+        was.lines().filter(|line| !line.starts_with(&prefix)).map(|line| format!("{line}\n")).collect();
+    text.push_str(&format!("{prefix}{token}\n"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(env_file).map_err(|e| format!("{}: {e}", env_file.display()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| format!("{}: {e}", env_file.display()))
+}
+
+/// A token from signing in, by the device flow unless the issuer has none or refuses it to the client, else in a
+/// browser by way of `redirect`.
+async fn new_token(issuer: &str, client: &str, redirect: Option<&str>) -> Result<String, String> {
     let found = discovered(issuer).await?;
     let token_endpoint = found.token_endpoint.as_deref().ok_or("this issuer names no token_endpoint")?;
     let scopes = SCOPES
@@ -230,7 +311,7 @@ pub async fn signed_in(
             Err(refusal) => return Err(refused(client, "device", &refusal)),
         },
     };
-    let token = match by_device {
+    Ok(match by_device {
         Some(token) => token,
         None => {
             let authorize =
@@ -238,26 +319,7 @@ pub async fn signed_in(
             let redirect = Url::parse(redirect.unwrap_or(REDIRECT)).map_err(|e| format!("--oidc-redirect-uri: {e}"))?;
             in_browser(&http, authorize, token_endpoint, client, &scope, &pkce, redirect).await?
         }
-    };
-    let claims =
-        Oidc::new(issuer.to_owned(), String::new())?.verified(&token, false).await.map_err(
-            |rejected| match rejected {
-                Rejected::Token(why) => format!("the issuer's token is not one the server would take: {why}"),
-                Rejected::Keys(why) => format!("the issuer's keys could not be read: {why}"),
-            },
-        )?;
-    let audiences = audiences(&claims);
-    let refusal = match audience {
-        None => None,
-        Some(audience) if !audiences.iter().any(|aud| aud == audience) => {
-            Some(format!("its aud is {audiences:?}, not {audience:?}"))
-        }
-        Some(audience) => match Oidc::new(issuer.to_owned(), audience.to_owned())?.verified(&token, true).await {
-            Ok(_) => None,
-            Err(Rejected::Token(why) | Rejected::Keys(why)) => Some(why),
-        },
-    };
-    Ok((told(claims, &audiences, audience, refusal.as_deref()), refusal))
+    })
 }
 
 fn audiences(claims: &Map<String, Value>) -> Vec<String> {
@@ -413,17 +475,19 @@ async fn redirected(listener: &TcpListener, path: &str) -> Result<Vec<(String, S
     }
 }
 
-fn told(claims: Map<String, Value>, audiences: &[String], audience: Option<&str>, refusal: Option<&str>) -> String {
+fn told(
+    claims: Map<String, Value>,
+    audiences: &[String],
+    audience: Option<&str>,
+    refusal: Option<&str>,
+    config: Option<&Config>,
+) -> String {
     let usable = scalars(claims.clone());
     let widest = usable.keys().map(String::len).max().unwrap_or(0);
     let mut out = String::new();
     let _ = writeln!(out, "Signed in\n\nClaims perms can use, as $name");
     for name in usable.keys() {
-        let value = match &claims[name] {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
-        };
-        let _ = writeln!(out, "  {name:<widest$} = {value}");
+        let _ = writeln!(out, "  {name:<widest$} = {}", shown(&claims[name]));
     }
     let unusable: Vec<String> = claims.keys().filter(|name| !usable.contains_key(*name)).cloned().collect();
     let _ = writeln!(out, "\nClaims perms cannot use (not text, a number or a boolean)");
@@ -435,35 +499,118 @@ fn told(claims: Map<String, Value>, audiences: &[String], audience: Option<&str>
     }
     let _ = writeln!(out, "\nAudience (aud)");
     if audiences.is_empty() {
-        let _ = writeln!(out, "  none\n\nNext");
-        let _ = writeln!(out, "  1. The token has no aud, which the server requires: have the issuer add one for this");
-        let _ = writeln!(out, "     client, then run again with --oidc-audience <aud>.");
-        return out;
+        let _ = writeln!(out, "  none");
     }
     for line in wrapped(audiences, WIDTH - 2) {
         let _ = writeln!(out, "  {line}");
     }
-    let _ = match (audience, refusal) {
-        (None, _) => writeln!(
-            out,
-            "\nNext\n  1. Run again with --oidc-audience <aud>, one of those above; the server takes the same.\n     \
-             If none is the audience the server should have, have the issuer add it for this client."
+    let mut next = Vec::new();
+    match (audience, refusal) {
+        _ if audiences.is_empty() => next.push(
+            "The token has no aud, which the server requires: have the issuer add one for this client, then run \
+             again with --oidc-audience <aud>."
+                .to_owned(),
         ),
-        (Some(audience), None) => writeln!(
-            out,
-            "\nThe server takes this token, with --oidc-audience {audience}.\n\nNext\n  \
-             1. Use the claims above as $name in perms.yml; `n6k-fusion schema perms` describes it."
+        (None, _) => next.push(
+            "Run again with --oidc-audience <aud>, one of those above; the server takes the same. If none is the \
+             audience the server should have, have the issuer add it for this client."
+                .to_owned(),
         ),
-        (Some(audience), Some(why)) if !audiences.iter().any(|aud| aud == audience) => writeln!(
-            out,
-            "\nThe server would refuse this token: {why}.\n\nNext\n  \
-             1. Give one of the audiences above as --oidc-audience, and the server the same,\n     \
-             or have the issuer add {audience:?} to this client's tokens."
+        (Some(audience), None) => {
+            let _ = writeln!(out, "\nThe server takes this token, with --oidc-audience {audience}.");
+        }
+        (Some(audience), Some(why)) => {
+            let _ = writeln!(out, "\nThe server would refuse this token: {why}.");
+            next.push(if audiences.iter().any(|aud| aud == audience) {
+                "Fix that at the issuer, then run again.".to_owned()
+            } else {
+                format!(
+                    "Give one of the audiences above as --oidc-audience, and the server the same, or have the issuer \
+                     add {audience:?} to this client's tokens."
+                )
+            });
+        }
+    }
+    match config {
+        Some(config) => next.extend(perms_told(&mut out, &claims, &usable, config)),
+        None => next.push(
+            "Use the claims above as $name in perms.yml (`n6k-fusion schema perms` describes it), then run again \
+             with --connections <file> --perms <file>."
+                .to_owned(),
         ),
-        (Some(_), Some(why)) => writeln!(
-            out,
-            "\nThe server would refuse this token: {why}.\n\nNext\n  1. Fix that at the issuer, then run again."
-        ),
-    };
+    }
+    if !next.is_empty() {
+        let _ = writeln!(out, "\nNext");
+        for (i, step) in next.iter().enumerate() {
+            let words: Vec<String> = step.split(' ').map(str::to_owned).collect();
+            for (j, line) in spaced(&words, WIDTH - 5).iter().enumerate() {
+                let _ = writeln!(out, "  {} {line}", if j == 0 { format!("{}.", i + 1) } else { "  ".to_owned() });
+            }
+        }
+    }
     out
+}
+
+fn shown(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The claims each catalog's grants read, against the token's; and the next steps, if any catalog is not served.
+fn perms_told(
+    out: &mut String,
+    claims: &Map<String, Value>,
+    usable: &BTreeMap<String, n6k_fusion_core::datafusion_common::ScalarValue>,
+    config: &Config,
+) -> Vec<String> {
+    let mut read: BTreeMap<&str, Result<BTreeSet<String>, String>> = BTreeMap::new();
+    for (catalog, granted) in config {
+        let filters = granted.grants.iter().flat_map(|grant| &grant.verbs).flat_map(|verb| [&verb.filter, &verb.check]);
+        let names = filters.flatten().try_fold(BTreeSet::new(), |mut names, sql| {
+            names.extend(named(sql)?);
+            Ok::<_, String>(names)
+        });
+        read.insert(catalog, names);
+    }
+    let all: BTreeSet<&String> = read.values().flatten().flatten().collect();
+    let widest = all.iter().map(|name| name.len()).max().unwrap_or(0);
+    let _ = writeln!(out, "\nClaims perms.yml reads");
+    if all.is_empty() {
+        let _ = writeln!(out, "  none: it grants every user the same");
+    }
+    for name in &all {
+        let _ = match (usable.contains_key(*name), claims.get(*name)) {
+            (true, Some(value)) => writeln!(out, "  {name:<widest$} = {}", shown(value)),
+            (false, Some(_)) => writeln!(out, "  {name:<widest$}   not usable: not text, a number or a boolean"),
+            (_, None) => writeln!(out, "  {name:<widest$}   not in the token"),
+        };
+    }
+    let widest = read.keys().map(|name| name.len()).max().unwrap_or(0);
+    let _ = writeln!(out, "\nCatalogs, for this user");
+    let mut lacking = BTreeSet::new();
+    for (catalog, names) in &read {
+        let _ = match names {
+            Err(why) => writeln!(out, "  {catalog:<widest$}   not served: {why}"),
+            Ok(names) => {
+                let missing: Vec<String> =
+                    names.iter().filter(|name| !usable.contains_key(*name)).map(|name| format!("${name}")).collect();
+                lacking.extend(missing.iter().cloned());
+                match missing.is_empty() {
+                    true => writeln!(out, "  {catalog:<widest$}   served"),
+                    false => writeln!(out, "  {catalog:<widest$}   not served: no usable {}", missing.join(", ")),
+                }
+            }
+        };
+    }
+    if lacking.is_empty() {
+        return Vec::new();
+    }
+    let lacking: Vec<String> = lacking.into_iter().collect();
+    vec![format!(
+        "If this user is to be served those catalogs, have the issuer put {} in this client's tokens as text, a \
+         number or a boolean, or change perms.yml.",
+        lacking.join(", ")
+    )]
 }

@@ -136,6 +136,14 @@ enum Command {
         /// listened at in plain HTTP [default: http://127.0.0.1/_n6k/callback, on any port]
         #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
         oidc_redirect_uri: Option<String>,
+
+        /// With --perms: say which claims perms.yml reads, and which catalogs this user would be served
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_CONNECTIONS", requires_all = ["perms", "oidc_client_id"])]
+        connections: Option<PathBuf>,
+
+        /// With --connections
+        #[arg(long, value_name = "FILE", env = "N6K_FUSION_PERMS", requires = "connections")]
+        perms: Option<PathBuf>,
     },
 }
 
@@ -148,14 +156,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     log_to_stderr(&flags);
-    match dotenv {
-        Ok(path) => info!("read {}", path.display()),
-        Err(why) if why.not_found() => {}
+    let env_file = match dotenv {
+        Ok(path) => {
+            info!("read {}", path.display());
+            path
+        }
+        Err(why) if why.not_found() => PathBuf::from(".env"),
         Err(why) => {
             error!(".env: {why}");
             return ExitCode::FAILURE;
         }
-    }
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK).build();
     let runtime = match runtime {
         Ok(runtime) => runtime,
@@ -167,8 +178,17 @@ fn main() -> ExitCode {
     let done = runtime.block_on(async {
         match flags.command {
             Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
-            Some(Command::Oidc { oidc_issuer_url, oidc_client_id, oidc_audience, oidc_redirect_uri }) => {
-                tokio::spawn(oidc(oidc_issuer_url, oidc_client_id, oidc_audience, oidc_redirect_uri)).await
+            Some(Command::Oidc {
+                oidc_issuer_url,
+                oidc_client_id,
+                oidc_audience,
+                oidc_redirect_uri,
+                connections,
+                perms,
+            }) => {
+                let files = connections.zip(perms);
+                let asked = (oidc_issuer_url, oidc_client_id, oidc_audience, oidc_redirect_uri);
+                tokio::spawn(oidc(asked, files, env_file)).await
             }
             _ => tokio::spawn(run(flags)).await,
         }
@@ -256,16 +276,18 @@ async fn inspect(connections: PathBuf) -> Result<(), String> {
 }
 
 async fn oidc(
-    issuer: String,
-    client: Option<String>,
-    audience: Option<String>,
-    redirect: Option<String>,
+    (issuer, client, audience, redirect): (String, Option<String>, Option<String>, Option<String>),
+    files: Option<(PathBuf, PathBuf)>,
+    env_file: PathBuf,
 ) -> Result<(), String> {
     let Some(client) = client else {
         print!("{}", login::report(&issuer, redirect.as_deref()).await?);
         return Ok(());
     };
-    let (told, refusal) = login::signed_in(&issuer, &client, redirect.as_deref(), audience.as_deref()).await?;
+    let config = files.map(|(connections, perms)| config::load(&connections, &perms)).transpose()?;
+    let (told, refusal) =
+        login::signed_in(&issuer, &client, redirect.as_deref(), audience.as_deref(), config.as_ref(), &env_file)
+            .await?;
     print!("{told}");
     match refusal {
         Some(why) => Err(format!("the server would refuse this token: {why}")),

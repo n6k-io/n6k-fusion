@@ -2,6 +2,7 @@
 //! Filters are SQL expressions written by the server's owner, never by a client.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -12,6 +13,9 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast::{self, Value, visit_expressions};
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::parser::Parser;
 
 use crate::align::aligned_expr;
 use crate::context::Context;
@@ -80,6 +84,22 @@ fn checked(ctx: &SessionContext, expr: Expr, schema: &DFSchema) -> Result<Expr, 
 
 fn has_placeholders(expr: &Expr) -> bool {
     expr.exists(|e| Ok(matches!(e, Expr::Placeholder(_)))).unwrap_or(true)
+}
+
+/// The names of the `$name`s in `sql`, a filter, as `Rows` would read them from the context; without its table.
+pub fn named(sql: &str) -> Result<BTreeSet<String>, String> {
+    let parsed = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut parser| parser.parse_expr());
+    let expr = parsed.map_err(|e| format!("filter {sql:?}: {e}"))?;
+    let mut names = BTreeSet::new();
+    let _ = visit_expressions(&expr, |e| {
+        if let ast::Expr::Value(value) = e
+            && let Value::Placeholder(name) = &value.value
+        {
+            names.insert(name.trim_start_matches('$').to_owned());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(names)
 }
 
 fn lacks(name: &str) -> String {
@@ -472,5 +492,17 @@ impl Database for Governed {
 
     fn table(&self, schema: &str, name: &str) -> Option<TableInfo> {
         self.tables().into_iter().find(|t| t.schema == schema && t.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_what_a_filter_reads() {
+        let names = named("cat = $tenant AND (region = $region OR note = '$not' OR owner = $tenant)").unwrap();
+        assert_eq!(names, BTreeSet::from(["region".to_owned(), "tenant".to_owned()]));
+        assert!(named("cat =").is_err());
     }
 }
