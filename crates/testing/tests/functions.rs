@@ -81,6 +81,7 @@ enum Outcome {
     /// It is not there for these types.
     Unbound,
     Failed,
+    Panicked,
     Rows(Vec<Option<String>>),
 }
 
@@ -94,6 +95,14 @@ fn in_duckdb(duckdb: &Connection, sql: &str) -> Outcome {
 }
 
 async fn in_datafusion(context: &SessionContext, sql: &str) -> Outcome {
+    use futures::FutureExt;
+    std::panic::AssertUnwindSafe(in_datafusion_unguarded(context, sql))
+        .catch_unwind()
+        .await
+        .unwrap_or(Outcome::Panicked)
+}
+
+async fn in_datafusion_unguarded(context: &SessionContext, sql: &str) -> Outcome {
     use datafusion::arrow::array::{Array, AsArray};
     let state = context.state();
     let Ok(plan) = state.create_logical_plan(sql).await else { return Outcome::Unbound };

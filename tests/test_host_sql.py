@@ -14,7 +14,7 @@ import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import PG, PG_DATABASE
+from helpers import PG, PG_DATABASE, run_within
 from n6k_fusion import DuckDB, Event, PythonDatabase, Server
 from providers import Provider, Row
 
@@ -278,3 +278,18 @@ async def test_cancel_during_commit_lets_it_end(provider: Provider) -> None:
                 break
             await asyncio.sleep(0.05)
     assert provider.stored() == ROWS[1:]
+
+
+def test_a_client_sums_integers_past_bigint(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
+    big = 2**63 - 2
+    server.add("d", python_database("main.items", pa.table({"id": [big, big - 1, 3]})), grants={"main.items": READ})
+    client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k, catalog 'd')")
+    assert run_within(client, "SELECT sum(id) FROM d.main.items") == [(2 * big + 2,)]
+
+
+async def test_server_sql_runs_datafusion_functions() -> None:
+    server = await serving(python_database("main.items", pa.table({"id": [1, 2, 3], "x": [4.0, 0.0, 9.0]})), READ)
+    async with server.session() as s:
+        assert rows_of(await s.query("SELECT sum(id), power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2")) == [
+            (2, 0.0, True)
+        ]

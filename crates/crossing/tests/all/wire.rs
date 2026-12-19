@@ -100,7 +100,8 @@ fn offers_only_the_capabilities_it_has() {
 fn has_function_answers() {
     let cases: [(&str, &[&str], bool); 17] = [
         ("*", &["DOUBLE", "DOUBLE"], true),
-        ("**", &["DOUBLE", "DOUBLE"], true),
+        // DuckDB's gives inf where fusion's raises an error.
+        ("**", &["DOUBLE", "DOUBLE"], false),
         // DataFusion's alone: DuckDB has no such function.
         ("iszero", &["DOUBLE"], false),
         ("count_star", &[], true),

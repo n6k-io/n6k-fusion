@@ -504,9 +504,9 @@ pub async fn errors_of_a_delete_do_not_tell_of_hidden_rows<P: Provider>() {
 // Functions the server does not say it has
 
 fn undeclared(functions: &mut Functions) -> [(&'static str, Json); 2] {
-    let repeated = functions.call("repeat", "string", &[field(1), literal("i64", "3")]);
-    let length = functions.call("character_length", "i64", &[repeated]);
-    [("sqrt", functions.call("sqrt", "fp64", &[field(2)])), ("repeat", cast(length, "fp64"))]
+    let padded = functions.call("lpad", "string", &[field(1), literal("i32", 3), literal("string", "x")]);
+    let length = functions.call("character_length", "i64", &[padded]);
+    [("sqrt", functions.call("sqrt", "fp64", &[field(2)])), ("lpad", cast(length, "fp64"))]
 }
 
 fn assert_refused(outcome: Result<(), String>, name: &str) {

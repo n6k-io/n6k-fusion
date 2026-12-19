@@ -129,12 +129,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         ),
         function("factorial", &["factorial"], Args::Of(vec![vec![Type::Int(Int::I32)]]), false),
         function("sin", &["sin"], Args::Of(vec![vec![Type::Float(Float::F32)], vec![Type::Float(Float::F64)]]), false),
-        function(
-            "sqrt",
-            &["sqrt"],
-            Args::Of(vec![vec![Type::Float(Float::F32)], vec![Type::Float(Float::F64)], vec![Type::Int(Int::I64)]]),
-            false,
-        ),
         function("tan", &["tan"], Args::Of(vec![vec![Type::Float(Float::F32)], vec![Type::Float(Float::F64)]]), false),
         function(
             "ceil",
@@ -152,8 +146,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             "round",
             &["round"],
             Args::Of(vec![
-                vec![Type::Float(Float::F32), Type::Int(Int::I32)],
-                vec![Type::Float(Float::F64), Type::Int(Int::I32)],
                 vec![Type::Int(Int::I16), Type::Int(Int::I32)],
                 vec![Type::Int(Int::I32), Type::Int(Int::I32)],
                 vec![Type::Int(Int::I64), Type::Int(Int::I32)],
@@ -166,7 +158,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         function("concat_ws", &["concat_ws"], Args::Of(vec![vec![Type::Text, Type::Text]]), false),
         function("ends_with", &["ends_with"], Args::Of(vec![vec![Type::Text, Type::Text]]), false),
         function("left", &["left"], Args::Of(vec![vec![Type::Text, Type::Int(Int::I32)]]), false),
-        function("lpad", &["lpad"], Args::Of(vec![vec![Type::Text, Type::Int(Int::I32), Type::Text]]), false),
         function("ltrim", &["ltrim"], Args::Of(vec![vec![Type::Text], vec![Type::Text, Type::Text]]), false),
         function(
             "regexp_replace",
@@ -174,23 +165,14 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             Args::Of(vec![vec![Type::Text, Type::Text, Type::Text]]),
             false,
         ),
-        function(
-            "repeat",
-            &["repeat"],
-            Args::Of(vec![
-                vec![Type::Text, Type::Int(Int::I64)],
-                vec![Type::Text, Type::Int(Int::I64), Type::Int(Int::I64)],
-            ]),
-            false,
-        ),
+        function("repeat", &["repeat"], Args::Of(vec![vec![Type::Text, Type::Int(Int::I64)]]), false),
         function("replace", &["replace"], Args::Of(vec![vec![Type::Text, Type::Text, Type::Text]]), false),
         function("reverse", &["reverse"], Args::Of(vec![vec![Type::Text]]), false),
         function("right", &["right"], Args::Of(vec![vec![Type::Text, Type::Int(Int::I32)]]), false),
-        function("rpad", &["rpad"], Args::Of(vec![vec![Type::Text, Type::Int(Int::I32), Type::Text]]), false),
         function("rtrim", &["rtrim"], Args::Of(vec![vec![Type::Text], vec![Type::Text, Type::Text]]), false),
         function("starts_with", &["starts_with"], Args::Of(vec![vec![Type::Text, Type::Text]]), false),
         function("btrim", &["trim"], Args::Of(vec![vec![Type::Text], vec![Type::Text, Type::Text]]), false),
-        function("power", &["**", "pow", "power"], pairs(&[Type::Float(Float::F64)]), false),
+        function("power", &[], pairs(&[Type::Float(Float::F64)]), false),
         function("iszero", &[], singles(&FLOATS), true),
     ]);
     all
