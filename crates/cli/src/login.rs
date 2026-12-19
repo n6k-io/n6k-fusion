@@ -10,13 +10,16 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
+use url::Url;
 
 use crate::auth::{Oidc, Rejected, scalars};
 
 const ANSWERS: Duration = Duration::from_secs(10);
 const AUTHORIZATION_CODE: &str = "authorization_code";
+/// Without a port: any is taken, as RFC 8252 says an issuer is to for 127.0.0.1.
 const REDIRECT: &str = "http://127.0.0.1/_n6k/callback";
-const CALLBACK: &str = "/_n6k/callback";
+/// What the issuer refuses device sign-in with when the client may not use it, rather than when it is wrong.
+const NOT_FOR_THIS_CLIENT: [&str; 2] = ["unauthorized_client", "unsupported_grant_type"];
 /// How long a browser sign-in may take.
 const SIGN_IN: Duration = Duration::from_secs(300);
 const WIDTH: usize = 80;
@@ -61,15 +64,16 @@ async fn discovered(issuer: &str) -> Result<Discovered, String> {
     Ok(found)
 }
 
-/// What the issuer offers a CLI, and what to give next.
-pub async fn report(issuer: &str) -> Result<String, String> {
+/// What the issuer offers a CLI, the client to create there, and what to give next.
+pub async fn report(issuer: &str, redirect: Option<&str>) -> Result<String, String> {
     let found = discovered(issuer).await?;
     let device = found.device_authorization_endpoint.is_some();
     // Without a list, the specification's default holds, which has it.
     let codes = found.grant_types_supported.is_empty()
         || found.grant_types_supported.iter().any(|grant| grant == AUTHORIZATION_CODE);
     let pkce = found.code_challenge_methods_supported.iter().any(|method| method == "S256");
-    let browser = match (found.authorization_endpoint.is_some() && codes, pkce) {
+    let browser = found.authorization_endpoint.is_some() && codes;
+    let browser_is = match (browser, pkce) {
         (false, _) => "no",
         (true, true) => "yes, with PKCE",
         (true, false) => "yes, without PKCE",
@@ -79,7 +83,7 @@ pub async fn report(issuer: &str) -> Result<String, String> {
     let _ = writeln!(out, "Sign-in a CLI can use");
     let device_is = if device { "yes" } else { "no" };
     let _ = writeln!(out, "  device    {device_is:<16} prints a URL and code; sign in from any browser");
-    let _ = writeln!(out, "  browser   {browser:<16} prints a URL to open; needs the redirect {REDIRECT}\n");
+    let _ = writeln!(out, "  browser   {browser_is:<16} prints a URL to open; needs a redirect the client allows\n");
     let _ = writeln!(out, "Claims it names (an issuer may add claims it does not list)");
     if found.claims_supported.is_empty() {
         let _ = writeln!(out, "  none listed");
@@ -87,20 +91,34 @@ pub async fn report(issuer: &str) -> Result<String, String> {
     for line in wrapped(&found.claims_supported, WIDTH - 2) {
         let _ = writeln!(out, "  {line}");
     }
-    let _ = writeln!(out, "\nClient registration\n  {}\n", found.registration_endpoint.as_deref().unwrap_or("none"));
-    let _ = writeln!(out, "Next");
-    if !device && browser == "no" {
-        let _ = writeln!(out, "  This issuer offers no sign-in a CLI can use.");
+    if !device && !browser {
+        let _ = writeln!(out, "\nNext\n  This issuer offers no sign-in a CLI can use.");
         return Ok(out);
     }
-    let at = match found.registration_endpoint {
-        Some(_) => "in the admin console or at the registration URL above",
-        None => "in the issuer's admin console",
+    let grants = match (device, browser) {
+        (true, true) => format!("device code, and {}", code_grant(pkce)),
+        (true, false) => "device code".to_owned(),
+        (false, _) => code_grant(pkce),
     };
-    let _ = writeln!(out, "  1. Register a public client that allows device sign-in, or browser sign-in with the");
-    let _ = writeln!(out, "     redirect {REDIRECT}, {at}.");
-    let _ = writeln!(out, "  2. Run again with --oidc-client-id <id>, and --browser for browser sign-in.");
+    let _ = writeln!(out, "\nNext: create a client in the OIDC provider");
+    let _ = writeln!(out, "  type:          public (no secret)");
+    let _ = writeln!(out, "  grant types:   {grants}");
+    if browser {
+        let _ = match redirect {
+            Some(redirect) => writeln!(out, "  redirect URI:  {redirect}"),
+            None => writeln!(out, "  redirect URI:  {REDIRECT} (any port)"),
+        };
+    }
+    let _ = writeln!(out, "  audience:      tokens must carry the aud the server will be given (--oidc-audience)");
+    if let Some(endpoint) = &found.registration_endpoint {
+        let _ = writeln!(out, "  by API:        the provider also registers clients at {endpoint}");
+    }
+    let _ = writeln!(out, "Then run again with --oidc-issuer-url {} --oidc-client-id <id>.", found.issuer);
     Ok(out)
+}
+
+fn code_grant(pkce: bool) -> String {
+    if pkce { "authorization code with PKCE".to_owned() } else { "authorization code".to_owned() }
 }
 
 /// `words`, two spaces apart, in lines no longer than `width` unless one word is.
@@ -183,8 +201,14 @@ fn random() -> Result<String, String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Signs in, by the device flow unless `browser` or the issuer has none, and tells what the token's claims are.
-pub async fn signed_in(issuer: &str, client: &str, browser: bool) -> Result<String, String> {
+/// Signs in, by the device flow unless the issuer has none or refuses it to the client, else in a browser by way of
+/// `redirect`, and tells what the token's claims are. Of `audience`, also why the server would refuse the token.
+pub async fn signed_in(
+    issuer: &str,
+    client: &str,
+    redirect: Option<&str>,
+    audience: Option<&str>,
+) -> Result<(String, Option<String>), String> {
     let found = discovered(issuer).await?;
     let token_endpoint = found.token_endpoint.as_deref().ok_or("this issuer names no token_endpoint")?;
     let scopes = SCOPES
@@ -193,11 +217,26 @@ pub async fn signed_in(issuer: &str, client: &str, browser: bool) -> Result<Stri
     let scope = scopes.copied().collect::<Vec<_>>().join(" ");
     let pkce = Pkce::new(found.code_challenge_methods_supported.iter().any(|method| method == "S256"))?;
     let http = http()?;
-    let token = match (&found.device_authorization_endpoint, browser) {
-        (Some(device), false) => by_device(&http, device, token_endpoint, client, &scope, &pkce).await?,
-        _ => {
-            let authorize = found.authorization_endpoint.as_deref().ok_or("this issuer has no browser sign-in")?;
-            in_browser(&http, authorize, token_endpoint, client, &scope, &pkce).await?
+    let by_device = match &found.device_authorization_endpoint {
+        None => None,
+        Some(device) => match by_device(&http, device, token_endpoint, client, &scope, &pkce).await? {
+            Ok(token) => Some(token),
+            Err(refusal)
+                if NOT_FOR_THIS_CLIENT.contains(&refusal.error.as_str()) && found.authorization_endpoint.is_some() =>
+            {
+                eprintln!("{}; signing in in a browser instead", refused(client, "device", &refusal));
+                None
+            }
+            Err(refusal) => return Err(refused(client, "device", &refusal)),
+        },
+    };
+    let token = match by_device {
+        Some(token) => token,
+        None => {
+            let authorize =
+                found.authorization_endpoint.as_deref().ok_or("this issuer has no sign-in a CLI can use")?;
+            let redirect = Url::parse(redirect.unwrap_or(REDIRECT)).map_err(|e| format!("--oidc-redirect-uri: {e}"))?;
+            in_browser(&http, authorize, token_endpoint, client, &scope, &pkce, redirect).await?
         }
     };
     let claims =
@@ -207,7 +246,26 @@ pub async fn signed_in(issuer: &str, client: &str, browser: bool) -> Result<Stri
                 Rejected::Keys(why) => format!("the issuer's keys could not be read: {why}"),
             },
         )?;
-    Ok(told(claims))
+    let audiences = audiences(&claims);
+    let refusal = match audience {
+        None => None,
+        Some(audience) if !audiences.iter().any(|aud| aud == audience) => {
+            Some(format!("its aud is {audiences:?}, not {audience:?}"))
+        }
+        Some(audience) => match Oidc::new(issuer.to_owned(), audience.to_owned())?.verified(&token, true).await {
+            Ok(_) => None,
+            Err(Rejected::Token(why) | Rejected::Keys(why)) => Some(why),
+        },
+    };
+    Ok((told(claims, &audiences, audience, refusal.as_deref()), refusal))
+}
+
+fn audiences(claims: &Map<String, Value>) -> Vec<String> {
+    match claims.get("aud") {
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(all)) => all.iter().filter_map(|aud| aud.as_str().map(str::to_owned)).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `None` where the issuer does not take S256.
@@ -242,10 +300,13 @@ async fn by_device(
     client: &str,
     scope: &str,
     pkce: &Pkce,
-) -> Result<String, String> {
+) -> Result<Result<String, Refusal>, String> {
     let mut form = vec![("client_id", client), ("scope", scope)];
     form.extend(pkce.challenge());
-    let started: Started = posted(http, device, &form).await?.map_err(|refusal| refused(client, "device", &refusal))?;
+    let started: Started = match posted(http, device, &form).await? {
+        Ok(started) => started,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let at = started.verification_uri_complete.as_deref().unwrap_or(&started.verification_uri);
     eprintln!("Sign in at {at} (code: {})", started.user_code);
     let until = Instant::now() + Duration::from_secs(started.expires_in);
@@ -258,7 +319,7 @@ async fn by_device(
         }
         sleep(every).await;
         match posted::<Tokens>(http, token_endpoint, &form).await? {
-            Ok(tokens) => return Ok(tokens.access_token),
+            Ok(tokens) => return Ok(Ok(tokens.access_token)),
             Err(refusal) if refusal.error == "authorization_pending" => {}
             Err(refusal) if refusal.error == "slow_down" => every += Duration::from_secs(SLOWER),
             Err(refusal) => return Err(refused(client, "device", &refusal)),
@@ -266,8 +327,8 @@ async fn by_device(
     }
 }
 
-/// The authorization code flow, its redirect caught on a port of 127.0.0.1, which an issuer is to take whatever the
-/// port, as RFC 8252 says.
+/// The authorization code flow, its redirect caught where `redirect` reaches this machine, in plain HTTP. A redirect
+/// to 127.0.0.1 or localhost without a port is caught on any free one.
 async fn in_browser(
     http: &reqwest::Client,
     authorize: &str,
@@ -275,24 +336,38 @@ async fn in_browser(
     client: &str,
     scope: &str,
     pkce: &Pkce,
+    mut redirect: Url,
 ) -> Result<String, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").await.map_err(|e| format!("cannot listen for the redirect: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect = format!("http://127.0.0.1:{port}{CALLBACK}");
+    let host = redirect.host_str().ok_or("--oidc-redirect-uri has no host")?.to_owned();
+    let loopback = ["127.0.0.1", "localhost", "[::1]"].contains(&host.as_str());
+    let port = match (redirect.port(), loopback) {
+        (Some(port), _) => port,
+        (None, true) => 0,
+        (None, false) => redirect.port_or_known_default().ok_or("--oidc-redirect-uri has no port")?,
+    };
+    let on = match (loopback, host.as_str()) {
+        (true, "[::1]") => format!("[::1]:{port}"),
+        (true, _) => format!("127.0.0.1:{port}"),
+        (false, _) => format!("0.0.0.0:{port}"),
+    };
+    let listener = TcpListener::bind(&on).await.map_err(|e| format!("cannot listen for the redirect on {on}: {e}"))?;
+    if port == 0 {
+        let taken = listener.local_addr().map_err(|e| e.to_string())?.port();
+        redirect.set_port(Some(taken)).map_err(|()| "--oidc-redirect-uri cannot take a port")?;
+    }
     let state = random()?;
     let mut asked = vec![
         ("response_type", "code"),
         ("client_id", client),
-        ("redirect_uri", &redirect),
+        ("redirect_uri", redirect.as_str()),
         ("scope", scope),
         ("state", &state),
     ];
     asked.extend(pkce.challenge());
-    let mut at = url::Url::parse(authorize).map_err(|e| format!("{authorize}: {e}"))?;
+    let mut at = Url::parse(authorize).map_err(|e| format!("{authorize}: {e}"))?;
     at.query_pairs_mut().extend_pairs(&asked);
     eprintln!("Sign in at {at}");
-    let answered = timeout(SIGN_IN, redirected(&listener))
+    let answered = timeout(SIGN_IN, redirected(&listener, redirect.path()))
         .await
         .map_err(|_| format!("no sign-in came back within {}s: run again", SIGN_IN.as_secs()))??;
     let given = |name: &str| answered.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
@@ -303,24 +378,28 @@ async fn in_browser(
         return Err("the redirect's state is not the one sent: run again".to_owned());
     }
     let code = given("code").ok_or("the redirect has no code")?;
-    let mut form =
-        vec![("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect), ("client_id", client)];
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", redirect.as_str()),
+        ("client_id", client),
+    ];
     form.extend(pkce.verifier());
     let tokens: Tokens =
         posted(http, token_endpoint, &form).await?.map_err(|refusal| refused(client, "browser", &refusal))?;
     Ok(tokens.access_token)
 }
 
-/// The query of the first request to `CALLBACK`, answered with a page that says to go back to the terminal.
-async fn redirected(listener: &TcpListener) -> Result<Vec<(String, String)>, String> {
+/// The query of the first request to `path`, answered with a page that says to go back to the terminal.
+async fn redirected(listener: &TcpListener, path: &str) -> Result<Vec<(String, String)>, String> {
     loop {
         let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let mut head = vec![0; 8192];
         let read = stream.read(&mut head).await.map_err(|e| e.to_string())?;
         let head = String::from_utf8_lossy(&head[..read]);
         let target = head.lines().next().and_then(|line| line.split(' ').nth(1)).unwrap_or_default();
-        let url = url::Url::parse(&format!("http://127.0.0.1{target}")).map_err(|e| e.to_string())?;
-        if url.path() != CALLBACK {
+        let url = Url::parse(&format!("http://127.0.0.1{target}")).map_err(|e| e.to_string())?;
+        if url.path() != path {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             continue;
         }
@@ -334,7 +413,7 @@ async fn redirected(listener: &TcpListener) -> Result<Vec<(String, String)>, Str
     }
 }
 
-fn told(claims: Map<String, Value>) -> String {
+fn told(claims: Map<String, Value>, audiences: &[String], audience: Option<&str>, refusal: Option<&str>) -> String {
     let usable = scalars(claims.clone());
     let widest = usable.keys().map(String::len).max().unwrap_or(0);
     let mut out = String::new();
@@ -354,11 +433,6 @@ fn told(claims: Map<String, Value>) -> String {
     for line in wrapped(&unusable, WIDTH - 2) {
         let _ = writeln!(out, "  {line}");
     }
-    let audiences: Vec<String> = match claims.get("aud") {
-        Some(Value::String(one)) => vec![one.clone()],
-        Some(Value::Array(all)) => all.iter().filter_map(|aud| aud.as_str().map(str::to_owned)).collect(),
-        _ => Vec::new(),
-    };
     let _ = writeln!(out, "\nAudience (aud)");
     if audiences.is_empty() {
         let _ = writeln!(out, "  none\n\nNext");
@@ -366,12 +440,30 @@ fn told(claims: Map<String, Value>) -> String {
         let _ = writeln!(out, "     client, then run again with --oidc-audience <aud>.");
         return out;
     }
-    for line in wrapped(&audiences, WIDTH - 2) {
+    for line in wrapped(audiences, WIDTH - 2) {
         let _ = writeln!(out, "  {line}");
     }
-    let _ = writeln!(out, "\nNext");
-    let _ = writeln!(out, "  1. Run again with --oidc-audience <aud>, one of those above; the server takes the same.");
-    let _ =
-        writeln!(out, "     If none is the audience the server should have, have the issuer add it for this client.");
+    let _ = match (audience, refusal) {
+        (None, _) => writeln!(
+            out,
+            "\nNext\n  1. Run again with --oidc-audience <aud>, one of those above; the server takes the same.\n     \
+             If none is the audience the server should have, have the issuer add it for this client."
+        ),
+        (Some(audience), None) => writeln!(
+            out,
+            "\nThe server takes this token, with --oidc-audience {audience}.\n\nNext\n  \
+             1. Use the claims above as $name in perms.yml; `n6k-fusion schema perms` describes it."
+        ),
+        (Some(audience), Some(why)) if !audiences.iter().any(|aud| aud == audience) => writeln!(
+            out,
+            "\nThe server would refuse this token: {why}.\n\nNext\n  \
+             1. Give one of the audiences above as --oidc-audience, and the server the same,\n     \
+             or have the issuer add {audience:?} to this client's tokens."
+        ),
+        (Some(_), Some(why)) => writeln!(
+            out,
+            "\nThe server would refuse this token: {why}.\n\nNext\n  1. Fix that at the issuer, then run again."
+        ),
+    };
     out
 }

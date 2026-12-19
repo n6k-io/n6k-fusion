@@ -128,9 +128,14 @@ enum Command {
         #[arg(long, value_name = "ID", env = "N6K_FUSION_OIDC_CLIENT_ID")]
         oidc_client_id: Option<String>,
 
-        /// Sign in in a browser, with the redirect http://127.0.0.1/_n6k/callback, rather than by a device code
-        #[arg(long, requires = "oidc_client_id")]
-        browser: bool,
+        /// The audience the server is to be given: with it, check the token as the server would
+        #[arg(long, value_name = "AUD", env = "N6K_FUSION_OIDC_AUDIENCE", requires = "oidc_client_id")]
+        oidc_audience: Option<String>,
+
+        /// Where browser sign-in comes back: a redirect URI the client allows, which reaches this machine; it is
+        /// listened at in plain HTTP [default: http://127.0.0.1/_n6k/callback, on any port]
+        #[arg(long, value_name = "URL", env = "N6K_FUSION_OIDC_REDIRECT_URI")]
+        oidc_redirect_uri: Option<String>,
     },
 }
 
@@ -162,8 +167,8 @@ fn main() -> ExitCode {
     let done = runtime.block_on(async {
         match flags.command {
             Some(Command::Inspect { connections }) => tokio::spawn(inspect(connections)).await,
-            Some(Command::Oidc { oidc_issuer_url, oidc_client_id, browser }) => {
-                tokio::spawn(oidc(oidc_issuer_url, oidc_client_id, browser)).await
+            Some(Command::Oidc { oidc_issuer_url, oidc_client_id, oidc_audience, oidc_redirect_uri }) => {
+                tokio::spawn(oidc(oidc_issuer_url, oidc_client_id, oidc_audience, oidc_redirect_uri)).await
             }
             _ => tokio::spawn(run(flags)).await,
         }
@@ -250,13 +255,22 @@ async fn inspect(connections: PathBuf) -> Result<(), String> {
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
 
-async fn oidc(issuer: String, client: Option<String>, browser: bool) -> Result<(), String> {
-    let told = match client {
-        None => login::report(&issuer).await?,
-        Some(client) => login::signed_in(&issuer, &client, browser).await?,
+async fn oidc(
+    issuer: String,
+    client: Option<String>,
+    audience: Option<String>,
+    redirect: Option<String>,
+) -> Result<(), String> {
+    let Some(client) = client else {
+        print!("{}", login::report(&issuer, redirect.as_deref()).await?);
+        return Ok(());
     };
+    let (told, refusal) = login::signed_in(&issuer, &client, redirect.as_deref(), audience.as_deref()).await?;
     print!("{told}");
-    Ok(())
+    match refusal {
+        Some(why) => Err(format!("the server would refuse this token: {why}")),
+        None => Ok(()),
+    }
 }
 
 async fn run(flags: Flags) -> Result<(), String> {
