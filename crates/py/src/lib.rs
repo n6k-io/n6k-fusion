@@ -17,7 +17,7 @@ use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::provided::{ProblemsByServedName, Provided};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
-use n6k_fusion_host_sql::Local;
+use n6k_fusion_host_sql::{Local, Ran};
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbDatabase, Settings as DuckDbSettings};
 use n6k_fusion_provider_files::{DropboxSettings, FilesDatabase, S3Settings, Settings, TableSpec};
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
@@ -551,6 +551,11 @@ fn context_from_python(context: &Bound<'_, PyDict>) -> PyResult<Context> {
     Ok(Arc::new(values))
 }
 
+fn py_rows(py: Python<'_>, rows: n6k_fusion_core::write::Rows) -> PyResult<Py<PyRows>> {
+    let columns = Columns::try_from(rows.schema.as_ref()).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Py::new(py, PyRows { columns, batches: rows.batches })
+}
+
 fn raised(error: LinkError) -> PyErr {
     match error.exception_type {
         "Permission" => PyPermissionError::new_err(error.message),
@@ -578,8 +583,28 @@ impl PyLocal {
         let local = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let rows = local.query(&sql).await.map_err(raised)?;
-            let columns = Columns::try_from(rows.schema.as_ref()).map_err(|e| PyValueError::new_err(e.to_string()))?;
-            Python::attach(|py| Py::new(py, PyRows { columns, batches: rows.batches }))
+            Python::attach(|py| py_rows(py, rows))
+        })
+    }
+
+    /// Awaits a list: `Rows` for a read, a count for a write, `None` for `BEGIN`, `COMMIT` and `ROLLBACK`.
+    fn run<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let script = local.run(&sql).await;
+            if let Some(error) = script.error {
+                return Err(raised(error));
+            }
+            Python::attach(|py| {
+                let ran = script.ran.into_iter().map(|ran| -> PyResult<Py<PyAny>> {
+                    Ok(match ran {
+                        Ran::Rows(rows) => py_rows(py, rows)?.into_any(),
+                        Ran::Written { count, .. } => count.into_pyobject(py)?.into_any().unbind(),
+                        Ran::Began | Ran::Committed | Ran::RolledBack => py.None(),
+                    })
+                });
+                ran.collect::<PyResult<Vec<_>>>()
+            })
         })
     }
 

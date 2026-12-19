@@ -37,6 +37,14 @@ class HostSession:
         count: int = await self._core.execute(sql)
         return count
 
+    async def run(self, sql: str) -> list[Rows | int | None]:
+        """Each statement of ``sql`` in turn, as Postgres runs them: ``Rows`` for a read, how many rows a write wrote, and
+        ``None`` for ``BEGIN``, ``COMMIT`` and ``ROLLBACK``. ``BEGIN`` changes nothing; the first error is raised, and
+        what is not committed is rolled back, so that what follows fails until ``ROLLBACK``."""
+        self._server._serve_here()
+        ran: list[Rows | int | None] = await self._core.run(sql)
+        return ran
+
     async def commit(self) -> None:
         self._server._serve_here()
         await self._core.commit()

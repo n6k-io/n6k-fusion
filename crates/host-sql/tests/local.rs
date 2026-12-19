@@ -231,10 +231,10 @@ fn run_gives_each_statement_its_result() {
         let served = serving([("db", Arc::clone(&memory) as _)]);
         let local = local(&served);
         let script = local
-            .run("SELECT * FROM db.main.items; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z'); SELECT * FROM db.main.items")
+            .run("SELECT * FROM db.main.items; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z'); COMMIT; SELECT * FROM db.main.items")
             .await;
         assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
-        assert_eq!(shape(&script.ran), ["rows 3", "insert 1", "rows 4"]);
+        assert_eq!(shape(&script.ran), ["rows 3", "insert 1", "commit", "rows 4"]);
     });
 }
 
@@ -279,7 +279,11 @@ fn run_refuses_savepoints_and_ddl() {
         for sql in ["SAVEPOINT a", "ROLLBACK TO a", "CREATE TABLE t (a INT)", "COMMIT AND CHAIN"] {
             let local = local(&served);
             let error = local.run(sql).await.error.unwrap_or_else(|| panic!("{sql} ran"));
-            assert!(error.exception_type == "Not implemented" || error.exception_type == "Permission", "{sql}: {}", said(&error));
+            assert!(
+                error.exception_type == "Not implemented" || error.exception_type == "Permission",
+                "{sql}: {}",
+                said(&error)
+            );
         }
     });
 }

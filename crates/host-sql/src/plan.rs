@@ -7,16 +7,16 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{CatalogProvider, TableProvider};
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, TableReference};
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::dml::InsertOp;
+use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Projection, WriteOp, col};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
-use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Projection, WriteOp, col};
 
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::database::{Database, TableInfo};
@@ -63,7 +63,7 @@ pub fn statements(sql: &str) -> Result<Vec<Statement>, LinkError> {
     let named = options.sql_parser.dialect;
     let dialect = dialect_from_str(named)
         .ok_or_else(|| LinkError::invalid_input(format!("the SQL dialect {named} is not known")))?;
-    let parser = DFParserBuilder::new(sql)
+    let mut parser = DFParserBuilder::new(sql)
         .with_dialect(dialect.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit.get())
         .build()?;

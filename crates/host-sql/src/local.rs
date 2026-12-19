@@ -6,7 +6,10 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use datafusion::sql::parser::Statement;
+use datafusion::sql::sqlparser::ast;
 use futures::FutureExt;
+use log::warn;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
@@ -76,17 +79,81 @@ impl Local {
 
     /// The rows of a statement that writes nothing.
     pub async fn query(&self, sql: &str) -> Result<Rows, LinkError> {
-        match self.run(sql, false).await? {
+        match self.statement(one(sql)?, Some(false)).await? {
             Ran::Rows(rows) => Ok(rows),
-            Ran::Count(_) => unreachable!("a read gives rows"),
+            _ => unreachable!("a read gives rows"),
         }
     }
 
     /// How many rows a statement that writes wrote.
     pub async fn execute(&self, sql: &str) -> Result<u64, LinkError> {
-        match self.run(sql, true).await? {
-            Ran::Count(count) => Ok(count),
-            Ran::Rows(_) => unreachable!("a write gives a count"),
+        match self.statement(one(sql)?, Some(true)).await? {
+            Ran::Written { count, .. } => Ok(count),
+            _ => unreachable!("a write gives a count"),
+        }
+    }
+
+    /// Each statement of `sql` in turn, as Postgres runs a simple query in a transaction block: BEGIN changes nothing,
+    /// COMMIT and ROLLBACK end the transaction there, and the first error stops the rest and aborts the transaction.
+    pub async fn run(&self, sql: &str) -> Script {
+        let mut script = Script { ran: Vec::new(), error: None };
+        let statements = match plan::statements(sql) {
+            Ok(statements) => statements,
+            Err(error) => {
+                self.abort(&error).await;
+                script.error = Some(error);
+                return script;
+            }
+        };
+        for statement in statements {
+            let mut ends = false;
+            let ran = match &statement {
+                Statement::Statement(control) => match &**control {
+                    ast::Statement::StartTransaction { modes, modifier: None, .. } if modes.is_empty() => {
+                        warn!("there is already a transaction in progress");
+                        Ok(Ran::Began)
+                    }
+                    ast::Statement::Commit { chain: false, modifier: None, .. } => {
+                        ends = true;
+                        self.commit().await.map(|()| Ran::Committed)
+                    }
+                    ast::Statement::Rollback { chain: false, savepoint: None } => {
+                        self.rollback().await;
+                        Ok(Ran::RolledBack)
+                    }
+                    ast::Statement::StartTransaction { .. }
+                    | ast::Statement::Commit { .. }
+                    | ast::Statement::Rollback { .. }
+                    | ast::Statement::Savepoint { .. }
+                    | ast::Statement::ReleaseSavepoint { .. } => {
+                        Err(LinkError::not_implemented(format!("{control}: only BEGIN, COMMIT and ROLLBACK are")))
+                    }
+                    _ => self.statement(statement, None).await,
+                },
+                _ => self.statement(statement, None).await,
+            };
+            match ran {
+                Ok(ran) => script.ran.push(ran),
+                Err(error) => {
+                    // A COMMIT that fails has ended its transaction; the next is not aborted.
+                    if !ends {
+                        self.abort(&error).await;
+                    }
+                    script.error = Some(error);
+                    break;
+                }
+            }
+        }
+        script
+    }
+
+    /// Rolls back, unless it already has, so that what follows fails until ROLLBACK.
+    async fn abort(&self, error: &LinkError) {
+        let current = self.current.lock().await;
+        if current.transaction.transactions.ensure_not_rolled_back().is_ok() {
+            current
+                .transaction
+                .roll_back_unless_committing(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
         }
     }
 
@@ -118,7 +185,8 @@ impl Local {
         transaction.roll_back_unless_committing(Ending::rolled_back(Outcome::Ok, None));
     }
 
-    async fn run(&self, sql: &str, writes: bool) -> Result<Ran, LinkError> {
+    /// `writes`, if given, is what it must do.
+    async fn statement(&self, statement: Statement, writes: Option<bool>) -> Result<Ran, LinkError> {
         let mut current = self.current.lock().await;
         if !std::mem::replace(&mut current.watched, true) {
             self.watcher.add(&current.transaction);
@@ -132,7 +200,8 @@ impl Local {
         let mut stopped = Stopped(Some(Arc::clone(&transaction)));
         let transactions = &transaction.transactions;
         let work = async {
-            let (session, planned, read) = self.prepare(sql, writes, transactions).await.map_err(|e| (e, false))?;
+            let (session, planned, read) =
+                self.prepare(statement, writes, transactions).await.map_err(|e| (e, false))?;
             Self::perform(&session, planned, &read, transactions, &facts).await.map_err(|e| (e, true))
         };
         let ran = AssertUnwindSafe(context::scope(self.scope(), work)).catch_unwind().await.unwrap_or_else(|panic| {
@@ -181,8 +250,8 @@ impl Local {
 
     async fn prepare(
         &self,
-        sql: &str,
-        writes: bool,
+        statement: Statement,
+        writes: Option<bool>,
         transactions: &Arc<Transactions>,
     ) -> Result<(Session, Planned, Vec<Name>), LinkError> {
         transactions.ensure_not_rolled_back()?;
@@ -194,10 +263,14 @@ impl Local {
             _ => None,
         };
         let session = Session::new(databases, gone, Some(transactions))?;
-        let (planned, read) = plan::plan(&session, default.as_deref(), sql).await?;
+        let (planned, read) = plan::plan(&session, default.as_deref(), statement).await?;
         match (&planned, writes) {
-            (Planned::Read(_), true) => return Err(LinkError::invalid_input("this writes nothing: run it with query")),
-            (Planned::Write(_), false) => return Err(LinkError::invalid_input("this writes: run it with execute")),
+            (Planned::Read(_), Some(true)) => {
+                return Err(LinkError::invalid_input("this writes nothing: run it with query"));
+            }
+            (Planned::Write(_), Some(false)) => {
+                return Err(LinkError::invalid_input("this writes: run it with execute"));
+            }
             _ => {}
         }
         for (catalog, _, _) in &read {
@@ -241,7 +314,7 @@ impl Local {
                     Output::Rows(_) => return Err(LinkError::invalid_input("a write gave rows it was not asked for")),
                 };
                 facts.written.fetch_add(count, Ordering::SeqCst);
-                Ok(Ran::Count(count))
+                Ok(Ran::Written { verb, count })
             }
         }
     }
@@ -258,7 +331,26 @@ impl Drop for Stopped {
     }
 }
 
-enum Ran {
+/// What a statement of `run` did.
+pub enum Ran {
     Rows(Rows),
-    Count(u64),
+    Written { verb: &'static str, count: u64 },
+    Began,
+    Committed,
+    RolledBack,
+}
+
+/// What `run` did, statement by statement, until `error`.
+pub struct Script {
+    pub ran: Vec<Ran>,
+    pub error: Option<LinkError>,
+}
+
+fn one(sql: &str) -> Result<Statement, LinkError> {
+    let mut statements = plan::statements(sql)?;
+    match statements.len() {
+        1 => Ok(statements.remove(0)),
+        0 => Err(LinkError::invalid_input("there is no statement")),
+        _ => Err(LinkError::invalid_input("this is more than one statement: run it with run")),
+    }
 }

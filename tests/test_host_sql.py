@@ -368,3 +368,38 @@ async def test_each_condition_fails_on_the_hidden_row(provider: Provider, condit
     async with server.session() as s:
         with pytest.raises(ValueError):
             await s.query(f"SELECT id FROM d.main.items WHERE {condition}")
+
+
+async def test_run_gives_each_statement_its_result(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session() as s:
+        ran = await s.run(
+            "BEGIN; SELECT id FROM d.main.items WHERE id = 1; DELETE FROM d.main.items WHERE id = 2; COMMIT"
+        )
+        assert ran[0] is None
+        assert isinstance(ran[1], n6k_fusion.Rows)
+        assert rows_of(ran[1]) == [(1,)]
+        assert ran[2:] == [1, None]
+    assert provider.stored() == [ROWS[0], ROWS[2]]
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_run_rolls_back_where_told(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session() as s:
+        await s.run("DELETE FROM d.main.items WHERE id = 1; ROLLBACK; DELETE FROM d.main.items WHERE id = 2; COMMIT")
+    assert provider.stored() == [ROWS[0], ROWS[2]]
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_run_keeps_what_was_committed_before_an_error(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session() as s:
+        with pytest.raises(PermissionError):
+            await s.run(
+                "DELETE FROM d.main.items WHERE id = 1; COMMIT; DELETE FROM d.main.items; SELECT * FROM d.main.nothing"
+            )
+        with pytest.raises(ValueError, match="rolled back"):
+            await s.run("SELECT 1")
+        await s.run("ROLLBACK")
+    assert provider.stored() == ROWS[1:]
