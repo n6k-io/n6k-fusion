@@ -66,11 +66,10 @@ def test_async_provider(server: Server, server_url: str) -> None:
 
 
 async def test_text_handler_shares_it(hosting: Hosting, database: PythonDatabase) -> None:
-    async def handler(text: TextSession) -> None:
-        async for message in text:
-            await text.send(f"{context()['sub']} {message} {count()['n'][0]}")
+    async def on_text(text: TextSession, message: str) -> None:
+        await text.send(f"{context()['sub']} {message} {count()['n'][0]}")
 
-    async with websockets.connect(f"ws://{hosting(context={'sub': 'ann'}, text={'mcp': handler})}/ws") as ws:
+    async with websockets.connect(f"ws://{hosting(context={'sub': 'ann'}, on_text=on_text)}/ws") as ws:
         await ws.send(hello_frame("", ("crossing", "mcp")))
         await recv(ws)
         for n in (1, 2):

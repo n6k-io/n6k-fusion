@@ -1,17 +1,16 @@
 import asyncio
 import contextlib
 import inspect
-import json
 import logging
 import traceback
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from n6k_fusion import _context, _core
 from n6k_fusion._core import Connection
-from n6k_fusion._text import TextHandler, TextSession
+from n6k_fusion._text import Methods, OnSession, OnText, RpcError, TextSession, called, error, request_of, result
 
 log = logging.getLogger(__name__)
 
@@ -36,18 +35,24 @@ class Client:
         *,
         context: dict[str, object],
         authenticate: Authenticate | None,
-        text: Mapping[str, TextHandler],
+        on_session: OnSession | None,
+        on_text: OnText | None,
+        methods: Methods | None,
+        capabilities: frozenset[str],
     ) -> None:
         self.core = core
         self.websocket = websocket
         self.name = name
         self.context = context
         self.authenticate = authenticate
-        self.text = text
+        self.on_session = on_session
+        self.on_text = on_text
+        self.methods = methods
+        self.capabilities = capabilities
         self.kept: dict[str, Any] = {}
         self.connection: Connection | None = None
         self.messages: asyncio.Queue[str] = asyncio.Queue(MAX_WAITING_MESSAGES)
-        self.handler: asyncio.Task[None] | None = None
+        self.session: TextSession | None = None
         self.has_left = False
         self.tasks: list[asyncio.Task[Any]] = []
         self.sending = asyncio.Lock()
@@ -113,12 +118,12 @@ class Client:
 
     async def connect(self, hello: bytes, following: asyncio.Task[bytes | str | None]) -> Connection | None:
         if self.authenticate is None or (token := _core.token_of(hello)) is None:
-            return Connection(self.core, self.context, list(self.text), self.kept)
+            return Connection(self.core, self.context, sorted(self.capabilities), self.kept)
         if (context := await self.authenticated(self.authenticate, token, following)) is None:
             return None
         self.context = context
         try:
-            return Connection(self.core, self.context, list(self.text), self.kept)
+            return Connection(self.core, self.context, sorted(self.capabilities), self.kept)
         except Exception as exc:
             log_authenticate_failure(exc, token)
             raise internal_error() from None
@@ -175,10 +180,9 @@ class Client:
                     reason = broken_by.encode()[:123].decode(errors="ignore")
                     await self.websocket.close(code=1002, reason=reason)
                     return
-                if self.handler is None and (granted := connection.granted_text_capabilities()):
-                    session = TextSession(dict(self.context), frozenset(granted), self.messages, self.send_text)
-                    self.handler = self.start(self.run_text_handler(session))
-            elif self.handler is not None and not await self.take_text(message, self.handler):
+                if self.session is None:
+                    self.begin_session(frozenset(connection.granted_text_capabilities()))
+            elif self.session is not None and self.session.capabilities and not await self.take_text(message):
                 return
             if (received := await following) is None:
                 return
@@ -186,12 +190,15 @@ class Client:
             self.tasks.remove(following)
             following = self.start(self.receive())
 
-    async def take_text(self, message: str, handler: asyncio.Task[None]) -> bool:
+    def begin_session(self, granted: frozenset[str]) -> None:
+        self.session = TextSession(dict(self.context), granted, self.send_text)
+        if self.on_session is not None:
+            self.start(self.in_context(self.on_session, "on_session", self.session))
+        if granted:
+            self.start(self.dispatch_text(self.session))
+
+    async def take_text(self, message: str) -> bool:
         """``False`` if too many wait already, and the socket is closed."""
-        if handler.done():
-            if (answer := error_to_request(message)) is not None:
-                await self.send(answer)
-            return True
         try:
             self.messages.put_nowait(message)
         except asyncio.QueueFull:
@@ -211,17 +218,47 @@ class Client:
         except (WebSocketDisconnect, RuntimeError) as exc:
             raise ConnectionError("the client has left") from exc
 
-    async def run_text_handler(self, session: TextSession) -> None:
-        # For its task, which is all this is.
+    async def in_context(self, fn: Callable[..., Any], name: str, session: TextSession, *args: object) -> Any:
+        """``fn``'s result; ``None`` if it raised, which is logged."""
         _context.enter(dict(session.context), self.kept)
-        handler = next(iter(self.text.values()))
         try:
-            await handler(session)
+            return await called(fn, session, *args)
         except ConnectionError:
             if not self.has_left:
-                log.exception("a text handler raised")
+                log.exception("%s raised", name)
         except Exception:
-            log.exception("a text handler raised")
+            log.exception("%s raised", name)
+        return None
+
+    async def dispatch_text(self, session: TextSession) -> None:
+        _context.enter(dict(session.context), self.kept)
+        while True:
+            frame = await self.messages.get()
+            if self.on_text is not None:
+                await self.in_context(self.on_text, "on_text", session, frame)
+            if (request := request_of(frame)) is None:
+                continue
+            if (method := (self.methods or {}).get(request["method"])) is not None:
+                self.start(self.call_method(session, method, request)).add_done_callback(self.tasks.remove)
+            elif "id" in request and self.on_text is None:
+                await self.answer(session, error(request["id"], -32601, f"no method {request['method']}"))
+
+    async def call_method(self, session: TextSession, method: Callable[..., Any], request: dict[str, Any]) -> None:
+        try:
+            answer = result(request.get("id"), await called(method, session, request.get("params")))
+        except RpcError as refused:
+            if "id" not in request:
+                log.debug("method %s raised %r for a notification", request["method"], refused)
+            answer = error(request.get("id"), refused.code, refused.message, refused.data)
+        except Exception:
+            log.exception("method %s raised", request["method"])
+            answer = error(request.get("id"), -32603, "internal error")
+        if "id" in request:
+            await self.answer(session, answer)
+
+    async def answer(self, session: TextSession, answer: str) -> None:
+        with contextlib.suppress(ConnectionError):
+            await session.send(answer)
 
 
 async def call_authenticate(authenticate: Authenticate, token: str) -> dict[str, object]:
@@ -230,18 +267,6 @@ async def call_authenticate(authenticate: Authenticate, token: str) -> dict[str,
     if not isinstance(context, dict):
         raise TypeError(f"authenticate returned {type(context).__name__}, not a dict")
     return context
-
-
-def error_to_request(message: str) -> str | None:
-    """Of a JSON-RPC request that no handler will answer; ``None`` if ``message`` is not one."""
-    try:
-        request = json.loads(message)
-    except ValueError:
-        return None
-    if not isinstance(request, dict) or "method" not in request or "id" not in request:
-        return None
-    error = {"code": -32603, "message": "the server's handler has ended"}
-    return json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": error})
 
 
 def redact_token(token: str, text: str) -> str:
