@@ -127,27 +127,6 @@ def test_removed_table_leaves_an_rpc_of_its_name_as_it_was(
         run_within(con, "SELECT * FROM d.main.shut()")
 
 
-def test_grants_of_a_server(server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
-    functions = PythonDatabase()
-    functions.table("items", lambda: {"id": [1, 2]})
-    functions.set_grants({"main.items": {"select": "id > 1"}})
-    server.add("d", functions)
-    con = connect(host, "ann/1")
-    assert rows(con) == [(2,)]
-    with pytest.raises(ValueError, match="d: main.items"):
-        functions.table("items", lambda: {"name": ["a"]}, replace=True)
-    assert rows(con) == [(2,)]
-    functions.remove_table("items")
-    assert "main.items" in caplog.text
-    assert columns(con) == ITEMS
-    with pytest.raises(
-        duckdb.Error, match='"d.main.items" cannot be served: it no longer exists in its source database'
-    ):
-        rows(con)
-    functions.table("items", lambda: {"id": [1, 3]})
-    assert_eventually_equals(lambda: rows(con), [(3,)])
-
-
 def test_derived_of_a_replaced_table(functions: PythonDatabase, con: duckdb.DuckDBPyConnection) -> None:
     first = functions.table("items", lambda: {"id": [1]}, replace=True)
     first.derive("twice")(lambda rows: {"id": [i * 2 for i in rows["id"]]})

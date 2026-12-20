@@ -182,9 +182,6 @@ def test_rpc_needs_a_grant(server: Server, host: str) -> None:
         functions.rpc(name, lambda: pa.table({"id": [1]}, schema=IDS), returns=IDS)
     with pytest.raises(ValueError, match="main.open.*call"):
         functions.set_grants({"main.open": {"call": "1 = 1"}})
-        server.add("d", functions)
-        wait_until_open(server)
-    server.remove("d")
     functions.set_grants({"main.open": {"call": True}})
     server.add("d", functions)
     client = connect(host, "ann/1")
@@ -223,14 +220,13 @@ def test_functions_added_while_served(server: Server, host: str) -> None:
     server.add("d", granted(functions, {"*": {"select": "id > 1", "call": True}}))
     client = connect(host, "ann/1")
     assert tables(client) == ["items"]
-    functions.table("main.more", lambda: pa.table({"id": [1, 2]}, schema=IDS))
+    functions.table("main.more", lambda: pa.table({"id": [1, 2]}, schema=IDS), grants={"select": "id > 1"})
     assert_eventually_equals(lambda: tables(client), ["items", "more"])
     assert ids(client, "d.main.more") == [2]
     other = pa.table({"name": ["a"]})
     with pytest.raises(ValueError, match="main.misfit"):
-        functions.table("main.misfit", lambda: other)
+        functions.table("main.misfit", lambda: other, grants={"select": "id > 1"})
     assert tables(client) == ["items", "more"]
-    functions.set_grants({"*": {"select": True, "call": True}})
     functions.table("main.misfit", lambda: other)
     assert_eventually_equals(lambda: tables(client), ["items", "misfit", "more"])
     functions.rpc("main.later", lambda: pa.table({"id": [7]}, schema=IDS), returns=IDS)

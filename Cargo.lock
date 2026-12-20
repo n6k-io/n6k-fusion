@@ -3828,6 +3828,7 @@ dependencies = [
  "log",
  "n6k-fusion-core",
  "n6k-fusion-executor-datafusion",
+ "n6k-fusion-protocol",
  "n6k-fusion-testing",
  "rmpv",
  "serde",
@@ -3858,6 +3859,16 @@ dependencies = [
  "n6k-fusion-executor-datafusion",
  "n6k-fusion-testing",
  "tokio",
+]
+
+[[package]]
+name = "n6k-fusion-protocol"
+version = "0.3.1"
+dependencies = [
+ "rmpv",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -3930,6 +3941,7 @@ dependencies = [
  "n6k-fusion-core",
  "n6k-fusion-crossing",
  "n6k-fusion-executor-datafusion",
+ "n6k-fusion-protocol",
  "n6k-fusion-testing",
  "rmpv",
  "serde_json",
