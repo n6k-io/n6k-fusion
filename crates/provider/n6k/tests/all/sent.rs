@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use n6k_fusion_core::database::Database;
 use n6k_fusion_core::grants::{Governed, GrantSpec};
-use n6k_fusion_crossing::frame::{FT_STREAM_DATA, decode};
+use n6k_fusion_protocol::frame::{FT_STREAM_DATA, decode};
 use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
 use n6k_fusion_testing::client::{Client, Link};
 use n6k_fusion_testing::memory::{Memory, batch, row};
-use n6k_fusion_testing::plans::{captured, fixture, literal, nullable_type};
+use n6k_fusion_testing::plans::{self, Functions, WIDTH, captured, field, fixture, literal, nullable_type};
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc::unbounded_channel;
@@ -80,7 +80,9 @@ fn of_items(name: &str) -> Json {
     serde_json::from_str(&fixture(name).to_string().replace("\"more\"", "\"items\"")).unwrap()
 }
 
-/// Each `read` in `node`, and the condition of the filter directly over it.
+const GRANTED: &str = "type.googleapis.com/crossing.Granted";
+
+/// Each `read` in `node`, and the condition of the filter, or `Granted`, directly over it.
 fn reads<'a>(node: &'a Json, over: Option<&'a Json>, found: &mut Vec<(&'a Json, Option<&'a Json>)>) {
     match node {
         Json::Object(of) => {
@@ -88,6 +90,9 @@ fn reads<'a>(node: &'a Json, over: Option<&'a Json>, found: &mut Vec<(&'a Json, 
                 match key.as_str() {
                     "read" => found.push((value, over)),
                     "filter" => reads(&value["input"], Some(&value["condition"]), found),
+                    "extensionSingle" if value["detail"]["@type"] == GRANTED => {
+                        reads(&value["input"], Some(&value["detail"]["condition"]), found)
+                    }
                     _ => reads(value, None, found),
                 }
             }
@@ -138,6 +143,23 @@ fn every_read_is_under_the_grants_filter() {
             let sent = sent(X, &fixture(name)).await;
             assert!(!sent.is_empty() && sent.iter().all(reads_only_x), "{name}: {sent:?}");
         }
+    });
+}
+
+/// The remote is sent what may fail on a hidden row, under `Granted`, in place of running it here.
+#[test]
+fn read_that_may_fail_on_a_hidden_row_is_sent_under_granted() {
+    run(async {
+        let mut functions = Functions::captured();
+        let overflows = functions.call("add", "i64", &[field(0), literal("i64", i64::MAX)]);
+        let positive = functions.call("gt", "bool", &[overflows, literal("i64", 0)]);
+        let plan =
+            functions.declared_in(plans::query(plans::filter(plans::table(&["main", "items"]), positive), WIDTH));
+        let sent = sent(X, &plan).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(reads_only_x(&sent[0]), "{sent:?}");
+        let text = sent[0].to_string();
+        assert!(text.contains(GRANTED) && text.contains("\"add\""), "{text}");
     });
 }
 

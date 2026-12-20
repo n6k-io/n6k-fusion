@@ -53,7 +53,7 @@ pub const COMPAT_ESCAPE: &str = "compat_escape";
 /// The `crossing.Compat` option of a single join, and capability.
 pub const COMPAT_SINGLE_ROWS: &str = "compat_single_rows";
 const SERVER_OPEN_CAPS: &[&str] =
-    &["catalog_plans", "has_function", "rpc_signatures", COMPAT_ESCAPE, COMPAT_SINGLE_ROWS];
+    &["catalog_plans", "has_function", "rpc_signatures", CAP_SUPPORTS, COMPAT_ESCAPE, COMPAT_SINGLE_ROWS];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {

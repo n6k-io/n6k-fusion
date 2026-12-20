@@ -4,7 +4,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 from conftest import Web
-from helpers import EVERYTHING, ITEMS, run_within
+from helpers import ITEMS, run_within
 from n6k_fusion import PythonDatabase, Rows, Server
 from test_writes import Recorder
 
@@ -102,7 +102,7 @@ def test_failed_statement_discards_transaction(
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
     other = PythonDatabase()
     other.table("main.broken", broken, returns=ITEMS)
-    server.add("other", other, grants=EVERYTHING)
+    server.add("other", other)
     for name in ("db", "other"):
         client.execute(f"ATTACH 'n6k://{server_url}' AS {name} (TYPE n6k)")
     client.execute("BEGIN")
@@ -134,7 +134,7 @@ def test_idle_transaction_is_rolled_back_and_the_client_goes_on(
     schema = pa.schema([("id", pa.int64())])
     database.table("main.t", schema.empty_table, on_insert=saved.append)
     server = Server(idle_timeout=0.2)
-    server.add("db", database, grants=EVERYTHING)
+    server.add("db", database)
     web.servers[0] = server
     client.execute(f"ATTACH 'n6k://127.0.0.1:{web.port}/0' AS db (TYPE n6k)")
     client.execute("BEGIN")

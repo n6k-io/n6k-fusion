@@ -1,5 +1,5 @@
-//! What servers serve of a provider: its database, seen through its views and grants, then each server's own grants, then
-//! whatever serves that again. A change is worked out for all of them before any is changed.
+//! What servers serve of a provider: its database, seen through its views and grants, then whatever serves that again.
+//! A server has no grants of its own. A change is worked out for all of them before any is changed.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -40,21 +40,12 @@ struct Serving {
     name: String,
     /// What the server gave for it when it was added, which no other has.
     entry: Arc<ServedDatabase>,
-    /// The server's own.
-    grants: Option<Vec<GrantSpec>>,
     governed: Arc<dyn Database>,
 }
 
 impl Serving {
     fn is(&self, server: &Arc<Served>, name: &str) -> bool {
         std::ptr::eq(self.server.as_ptr(), Arc::as_ptr(server)) && self.name == name
-    }
-
-    fn govern(&self, database: &Arc<dyn Database>) -> Governing {
-        match &self.grants {
-            None => (Arc::clone(database), Problems::new()),
-            Some(grants) => governed(database, grants.clone(), Some(&self.governed)),
-        }
     }
 }
 
@@ -112,8 +103,7 @@ struct Change {
     server: Arc<Served>,
     name: String,
     database: Arc<dyn Database>,
-    /// Under the provider's grants, and then the server's too.
-    own: Arc<dyn Database>,
+    /// Under the provider's grants.
     governed: Arc<dyn Database>,
     problems: Problems,
 }
@@ -152,14 +142,10 @@ impl Family {
             let Some(server) = serving.server.upgrade() else {
                 continue;
             };
-            let name = serving.name.clone();
-            let (governed, mut problems) = serving.govern(&own);
-            fits(&problems, added).map_err(|why| format!("{name}: {why}"))?;
-            problems.extend(misfits.iter().cloned());
+            let (name, governed, problems) = (serving.name.clone(), Arc::clone(&own), misfits.clone());
             let again = self.provision_served_from(&serving.entry);
             let database = Arc::clone(database);
-            let (own, now) = (Arc::clone(&own), Arc::clone(&governed));
-            changes.push(Change { of, server, name, database, own, governed: now, problems });
+            changes.push(Change { of, server, name, database, governed: Arc::clone(&governed), problems });
             if let Some(again) = again {
                 self.changes(again, &governed, added, changes)?;
             }
@@ -169,9 +155,9 @@ impl Family {
 
     fn apply(&mut self, changes: Vec<Change>) -> ProblemsByServedName {
         let mut unserved = ProblemsByServedName::new();
-        for Change { of, server, name, database, own, governed, problems } in changes {
+        for Change { of, server, name, database, governed, problems } in changes {
             let provision = self.provision(of);
-            (provision.database, provision.governed) = (Some(database), Some(own));
+            (provision.database, provision.governed) = (Some(database), Some(Arc::clone(&governed)));
             let broken = governed.unservable();
             let is_broken = |of: &str| broken.iter().any(|b| format!("{}.{}", b.schema, b.name) == of);
             let problems = problems.into_iter().map(|(of, why)| (is_broken(&of), of, why));
@@ -297,14 +283,13 @@ impl Provided {
         self.family().failure.clone()
     }
 
-    /// Opens `entry`, which `server` lists as `name`, with `database`, under `grants` too. `false` if it has been removed.
+    /// Opens `entry`, which `server` lists as `name`, with `database`. `false` if it has been removed.
     pub fn serve(
         &self,
         server: &Arc<Served>,
         name: &str,
         entry: &Arc<ServedDatabase>,
         database: Arc<dyn Database>,
-        grants: Option<Vec<GrantSpec>>,
     ) -> Result<bool, String> {
         let mut family = self.family();
         let provision = family.provision(self.id);
@@ -316,18 +301,13 @@ impl Provided {
         let (own, problems) = provision.govern(&database)?;
         of(problems)?;
         of(refused)?;
-        of(Governed::refused(&*own, grants.as_deref().unwrap_or_default()))?;
-        let ungoverned = Arc::clone(&own);
         let (name, entry, governed) = (name.to_owned(), Arc::clone(entry), own);
-        let mut serving = Serving { server: Arc::downgrade(server), name, entry, grants, governed };
-        let (governed, problems) = serving.govern(&serving.governed);
-        of(problems)?;
-        serving.governed = Arc::clone(&governed);
-        if !server.finish_opening(&serving.name, &serving.entry, governed) {
+        let serving = Serving { server: Arc::downgrade(server), name, entry, governed: Arc::clone(&governed) };
+        if !server.finish_opening(&serving.name, &serving.entry, Arc::clone(&governed)) {
             return Ok(false);
         }
         provision.servings.push(serving);
-        (provision.database, provision.governed) = (Some(database), Some(ungoverned));
+        (provision.database, provision.governed) = (Some(database), Some(governed));
         Ok(true)
     }
 
@@ -390,7 +370,8 @@ impl Provided {
         done
     }
 
-    /// Replaces all its grants. An error if one does not fit what it names; a server's own that no longer fit are given.
+    /// Replaces all its grants. An error if one does not fit what it names; those that no longer fit are given, by where
+    /// it is served.
     pub fn set_grants(
         &self,
         grants: Vec<GrantSpec>,
@@ -474,36 +455,5 @@ impl Provided {
             provision.views.push(view);
         };
         self.change_or_restore(change, database, Some(&added), |_| Ok(())).map(drop)
-    }
-
-    /// Replaces the grants `server` has of its own for this as `name`. An error if one does not fit; what serves it again
-    /// and no longer fits is given.
-    pub fn set_grants_of(
-        &self,
-        server: &Arc<Served>,
-        name: &str,
-        grants: Vec<GrantSpec>,
-    ) -> Result<ProblemsByServedName, String> {
-        let mut family = self.family();
-        let provision = family.provision(self.id);
-        let at = provision.servings.iter().position(|serving| serving.is(server, name));
-        let (Some(at), Some(database)) = (at, &provision.database) else {
-            return Err(DatabaseError::NotServed(name.to_owned()).to_string());
-        };
-        let own = provision.govern(database)?.0;
-        let refused = Governed::refused(&*own, &grants);
-        let (governed, problems) = governed(&own, grants.clone(), Some(&provision.servings[at].governed));
-        if let Some((of, why)) = problems.into_iter().chain(refused).next() {
-            return Err(format!("{name}: {of}: {why}"));
-        }
-        let entry = Arc::clone(&provision.servings[at].entry);
-        let mut changes = Vec::new();
-        if let Some(again) = family.provision_served_from(&entry) {
-            family.changes(again, &governed, None, &mut changes)?;
-        }
-        server.replace(name, Arc::clone(&governed)).map_err(|e| e.to_string())?;
-        let serving = &mut family.provision(self.id).servings[at];
-        (serving.grants, serving.governed) = (Some(grants), governed);
-        Ok(family.apply(changes))
     }
 }

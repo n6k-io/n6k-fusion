@@ -240,7 +240,7 @@ def test_column_not_supported_is_cast_from_its_own_type(
     url = server_url
     if through == "remote":
         remote = Server()
-        remote.add("paid", N6kRemote(f"n6k://{server_url}").provider("paid", grants=EVERYTHING), grants=EVERYTHING)
+        remote.add("paid", N6kRemote(f"n6k://{server_url}").provider("paid", grants=EVERYTHING))
         number = next(web.numbers)
         web.servers[number] = remote
         url = f"127.0.0.1:{web.port}/{number}"

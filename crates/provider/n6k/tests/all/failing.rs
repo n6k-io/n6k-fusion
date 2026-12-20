@@ -12,7 +12,7 @@ use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_core::database::{Commits, Database, TableInfo};
 use n6k_fusion_core::transaction::Transaction;
 use n6k_fusion_core::write::{Output, Plan};
-use n6k_fusion_crossing::frame::*;
+use n6k_fusion_protocol::frame::*;
 use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, batch, info, insert_into_items, items, row, scan_of_items};

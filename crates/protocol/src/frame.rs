@@ -69,8 +69,11 @@ pub const OP_TABLE_SCHEMA: i64 = 3;
 pub const OP_RPC_SCALAR: i64 = 8;
 pub const OP_CATALOG_LIST: i64 = 19;
 pub const OP_HAS_FUNCTION: i64 = 23;
+pub const OP_SUPPORTS: i64 = 25;
 pub const OP_CATALOG_INVALIDATED: i64 = 12;
 pub const OP_CATALOGS_CHANGED: i64 = 20;
+
+pub const CAP_SUPPORTS: &str = "supports";
 
 pub const OPS: &[(&str, i64)] = &[
     ("SCHEMA_LIST", OP_SCHEMA_LIST),
@@ -79,6 +82,7 @@ pub const OPS: &[(&str, i64)] = &[
     ("RPC_SCALAR", OP_RPC_SCALAR),
     ("CATALOG_LIST", OP_CATALOG_LIST),
     ("HAS_FUNCTION", OP_HAS_FUNCTION),
+    ("SUPPORTS", OP_SUPPORTS),
     ("CATALOG_INVALIDATED", OP_CATALOG_INVALIDATED),
     ("CATALOGS_CHANGED", OP_CATALOGS_CHANGED),
 ];

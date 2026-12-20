@@ -94,8 +94,8 @@ class Provider:
 
     def set_grants(self, grants: Grants) -> None:
         """Replaces all the grants of this, those given with a table or an RPC too, from each client's next statement on.
-        Attached clients are told. A table that a server's own grants then no longer fit is logged, and what reads it there fails
-        with that."""
+        Attached clients are told. A table that the grants of what serves this again (``Server.provider``) then no longer
+        fit is logged, and what reads it there fails with that."""
         specs = specs_of(grants)
         with self._backend.locked_after_opening():
             log_unserved(self._backend.provided.set_grants(specs, self._backend.database()), [])

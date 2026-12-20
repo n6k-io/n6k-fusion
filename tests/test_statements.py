@@ -125,7 +125,8 @@ class Served:
     def start(self, **grants: bool | str) -> Served:
         made = {kind: {"PY": Python, "PG": InPostgres}[kind](grants or ALL) for kind in sorted(set(self.kinds))}
         for kind, held in made.items():
-            self.server.add(kind, held.database, grants=held.grants)
+            held.database.set_grants(held.grants)
+            self.server.add(kind, held.database)
             self.client.execute(f"ATTACH 'n6k://{self.url}' AS {kind} (TYPE n6k)")
         self.held = made[self.kinds[0]]
         schema = {"PY": "main", "PG": "public"}
@@ -413,7 +414,8 @@ def test_update_from_does_not_reach_a_hidden_row(served: Served) -> None:
 def python(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Callable[..., Python]:
     def start(merges: bool) -> Python:
         held = Python(ALL, merges)
-        server.add("PY", held.database, grants=held.grants)
+        held.database.set_grants(held.grants)
+        server.add("PY", held.database)
         client.execute(f"ATTACH 'n6k://{server_url}' AS PY (TYPE n6k)")
         return held
 

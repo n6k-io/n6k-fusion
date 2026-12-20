@@ -115,6 +115,7 @@ pub enum Detail {
     CteRef(CteDetail),
     DistinctOn(DistinctDetail),
     Compat(CompatDetail),
+    Granted(extension::Granted<Expression>),
 }
 
 /// Which reading a relation means, where engines read it differently (IMPLEMENTING.md, Function options).
@@ -157,6 +158,7 @@ fn detail(kind: &str, body: Json) -> Result<Detail, LinkError> {
         "CteRef" => serde_json::from_value(body).map(Detail::CteRef),
         "DistinctOn" => serde_json::from_value(body).map(Detail::DistinctOn),
         "Compat" => serde_json::from_value(body).map(Detail::Compat),
+        "Granted" => serde_json::from_value(body).map(Detail::Granted),
         _ => return Err(LinkError::not_implemented(format!("n6k-fusion does not serve crossing.{name} yet"))),
     }
     .map_err(|e| LinkError::invalid_input(format!("a {name}: {e}")))
@@ -309,104 +311,82 @@ impl ClientPlan {
     }
 }
 
-impl Write {
-    /// Its table, as it names it.
-    pub fn named(&self) -> (Option<String>, String, String) {
-        (self.catalog.clone(), self.schema.clone(), self.table.clone())
+/// What `write` does, and to which rows. The columns of `table` and `source` are those its expressions name. `reader`
+/// reaches no table.
+pub async fn action(
+    write: &Write,
+    table: &TableInfo,
+    source: Option<&SchemaRef>,
+    reader: &Reader<'_>,
+) -> Result<(Action, Option<Expr>), LinkError> {
+    let refuse = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
+    let target = &table.readable();
+    if write.returning() {
+        table.columns.clone().supported()?;
     }
-
-    pub fn returning(&self) -> bool {
-        !self.returning.is_empty()
-    }
-
-    /// For the log.
-    pub fn verb(&self) -> &'static str {
-        match self.verb {
-            _ if self.merge => "merge",
-            Verb::Insert => "insert",
-            Verb::Update => "update",
-            Verb::Delete => "delete",
-            Verb::Create => "create",
+    let schema = scope(write, target, source)?;
+    let scope = Scope { reader, schema };
+    let condition = scope.maybe(write.condition.as_ref()).await?;
+    if write.merge {
+        let mut whens = Vec::new();
+        for clause in &write.actions {
+            let matched = match clause.when {
+                ClauseWhen::Matched => Matched::Both,
+                ClauseWhen::NotMatchedByTarget => Matched::SourceOnly,
+                ClauseWhen::NotMatchedBySource => Matched::TargetOnly,
+            };
+            let set = || scope.assignments(&clause.columns, &clause.values);
+            let then = match clause.then {
+                ClauseThen::Update if matched != Matched::SourceOnly => Then::Update(set().await?),
+                ClauseThen::Delete if matched != Matched::SourceOnly => Then::Delete,
+                ClauseThen::Insert if matched == Matched::SourceOnly => Then::Insert(set().await?),
+                ClauseThen::Nothing => Then::Nothing,
+                other => return refuse(&format!("a MERGE clause that does {other:?}")),
+            };
+            whens.push(When { matched, condition: scope.maybe(clause.condition.as_ref()).await?, then });
         }
+        return Ok((Action::Merge(whens), condition));
     }
-
-    /// What it does, and to which rows. The columns of `table` and `source` are those its expressions name. `reader`
-    /// reaches no table.
-    pub async fn action(
-        &self,
-        table: &TableInfo,
-        source: Option<&SchemaRef>,
-        reader: &Reader<'_>,
-    ) -> Result<(Action, Option<Expr>), LinkError> {
-        let refuse = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
-        let target = &table.readable();
-        if self.returning() {
-            table.columns.clone().supported()?;
-        }
-        let schema = self.scope(target, source)?;
-        let scope = Scope { reader, schema };
-        let condition = scope.maybe(self.condition.as_ref()).await?;
-        if self.merge {
-            let mut whens = Vec::new();
-            for clause in &self.actions {
-                let matched = match clause.when {
-                    ClauseWhen::Matched => Matched::Both,
-                    ClauseWhen::NotMatchedByTarget => Matched::SourceOnly,
-                    ClauseWhen::NotMatchedBySource => Matched::TargetOnly,
-                };
-                let set = || scope.assignments(&clause.columns, &clause.values);
-                let then = match clause.then {
-                    ClauseThen::Update if matched != Matched::SourceOnly => Then::Update(set().await?),
-                    ClauseThen::Delete if matched != Matched::SourceOnly => Then::Delete,
-                    ClauseThen::Insert if matched == Matched::SourceOnly => Then::Insert(set().await?),
-                    ClauseThen::Nothing => Then::Nothing,
-                    other => return refuse(&format!("a MERGE clause that does {other:?}")),
-                };
-                whens.push(When { matched, condition: scope.maybe(clause.condition.as_ref()).await?, then });
+    if write.on_conflict != 0 {
+        return refuse("this ON CONFLICT");
+    }
+    let columns = &write.set_columns;
+    Ok(match write.verb {
+        Verb::Insert => {
+            let width = source.map_or(0, |s| s.fields().len());
+            let distinct: HashSet<&String> = columns.iter().collect();
+            if distinct.len() != columns.len() || width != columns.len() {
+                return Err(invalid("an INSERT names each column it sets once"));
             }
-            return Ok((Action::Merge(whens), condition));
-        }
-        if self.on_conflict != 0 {
-            return refuse("this ON CONFLICT");
-        }
-        let columns = &self.set_columns;
-        Ok(match self.verb {
-            Verb::Insert => {
-                let width = source.map_or(0, |s| s.fields().len());
-                let distinct: HashSet<&String> = columns.iter().collect();
-                if distinct.len() != columns.len() || width != columns.len() {
-                    return Err(invalid("an INSERT names each column it sets once"));
-                }
-                if let Some(unknown) = columns.iter().find(|c| target.field_with_name(c).is_err()) {
-                    return Err(invalid(&format!("an INSERT sets {unknown:?}, which is not a column")));
-                }
-                (Action::Insert(columns.clone()), None)
+            if let Some(unknown) = columns.iter().find(|c| target.field_with_name(c).is_err()) {
+                return Err(invalid(&format!("an INSERT sets {unknown:?}, which is not a column")));
             }
-            Verb::Update => {
-                let set = scope.assignments(columns, &self.values).await?;
-                if set.is_empty() {
-                    return Err(invalid("an UPDATE sets no column"));
-                }
-                (Action::Update(set), condition)
+            (Action::Insert(columns.clone()), None)
+        }
+        Verb::Update => {
+            let set = scope.assignments(columns, &write.values).await?;
+            if set.is_empty() {
+                return Err(invalid("an UPDATE sets no column"));
             }
-            Verb::Delete => (Action::Delete, condition),
-            Verb::Create => return refuse("CREATE TABLE AS"),
-        })
-    }
+            (Action::Update(set), condition)
+        }
+        Verb::Delete => (Action::Delete, condition),
+        Verb::Create => return refuse("CREATE TABLE AS"),
+    })
+}
 
-    /// The columns its expressions name by their place.
-    fn scope(&self, target: &SchemaRef, source: Option<&SchemaRef>) -> Result<DFSchema, LinkError> {
-        let mut columns = Vec::new();
-        for column in &self.target_columns {
-            let field = target.field_with_name(column).map_err(|e| LinkError::invalid_input(e.to_string()))?;
-            columns.push((Some(TableReference::bare(TARGET)), field.clone().with_nullable(true).into()));
-        }
-        for (i, field) in source.iter().flat_map(|s| s.fields()).enumerate() {
-            let field = field.as_ref().clone().with_name(format!("c{i}")).with_nullable(true);
-            columns.push((Some(TableReference::bare(SOURCE)), field.into()));
-        }
-        Ok(DFSchema::new_with_metadata(columns, HashMap::new())?)
+/// The columns `write`'s expressions name by their place.
+fn scope(write: &Write, target: &SchemaRef, source: Option<&SchemaRef>) -> Result<DFSchema, LinkError> {
+    let mut columns = Vec::new();
+    for column in &write.target_columns {
+        let field = target.field_with_name(column).map_err(|e| LinkError::invalid_input(e.to_string()))?;
+        columns.push((Some(TableReference::bare(TARGET)), field.clone().with_nullable(true).into()));
     }
+    for (i, field) in source.iter().flat_map(|s| s.fields()).enumerate() {
+        let field = field.as_ref().clone().with_name(format!("c{i}")).with_nullable(true);
+        columns.push((Some(TableReference::bare(SOURCE)), field.into()));
+    }
+    Ok(DFSchema::new_with_metadata(columns, HashMap::new())?)
 }
 
 struct Scope<'a> {

@@ -10,12 +10,11 @@ from dataclasses import dataclass, field
 from starlette.websockets import WebSocket
 
 from n6k_fusion import _core
-from n6k_fusion._backend import Backend, ServingLoop, log_unserved, why_of
+from n6k_fusion._backend import Backend, ServingLoop, why_of
 from n6k_fusion._client import Authenticate, Client
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._host_sql import HostSession
 from n6k_fusion._text import TEXT_CAPABILITIES, Methods, OnSession, OnText
-from n6k_fusion.grants import Grants, Specs, specs_of
 from n6k_fusion.provider import Provider
 
 _log = logging.getLogger(__name__)
@@ -106,12 +105,10 @@ class Server:
         self._delivering: asyncio.Task[None] | None = None
         self._serving = ServingLoop()
 
-    def add(self, name: str, provider: Provider, *, grants: Grants | None = None, include: str | None = None) -> None:
+    def add(self, name: str, provider: Provider, *, include: str | None = None) -> None:
         """``name`` is what a client's ``ATTACH … AS name`` (or its ``catalog`` option) names. Clients it is there for are
-        told of it, if any are connected.
-
-        ``grants`` are as a ``Provider``'s, and narrow those it has: a client reaches what both allow. Without, it reaches
-        what the provider grants.
+        told of it, if any are connected. A client reaches what ``provider`` grants (``Provider.set_grants``): a server
+        has no grants of its own. To grant other servers otherwise, give each its own provider.
 
         ``include`` is a SQL condition on a client's context, such as ``"$sub = 'hr'"``. For a client it does not hold
         for, or whose context lacks a name in it, the database is not there: it is not listed, and cannot be opened.
@@ -119,7 +116,6 @@ class Server:
         This returns at once, and ``provider`` is opened on a thread: it connects, if it has to, and what is granted is
         checked against its tables. A client that attaches meanwhile waits for it. If that fails it is logged,
         ``wait_until_open`` raises, and a client that attaches is told why, until ``remove``. It is not tried again."""
-        specs = None if grants is None else specs_of(grants)
         backend = provider._backend
         includes = [*backend.context_conditions(), *([] if include is None else [include])]
         with self._lock:
@@ -128,9 +124,9 @@ class Server:
         # It cannot be cancelled, by way of ``wait_until_open``.
         served.opening.set_running_or_notify_cancel()
         backend.add_opening(served.opening)
-        threading.Thread(target=self._open_and_serve, args=(name, served, specs), daemon=True).start()
+        threading.Thread(target=self._open_and_serve, args=(name, served), daemon=True).start()
 
-    def _open_and_serve(self, name: str, served: _Served, grants: Specs | None) -> None:
+    def _open_and_serve(self, name: str, served: _Served) -> None:
         backend = served.backend
         _log.debug("server %d: opening %s, a %s", self._id, name, type(served.provider).__name__)
         try:
@@ -142,7 +138,7 @@ class Server:
                     raise ValueError(f"{name}: {why_of(exc)}") from exc
                 # Before a client can reach it: what is async asks for a server's loop.
                 backend.add_loop(weakref.ref(self._serving))
-                is_open = backend.provided.serve(self._core, name, served.entry, database, grants)
+                is_open = backend.provided.serve(self._core, name, served.entry, database)
         except BaseException as exc:
             why = why_of(exc)
             _log.debug("server %d: %s failed to open: %s", self._id, name, why)
@@ -162,29 +158,19 @@ class Server:
             raise ValueError("\n".join(failed))
 
     def provider(self, name: str) -> Provider:
-        """What this server serves as ``name``, for another server to ``add``. The grants and ``include`` here hold there
-        too: those given there can only narrow them. Both read the context of the other server's client, and its memory
-        limits, ``idle_timeout`` and ``on_event`` apply, not this one's. This server need not serve any client itself.
+        """What this server serves as ``name``, for another server to ``add``. The grants of the provider it serves, and the
+        ``include`` here, hold there too: those set on the provider returned can only narrow them. Both read the context of
+        the other server's client, and its memory limits, ``idle_timeout`` and ``on_event`` apply, not this one's. This
+        server need not serve any client itself.
 
-        What changes here changes there: ``set_grants``, a ``sync``, a table added. ``remove`` removes it there."""
+        What changes here changes there: the provider's ``set_grants``, a ``sync``, a table added. ``remove`` removes it
+        there."""
         with self._lock:
             served = self._entry(name)
             if (given := served.given()) is None:
                 given = Provider(_ServedBackend(self, name, served))
                 served.given = weakref.ref(given)
             return given
-
-    def set_grants(self, name: str, grants: Grants) -> None:
-        """Replaces all the grants this server has of its own for the database served as ``name``, from each client's next
-        statement on. Those of its provider still hold (``Provider.set_grants``). Attached clients are told. Where another server serves it too, a table its grants there no longer fit is logged, and
-        what reads it there fails with that."""
-        specs = specs_of(grants)
-        with self._entry(name).backend.locked_after_opening():
-            served = self._entry(name)
-            if (why := served.opening.result()) is not None:
-                raise ValueError(why)
-            served.backend.raise_if_failed()
-            log_unserved(served.backend.provided.set_grants_of(self._core, name, specs), [])
 
     def remove(self, name: str) -> None:
         """Stops serving ``name``, and tells the clients it was there for. A statement that runs on it finishes, and a

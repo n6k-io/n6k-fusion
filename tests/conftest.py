@@ -12,7 +12,6 @@ import helpers
 import psycopg
 import pytest
 from helpers import (
-    EVERYTHING,
     PG,
     PG_DATABASE,
     PG_LOG,
@@ -52,7 +51,7 @@ def collect_servers_after_postgres_test(request: pytest.FixtureRequest) -> Itera
 def server(database: PythonDatabase) -> Server:
     """Serves ``database`` as ``db``."""
     server = Server()
-    server.add("db", database, grants=EVERYTHING)
+    server.add("db", database)
     return server
 
 

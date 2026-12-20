@@ -54,6 +54,17 @@ impl<T: Serialize> Relation for Seam<T> {
     const NAME: &str = "Seam";
 }
 
+/// The rows of a `read` that a grant lets be seen. Nothing over it runs on a row it drops.
+#[derive(Serialize, Deserialize)]
+pub struct Granted<E> {
+    /// Over the read's columns.
+    pub condition: E,
+}
+
+impl<E: Serialize> Relation for Granted<E> {
+    const NAME: &str = "Granted";
+}
+
 /// Its expressions are over the columns of its table, then its source's.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +102,28 @@ pub struct Write<E, T> {
 
 impl<E: Serialize, T: Serialize> Relation for Write<E, T> {
     const NAME: &str = "Write";
+}
+
+impl<E, T> Write<E, T> {
+    /// Its table, as it names it.
+    pub fn named(&self) -> (Option<String>, String, String) {
+        (self.catalog.clone(), self.schema.clone(), self.table.clone())
+    }
+
+    pub fn returning(&self) -> bool {
+        !self.returning.is_empty()
+    }
+
+    /// For the log.
+    pub fn verb(&self) -> &'static str {
+        match self.verb {
+            _ if self.merge => "merge",
+            Verb::Insert => "insert",
+            Verb::Update => "update",
+            Verb::Delete => "delete",
+            Verb::Create => "create",
+        }
+    }
 }
 
 fn main() -> String {

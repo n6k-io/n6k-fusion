@@ -10,6 +10,7 @@ use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
 
 use crate::error::LinkError;
 use crate::session::{Name, SEAMS, Seam};
+use n6k_fusion_core::fence::Fence;
 use n6k_fusion_core::functions;
 use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::types::Type;
@@ -49,7 +50,7 @@ pub fn check_logical(plan: &LogicalPlan, named: &[Name], seams: &[Arc<Seam>]) ->
             | LogicalPlan::Values(_)
             | LogicalPlan::Distinct(_)
             | LogicalPlan::Unnest(_) => None,
-            LogicalPlan::Extension(node) if AtMostOne::of(node).is_some() => None,
+            LogicalPlan::Extension(node) if AtMostOne::of(node).is_some() || Fence::of(node).is_some() => None,
             other => Some(format!("a {} node", other.display())),
         };
         match problem {

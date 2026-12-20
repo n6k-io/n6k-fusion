@@ -207,8 +207,45 @@ pub fn datafusion_name(name: &str) -> Option<&'static str> {
     (!found.datafusion.eq_ignore_ascii_case(name)).then_some(found.datafusion)
 }
 
-/// Each call a DuckDB client may ask for, as `(name, argument types)`. One of any type is asked as BIGINT.
-pub fn calls() -> Vec<(&'static str, Vec<Type>)> {
+/// The calls a client makes without asking, by Substrait's names.
+const ALWAYS: [&str; 14] = [
+    "equal",
+    "not_equal",
+    "lt",
+    "lte",
+    "gt",
+    "gte",
+    "and",
+    "or",
+    "is_distinct_from",
+    "is_not_distinct_from",
+    "not",
+    "is_null",
+    "is_not_null",
+    "coalesce",
+];
+
+pub fn substrait_name(function: &Function) -> &'static str {
+    match function.datafusion {
+        "+" => "add",
+        "-" => "subtract",
+        "*" => "multiply",
+        "/" => "divide",
+        "~~" => "like",
+        name => name,
+    }
+}
+
+/// By Substrait's name, bare or compound (`add:i64_i64`): whether Substrait's meaning of it is served.
+pub fn has_substrait(name: &str) -> bool {
+    let bare = name.split_once(':').map_or(name, |(bare, _)| bare);
+    ALWAYS.iter().any(|a| a.eq_ignore_ascii_case(bare))
+        || FUNCTIONS.iter().any(|f| substrait_name(f).eq_ignore_ascii_case(bare))
+}
+
+/// Each call a DuckDB client may ask for, as `(DuckDB's name, Substrait's, argument types)`. One of any type is asked
+/// as BIGINT.
+pub fn calls() -> Vec<(&'static str, &'static str, Vec<Type>)> {
     let mut all = Vec::new();
     for f in FUNCTIONS.iter() {
         let each = match &f.args {
@@ -216,7 +253,7 @@ pub fn calls() -> Vec<(&'static str, Vec<Type>)> {
             Args::AnyOne => vec![vec![Type::Int(Int::I64)]],
         };
         for name in f.duckdb {
-            all.extend(each.iter().map(|args| (*name, args.clone())));
+            all.extend(each.iter().map(|args| (*name, substrait_name(f), args.clone())));
         }
     }
     all
@@ -248,8 +285,18 @@ mod tests {
 
     #[test]
     fn knows_every_call_it_lists() {
-        for (name, args) in calls() {
+        for (name, _, args) in calls() {
             assert!(has_function(name, &args), "{name}({args:?})");
         }
+    }
+
+    #[test]
+    fn supports_every_call_it_lists_by_substrait_name() {
+        for (name, substrait, args) in calls() {
+            assert!(has_substrait(substrait), "{name}({args:?}) as {substrait}");
+        }
+        assert!(has_substrait("add:i64_i64"));
+        assert!(has_substrait("is_not_distinct_from"));
+        assert!(!has_substrait("no_such_function"));
     }
 }

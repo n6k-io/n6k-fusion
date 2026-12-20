@@ -46,6 +46,7 @@ use crate::session::{Name, SEAMS, Seam, Session};
 use crate::types::{honours, readable, to_client};
 use n6k_fusion_core::align::{aligned, aligned_expr};
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::fence::Fence;
 use n6k_fusion_core::single::AtMostOne;
 use n6k_fusion_core::types::{self, Column, Columns, TypeError};
 use n6k_fusion_core::unsupported;
@@ -273,6 +274,16 @@ impl<'a> Reader<'a> {
     }
 
     /// `read` with the table's own type for each column the client has another name for; `None` if there are none.
+    /// The rows of `read` that meet `condition`, below a fence: nothing of the client's runs on one it drops.
+    async fn granted(&self, condition: &Expression, read: &Rel) -> Result<LogicalPlan> {
+        if !matches!(read.rel_type, Some(RelType::Read(_))) {
+            return Err(invalid("a Granted over what is not a read"));
+        }
+        let read = self.consume_rel(read).await?;
+        let condition = self.consume_expression(condition, read.schema()).await?;
+        Ok(Fence::over(LogicalPlanBuilder::from(read).filter(condition)?.build()?))
+    }
+
     fn with_own_types(&self, read: &ReadRel) -> Result<Option<ReadRel>> {
         let (Some(ReadType::NamedTable(table)), Some(session)) = (&read.read_type, self.session) else {
             return Ok(None);
@@ -318,6 +329,26 @@ impl<'a> Reader<'a> {
         Some(read)
     }
 }
+
+/// Those `consume_rel` and the extension handlers read, by `SUPPORTS`' names.
+pub const RELATIONS: &[&str] = &[
+    "read",
+    "filter",
+    "fetch",
+    "aggregate",
+    "sort",
+    "join",
+    "project",
+    "set",
+    "cross",
+    "crossing.Slice",
+    "crossing.Seam",
+    "crossing.MaterializedCte",
+    "crossing.CteRef",
+    "crossing.DistinctOn",
+    "crossing.Compat",
+    "crossing.Granted",
+];
 
 #[async_trait]
 impl SubstraitConsumer for Reader<'_> {
@@ -474,6 +505,7 @@ impl SubstraitConsumer for Reader<'_> {
         match self.detail(single.detail.as_ref().map(|d| d.value.as_ref()))? {
             Detail::Slice(_) => self.consume_rel(input).await,
             Detail::DistinctOn(distinct) => self.first_of_each(distinct, input).await,
+            Detail::Granted(granted) => self.granted(&granted.condition, input).await,
             Detail::Write(_) => {
                 Err(ProviderError::of(ErrorKind::NotImplemented, "n6k-fusion does not serve a Write within a relation"))
             }

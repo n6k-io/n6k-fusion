@@ -24,7 +24,8 @@ def hosted(web: Web) -> Iterator[Callable[..., str]]:
 
     def hosted(on_event: object, provider: n6k_fusion.Provider, grants: Grants) -> str:
         server = Server(on_event=on_event)  # type: ignore[arg-type]
-        server.add("d", provider, grants=grants)
+        provider.set_grants(grants)
+        server.add("d", provider)
         numbers.append(next(web.numbers))
         web.servers[numbers[-1]] = server
         return f"127.0.0.1:{web.port}/{numbers[-1]}"

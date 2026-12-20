@@ -47,8 +47,9 @@ def outcome(client: duckdb.DuckDBPyConnection, sql: str) -> tuple[str, object]:
 def client(request: pytest.FixtureRequest, provider: Provider, server: Server, host: str) -> duckdb.DuckDBPyConnection:
     sql, rows = VIEWS[request.param]
     made = provider.make(ROWS)
+    made.set_grants({})
     made.view("main.v", grants={"select": rows})(lambda: sql)
-    server.add("d", made, grants={"main.v": {"select": True}})
+    server.add("d", made)
     return connect(host, "x/1")
 
 

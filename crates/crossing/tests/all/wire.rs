@@ -89,7 +89,7 @@ fn offers_only_the_capabilities_it_has() {
         let hello = vec![("t", FT_HELLO.into()), ("protocol_version", PROTOCOL_VERSION.into())];
         client.send([hello, vec![("capabilities", asked(&["crossing"]))]].concat(), &[]);
         assert_eq!(client.recv().await.0.strings("capabilities"), ["crossing"]);
-        let known = ["catalog_plans", "has_function", "rpc_signatures"];
+        let known = ["catalog_plans", "has_function", "rpc_signatures", "supports"];
         let open = vec![("t", FT_OPEN.into()), ("ns", 1.into()), ("catalog", "db".into())];
         client.send([open, vec![("capabilities", asked(&known))]].concat(), &[]);
         assert_eq!(client.recv().await.0.strings("capabilities"), known);
@@ -131,6 +131,39 @@ fn has_function_answers() {
             assert_eq!(client.recv().await.0.bool("exists"), Some(exists), "{name}");
         }
         client.send([request(1, OP_HAS_FUNCTION), vec![("name", "".into())]].concat(), &[]);
+        assert_eq!(client.recv().await.0.str("exception_type"), Some("InvalidInputException"));
+    });
+}
+
+fn answers(header: &Header, key: &str) -> Vec<bool> {
+    let each = header.get(key).and_then(Value::as_array).unwrap_or_else(|| panic!("no {key}"));
+    each.iter().map(|answer| answer.as_bool().unwrap()).collect()
+}
+
+#[test]
+fn supports_answers_each_in_order() {
+    let relations = ["read", "crossing.Granted", "window", "crossing.NoSuch", "join", "crossing.Slice"];
+    let functions = ["add:i64_i64", "equal", "no_such_function", "like", "Upper", "is_not_null"];
+    let types = ["DOUBLE", "NOT_A_TYPE", "n6k_unsupported", "STRUCT(a INTEGER)"];
+    run(async {
+        let mut client = client().await;
+        let asked =
+            vec![("relations", strings(&relations)), ("functions", strings(&functions)), ("types", strings(&types))];
+        client.send([request(1, OP_SUPPORTS), asked].concat(), &[]);
+        let (answer, _) = client.recv().await;
+        assert_eq!((answer.frame_type(), answer.int("id")), (FT_RESP_END, Some(1)));
+        assert_eq!(answers(&answer, "relations"), [true, true, false, false, true, true]);
+        assert_eq!(answers(&answer, "functions"), [true, true, false, true, true, true]);
+        assert_eq!(answers(&answer, "types"), [true, false, true, true]);
+
+        client.send(request(2, OP_SUPPORTS), &[]);
+        let (answer, _) = client.recv().await;
+        for key in ["relations", "functions", "types"] {
+            assert_eq!(answers(&answer, key), [false; 0], "{key}");
+        }
+
+        let not_text = Value::Array(vec!["add".into(), 1.into()]);
+        client.send([request(3, OP_SUPPORTS), vec![("functions", not_text)]].concat(), &[]);
         assert_eq!(client.recv().await.0.str("exception_type"), Some("InvalidInputException"));
     });
 }

@@ -15,6 +15,7 @@ import pytest
 import websockets
 from helpers import EVERYTHING, ITEMS, add_postgres, connect, hello, recv, run_within, wait_until_open
 from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
+from n6k_fusion import Provider as Served
 from n6k_protocol import pack_frame
 from providers import PROVIDERS, Grants, Provider, Row, table_of
 
@@ -45,20 +46,25 @@ def items(rows: list[Row] = ROWS) -> PythonDatabase:
     return functions
 
 
+def granted[P: Served](provider: P, grants: Grants) -> P:
+    provider.set_grants(grants)
+    return provider
+
+
 def test_three_servers_narrow_the_same_rows(server: Server, host: str) -> None:
     first, second = Server(), Server()
-    first.add("a", items(), grants={"main.items": {"select": "name = $sub"}})
-    second.add("b", first.provider("a"), grants={"main.items": {"select": "cat = 'y'"}})
-    server.add("d", second.provider("b"), grants={"*": {"select": "id < 4"}})
+    first.add("a", granted(items(), {"main.items": {"select": "name = $sub"}}))
+    second.add("b", granted(first.provider("a"), {"main.items": {"select": "cat = 'y'"}}))
+    server.add("d", granted(second.provider("b"), {"*": {"select": "id < 4"}}))
     assert ids(connect(host, "ann/1")) == [3]
     assert ids(connect(host, "bob/1")) == [2]
 
 
 def test_table_the_inner_server_does_not_grant(server: Server) -> None:
     inner = Server()
-    inner.add("a", items(), grants={})
+    inner.add("a", granted(items(), {}))
     with pytest.raises(ValueError, match="main.items"):
-        server.add("d", inner.provider("a"), grants=READ)
+        server.add("d", granted(inner.provider("a"), READ))
         wait_until_open(server)
 
 
@@ -71,9 +77,9 @@ async def listed(host: str, path: str) -> list[str]:
 
 async def test_both_includes_hold(server: Server, host: str) -> None:
     first, second = Server(), Server()
-    first.add("a", items(), grants=READ, include="$sub = 'ann' OR $sub = 'bob' -- staff")
-    second.add("b", first.provider("a"), grants=READ)
-    server.add("d", second.provider("b"), grants=READ, include="$tenant = 1")
+    first.add("a", items(), include="$sub = 'ann' OR $sub = 'bob' -- staff")
+    second.add("b", first.provider("a"))
+    server.add("d", second.provider("b"), include="$tenant = 1")
     there = [path for path in ("ann/1/ws", "bob/2/ws", "cy/1/ws", "anon/ws") if "d" in await listed(host, path)]
     assert there == ["ann/1/ws"]
 
@@ -100,8 +106,8 @@ class Later(CustomProvider):
 def test_async_provider_of_a_server_that_never_serves(server: Server, host: str) -> None:
     later, first, second = Later(), Server(), Server()
     first.add("a", later)
-    second.add("b", first.provider("a"), grants=EVERYTHING)
-    server.add("d", second.provider("b"), grants=EVERYTHING)
+    second.add("b", first.provider("a"))
+    server.add("d", second.provider("b"))
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT name FROM d.main.items") == [("ann",)]
     client.execute("BEGIN")
@@ -115,8 +121,8 @@ def test_rpc(server: Server, host: str) -> None:
     functions, inner = PythonDatabase(), Server()
     for name in ("one", "two"):
         functions.rpc(f"main.{name}", lambda: table_of(ROWS), returns=ITEMS)
-    inner.add("a", functions, grants={"main.one": {"call": True}})
-    server.add("d", inner.provider("a"), grants={"*": {"call": True}})
+    inner.add("a", granted(functions, {"main.one": {"call": True}}))
+    server.add("d", granted(inner.provider("a"), {"*": {"call": True}}))
     client = connect(host, "ann/1")
     assert len(run_within(client, "SELECT * FROM d.one()")) == 3
     with pytest.raises(duckdb.Error, match="two"):
@@ -128,9 +134,9 @@ def test_rpc(server: Server, host: str) -> None:
 
 def test_changes_reach_attached_clients(server: Server, host: str) -> None:
     functions, first, second = items(), Server(), Server()
-    first.add("a", functions, grants={"*": {"select": True}})
-    second.add("b", first.provider("a"), grants={"*": {"select": True}})
-    server.add("d", second.provider("b"), grants={"*": {"select": "id > 1"}})
+    first.add("a", granted(functions, {"*": {"select": True}}))
+    second.add("b", granted(first.provider("a"), {"*": {"select": True}}))
+    server.add("d", granted(second.provider("b"), {"*": {"select": "id > 1"}}))
     client = connect(host, "ann/1")
     assert tables(client) == ["items"]
     functions.table("main.more", lambda: table_of(ROWS))
@@ -140,51 +146,47 @@ def test_changes_reach_attached_clients(server: Server, host: str) -> None:
 
 def test_table_that_does_not_fit_an_outer_grant_is_added_nowhere(server: Server, host: str) -> None:
     functions, inner = items(), Server()
-    inner.add("a", functions, grants={"*": {"select": True}})
-    server.add("d", inner.provider("a"), grants={"*": {"select": "id > 1"}})
+    inner.add("a", granted(functions, {"*": {"select": True}}))
+    server.add("d", granted(inner.provider("a"), {"*": {"select": "id > 1"}}))
     with pytest.raises(ValueError, match="main.misfit"):
         functions.table("main.misfit", lambda: pa.table({"name": ["a"]}))
-    other = Server()
-    other.add("d", inner.provider("a"), grants={"*": {"select": True}})
-    with pytest.raises(ValueError, match="main.misfit"):
-        other.set_grants("d", {"main.misfit": {"select": True}})
     assert tables(connect(host, "ann/1")) == ["items"]
 
 
 def test_inner_grants_change(server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
-    inner = Server()
-    inner.add("a", items(), grants=READ)
-    server.add("d", inner.provider("a"), grants={"main.items": {"select": "id > 1"}})
+    inner, provided = Server(), granted(items(), READ)
+    inner.add("a", provided)
+    server.add("d", granted(inner.provider("a"), {"main.items": {"select": "id > 1"}}))
     client = connect(host, "ann/1")
     assert ids(client) == [2, 3]
-    inner.set_grants("a", {"main.items": {"select": "name = 'ann'"}})
+    provided.set_grants({"main.items": {"select": "name = 'ann'"}})
     assert ids(client) == [3]
     with caplog.at_level(logging.WARNING):
-        inner.set_grants("a", {})
+        provided.set_grants({})
     assert "main.items" in caplog.text
     with pytest.raises(duckdb.Error):
         ids(client)
-    inner.set_grants("a", READ)
+    provided.set_grants(READ)
     assert_eventually_equals(lambda: tables(client), ["items"])
     assert ids(client) == [2, 3]
 
 
 def test_bad_inner_grants_change_nothing(server: Server, host: str) -> None:
-    inner = Server()
-    inner.add("a", items(), grants={"main.items": {"select": "id > 2"}})
-    server.add("d", inner.provider("a"), grants=READ)
+    inner, provided = Server(), granted(items(), {"main.items": {"select": "id > 2"}})
+    inner.add("a", provided)
+    server.add("d", granted(inner.provider("a"), READ))
     with pytest.raises(ValueError, match="nope"):
-        inner.set_grants("a", {"main.items": {"select": "nope = 1"}})
+        provided.set_grants({"main.items": {"select": "nope = 1"}})
     assert ids(connect(host, "ann/1")) == [3]
 
 
 def test_inner_removal(server: Server, host: str) -> None:
     first, second = Server(), Server()
-    first.add("a", items(), grants=READ)
+    first.add("a", items())
     provider = first.provider("a")
-    second.add("b", provider, grants=READ)
-    server.add("d", second.provider("b"), grants=READ)
-    server.add("e", provider, grants=READ)
+    second.add("b", provider)
+    server.add("d", second.provider("b"))
+    server.add("e", provider)
     client = connect(host, "ann/1")
     assert ids(client) == [1, 2, 3]
     first.remove("a")
@@ -194,28 +196,28 @@ def test_inner_removal(server: Server, host: str) -> None:
         with pytest.raises(ValueError, match=f"no database named {name} is served"):
             gone.remove(name)
     with pytest.raises(ValueError, match="the server it is of no longer serves a"):
-        server.add("d", provider, grants=READ)
+        server.add("d", provider)
         wait_until_open(server)
     server.remove("d")
-    first.add("a", items(), grants=READ)
-    server.add("d", first.provider("a"), grants=READ)
+    first.add("a", items())
+    server.add("d", first.provider("a"))
     wait_until_open(server)
     assert ids(client) == [1, 2, 3]
 
 
 def test_outer_removal_leaves_the_inner(server: Server, host: str) -> None:
     inner = Server()
-    inner.add("a", items(), grants=READ)
-    server.add("d", inner.provider("a"), grants=READ)
+    inner.add("a", items())
+    server.add("d", inner.provider("a"))
     server.remove("d")
-    server.add("d", inner.provider("a"), grants=READ)
+    server.add("d", inner.provider("a"))
     assert ids(connect(host, "ann/1")) == [1, 2, 3]
 
 
 def test_sync_through_a_server_the_host_let_go_of(server: Server, host: str, admin: psycopg.Connection) -> None:
     inner = Server()
     postgres = add_postgres(inner, "a", public__users={"select": "tenant = 1"})
-    server.add("d", inner.provider("a"), grants={"*": {"select": True}})
+    server.add("d", granted(inner.provider("a"), {"*": {"select": True}}))
     del inner
     gc.collect()
     client = connect(host, "ann/1")
@@ -228,8 +230,8 @@ def test_sync_through_a_server_the_host_let_go_of(server: Server, host: str, adm
 
 def test_servers_are_collected() -> None:
     inner, outer = Server(), Server()
-    inner.add("a", items(), grants=READ)
-    outer.add("d", inner.provider("a"), grants=READ)
+    inner.add("a", items())
+    outer.add("d", inner.provider("a"))
     gone = weakref.ref(inner), weakref.ref(outer)
     gc.disable()
     try:
@@ -248,8 +250,8 @@ def test_unknown_name() -> None:
 def test_transaction(kind: str, server: Server, host: str, reset_postgres: None) -> None:
     provider: Provider = PROVIDERS[kind]()
     inner = Server()
-    inner.add("a", provider.make(ROWS), grants=EVERYTHING)
-    server.add("d", inner.provider("a"), grants={"main.items": {"select": True, "insert": True}})
+    inner.add("a", provider.make(ROWS))
+    server.add("d", granted(inner.provider("a"), {"main.items": {"select": True, "insert": True}}))
     client = connect(host, "ann/1")
     for end, stored in (("ROLLBACK", 3), ("COMMIT", 4)):
         client.execute("BEGIN")

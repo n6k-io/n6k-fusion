@@ -14,6 +14,7 @@ futures.workspace = true
 log.workspace = true
 n6k-fusion-core.workspace = true
 n6k-fusion-executor-datafusion.workspace = true
+n6k-fusion-protocol.workspace = true
 rmpv.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["unbounded_depth"] }

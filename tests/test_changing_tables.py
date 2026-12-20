@@ -130,7 +130,8 @@ def test_removed_table_leaves_an_rpc_of_its_name_as_it_was(
 def test_grants_of_a_server(server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
     functions = PythonDatabase()
     functions.table("items", lambda: {"id": [1, 2]})
-    server.add("d", functions, grants={"main.items": {"select": "id > 1"}})
+    functions.set_grants({"main.items": {"select": "id > 1"}})
+    server.add("d", functions)
     con = connect(host, "ann/1")
     assert rows(con) == [(2,)]
     with pytest.raises(ValueError, match="d: main.items"):
