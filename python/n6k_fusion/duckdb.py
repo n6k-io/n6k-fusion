@@ -1,7 +1,7 @@
 import os
 
 from n6k_fusion import _core
-from n6k_fusion._backend import Backend
+from n6k_fusion._backend import Backend, Checked, Searched
 from n6k_fusion.grants import Grants
 from n6k_fusion.provider import Provider
 
@@ -14,6 +14,14 @@ class _DuckDBBackend(Backend):
 
     def open(self) -> _core.Database:
         return self.db.open(self.catalog)
+
+    def check(self) -> Checked:
+        checked: Checked = self.db.check(self.catalog)
+        return checked
+
+    def search(self, query: str, limit: int, root: str | None) -> Searched:
+        found: Searched = self.db.search(self.catalog, query, limit, root)
+        return found
 
 
 class DuckDB:

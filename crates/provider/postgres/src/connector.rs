@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::ErrorKind as ErrorKindOfIo;
+use std::net::IpAddr;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -104,7 +105,7 @@ pub struct Connector {
 impl Connector {
     /// `params` are the pool's: `host`, `port`, `user`, `pass`, `db`, `sslmode`, `sslrootcert`.
     /// Outside `block`, at the address `host` resolves to now: later connections do not resolve it again.
-    pub async fn connect(mut params: HashMap<String, String>, block: &BlockNetworks) -> Result<Self> {
+    pub async fn connect(params: HashMap<String, String>, block: &BlockNetworks) -> Result<Self> {
         let param = |name: &str| params.get(name).map_or("?", String::as_str);
         let outage = Outage::new(format!("Postgres database {} at {}:{}", param("db"), param("host"), param("port")));
         let pinned = match (block.is_empty(), params.get("host")) {
@@ -119,15 +120,7 @@ impl Connector {
             }
             _ => None,
         };
-        for name in ["host", "user", "db"] {
-            if let Some(value) = params.get_mut(name) {
-                *value = quoted(value);
-            }
-        }
-        // The pool and `listening` both put `host` into a connection string as it is.
-        if let (Some(ip), Some(host)) = (pinned, params.get_mut("host")) {
-            *host = format!("{host} hostaddr={ip}");
-        }
+        let params = in_connection_string(params, pinned);
         let sslmode = params.get("sslmode").map_or(SSLMODE, String::as_str);
         let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect(sslmode))?;
         outage.end();
@@ -185,35 +178,60 @@ impl Connector {
 
     /// One that its caller drives, and so hears what Postgres notifies it of.
     pub async fn listening(&self, name: &str) -> Result<(Client, Connection<Socket, TlsStream<Socket>>)> {
-        let param = |name: &str| self.params.get(name).map(String::as_str);
-        let mode = param("sslmode").unwrap_or(SSLMODE);
-        let asked = match mode {
-            "disable" | "prefer" => mode,
-            _ => "require",
-        };
-        let mut config = format!("sslmode={asked}");
-        for (name, key) in [("host", "host"), ("port", "port"), ("user", "user"), ("db", "dbname")] {
-            config.extend(param(name).map(|value| format!(" {key}={value}")));
-        }
-        let mut config: Config = config.parse().map_err(cannot_connect(mode))?;
-        config.keepalives_idle(KEEPALIVE).connect_timeout(CONNECTS).application_name(name);
-        if let Some(password) = param("pass") {
-            config.password(password);
-        }
-        let mut tls = TlsConnector::builder();
-        if let Some(path) = param("sslrootcert") {
-            let held = tokio::fs::read(path).await.map_err(cannot_connect(mode))?;
-            let of_pem = Certificate::stack_from_pem(&held).ok().filter(|all| !all.is_empty());
-            let all = of_pem.map_or_else(|| Certificate::from_der(&held).map(|one| vec![one]), Ok);
-            for certificate in all.map_err(cannot_connect(mode))? {
-                tls.add_root_certificate(certificate);
-            }
-        }
-        tls.danger_accept_invalid_hostnames(mode != "verify-full");
-        tls.danger_accept_invalid_certs(!["verify-full", "verify-ca"].contains(&mode));
-        let tls = MakeTlsConnector::new(tls.build().map_err(cannot_connect(mode))?);
-        self.noted(config.connect(tls).await)
+        let connecting = connect_direct(&self.params, name).await?;
+        self.noted(connecting)
     }
+}
+
+/// `params` with `host`, `user` and `db` quoted, and `host` at `pinned`: the pool and `connect_direct` both put `host`
+/// into a connection string as it is.
+pub(crate) fn in_connection_string(
+    mut params: HashMap<String, String>,
+    pinned: Option<IpAddr>,
+) -> HashMap<String, String> {
+    for name in ["host", "user", "db"] {
+        if let Some(value) = params.get_mut(name) {
+            *value = quoted(value);
+        }
+    }
+    if let (Some(ip), Some(host)) = (pinned, params.get_mut("host")) {
+        *host = format!("{host} hostaddr={ip}");
+    }
+    params
+}
+
+pub(crate) type Direct = std::result::Result<(Client, Connection<Socket, TlsStream<Socket>>), tokio_postgres::Error>;
+
+/// A connection outside the pool, by `params` as `in_connection_string` gives them. The outer error is of its settings.
+pub(crate) async fn connect_direct(params: &HashMap<String, String>, name: &str) -> Result<Direct> {
+    let param = |name: &str| params.get(name).map(String::as_str);
+    let mode = param("sslmode").unwrap_or(SSLMODE);
+    let asked = match mode {
+        "disable" | "prefer" => mode,
+        _ => "require",
+    };
+    let mut config = format!("sslmode={asked}");
+    for (name, key) in [("host", "host"), ("port", "port"), ("user", "user"), ("db", "dbname")] {
+        config.extend(param(name).map(|value| format!(" {key}={value}")));
+    }
+    let mut config: Config = config.parse().map_err(cannot_connect(mode))?;
+    config.keepalives_idle(KEEPALIVE).connect_timeout(CONNECTS).application_name(name);
+    if let Some(password) = param("pass") {
+        config.password(password);
+    }
+    let mut tls = TlsConnector::builder();
+    if let Some(path) = param("sslrootcert") {
+        let held = tokio::fs::read(path).await.map_err(cannot_connect(mode))?;
+        let of_pem = Certificate::stack_from_pem(&held).ok().filter(|all| !all.is_empty());
+        let all = of_pem.map_or_else(|| Certificate::from_der(&held).map(|one| vec![one]), Ok);
+        for certificate in all.map_err(cannot_connect(mode))? {
+            tls.add_root_certificate(certificate);
+        }
+    }
+    tls.danger_accept_invalid_hostnames(mode != "verify-full");
+    tls.danger_accept_invalid_certs(!["verify-full", "verify-ca"].contains(&mode));
+    let tls = MakeTlsConnector::new(tls.build().map_err(cannot_connect(mode))?);
+    Ok(config.connect(tls).await)
 }
 
 /// As a value in a connection string.

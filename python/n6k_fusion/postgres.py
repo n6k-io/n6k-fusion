@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 
 from n6k_fusion import _core
-from n6k_fusion._backend import Backend
+from n6k_fusion._backend import Backend, Checked, Searched
 from n6k_fusion.grants import Grants, split_name
 from n6k_fusion.provider import Provider
 
@@ -21,6 +21,14 @@ class _PostgresBackend(Backend):
 
     def open(self) -> _core.Database:
         return _core.open_postgres(self.params, self.tables, self.block_networks)
+
+    def check(self) -> Checked:
+        checked: Checked = _core.check_postgres(self.params, self.block_networks)
+        return checked
+
+    def search(self, query: str, limit: int, root: str | None) -> Searched:
+        found: Searched = _core.search_postgres(self.params, self.block_networks, query, limit, root)
+        return found
 
 
 class Postgres(Provider):

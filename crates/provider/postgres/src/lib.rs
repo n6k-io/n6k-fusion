@@ -1,6 +1,7 @@
 //! A database backed by an upstream SQL server (Postgres).
 
 mod connector;
+pub mod probe;
 mod sql;
 mod transaction;
 mod types;
