@@ -10,7 +10,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from n6k_fusion import _context, _core
 from n6k_fusion._core import Connection
-from n6k_fusion._text import Methods, OnSession, OnText, TextSession, called, error, request_of, result
+from n6k_fusion._text import Methods, OnSession, OnText, RpcError, TextSession, called, error, request_of, result
 
 log = logging.getLogger(__name__)
 
@@ -246,6 +246,10 @@ class Client:
     async def call_method(self, session: TextSession, method: Callable[..., Any], request: dict[str, Any]) -> None:
         try:
             answer = result(request.get("id"), await called(method, session, request.get("params")))
+        except RpcError as refused:
+            if "id" not in request:
+                log.debug("method %s raised %r for a notification", request["method"], refused)
+            answer = error(request.get("id"), refused.code, refused.message, refused.data)
         except Exception:
             log.exception("method %s raised", request["method"])
             answer = error(request.get("id"), -32603, "internal error")

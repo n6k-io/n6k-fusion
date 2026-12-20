@@ -3,7 +3,7 @@ from n6k_fusion._event import Event
 from n6k_fusion._host_sql import HostSession
 from n6k_fusion._members import Rpc, Table, View, catalogs
 from n6k_fusion._rows import Rows
-from n6k_fusion._text import TextSession
+from n6k_fusion._text import RpcError, TextSession
 from n6k_fusion.custom import CustomProvider, Filter
 from n6k_fusion.duckdb import DuckDB
 from n6k_fusion.files import Files
@@ -26,6 +26,7 @@ __all__ = [
     "PythonDatabase",
     "Rows",
     "Rpc",
+    "RpcError",
     "Server",
     "Table",
     "TextSession",

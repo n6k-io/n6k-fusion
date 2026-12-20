@@ -243,7 +243,7 @@ class Server:
         - ``on_session(session)`` runs once for every client, once it is in, and is cancelled when it leaves.
         - ``on_text(session, frame)`` gets every text frame, in order.
         - ``on_method`` maps a JSON-RPC method to ``fn(session, params)``; each request runs in a task of its own, and
-          its return is the result. One that raises is answered ``-32603``. A request for a method it lacks is answered
+          its return is the result. One that raises ``RpcError`` is answered with it; any other error, ``-32603``. A request for a method it lacks is answered
           ``-32601``, unless there is ``on_text``.
 
         ``capabilities`` are those of ``mcp`` and ``jsonrpc`` granted to a client that offers them: both if there is a
@@ -258,9 +258,9 @@ class Server:
             raise ValueError(f"capabilities are 'mcp', 'jsonrpc' or both, not {sorted(granted)}")
         for name, method in (on_method or {}).items():
             if not isinstance(name, str):
-                raise ValueError(f"on_method is named by str, not {type(name).__name__}")
+                raise TypeError(f"on_method is named by str, not {type(name).__name__}")
             if not callable(method):
-                raise ValueError(f"on_method {name!r} is not callable")
+                raise TypeError(f"on_method {name!r} is not callable")
         self._serve_here()
         address = "{}:{}".format(*(websocket.client or ("?", "?")))
         client = Client(

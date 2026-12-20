@@ -36,6 +36,14 @@ class TextSession:
         await self.send(json.dumps(notification))
 
 
+class RpcError(Exception):
+    """Raised by an ``on_method`` method: the error the client is answered with, and nothing is logged."""
+
+    def __init__(self, message: str, *, code: int = -32000, data: object = None) -> None:
+        super().__init__(message)
+        self.message, self.code, self.data = message, code, data
+
+
 OnSession = Callable[[TextSession], Awaitable[None] | None]
 OnText = Callable[[TextSession, str], Awaitable[None] | None]
 Method = Callable[[TextSession, Any], Any]
@@ -64,5 +72,8 @@ def result(id: object, value: object) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": id, "result": value})
 
 
-def error(id: object, code: int, message: str) -> str:
-    return json.dumps({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+def error(id: object, code: int, message: str, data: object = None) -> str:
+    said: dict[str, object] = {"code": code, "message": message}
+    if data is not None:
+        said["data"] = data
+    return json.dumps({"jsonrpc": "2.0", "id": id, "error": said})

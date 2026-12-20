@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import pytest
 import websockets
 from helpers import SCAN, control_frame, hello_frame, recv
-from n6k_fusion import PythonDatabase, Server, TextSession
+from n6k_fusion import PythonDatabase, RpcError, Server, TextSession
 from n6k_protocol import pack_frame
 from providers import table_of
 from test_authenticate import Hosting
@@ -194,6 +195,26 @@ async def test_method_that_raises_is_an_internal_error(hosting: Hosting, caplog:
     assert "cannot answer" in caplog.text
 
 
+async def test_method_that_raises_rpc_error_is_answered_with_it(
+    hosting: Hosting, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def refuses(session: TextSession, params: Any) -> None:
+        if params == "data":
+            raise RpcError("no such item", code=4, data={"item": 1})
+        raise RpcError("refused")
+
+    caplog.set_level(logging.DEBUG, logger="n6k_fusion")
+    async with websockets.connect(f"ws://{hosting(on_method={'refuses': refuses})}/ws") as ws:
+        await greeted(ws, "jsonrpc")
+        await ws.send(request("refuses", "data", id=1))
+        assert (await answer(ws))["error"] == {"code": 4, "message": "no such item", "data": {"item": 1}}
+        await ws.send(request("refuses", id=2))
+        assert (await answer(ws))["error"] == {"code": -32000, "message": "refused"}
+        await ws.send(request("refuses"))
+        await until(lambda: "refused" in caplog.text)
+    assert all(record.levelno == logging.DEBUG for record in caplog.records if "refuse" in record.getMessage())
+
+
 async def test_unknown_method_without_on_text(hosting: Hosting) -> None:
     async with websockets.connect(f"ws://{hosting(on_method={})}/ws") as ws:
         await greeted(ws, "jsonrpc")
@@ -252,7 +273,9 @@ async def test_a_method_notifies_another_client(hosting: Hosting) -> None:
             await peer.notify("collab.update", params)
         return {"ok": True}
 
-    host = hosting(authenticate=lambda token: {"sub": token}, on_session=on_session, on_method={"collab.submit": submit})
+    host = hosting(
+        authenticate=lambda token: {"sub": token}, on_session=on_session, on_method={"collab.submit": submit}
+    )
     async with websockets.connect(f"ws://{host}/ws") as a, websockets.connect(f"ws://{host}/ws") as b:
         await greeted(a, "jsonrpc")
         await greeted(b, "jsonrpc")
@@ -290,14 +313,16 @@ async def test_too_many_frames_close_the_socket(hosting: Hosting) -> None:
 
 
 @pytest.mark.parametrize(
-    "options, why",
+    "options, raised, why",
     [
-        ({"capabilities": ("soap",)}, "soap"),
-        ({"on_method": {"m": 1}}, "callable"),
-        ({"on_method": {1: echo}}, "str"),
+        ({"capabilities": ("soap",)}, ValueError, "soap"),
+        ({"on_method": {"m": 1}}, TypeError, "callable"),
+        ({"on_method": {1: echo}}, TypeError, "str"),
     ],
     ids=["unknown capability", "not callable", "not named"],
 )
-async def test_options_that_are_refused(server: Server, options: dict[str, object], why: str) -> None:
-    with pytest.raises(ValueError, match=why):
+async def test_options_that_are_refused(
+    server: Server, options: dict[str, object], raised: type[Exception], why: str
+) -> None:
+    with pytest.raises(raised, match=why):
         await server.handle(None, **options)  # type: ignore[arg-type]
