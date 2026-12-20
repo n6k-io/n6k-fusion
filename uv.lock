@@ -435,7 +435,7 @@ wheels = [
 
 [[package]]
 name = "n6k-fusion"
-version = "0.3.1"
+version = "0.3.2"
 source = { editable = "." }
 dependencies = [
     { name = "starlette" },
