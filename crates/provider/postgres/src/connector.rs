@@ -12,6 +12,7 @@ use datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresc
 use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
 use datafusion_table_providers::util::secrets::to_secret_map;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::outage::Outage;
 use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::{MakeTlsConnector, TlsStream};
@@ -102,13 +103,30 @@ pub struct Connector {
 
 impl Connector {
     /// `params` are the pool's: `host`, `port`, `user`, `pass`, `db`, `sslmode`, `sslrootcert`.
-    pub async fn connect(mut params: HashMap<String, String>) -> Result<Self> {
+    /// Outside `block`, at the address `host` resolves to now: later connections do not resolve it again.
+    pub async fn connect(mut params: HashMap<String, String>, block: &BlockNetworks) -> Result<Self> {
         let param = |name: &str| params.get(name).map_or("?", String::as_str);
         let outage = Outage::new(format!("Postgres database {} at {}:{}", param("db"), param("host"), param("port")));
+        let pinned = match (block.is_empty(), params.get("host")) {
+            (false, Some(host)) => {
+                let port = params.get("port").map_or(Ok(5432), |port| port.parse()).map_err(|_| {
+                    DataFusionError::Execution(format!("cannot connect to postgres: port {:?}", param("port")))
+                })?;
+                let found = block.resolve(host, port).await;
+                let found =
+                    found.map_err(|why| DataFusionError::Execution(format!("cannot connect to postgres: {why}")))?;
+                Some(found[0].ip())
+            }
+            _ => None,
+        };
         for name in ["host", "user", "db"] {
             if let Some(value) = params.get_mut(name) {
                 *value = quoted(value);
             }
+        }
+        // The pool and `listening` both put `host` into a connection string as it is.
+        if let (Some(ip), Some(host)) = (pinned, params.get_mut("host")) {
+            *host = format!("{host} hostaddr={ip}");
         }
         let sslmode = params.get("sslmode").map_or(SSLMODE, String::as_str);
         let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect(sslmode))?;

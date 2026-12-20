@@ -299,3 +299,22 @@ def test_slow_database_does_not_time_a_client_out(server: Server, host: str, slo
     threading.Timer(8, slow.go.set).start()
     assert ids(connect(host, "ann/1")) == [1]
     assert time.monotonic() - since >= 8
+
+
+def test_postgres_in_a_blocked_network_is_not_reached(server: Server) -> None:
+    from helpers import PG
+    from n6k_fusion import Postgres
+
+    provider = Postgres(**PG, sslmode="disable", grants=EVERYTHING, block_networks=["127.0.0.0/8", "::1/128"])
+    with pytest.raises(ValueError, match="blocked network"):
+        server.add("d", provider)
+        wait_until_open(server)
+
+
+def test_n6k_remote_in_a_blocked_network_is_not_reached(server: Server) -> None:
+    from n6k_fusion import N6kRemote
+
+    remote = N6kRemote("n6k://127.0.0.1:1", block_networks=["127.0.0.0/8"])
+    with pytest.raises(ValueError, match="blocked network"):
+        server.add("d", remote.provider("src", grants=EVERYTHING))
+        wait_until_open(server)

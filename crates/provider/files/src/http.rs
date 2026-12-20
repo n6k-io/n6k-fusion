@@ -23,8 +23,8 @@ pub struct HttpFiles {
 }
 
 impl HttpFiles {
-    pub fn new(files: HashMap<Path, Url>) -> Self {
-        Self { client: Client::new(), files }
+    pub fn new(files: HashMap<Path, Url>, client: Client) -> Self {
+        Self { client, files }
     }
 
     fn url(&self, location: &Path) -> Result<&Url> {

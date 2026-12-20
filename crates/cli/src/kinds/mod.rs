@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_provider_files::Settings;
 use serde_yaml_ng::Value;
@@ -82,6 +83,14 @@ pub struct Reading<'a> {
     /// A file's relative path is from it.
     pub base: &'a Path,
     pub auth: &'a Settings,
+    /// Local files, internal networks and the environment are not reached.
+    pub sandbox: bool,
+}
+
+impl Reading<'_> {
+    pub fn block_networks(&self) -> BlockNetworks {
+        if self.sandbox { BlockNetworks::sandbox() } else { BlockNetworks::default() }
+    }
 }
 
 pub struct Kind {

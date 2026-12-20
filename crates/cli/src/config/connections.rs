@@ -19,7 +19,13 @@ pub struct Connected {
 }
 
 /// A file's relative path is from `base`.
-pub fn parse(text: &str, base: &Path, lookup: Lookup<'_>) -> Result<BTreeMap<String, Connected>, String> {
+/// `sandbox`: as `--sandbox` gives it.
+pub fn parse(
+    text: &str,
+    base: &Path,
+    lookup: Lookup<'_>,
+    sandbox: bool,
+) -> Result<BTreeMap<String, Connected>, String> {
     let mut root = Fields::parse(text)?;
     let auth = match root.take("auth") {
         None => Settings::default(),
@@ -32,7 +38,7 @@ pub fn parse(text: &str, base: &Path, lookup: Lookup<'_>) -> Result<BTreeMap<Str
     let catalogs = root.take("catalogs");
     root.finish("auth, sources, catalogs")?;
     let catalogs = catalogs.ok_or("it has no catalogs")?;
-    let reading = Reading { base, auth: &auth, lookup };
+    let reading = Reading { base, auth: &auth, lookup, sandbox };
     let sources = sources.into_iter().map(|(name, value)| {
         let connected = reading.connected(&format!("sources.{name}"), None, value)?;
         Ok::<_, String>((name, connected))
@@ -58,7 +64,7 @@ fn auth_of(mut fields: Fields) -> Result<Settings, String> {
     let dropbox =
         fields.take("dropbox").map(|value| dropbox_of(Fields::new(fields.at("dropbox"), value)?)).transpose()?;
     fields.finish("s3, dropbox")?;
-    Ok(Settings { s3: s3.unwrap_or_default(), dropbox: dropbox.unwrap_or_default() })
+    Ok(Settings { s3: s3.unwrap_or_default(), dropbox: dropbox.unwrap_or_default(), ..Default::default() })
 }
 
 /// `reference` is `source`, or `source.catalog` of a source that has more than one.
@@ -81,6 +87,7 @@ struct Reading<'a> {
     base: &'a Path,
     auth: &'a Settings,
     lookup: Lookup<'a>,
+    sandbox: bool,
 }
 
 impl Reading<'_> {
@@ -112,7 +119,7 @@ impl Reading<'_> {
                 return Err(format!("{at} must have one of {} or {last}", rest.join(", ")));
             }
         };
-        let reading = KindReading { base: self.base, auth: self.auth };
+        let reading = KindReading { base: self.base, auth: self.auth, sandbox: self.sandbox };
         let connection = (kind.parse)(&reading, at, name, value, &mut fields)?;
         fields.finish(kind.known)?;
         Ok(connection)
@@ -167,7 +174,49 @@ mod tests {
 
     fn all(text: &str) -> Result<BTreeMap<String, Connected>, String> {
         let lookup = |name: &str| (name == "PW").then(|| "p@ss w/rd".to_owned());
-        parse(text, Path::new("/etc/n6k"), &lookup)
+        parse(text, Path::new("/etc/n6k"), &lookup, false)
+    }
+
+    /// As `--sandbox` reads it.
+    fn sandboxed(text: &str) -> Result<Arc<dyn Connection>, String> {
+        let text = format!("catalogs: {{ {text} }}");
+        let all = parse(&text, Path::new("/etc/n6k"), &|_| None, true);
+        all.map(|mut all| all.pop_first().unwrap().1.connection)
+    }
+
+    #[test]
+    fn sandbox_blocks_what_each_kind_reaches() {
+        use n6k_fusion_core::net::BlockNetworks;
+
+        use crate::kinds::duckdb::DuckDb;
+
+        let files = sandboxed("a: { files: { t: 's3://b/t.csv' } }").unwrap();
+        let Files { settings, .. } = of::<Files>(&files).unwrap().clone();
+        assert!(settings.block_local_files);
+        assert_eq!(settings.env, Some(Default::default()));
+        assert_eq!(settings.block_networks, BlockNetworks::sandbox());
+
+        let duck = sandboxed("a: { duckdb: {} }").unwrap();
+        assert!(of::<DuckDb>(&duck).unwrap().settings.lockdown);
+        for local in
+            ["a: { duckdb: ./x.duckdb }", "a: { duckdb: { path: ./x.duckdb } }", "a: { duckdb: { sql: ./b.sql } }"]
+        {
+            let error = sandboxed(local).err().unwrap_or_else(|| panic!("{local}"));
+            assert!(error.contains("--sandbox"), "{local}: {error}");
+        }
+
+        let postgres = sandboxed("a: { postgres: 'postgres://u@h/d' }").unwrap();
+        assert_eq!(pg(&postgres).block, BlockNetworks::sandbox());
+        let remote = sandboxed("a: { n6k: 'n6k://h' }").unwrap();
+        assert_eq!(of::<N6k>(&remote).unwrap().block, BlockNetworks::sandbox());
+        let my = sandboxed("a: { mysql: 'mysql://u@h:3306' }").unwrap();
+        assert_eq!(of::<MySql>(&my).unwrap().block, BlockNetworks::sandbox());
+    }
+
+    #[test]
+    fn sandbox_reads_no_environment_variable() {
+        let error = sandboxed("a: { postgres: 'postgres://u:${PW}@h/d' }").err().unwrap();
+        assert!(error.contains("the environment variable PW is not set"), "{error}");
     }
 
     /// `text`: the catalogs.
@@ -176,7 +225,7 @@ mod tests {
     }
 
     fn postgres(text: &str) -> (BTreeMap<String, String>, Refresh) {
-        let Postgres { params, refresh } = pg(&one(text).unwrap()).clone();
+        let Postgres { params, refresh, .. } = pg(&one(text).unwrap()).clone();
         (params.into_iter().collect(), refresh)
     }
 
@@ -233,7 +282,7 @@ mod tests {
     fn max_downtime() {
         let with = |text: &str| {
             let text = format!("catalogs: {{ {text} }}");
-            parse(&text, Path::new(""), &|_| None).map(|mut all| all.pop_first().unwrap().1.max_downtime)
+            parse(&text, Path::new(""), &|_| None, false).map(|mut all| all.pop_first().unwrap().1.max_downtime)
         };
         assert_eq!(with("a: { n6k: 'n6k://h' }"), Ok(None));
         assert_eq!(with("a: { n6k: 'n6k://h', max_downtime: 10m }"), Ok(Some(Duration::from_secs(600))));
@@ -281,7 +330,7 @@ mod tests {
         let text = "auth: { s3: { profile: prod, access_key_id: '${PW}' }, dropbox: { app_key: k } }\n\
                     catalogs: { a: { files: { t: 's3://b/t/*.parquet', u: 'dropbox:///F/u.csv', v: 'https://h/v.csv?k=1' } } }";
         let connection = all(text).unwrap().pop_first().unwrap().1.connection;
-        let Files { tables, settings } = of::<Files>(&connection).expect("not files").clone();
+        let Files { tables, settings, .. } = of::<Files>(&connection).expect("not files").clone();
         let paths: Vec<_> = tables.iter().map(|t| t.path.as_str()).collect();
         assert_eq!(paths, ["s3://b/t/*.parquet", "dropbox:///F/u.csv", "https://h/v.csv?k=1"]);
         let s3 = S3Settings {
@@ -291,7 +340,11 @@ mod tests {
         };
         assert_eq!(
             settings,
-            Settings { s3, dropbox: DropboxSettings { app_key: Some("k".to_owned()), ..Default::default() } }
+            Settings {
+                s3,
+                dropbox: DropboxSettings { app_key: Some("k".to_owned()), ..Default::default() },
+                ..Default::default()
+            }
         );
         for (text, error) in [
             (

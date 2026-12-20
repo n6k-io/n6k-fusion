@@ -12,14 +12,19 @@ use datafusion::error::DataFusionError;
 use futures::{SinkExt, StreamExt};
 use log::debug;
 use n6k_fusion_core::error::{ErrorKind, ProviderError};
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
 use n6k_fusion_crossing::frame::*;
 use rmpv::Value;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::Uri;
+use tokio_tungstenite::tungstenite::http::uri::InvalidUri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// How long the remote may say nothing while it is greeted, or opens a catalog.
 const STALL: Duration = Duration::from_secs(10);
@@ -108,7 +113,7 @@ pub trait Dial: Send + Sync + 'static {
     }
 }
 
-pub struct WebSocket(String);
+pub struct WebSocket(String, BlockNetworks);
 
 impl WebSocket {
     /// `url` as the n6k client takes it: `n6k://host:port/path`, or `n6ks://` for TLS.
@@ -123,7 +128,27 @@ impl WebSocket {
         if rest.is_empty() || rest.starts_with(['/', ':']) {
             return Err("an n6k url names a host".to_owned());
         }
-        Ok(Self(format!("{scheme}://{rest}/ws")))
+        Ok(Self(format!("{scheme}://{rest}/ws"), BlockNetworks::default()))
+    }
+
+    /// Dials the address its host resolves to, once that is outside `block`.
+    pub fn blocking(self, block: BlockNetworks) -> Self {
+        Self(self.0, block)
+    }
+
+    async fn connect(&self, config: WebSocketConfig) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+        if self.1.is_empty() {
+            let connected = tokio_tungstenite::connect_async_with_config(&self.0, Some(config), true).await;
+            return connected.map(|(socket, _)| socket).map_err(|e| e.to_string());
+        }
+        let uri: Uri = self.0.parse().map_err(|e: InvalidUri| e.to_string())?;
+        let host = uri.host().ok_or("an n6k url names a host")?;
+        let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+        let found = self.1.resolve(host, port).await?;
+        let stream = TcpStream::connect(found[0]).await.map_err(|e| e.to_string())?;
+        stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        let connected = tokio_tungstenite::client_async_tls_with_config(&self.0, stream, Some(config), None).await;
+        connected.map(|(socket, _)| socket).map_err(|e| e.to_string())
     }
 }
 
@@ -135,8 +160,7 @@ impl Dial for WebSocket {
 
     async fn dial(&self) -> Result<Wire, String> {
         let config = WebSocketConfig::default().max_message_size(Some(MOST_MESSAGE)).max_frame_size(Some(MOST_MESSAGE));
-        let connected = timeout(STALL, tokio_tungstenite::connect_async_with_config(&self.0, Some(config), true));
-        let (socket, _) = connected.await.map_err(|_| "it does not answer".to_owned())?.map_err(|e| e.to_string())?;
+        let socket = timeout(STALL, self.connect(config)).await.map_err(|_| "it does not answer".to_owned())??;
         let (mut sink, mut stream) = socket.split();
         let (send, mut outbound) = unbounded_channel::<Vec<u8>>();
         let (inbound, receive) = unbounded_channel();
@@ -628,5 +652,14 @@ mod tests {
         for bad in ["host", "http://host", "n6k://", "n6k://:80", "n6k:///path", "n6k://host?x=1", "n6k://me:pw@host"] {
             assert!(WebSocket::new(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_networks_are_not_dialled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("n6k://localhost:{}", listener.local_addr().unwrap().port());
+        let dialled = WebSocket::new(&url).unwrap().blocking(BlockNetworks::sandbox()).dial().await;
+        let error = dialled.err().unwrap();
+        assert!(error.contains("blocked network"), "{error}");
     }
 }

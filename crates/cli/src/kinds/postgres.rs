@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_provider_postgres::{CHANNEL, Changes, PostgresDatabase, TRIGGER, WatchError};
 use percent_encoding::percent_decode_str;
 use serde_yaml_ng::Value;
@@ -28,10 +29,11 @@ pub struct Postgres {
     /// `PostgresDatabase::connect`'s.
     pub params: HashMap<String, String>,
     pub refresh: Refresh,
+    pub block: BlockNetworks,
 }
 
 fn parse(
-    _: &Reading<'_>,
+    reading: &Reading<'_>,
     at: &str,
     name: Option<&str>,
     value: Value,
@@ -48,13 +50,13 @@ fn parse(
         Some(value) => refresh_of(&value)
             .ok_or_else(|| format!("{at}.schema_refresh must be listen, off, or how often to check, such as 30s"))?,
     };
-    Ok(Arc::new(Postgres { params, refresh }))
+    Ok(Arc::new(Postgres { params, refresh, block: reading.block_networks() }))
 }
 
 #[async_trait]
 impl Connection for Postgres {
     async fn open(&self, name: &str, _: Option<Shared>) -> Result<Opened, String> {
-        let mut database = PostgresDatabase::connect(self.params.clone(), None).await?;
+        let mut database = PostgresDatabase::connect(self.params.clone(), None, &self.block).await?;
         let watch: Box<dyn Watch> = match self.refresh {
             Refresh::Off => Box::new(Still),
             Refresh::Poll(every) => Box::new(Polled(every)),
@@ -76,7 +78,7 @@ impl Connection for Postgres {
             Some(database) => {
                 let mut params = self.params.clone();
                 params.insert("db".to_owned(), database.to_owned());
-                Ok(Arc::new(Postgres { params, refresh: self.refresh }))
+                Ok(Arc::new(Postgres { params, refresh: self.refresh, block: self.block.clone() }))
             }
             None if self.params["db"].is_empty() => {
                 Err(format!("{source} has no database: name one, as {source}.<database>"))

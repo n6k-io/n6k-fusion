@@ -18,7 +18,9 @@ class _DuckDBBackend(Backend):
 
 class DuckDB:
     """A DuckDB database, open in this process: ``path``, or one in memory. ``secrets`` are made, ``{name: {parameter:
-    value}}``, then ``sql`` (a file) is run. ``provider`` gives one of its catalogs, for a ``Server`` to ``add``."""
+    value}}``, then ``sql`` (a file) is run. ``provider`` gives one of its catalogs, for a ``Server`` to ``add``.
+
+    ``lockdown``: once ``sql`` has run, no files, extensions or setting changes; in memory, no local file system."""
 
     def __init__(
         self,
@@ -27,9 +29,10 @@ class DuckDB:
         read_only: bool = False,
         sql: str | os.PathLike[str] | None = None,
         secrets: dict[str, dict[str, str]] | None = None,
+        lockdown: bool = False,
     ) -> None:
         given = [(name, list(params.items())) for name, params in (secrets or {}).items()]
-        self._core = _core.DuckDb(path, read_only, sql, given)
+        self._core = _core.DuckDb(path, read_only, sql, given, lockdown)
 
     def provider(self, catalog: str | None = None, *, grants: Grants) -> Provider:
         """``catalog``: one attached to it; without, the database itself."""

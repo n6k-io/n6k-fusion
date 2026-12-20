@@ -12,6 +12,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use mysql_async::{Opts, OptsBuilder, Pool};
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo};
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::write::{Output, Plan};
@@ -35,9 +36,19 @@ pub struct MySqlDatabase {
 
 impl MySqlDatabase {
     /// Connects to the server at `url`, and opens `tables` (`(database, table)`) or all the user may see.
-    pub async fn connect(url: &str, tables: Option<Vec<(String, String)>>) -> Result<Self, String> {
+    /// Outside `block`, at the addresses its host resolves to now: later connections do not resolve it again.
+    pub async fn connect(
+        url: &str,
+        tables: Option<Vec<(String, String)>>,
+        block: &BlockNetworks,
+    ) -> Result<Self, String> {
         let opts = Opts::from_url(url).map_err(|_| "its URL is not one MySQL takes".to_owned())?;
-        let pool = Pool::new(OptsBuilder::from_opts(opts).setup(vec![SETUP]));
+        let mut builder = OptsBuilder::from_opts(opts.clone()).setup(vec![SETUP]);
+        if !block.is_empty() {
+            let found = block.resolve(opts.ip_or_hostname(), opts.tcp_port()).await?;
+            builder = builder.resolved_ips(Some(found.iter().map(|addr| addr.ip()).collect::<Vec<_>>()));
+        }
+        let pool = Pool::new(builder);
         let is_all = tables.is_none();
         let (opened, missing) = Self::open(pool, tables).await?;
         if is_all && opened.tables.is_empty() {

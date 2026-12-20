@@ -1,10 +1,11 @@
 //! Which of the upstream's tables are served, and how they are read again.
 
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::run;
 
-use crate::upstream::{InPostgres, open, open_all, try_open};
+use crate::upstream::{InPostgres, open, open_all, try_open, try_open_blocking};
 
 fn names(database: &dyn Database) -> Vec<String> {
     database.tables().into_iter().map(|t| format!("{}.{}", t.schema, t.name)).collect()
@@ -105,5 +106,17 @@ fn database_of_any_name() {
         postgres.admin.execute(&format!("CREATE DATABASE \"{name}\""), &[]).await.unwrap();
         assert_eq!(names(&*open(name, 5432, &[]).await), [""; 0]);
         postgres.admin.execute(&format!("{drop} WITH (FORCE)"), &[]).await.unwrap();
+    });
+}
+
+#[test]
+fn blocked_networks_are_not_reached() {
+    run(async {
+        let _held = InPostgres::make(&[]).await;
+        let error = try_open_blocking(&BlockNetworks::sandbox()).await.err().unwrap();
+        assert!(error.contains("blocked network"), "{error}");
+        let elsewhere = BlockNetworks::parse(&["10.0.0.0/8"]).unwrap();
+        let opened = try_open_blocking(&elsewhere).await.unwrap();
+        assert!(!opened.tables().is_empty());
     });
 }

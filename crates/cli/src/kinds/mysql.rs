@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_provider_mysql::MySqlDatabase;
 use serde_yaml_ng::Value;
 use url::Url;
@@ -13,10 +14,11 @@ pub const KIND: Kind = Kind { key: "mysql", known: "mysql", parse };
 #[derive(Clone, Debug, PartialEq)]
 pub struct MySql {
     pub url: String,
+    pub block: BlockNetworks,
 }
 
 fn parse(
-    _: &Reading<'_>,
+    reading: &Reading<'_>,
     _: &str,
     _: Option<&str>,
     value: Value,
@@ -27,7 +29,7 @@ fn parse(
         return Err(format!("{at} must be a mysql:// URL"));
     };
     match Url::parse(&url) {
-        Ok(parsed) if parsed.scheme() == "mysql" => Ok(Arc::new(MySql { url })),
+        Ok(parsed) if parsed.scheme() == "mysql" => Ok(Arc::new(MySql { url, block: reading.block_networks() })),
         Ok(_) => Err(format!("{at}: its URL must start with mysql://")),
         Err(_) => Err(format!("{at}: it is not a URL")),
     }
@@ -36,7 +38,7 @@ fn parse(
 #[async_trait]
 impl Connection for MySql {
     async fn open(&self, _: &str, _: Option<Shared>) -> Result<Opened, String> {
-        let database = MySqlDatabase::connect(&self.url, None).await?;
+        let database = MySqlDatabase::connect(&self.url, None, &self.block).await?;
         Ok(Opened { database: Arc::new(database), watch: Box::new(Still), outage: None })
     }
 

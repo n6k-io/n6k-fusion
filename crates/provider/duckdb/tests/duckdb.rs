@@ -43,3 +43,35 @@ impl Provider for InDuckDb {
 }
 
 n6k_fusion_testing::provider_contract!(InDuckDb);
+
+#[test]
+fn lockdown_takes_files_and_settings_away() {
+    for on_disk in [true, false] {
+        locked_down(on_disk);
+    }
+}
+
+fn locked_down(on_disk: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let outside = directory.path().join("outside.csv");
+    std::fs::write(&outside, "a\n1\n").unwrap();
+    let sql = directory.path().join("boot.sql");
+    std::fs::write(&sql, format!("CREATE TABLE booted AS SELECT * FROM read_csv('{}');", outside.display())).unwrap();
+    let path = directory.path().join("held.duckdb");
+    let settings = Settings { path: on_disk.then_some(path), sql: Some(sql), lockdown: true, ..Default::default() };
+    let db = DuckDb::open(&settings).unwrap();
+    let connection = db.connection().unwrap();
+
+    for refused in [
+        format!("SELECT * FROM read_csv('{}')", outside.display()),
+        format!("ATTACH '{}' AS other", directory.path().join("other.duckdb").display()),
+        format!("COPY booted TO '{}'", directory.path().join("out.csv").display()),
+        "SET enable_external_access = true".to_owned(),
+        "INSTALL httpfs".to_owned(),
+    ] {
+        assert!(connection.execute_batch(&refused).is_err(), "{refused} (on disk: {on_disk})");
+    }
+    connection.execute_batch("INSERT INTO booted VALUES (2); CHECKPOINT;").unwrap();
+    let count: i64 = connection.query_row("SELECT count(*) FROM booted", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 2);
+}

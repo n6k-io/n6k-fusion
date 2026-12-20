@@ -67,3 +67,15 @@ def test_each_type_is_written_and_read_back(
     client.execute(f"ATTACH 'n6k://{server_url}' AS a (TYPE n6k, catalog 'a')")
     assert run_within(client, f"INSERT INTO a.main.t VALUES ({value})") == [(1,)]
     assert run_within(client, f"SELECT v = {value} FROM a.main.t") == [(True,)]
+
+
+def test_lockdown_comes_after_sql(
+    tmp_path: Path, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
+) -> None:
+    outside = tmp_path / "outside.csv"
+    outside.write_text("a\n1\n")
+    boot = tmp_path / "boot.sql"
+    boot.write_text(f"CREATE TABLE booted AS SELECT * FROM read_csv('{outside}');")
+    server.add("a", DuckDB(sql=boot, lockdown=True).provider(grants=EVERYTHING))
+    client.execute(f"ATTACH 'n6k://{server_url}' AS a (TYPE n6k, catalog 'a')")
+    assert run_within(client, "SELECT a FROM a.main.booted") == [(1,)]
