@@ -3808,6 +3808,7 @@ dependencies = [
  "datafusion",
  "datafusion-federation",
  "futures",
+ "ipnet",
  "log",
  "rmpv",
  "serde_json",

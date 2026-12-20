@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 import weakref
+from collections.abc import Sequence
 
 from n6k_fusion import _core
 from n6k_fusion._backend import Backend, why_of
@@ -19,10 +20,12 @@ class N6kRemote:
     for a ``Server`` to ``add``.
 
     ``token`` is what this server says it is there, as a client's ``TOKEN`` is. All clients are the same to the remote:
-    what each may do is for the grants of ``provider``, which can only narrow those the remote has for the token."""
+    what each may do is for the grants of ``provider``, which can only narrow those the remote has for the token.
 
-    def __init__(self, url: str, *, token: str = "") -> None:
-        self._core = _core.Remote(url, token)
+    ``block_networks`` are CIDRs not to connect to, checked on each address the host resolves to."""
+
+    def __init__(self, url: str, *, token: str = "", block_networks: Sequence[str] = ()) -> None:
+        self._core = _core.Remote(url, token, list(block_networks))
         _log.debug("remote %d: %s", self._core.id, url)
         self._backends: weakref.WeakSet[_N6kBackend] = weakref.WeakSet()
         self._lock = threading.Lock()

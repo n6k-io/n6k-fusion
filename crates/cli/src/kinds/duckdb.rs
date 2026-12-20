@@ -24,7 +24,14 @@ fn parse(
     value: Value,
     fields: &mut Fields,
 ) -> Result<Arc<dyn Connection>, String> {
-    let settings = duckdb_of(&fields.at("duckdb"), value, reading.base)?;
+    let at = fields.at("duckdb");
+    let mut settings = duckdb_of(&at, value, reading.base)?;
+    if reading.sandbox {
+        if settings.path.is_some() || settings.sql.is_some() {
+            return Err(format!("{at}: path and sql are local files, which --sandbox refuses"));
+        }
+        settings.lockdown = true;
+    }
     Ok(Arc::new(DuckDb { settings, catalog: None }))
 }
 
@@ -78,6 +85,7 @@ fn duckdb_of(at: &str, value: Value, base: &Path) -> Result<DuckDbSettings, Stri
         read_only,
         sql: fields.text("sql")?.and_then(beside),
         secrets: Vec::new(),
+        lockdown: false,
     };
     if let Some(secrets) = fields.take("secrets") {
         let at = fields.at("secrets");

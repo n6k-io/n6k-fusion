@@ -28,7 +28,13 @@ fn parse(
 ) -> Result<Arc<dyn Connection>, String> {
     let of = fields.at("files");
     let tables = files_of(&of, Fields::new(&of, value)?, reading.base)?;
-    Ok(Arc::new(Files { tables, settings: reading.auth.clone() }))
+    let mut settings = reading.auth.clone();
+    if reading.sandbox {
+        settings.block_local_files = true;
+        settings.env = Some(Default::default());
+    }
+    settings.block_networks = reading.block_networks();
+    Ok(Arc::new(Files { tables, settings }))
 }
 
 #[async_trait]

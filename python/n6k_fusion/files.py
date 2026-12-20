@@ -1,5 +1,5 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import NotRequired, TypedDict
 
 from n6k_fusion import _core
@@ -24,15 +24,26 @@ def _table_of(given: str | os.PathLike[str] | FileTable) -> _Table:
 
 
 class _FilesBackend(Backend):
-    def __init__(self, grants: Grants, s3: Mapping[str, str] | None, dropbox: Mapping[str, str] | None) -> None:
+    def __init__(
+        self,
+        grants: Grants,
+        s3: Mapping[str, str] | None,
+        dropbox: Mapping[str, str] | None,
+        block_local_files: bool,
+        block_networks: Sequence[str],
+        env: Mapping[str, str] | None,
+    ) -> None:
         super().__init__(grants)
         self.paths: dict[tuple[str, str], _Table] = {}
         self.s3 = None if s3 is None else dict(s3)
         self.dropbox = None if dropbox is None else dict(dropbox)
+        self.block_local_files = block_local_files
+        self.block_networks = list(block_networks)
+        self.env = None if env is None else dict(env)
 
     def open(self) -> _core.Database:
         tables = [(*of, *table) for of, table in self.paths.items()]
-        return _core.open_files(tables, self.s3, self.dropbox)
+        return _core.open_files(tables, self.s3, self.dropbox, self.block_local_files, self.block_networks, self.env)
 
     def parse_unused_name(self, name: str) -> tuple[str, str]:
         if (of := split_name(name)) in self.paths:
@@ -59,7 +70,11 @@ class Files(Provider):
     its first without; ``columns`` serves those named as the SQL type given, and a value that does not fit it fails the
     read. The first row of a CSV file or a sheet names its columns, and the type of each is of the values found.
 
-    The columns are read when a server opens it, and at each ``sync``. The files are found for each read."""
+    The columns are read when a server opens it, and at each ``sync``. The files are found for each read.
+
+    ``block_local_files`` refuses paths on the server's disk, and does not read ``~/.aws``. ``block_networks`` are
+    CIDRs not to connect to, checked on each address a host resolves to and on each redirect. ``env`` is read in place
+    of the environment for the ``AWS_`` and ``DROPBOX_`` variables."""
 
     _backend: _FilesBackend
 
@@ -70,8 +85,11 @@ class Files(Provider):
         grants: Grants,
         s3: Mapping[str, str] | None = None,
         dropbox: Mapping[str, str] | None = None,
+        block_local_files: bool = False,
+        block_networks: Sequence[str] = (),
+        env: Mapping[str, str] | None = None,
     ) -> None:
-        backend = _FilesBackend(grants, s3, dropbox)
+        backend = _FilesBackend(grants, s3, dropbox, block_local_files, block_networks, env)
         for name, table in tables.items():
             backend.paths[backend.parse_unused_name(name)] = _table_of(table)
         super().__init__(backend)

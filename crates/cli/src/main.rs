@@ -109,6 +109,10 @@ struct Flags {
     #[arg(long)]
     check: bool,
 
+    /// For a connections.yml that is not trusted: no local files, no internal networks, no environment variables
+    #[arg(long, env = "N6K_FUSION_SANDBOX")]
+    sandbox: bool,
+
     /// Log more
     #[arg(long, env = "N6K_FUSION_DEBUG")]
     debug: bool,
@@ -401,7 +405,7 @@ async fn bound(addr: Option<&str>) -> Result<TcpListener, String> {
 }
 
 async fn inspect(connections: PathBuf, perms_template: bool) -> Result<(), String> {
-    let connections = config::load_connections(&connections)?;
+    let connections = config::load_connections(&connections, false)?;
     let (described, problems) = match perms_template {
         true => catalogs::perms_template(&connections).await,
         false => catalogs::described(&connections).await,
@@ -423,7 +427,7 @@ async fn oidc(command: OidcCommand, env_file: PathBuf) -> Result<(), String> {
             login::signed_in(&issuer, &signed_in.tokens.access_token, oidc_audience.as_deref(), None).await?
         }
         OidcCommand::Perms { issuer, client, oidc_audience, connections, perms } => {
-            let config = config::load(&connections, &perms)?;
+            let config = config::load(&connections, &perms, false)?;
             let token = login::saved_token(&issuer.oidc_issuer_url, &client.oidc_client_id, &env_file).await?;
             login::signed_in(&issuer.oidc_issuer_url, &token, oidc_audience.as_deref(), Some(&config)).await?
         }
@@ -471,7 +475,7 @@ async fn run(flags: Flags) -> Result<(), String> {
     let (Some(connections), Some(perms)) = (&flags.connections, &flags.perms) else {
         unreachable!("clap requires them without a command");
     };
-    let config = config::load(connections, perms)?;
+    let config = config::load(connections, perms, flags.sandbox)?;
     let names: Vec<String> = config.keys().cloned().collect();
     let (ready, opened) = tokio::join!(auth.ready(), catalogs::open_all(config, knows_clients));
     let opened = match (ready, opened) {

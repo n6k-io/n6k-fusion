@@ -10,6 +10,7 @@ use futures::TryStreamExt;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts};
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::types::Type;
 use n6k_fusion_core::write::{Output, Plan};
 use n6k_fusion_provider_mysql::MySqlDatabase;
@@ -37,7 +38,7 @@ async fn made(sql: &str, tables: &[&str]) -> (Conn, MySqlDatabase, MutexGuard<'s
     admin.query_drop(reset).await.unwrap();
     admin.query_drop(sql).await.unwrap();
     let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
-    (admin, MySqlDatabase::connect(&url(), Some(tables)).await.unwrap(), alone)
+    (admin, MySqlDatabase::connect(&url(), Some(tables), &BlockNetworks::default()).await.unwrap(), alone)
 }
 
 struct InMySql {
@@ -168,5 +169,16 @@ fn a_full_join_is_left_to_the_server() {
         };
         assert!(database.can_run(&join(JoinType::Left)));
         assert!(!database.can_run(&join(JoinType::Full)));
+    });
+}
+
+#[test]
+fn blocked_networks_are_not_reached() {
+    run(async {
+        let (_admin, _made, _alone) = made("CREATE TABLE main.t (id BIGINT PRIMARY KEY)", &["t"]).await;
+        let error = MySqlDatabase::connect(&url(), None, &BlockNetworks::sandbox()).await.err().unwrap();
+        assert!(error.contains("blocked network"), "{error}");
+        let elsewhere = BlockNetworks::parse(&["10.0.0.0/8"]).unwrap();
+        MySqlDatabase::connect(&url(), None, &elsewhere).await.unwrap();
     });
 }

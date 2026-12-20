@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use n6k_fusion_core::database::Database;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_provider_postgres::PostgresDatabase;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET};
@@ -44,11 +45,16 @@ pub async fn open_all(user: &str) -> Arc<PostgresDatabase> {
 
 pub async fn try_open(user: &str, tables: Option<&[&str]>) -> Result<PostgresDatabase, String> {
     let tables = tables.map(|tables| tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect());
-    PostgresDatabase::connect(params(user, DATABASE, PORT), tables).await
+    PostgresDatabase::connect(params(user, DATABASE, PORT), tables, &BlockNetworks::default()).await
+}
+
+pub async fn try_open_blocking(block: &BlockNetworks) -> Result<PostgresDatabase, String> {
+    let user = std::env::var("USER").unwrap();
+    PostgresDatabase::connect(params(&user, DATABASE, PORT), None, block).await
 }
 
 async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<PostgresDatabase> {
-    Arc::new(PostgresDatabase::connect(params(user, database, port), tables).await.unwrap())
+    Arc::new(PostgresDatabase::connect(params(user, database, port), tables, &BlockNetworks::default()).await.unwrap())
 }
 
 fn params(user: &str, database: &str, port: u16) -> HashMap<String, String> {

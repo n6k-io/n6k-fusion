@@ -26,8 +26,15 @@ pub trait Remote: Debug + Send + Sync + 'static {
     async fn list(&self, prefix: &Path, deep: bool) -> Result<(Vec<ObjectMeta>, Vec<Path>)>;
 }
 
+/// With its causes, which reqwest does not display: a blocked network is one.
 pub fn generic<E: std::error::Error + Send + Sync + 'static>(store: &'static str, error: E) -> Error {
-    Error::Generic { store, source: Box::new(error) }
+    let mut said = error.to_string();
+    let mut cause = error.source();
+    while let Some(of) = cause {
+        said = format!("{said}: {of}");
+        cause = of.source();
+    }
+    Error::Generic { store, source: said.into() }
 }
 
 #[derive(Debug)]

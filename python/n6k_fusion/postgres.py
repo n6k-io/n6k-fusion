@@ -7,13 +7,20 @@ from n6k_fusion.provider import Provider
 
 
 class _PostgresBackend(Backend):
-    def __init__(self, grants: Grants, params: dict[str, str], tables: list[tuple[str, str]] | None) -> None:
+    def __init__(
+        self,
+        grants: Grants,
+        params: dict[str, str],
+        tables: list[tuple[str, str]] | None,
+        block_networks: list[str],
+    ) -> None:
         super().__init__(grants)
         self.params = params
         self.tables = tables
+        self.block_networks = block_networks
 
     def open(self) -> _core.Database:
-        return _core.open_postgres(self.params, self.tables)
+        return _core.open_postgres(self.params, self.tables, self.block_networks)
 
 
 class Postgres(Provider):
@@ -21,7 +28,9 @@ class Postgres(Provider):
     tables and views ``user`` may read, of which there must be one, but no partition of another. Those are found when a server opens it and at each
     ``sync``, so a grant of ``"*"`` then shows a table made since.
     Connects once added to a server, on a thread. Each client transaction that reads or
-    writes it has a connection of its own; a read outside one uses a shared pool."""
+    writes it has a connection of its own; a read outside one uses a shared pool.
+
+    ``block_networks`` are CIDRs not to connect to, checked on each address ``host`` resolves to when it connects."""
 
     def __init__(
         self,
@@ -34,6 +43,7 @@ class Postgres(Provider):
         password: str = "",
         port: int = 5432,
         sslmode: str = "verify-full",
+        block_networks: Sequence[str] = (),
     ) -> None:
         if isinstance(tables, str):
             raise TypeError(f"tables is a list of names, not {tables!r}")
@@ -41,7 +51,7 @@ class Postgres(Provider):
         params = {"host": host, "port": str(port), "user": user, "db": database, "sslmode": sslmode}
         if password:
             params["pass"] = password
-        super().__init__(_PostgresBackend(grants, params, names))
+        super().__init__(_PostgresBackend(grants, params, names, list(block_networks)))
 
     def sync(self) -> None:
         """Takes up changes to its tables, such as an ``ALTER TABLE``, wherever it is served. Attached clients are told,

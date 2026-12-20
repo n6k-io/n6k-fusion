@@ -156,3 +156,24 @@ def test_table_over_the_memory_limit_streams(tmp_path: Path, web: Any) -> None:
         client.close()
     finally:
         del web.servers[n]
+
+
+def test_local_files_are_blocked(tmp_path: Path, server: Server) -> None:
+    write(tmp_path / "e.parquet", tenant=[1])
+    with pytest.raises(ValueError, match="main.events.*local files are blocked"):
+        server.add("d", Files({"main.events": tmp_path / "e.parquet"}, grants=EVERYTHING, block_local_files=True))
+        wait_until_open(server)
+
+
+def test_blocked_networks_are_not_reached(server: Server) -> None:
+    files = Files({"main.events": "http://127.0.0.1:1/e.parquet"}, grants=EVERYTHING, block_networks=["127.0.0.0/8"])
+    with pytest.raises(ValueError, match="main.events.*blocked network"):
+        server.add("d", files)
+        wait_until_open(server)
+
+
+def test_dropbox_credentials_come_from_env_when_given(server: Server) -> None:
+    files = Files({"main.events": "dropbox:///e.parquet"}, grants=EVERYTHING, env={})
+    with pytest.raises(ValueError, match="main.events.*there are no Dropbox credentials"):
+        server.add("d", files)
+        wait_until_open(server)

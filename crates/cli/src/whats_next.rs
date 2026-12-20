@@ -187,7 +187,7 @@ async fn next(mut flags: Flags) -> Result<Step, String> {
     if flags.connections.is_none() {
         return Ok(saved("N6K_FUSION_CONNECTIONS", &connections));
     }
-    let (_, problems) = catalogs::described(&config::load_connections(&connections)?).await;
+    let (_, problems) = catalogs::described(&config::load_connections(&connections, flags.sandbox)?).await;
     if !problems.is_empty() {
         return Ok(fix(&problems.join("\n")));
     }

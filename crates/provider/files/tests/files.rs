@@ -562,3 +562,73 @@ fn files_are_read_from_dropbox() {
         assert!(error.contains("no files"), "{error}");
     });
 }
+
+fn blocking() -> Settings {
+    Settings {
+        block_local_files: true,
+        block_networks: n6k_fusion_core::net::BlockNetworks::sandbox(),
+        env: Some(Default::default()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn local_files_are_blocked() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        write(&directory.path().join("items.parquet"), &[row(1, "ann", 1.5, "x")]);
+        let at = directory.path().display();
+        for path in [format!("{at}/items.parquet"), format!("{at}/*.parquet"), format!("file://{at}/items.parquet")] {
+            let spec = TableSpec::new("main", "t", path.clone());
+            let error = FilesDatabase::open(blocking(), vec![spec]).await.err().unwrap_or_else(|| panic!("{path}"));
+            assert!(error.contains("local files are blocked"), "{path}: {error}");
+        }
+    });
+}
+
+#[test]
+fn blocked_networks_are_not_reached() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        write(&directory.path().join("items.parquet"), &[row(1, "ann", 1.5, "x")]);
+        let at = http_server(directory.path().to_owned()).await;
+        let port = at.rsplit(':').next().unwrap();
+        for path in [format!("{at}/items.parquet?key=k"), format!("http://localhost:{port}/items.parquet?key=k")] {
+            let spec = TableSpec::new("main", "t", path.clone());
+            let error = FilesDatabase::open(blocking(), vec![spec]).await.err().unwrap_or_else(|| panic!("{path}"));
+            assert!(error.contains("blocked network"), "{path}: {error}");
+        }
+    });
+}
+
+#[test]
+fn redirects_into_blocked_networks_are_not_followed() {
+    use axum::response::Redirect;
+
+    run(async {
+        let router = axum::Router::new().route(
+            "/items.parquet",
+            axum::routing::get(|| async { Redirect::temporary("http://[::1]:1/items.parquet") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirecting = format!("http://{}/items.parquet", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let settings = Settings {
+            block_networks: n6k_fusion_core::net::BlockNetworks::parse(&["::1/128"]).unwrap(),
+            ..Default::default()
+        };
+        let spec = TableSpec::new("main", "t", redirecting.clone());
+        let error = FilesDatabase::open(settings, vec![spec]).await.err().unwrap_or_else(|| panic!("{redirecting}"));
+        assert!(error.contains("blocked network"), "{error}");
+    });
+}
+
+#[test]
+fn dropbox_credentials_come_from_env_when_given() {
+    run(async {
+        let spec = TableSpec::new("main", "t", "dropbox:///none.csv");
+        let error = FilesDatabase::open(blocking(), vec![spec]).await.err().unwrap();
+        assert!(error.contains("there are no Dropbox credentials"), "{error}");
+    });
+}

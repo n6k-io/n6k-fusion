@@ -24,6 +24,7 @@ use crate::types::{Described, PRIVILEGES, Tables, describe};
 pub use crate::watch::{CHANNEL, Changes, TRIGGER, WatchError};
 use crate::write::Writer;
 use n6k_fusion_core::database::{Commits, Database, Problems, TableInfo, Unservable};
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_core::split;
 use n6k_fusion_core::transaction::Transaction as Part;
@@ -48,8 +49,9 @@ impl PostgresDatabase {
     pub async fn connect(
         params: HashMap<String, String>,
         tables: Option<Vec<(String, String)>>,
+        block: &BlockNetworks,
     ) -> Result<Self, String> {
-        let connector = Arc::new(Connector::connect(params).await.map_err(|e| e.to_string())?);
+        let connector = Arc::new(Connector::connect(params, block).await.map_err(|e| e.to_string())?);
         let is_all = tables.is_none();
         let (opened, missing) = Self::open(connector, tables).await?;
         if is_all && opened.tables.is_empty() {

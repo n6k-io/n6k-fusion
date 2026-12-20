@@ -29,25 +29,25 @@ pub struct Catalog {
 
 pub type Config = BTreeMap<String, Catalog>;
 
-pub fn load(connections: &Path, perms: &Path) -> Result<Config, String> {
+pub fn load(connections: &Path, perms: &Path, sandbox: bool) -> Result<Config, String> {
     let (connections_text, perms_text) = (read(connections)?, read(perms)?);
     let mut problems = checked(connections, Which::Connections, &connections_text);
     problems.extend(checked(perms, Which::Perms, &perms_text));
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
-    let connected = connected(connections, &connections_text)?;
+    let connected = connected(connections, &connections_text, sandbox)?;
     let granted = perms::parse(&perms_text).map_err(|e| format!("{}: {e}", perms.display()))?;
     joined(connected, granted)
 }
 
-pub fn load_connections(connections: &Path) -> Result<BTreeMap<String, Connected>, String> {
+pub fn load_connections(connections: &Path, sandbox: bool) -> Result<BTreeMap<String, Connected>, String> {
     let text = read(connections)?;
     let problems = checked(connections, Which::Connections, &text);
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
-    connected(connections, &text)
+    connected(connections, &text, sandbox)
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -58,9 +58,11 @@ fn checked(path: &Path, which: Which, text: &str) -> Vec<String> {
     schema::problems(which, text).into_iter().map(|p| format!("{}: {p}", path.display())).collect()
 }
 
-fn connected(path: &Path, text: &str) -> Result<BTreeMap<String, Connected>, String> {
+/// Under `sandbox`, no environment variable is read.
+fn connected(path: &Path, text: &str, sandbox: bool) -> Result<BTreeMap<String, Connected>, String> {
     let base = path.parent().unwrap_or(Path::new(""));
-    connections::parse(text, base, &|name| std::env::var(name).ok()).map_err(|e| format!("{}: {e}", path.display()))
+    let lookup = |name: &str| if sandbox { None } else { std::env::var(name).ok() };
+    connections::parse(text, base, &lookup, sandbox).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn joined(
@@ -89,7 +91,7 @@ mod tests {
     fn a_catalog_is_in_both_files() {
         let connections = "catalogs: { a: { files: { t: t.parquet } }, b: { files: { t: t.parquet } } }";
         let perms = "catalogs: { b: { tables: { t: { select: true } } }, c: { tables: { t: { select: true } } } }";
-        let connections = connections::parse(connections, Path::new(""), &|_| None).unwrap();
+        let connections = connections::parse(connections, Path::new(""), &|_| None, false).unwrap();
         let error = joined(connections, perms::parse(perms).unwrap()).err().unwrap();
         assert_eq!(error, "a has a connection and no perms; c has perms and no connection");
     }

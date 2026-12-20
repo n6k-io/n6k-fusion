@@ -9,6 +9,7 @@ use n6k_fusion_core::database::{Database, Problems};
 use n6k_fusion_core::datafusion_common::ScalarValue;
 use n6k_fusion_core::grants::{GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::types::Columns;
 use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
@@ -279,13 +280,15 @@ impl PyProvided {
 
 /// Connects now; `params` are the Postgres `Connector`'s. `tables`: `(schema, table)`s, or `None` for all.
 #[pyfunction]
-#[pyo3(signature = (params, tables))]
+#[pyo3(signature = (params, tables, block_networks))]
 fn open_postgres(
     py: Python<'_>,
     params: HashMap<String, String>,
     tables: Option<Vec<(String, String)>>,
+    block_networks: Vec<String>,
 ) -> PyResult<PyDatabase> {
-    block_on_open(py, PostgresDatabase::connect(params, tables)).map(PyDatabase::of)
+    let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+    block_on_open(py, async move { PostgresDatabase::connect(params, tables, &block).await }).map(PyDatabase::of)
 }
 
 /// A DuckDB database, open in this process; each of its catalogs is opened on its own.
@@ -296,15 +299,16 @@ struct PyDuckDb(Arc<DuckDb>);
 impl PyDuckDb {
     /// `secrets`: `(name, [(parameter, value)])`s.
     #[new]
-    #[pyo3(signature = (path, read_only, sql, secrets))]
+    #[pyo3(signature = (path, read_only, sql, secrets, lockdown))]
     fn new(
         py: Python<'_>,
         path: Option<PathBuf>,
         read_only: bool,
         sql: Option<PathBuf>,
         secrets: Vec<(String, Vec<(String, String)>)>,
+        lockdown: bool,
     ) -> PyResult<Self> {
-        let settings = DuckDbSettings { path, read_only, sql, secrets };
+        let settings = DuckDbSettings { path, read_only, sql, secrets, lockdown };
         py.detach(|| DuckDb::open(&settings)).map(Self).map_err(PyValueError::new_err)
     }
 
@@ -325,8 +329,9 @@ struct PyRemote {
 #[pymethods]
 impl PyRemote {
     #[new]
-    fn new(url: &str, token: &str) -> PyResult<Self> {
-        let remote = Remote::new(WebSocket::new(url).map_err(PyValueError::new_err)?, token);
+    fn new(url: &str, token: &str, block_networks: Vec<String>) -> PyResult<Self> {
+        let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+        let remote = Remote::new(WebSocket::new(url).map_err(PyValueError::new_err)?.blocking(block), token);
         let _runtime = pyo3_async_runtimes::tokio::get_runtime().enter();
         let listener = Arc::new(Listener::new(&remote));
         Ok(Self { remote, listener })
@@ -383,13 +388,17 @@ fn settings_of<const N: usize>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (tables, s3=None, dropbox=None))]
+#[pyo3(signature = (tables, s3, dropbox, block_local_files, block_networks, env))]
 fn open_files(
     py: Python<'_>,
     tables: Vec<FileTable>,
     s3: Option<HashMap<String, String>>,
     dropbox: Option<HashMap<String, String>>,
+    block_local_files: bool,
+    block_networks: Vec<String>,
+    env: Option<HashMap<String, String>>,
 ) -> PyResult<PyDatabase> {
+    let block_networks = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
     let tables = tables.into_iter().map(table_spec).collect::<PyResult<_>>()?;
     let keys = ["profile", "region", "endpoint", "access_key_id", "secret_access_key", "session_token"];
     let [profile, region, endpoint, access_key_id, secret_access_key, session_token] = settings_of("s3", s3, keys)?;
@@ -397,7 +406,8 @@ fn open_files(
     let keys = ["app_key", "app_secret", "refresh_token", "access_token"];
     let [app_key, app_secret, refresh_token, access_token] = settings_of("dropbox", dropbox, keys)?;
     let dropbox = DropboxSettings { app_key, app_secret, refresh_token, access_token };
-    block_on_open(py, FilesDatabase::open(Settings { s3, dropbox }, tables)).map(PyDatabase::of)
+    let settings = Settings { s3, dropbox, block_local_files, block_networks, env };
+    block_on_open(py, FilesDatabase::open(settings, tables)).map(PyDatabase::of)
 }
 
 /// A database whose tables `scan(schema, table, columns, filters)` computes; `insert`, `update`, `delete`

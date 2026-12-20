@@ -22,7 +22,17 @@ pub struct Settings {
     pub sql: Option<PathBuf>,
     /// Each by its name: its parameters, such as `type` and `key_id`.
     pub secrets: Vec<(String, Vec<(String, String)>)>,
+    /// After its secrets and `sql`: no files, no extensions, no changing settings.
+    pub lockdown: bool,
 }
+
+/// As duckdb-virtual-catalog's `vcatbridge_lockdown`, in its order: `temp_directory` refuses changes once external
+/// access is off, and `enable_external_access` resolves attached paths through the local file system.
+const LOCKDOWN: &str = "SET temp_directory = '';
+SET autoload_known_extensions = false;
+SET autoinstall_known_extensions = false;
+SET allow_community_extensions = false;
+SET enable_external_access = false;";
 
 pub struct DuckDb {
     connection: Mutex<Connection>,
@@ -45,6 +55,16 @@ impl DuckDb {
         if let Some(path) = &settings.sql {
             let sql = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             connection.execute_batch(&sql).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        if settings.lockdown {
+            connection.execute_batch(LOCKDOWN).map_err(|e| format!("lockdown: {e}"))?;
+            // A database in a file checkpoints through the local file system: disabled, the checkpoint is fatal.
+            if settings.path.is_none() {
+                connection
+                    .execute_batch("SET disabled_filesystems = 'LocalFileSystem'")
+                    .map_err(|e| format!("lockdown: {e}"))?;
+            }
+            connection.execute_batch("SET lock_configuration = true").map_err(|e| format!("lockdown: {e}"))?;
         }
         Ok(Arc::new(Self { connection: Mutex::new(connection), read_only: settings.read_only }))
     }

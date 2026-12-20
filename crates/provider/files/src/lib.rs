@@ -1,6 +1,7 @@
 //! A database whose tables are files, only read.
 
 mod dropbox;
+mod guard;
 mod http;
 mod origin;
 mod read;

@@ -11,7 +11,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RANGE};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 
-use crate::origin::DropboxSettings;
+use crate::origin::Settings;
 use crate::remote::{Remote, generic};
 
 const NAME: &str = "Dropbox";
@@ -24,8 +24,9 @@ pub enum DropboxAuth {
 
 impl DropboxAuth {
     /// Each setting the block does not give is taken from its `DROPBOX_` environment variable.
-    pub fn of(given: &DropboxSettings) -> Result<Self, String> {
-        let take = |given: &Option<String>, variable: &str| given.clone().or_else(|| std::env::var(variable).ok());
+    pub fn of(settings: &Settings) -> Result<Self, String> {
+        let given = &settings.dropbox;
+        let take = |given: &Option<String>, variable: &str| given.clone().or_else(|| settings.var(variable));
         let refresh_token = take(&given.refresh_token, "DROPBOX_REFRESH_TOKEN");
         let app_key = take(&given.app_key, "DROPBOX_APP_KEY");
         let app_secret = take(&given.app_secret, "DROPBOX_APP_SECRET");
@@ -54,8 +55,8 @@ pub struct Dropbox {
 }
 
 impl Dropbox {
-    pub fn new(auth: DropboxAuth) -> Self {
-        Self { client: Client::new(), auth, token: Mutex::new(None) }
+    pub fn new(auth: DropboxAuth, client: Client) -> Self {
+        Self { client, auth, token: Mutex::new(None) }
     }
 
     async fn token(&self) -> Result<String> {

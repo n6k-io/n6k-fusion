@@ -8,6 +8,7 @@ pub mod fence;
 pub mod functions;
 pub mod grants;
 pub mod memory;
+pub mod net;
 pub mod outage;
 pub mod single;
 pub mod split;

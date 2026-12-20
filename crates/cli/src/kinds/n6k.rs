@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use serde_yaml_ng::Value;
 use tokio::time::sleep;
@@ -19,16 +20,24 @@ pub struct N6k {
     pub url: String,
     pub token: String,
     pub catalog: String,
+    pub block: BlockNetworks,
+}
+
+impl N6k {
+    fn remote(&self) -> Result<Arc<Remote>, String> {
+        Ok(Remote::new(WebSocket::new(&self.url)?.blocking(self.block.clone()), &self.token))
+    }
 }
 
 fn parse(
-    _: &Reading<'_>,
+    reading: &Reading<'_>,
     _: &str,
     name: Option<&str>,
     value: Value,
     fields: &mut Fields,
 ) -> Result<Arc<dyn Connection>, String> {
-    Ok(Arc::new(n6k_of(name, &fields.at("n6k"), value)?))
+    let n6k = n6k_of(name, &fields.at("n6k"), value)?;
+    Ok(Arc::new(N6k { block: reading.block_networks(), ..n6k }))
 }
 
 #[async_trait]
@@ -36,7 +45,7 @@ impl Connection for N6k {
     async fn open(&self, _: &str, shared: Option<Shared>) -> Result<Opened, String> {
         let remote = match shared.and_then(|shared| shared.downcast::<Remote>().ok()) {
             Some(remote) => remote,
-            None => Remote::new(WebSocket::new(&self.url)?, &self.token),
+            None => self.remote()?,
         };
         let listener = Listener::new(&remote);
         listener.add(&self.catalog).await.map_err(|e| e.to_string())?;
@@ -47,7 +56,7 @@ impl Connection for N6k {
     }
 
     async fn share(&self) -> Result<Option<Shared>, String> {
-        Ok(Some(Remote::new(WebSocket::new(&self.url)?, &self.token)))
+        Ok(Some(self.remote()?))
     }
 
     fn of(self: Arc<Self>, source: &str, of: Option<&str>) -> Result<Arc<dyn Connection>, String> {
@@ -103,5 +112,6 @@ fn n6k_of(name: Option<&str>, at: &str, value: Value) -> Result<N6k, String> {
         }
     };
     WebSocket::new(&url).map_err(|e| format!("{at}: {e}"))?;
-    Ok(N6k { url, token: token.unwrap_or_default(), catalog: catalog.or(name.map(str::to_owned)).unwrap_or_default() })
+    let catalog = catalog.or(name.map(str::to_owned)).unwrap_or_default();
+    Ok(N6k { url, token: token.unwrap_or_default(), catalog, block: BlockNetworks::default() })
 }
