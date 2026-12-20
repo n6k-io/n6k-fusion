@@ -1,8 +1,6 @@
 pub mod connection;
 pub mod error;
 pub mod event;
-pub mod extension;
-pub mod frame;
 pub mod idle;
 mod like;
 mod plan;
@@ -17,4 +15,5 @@ mod statement;
 pub mod stream;
 pub mod types;
 
+pub use n6k_fusion_protocol::{extension, frame};
 pub use stream::QueuedFrame;

@@ -11,7 +11,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use futures::{StreamExt, stream};
 use n6k_fusion_core::database::{Answer, Param, RpcFunction};
-use n6k_fusion_crossing::frame::{Header, OP_RPC_SCALAR};
+use n6k_fusion_protocol::frame::{Header, OP_RPC_SCALAR};
 use rmpv::Value;
 
 use crate::client::{Lent, Remote, RemoteError, Reply};
@@ -140,7 +140,7 @@ impl RpcFunction for Call {
 
 #[cfg(test)]
 mod tests {
-    use n6k_fusion_crossing::frame::map;
+    use n6k_fusion_protocol::frame::map;
 
     use super::*;
 

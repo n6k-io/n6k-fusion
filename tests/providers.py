@@ -179,7 +179,7 @@ class OfN6k:
 
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         remote, n = Server(), len(self.remotes)
-        remote.add("remote", self.held.make(rows), grants=EVERYTHING)
+        remote.add("remote", self.held.make(rows))
         self.remotes[n] = remote
         return N6kRemote(f"n6k://127.0.0.1:{self.start_server_once()}/{n}").provider("remote", grants=EVERYTHING)
 

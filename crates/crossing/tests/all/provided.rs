@@ -36,7 +36,8 @@ fn select_filter(server: &Served, name: &str, table: &str) -> Option<String> {
     Some(grant.filter().map_or("all".to_owned(), ToString::to_string))
 }
 
-/// Served by `first` as `a`, under `inner`, and what that serves by `second` as `b`, under `outer`.
+/// Served by `first` as `a`, its provider granting `inner`, and what that serves by `second` as `b`, its provider granting
+/// `outer`.
 struct Chain {
     provided: Provided,
     first: Arc<Served>,
@@ -46,13 +47,14 @@ struct Chain {
 
 fn chain(inner: Option<&str>, outer: Option<&str>) -> Chain {
     let (first, second) = (server(), server());
-    let provided = Provided::new(Vec::new(), true);
+    let provided = Provided::new(select(inner), false);
     let entry = add_entry(&first, "a");
     let again = provided.served_from(&entry);
+    again.set_grants(select(outer), None).unwrap();
     assert!(again.source().is_none());
-    assert!(provided.serve(&first, "a", &entry, database(), Some(select(inner))).unwrap());
+    assert!(provided.serve(&first, "a", &entry, database()).unwrap());
     let source = again.source().unwrap();
-    assert!(again.serve(&second, "b", &add_entry(&second, "b"), source, Some(select(outer))).unwrap());
+    assert!(again.serve(&second, "b", &add_entry(&second, "b"), source).unwrap());
     Chain { provided, first, second, again }
 }
 
@@ -66,11 +68,9 @@ fn change_reaches_every_server() {
     assert!(select_filter(&second, "b", "items").unwrap().contains("id = Int64(5)"));
     assert_eq!(select_filter(&first, "a", "hidden"), None);
     assert_eq!(select_filter(&second, "b", "hidden"), None);
-    provided.set_grants_of(&first, "a", select(None)).unwrap();
-    assert_eq!(select_filter(&second, "b", "items").unwrap(), "id = Int64(5) AND id < Int64(9)");
 }
 
-/// The view fits the provider and the first server, but not the grants of the second.
+/// The view fits the provider, but not the grants of what serves it again.
 #[test]
 fn change_that_does_not_fit_one_server_changes_none() {
     let Chain { provided, first, second, again: _again } = chain(None, Some("id < 9"));
@@ -79,7 +79,7 @@ fn change_that_does_not_fit_one_server_changes_none() {
     let add =
         |sql| provided.add_view(view(sql), Some(vec![GrantSpec::new("main", "v", "select", None)]), Some(&current));
     let error = add("SELECT name FROM items").unwrap_err();
-    assert!(error.starts_with("b: main.v"), "{error}");
+    assert!(error.starts_with("main.v"), "{error}");
     assert_eq!((select_filter(&first, "a", "v"), select_filter(&second, "b", "v")), (None, None));
     add("SELECT id FROM items").unwrap();
     assert_eq!(select_filter(&first, "a", "v").unwrap(), "all");
@@ -117,9 +117,9 @@ fn one_removed_before_it_is_open_is_not_served() {
     let entry = add_entry(&server, "a");
     provided.remove(&server, "a").unwrap();
     let later = add_entry(&server, "a");
-    assert!(!provided.serve(&server, "a", &entry, database(), None).unwrap());
+    assert!(!provided.serve(&server, "a", &entry, database()).unwrap());
     assert!(provided.database().is_none());
-    assert!(provided.serve(&server, "a", &later, database(), None).unwrap());
+    assert!(provided.serve(&server, "a", &later, database()).unwrap());
 }
 
 #[test]

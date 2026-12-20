@@ -9,7 +9,7 @@ mod transaction;
 mod types;
 mod write;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ use n6k_fusion_core::transaction::Transaction as Part;
 use n6k_fusion_core::types::{ColumnError, Columns, Float, Type};
 use n6k_fusion_core::write::typed;
 use n6k_fusion_core::write::{Output, Plan};
-use n6k_fusion_crossing::frame::*;
+use n6k_fusion_protocol::frame::*;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
 use crate::client::{Opened, Socket};
@@ -49,6 +49,8 @@ use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
 use rmpv::Value;
 
 const VERBS: [&str; 4] = ["select", "insert", "update", "delete"];
+/// As `SUPPORTS` names it.
+const GRANTED: &str = "crossing.Granted";
 
 pub struct N6kDatabase {
     remote: Arc<Remote>,
@@ -58,6 +60,8 @@ pub struct N6kDatabase {
     calls: Calls,
     /// Whether the remote reads a LIKE's `compat_escape`.
     escapes: bool,
+    /// Whether the remote reads `crossing.Granted`.
+    granted: bool,
     rpcs: Vec<(String, String, Arc<Rpc>)>,
     unservable: Vec<Unservable>,
 }
@@ -79,7 +83,7 @@ impl N6kDatabase {
                 return Err(RemoteError::Unexpected(error.to_string()));
             }
         };
-        let Listed { tables, columns, calls, rpcs, unservable } = listed;
+        let Listed { tables, columns, calls, granted, rpcs, unservable } = listed;
         let rpcs = rpcs.into_iter().map(|(schema, name, params)| {
             let function = rpc::Call::new(remote, catalog, &schema, &name, &params);
             (schema, name, Arc::new(Rpc { params, function: Arc::new(function) }))
@@ -87,7 +91,7 @@ impl N6kDatabase {
         let rpcs = rpcs.collect();
         let escapes = opened.capabilities.iter().any(|c| c == COMPAT_ESCAPE);
         let (remote, catalog) = (Arc::clone(remote), catalog.to_owned());
-        Ok(Self { remote, catalog, tables, columns, calls, escapes, rpcs, unservable })
+        Ok(Self { remote, catalog, tables, columns, calls, escapes, granted, rpcs, unservable })
     }
 
     pub fn outage(&self) -> Arc<Outage> {
@@ -96,7 +100,10 @@ impl N6kDatabase {
 
     async fn read(&self, transaction: Arc<Transaction>, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
         let schema = Arc::new(plan.schema().as_arrow().clone());
-        let rows = match (plan::read_statement(&plan, &self.columns, &self.calls, self.escapes), split::scan(&plan)) {
+        let rows = match (
+            plan::read_statement(&plan, &self.columns, &self.calls, self.escapes, self.granted),
+            split::scan(&plan),
+        ) {
             (Ok(written), _) => answer(transaction.read(written).await?, &schema)?,
             (Err(_), Some((scan, visible))) => self.scan(transaction, scan, visible).await?,
             (Err(error), _) => return Err(error),
@@ -125,7 +132,7 @@ impl N6kDatabase {
         let readable = table.readable();
         let visible = visible.map(|v| typed(v, &readable)).transpose()?;
         let sent = |names: &[String], visible: Option<&Expr>| {
-            let mut writer = Writer::new(&self.columns, &self.calls, self.escapes);
+            let mut writer = Writer::new(&self.columns, &self.calls, self.escapes, self.granted);
             let relation = writer.read(name, columns, names, visible)?;
             writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
         };
@@ -218,6 +225,8 @@ struct Listed {
     tables: Vec<TableInfo>,
     columns: Tables,
     calls: Calls,
+    /// Whether the remote reads `crossing.Granted`.
+    granted: bool,
     rpcs: Vec<(String, String, Vec<Param>)>,
     unservable: Vec<Unservable>,
 }
@@ -274,8 +283,31 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
         columns.insert((schema, name), served);
     }
     let mut calls = Calls::new();
-    if opened.capabilities.iter().any(|c| c == "has_function") {
-        for (name, args) in functions::calls() {
+    let mut granted = false;
+    if opened.capabilities.iter().any(|c| c == CAP_SUPPORTS) {
+        let all = functions::calls();
+        let mut names: Vec<&str> = all.iter().map(|(_, substrait, _)| *substrait).collect();
+        names.sort_unstable();
+        names.dedup();
+        let ask = vec![("functions", strings(&names)), ("relations", strings(&[GRANTED]))];
+        let (answers, _) = socket.request(opened.ns, OP_SUPPORTS, ask, free).await?;
+        let said = |key: &str| -> Result<Vec<bool>, RemoteError> {
+            let each = answers.iter().find_map(|h| h.get(key)?.as_array().cloned()).unwrap_or_default();
+            each.iter()
+                .map(Value::as_bool)
+                .collect::<Option<_>>()
+                .ok_or_else(|| RemoteError::unexpected(format!("{key} that are not all answers")))
+        };
+        let supported: HashSet<&str> =
+            names.iter().zip(said("functions")?).filter(|(_, yes)| *yes).map(|(name, _)| *name).collect();
+        calls.extend(
+            all.into_iter()
+                .filter(|(_, substrait, _)| supported.contains(substrait))
+                .map(|(name, _, args)| (name.to_owned(), args)),
+        );
+        granted = said("relations")?.first() == Some(&true);
+    } else if opened.capabilities.iter().any(|c| c == "has_function") {
+        for (name, _, args) in functions::calls() {
             let ask =
                 vec![("name", name.into()), ("args", strings(&args.iter().map(Type::to_string).collect::<Vec<_>>()))];
             let (answers, _) = socket.request(opened.ns, OP_HAS_FUNCTION, ask, free).await?;
@@ -298,7 +330,7 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
             }
         }
     }
-    Ok(Listed { tables, columns, calls, rpcs, unservable })
+    Ok(Listed { tables, columns, calls, granted, rpcs, unservable })
 }
 
 #[async_trait]
@@ -318,7 +350,8 @@ impl Database for N6kDatabase {
     }
 
     fn can_run(&self, read: &LogicalPlan) -> bool {
-        split::scan(read).is_some() || plan::read_statement(read, &self.columns, &self.calls, self.escapes).is_ok()
+        split::scan(read).is_some()
+            || plan::read_statement(read, &self.columns, &self.calls, self.escapes, self.granted).is_ok()
     }
 
     /// One that has none refuses what would need them itself: the protocol does not say which do.

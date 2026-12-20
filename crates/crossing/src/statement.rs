@@ -365,7 +365,7 @@ impl Statement {
                 let columns = source.as_ref().map(|(_, schema)| schema);
                 let state = session.context.state();
                 let reader = Reader::new(plan, &state, None);
-                let (action, condition) = write.action(&table, columns, &reader).await?;
+                let (action, condition) = plan::action(&write, &table, columns, &reader).await?;
                 let returning = write.returning();
                 let mut write = granted_write(&*database, write.schema, write.table, action, condition);
                 (write.continues, write.more, write.returning) = (part.0, part.1, returning);

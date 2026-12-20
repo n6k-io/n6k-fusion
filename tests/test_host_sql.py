@@ -25,7 +25,8 @@ READ = {"select": True}
 
 async def serving(provider: n6k_fusion.Provider, verbs: dict[str, bool] = ALL, **options: Any) -> Server:
     server = Server(**options)
-    server.add("d", provider, grants={"main.items": verbs})
+    provider.set_grants({"main.items": verbs})
+    server.add("d", provider)
     await server.wait_until_open()
     return server
 
@@ -123,7 +124,8 @@ async def test_context_is_what_grants_and_callbacks_read() -> None:
     database = PythonDatabase()
     database.table("main.items", items, returns=held.schema, cache=False)
     server = Server()
-    server.add("d", database, grants={"main.items": {"select": "owner = $sub"}})
+    database.set_grants({"main.items": {"select": "owner = $sub"}})
+    server.add("d", database)
     server.add("other", python_database("main.t", pa.table({"a": [1]})), include="$sub = 'bob'")
     await server.wait_until_open()
     async with server.session({"sub": "ann"}) as s:
@@ -282,7 +284,9 @@ async def test_cancel_during_commit_lets_it_end(provider: Provider) -> None:
 
 def test_a_client_sums_integers_past_bigint(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:
     big = 2**63 - 2
-    server.add("d", python_database("main.items", pa.table({"id": [big, big - 1, 3]})), grants={"main.items": READ})
+    provided = python_database("main.items", pa.table({"id": [big, big - 1, 3]}))
+    provided.set_grants({"main.items": READ})
+    server.add("d", provided)
     client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k, catalog 'd')")
     assert run_within(client, "SELECT sum(id) FROM d.main.items") == [(2 * big + 2,)]
 
@@ -355,7 +359,9 @@ async def test_a_call_never_sees_a_hidden_row_in_duckdb(tmp_path: Path, conditio
 def test_a_client_call_never_sees_a_hidden_row(
     provider: Provider, server: Server, server_url: str, client: duckdb.DuckDBPyConnection, condition: str
 ) -> None:
-    server.add("d", provider.make(HELD), grants={"main.items": {"select": "cat = 'y'"}})
+    provided = provider.make(HELD)
+    provided.set_grants({"main.items": {"select": "cat = 'y'"}})
+    server.add("d", provided)
     client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k, catalog 'd')")
     found = run_within(client, f"SELECT id FROM d.main.items WHERE {condition} ORDER BY id")
     assert found == FAILING_ON_THE_HIDDEN[condition]

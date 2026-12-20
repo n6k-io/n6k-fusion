@@ -184,8 +184,7 @@ impl PyProvided {
         viewed.map(|(inner, problems)| (PyDatabase { inner }, problems)).map_err(PyValueError::new_err)
     }
 
-    /// Opens `entry`, which `server` lists as `name`, with `database`, under `grants` too. `False` if it has been removed.
-    #[pyo3(signature = (server, name, entry, database, grants))]
+    /// Opens `entry`, which `server` lists as `name`, with `database`. `False` if it has been removed.
     fn serve(
         &self,
         py: Python<'_>,
@@ -193,11 +192,9 @@ impl PyProvided {
         name: &str,
         entry: &PyEntry,
         database: &PyDatabase,
-        grants: Option<Grants>,
     ) -> PyResult<bool> {
         let (served, entry, database) = (&server.served, &entry.0, Arc::clone(&database.inner));
-        let grants = grants.map(specs);
-        py.detach(|| self.0.serve(served, name, entry, database, grants)).map_err(PyValueError::new_err)
+        py.detach(|| self.0.serve(served, name, entry, database)).map_err(PyValueError::new_err)
     }
 
     /// Stops `server` serving this as `name`, and whatever serves that again. The server's id and the name of each.
@@ -225,18 +222,6 @@ impl PyProvided {
     ) -> PyResult<ProblemsByServedName> {
         let (grants, database) = (specs(grants), database.map(|d| &d.inner));
         py.detach(|| self.0.set_grants(grants, database)).map_err(PyValueError::new_err)
-    }
-
-    /// Those `server` has of its own for this as `name`.
-    fn set_grants_of(
-        &self,
-        py: Python<'_>,
-        server: &PyServer,
-        name: &str,
-        grants: Grants,
-    ) -> PyResult<ProblemsByServedName> {
-        let (served, grants) = (&server.served, specs(grants));
-        py.detach(|| self.0.set_grants_of(served, name, grants)).map_err(PyValueError::new_err)
     }
 
     /// With `grants` too, those of `added`, which `database` now has.

@@ -12,6 +12,9 @@ def test_constants_match_protocol() -> None:
     for name, value in _core.FRAME_TYPES.items():
         assert value == getattr(protocol, f"FT_{name}"), name
     for name, value in _core.OPS.items():
+        # n6k's own protocol has no SUPPORTS: it is fusion's alone.
+        if name == "SUPPORTS":
+            continue
         assert value == getattr(protocol, f"OP_{name}"), name
 
 

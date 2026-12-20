@@ -4,6 +4,8 @@ use super::*;
 use n6k_fusion_core::functions;
 use n6k_fusion_core::types::{Type, UNSUPPORTED_NAME};
 
+use crate::reader::RELATIONS;
+
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
 fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
     map(vec![
@@ -47,6 +49,11 @@ fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
     ])
 }
 
+/// As a type a client names: such a column is held as its text, and what it may be given to is checked where it is.
+fn type_of(name: &str) -> Result<Type, <Type as std::str::FromStr>::Err> {
+    if name == UNSUPPORTED_NAME { Ok(Type::Text) } else { name.parse() }
+}
+
 fn verb_of(op: i64) -> Option<&'static str> {
     Some(match op {
         OP_CATALOG_LIST => "list databases",
@@ -54,6 +61,7 @@ fn verb_of(op: i64) -> Option<&'static str> {
         OP_TABLES_LIST => "list tables",
         OP_TABLE_SCHEMA => "describe",
         OP_HAS_FUNCTION => "has function",
+        OP_SUPPORTS => "supports",
         OP_RPC_SCALAR => "call",
         _ => return None,
     })
@@ -305,9 +313,7 @@ impl Connection {
                             "the args of HAS_FUNCTION are not all types",
                         )];
                     }
-                    // Such a column is held as its text: what it may be given to is checked where it is.
-                    let of = |name: &String| if name == UNSUPPORTED_NAME { Ok(Type::Text) } else { name.parse() };
-                    let types = args.iter().map(of).collect::<Result<Vec<Type>, _>>();
+                    let types = args.iter().map(|a| type_of(a)).collect::<Result<Vec<Type>, _>>();
                     let exists = types.is_ok_and(|types| functions::has_function(name, &types));
                     vec![encode(
                         vec![
@@ -321,6 +327,26 @@ impl Connection {
                 }
                 _ => vec![err(id, ns, "InvalidInputException", "HAS_FUNCTION needs a function name")],
             },
+            Some(OP_SUPPORTS) => {
+                let functions = header.get("functions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+                let Some(functions) = functions.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+                    return vec![err(id, ns, "InvalidInputException", "the functions of SUPPORTS are not all names")];
+                };
+                let relations = header.strings("relations");
+                let types = header.strings("types");
+                let answers = |each: Vec<bool>| Value::Array(each.into_iter().map(Value::from).collect());
+                vec![encode(
+                    vec![
+                        ("t", FT_RESP_END.into()),
+                        ("id", id.into()),
+                        ("ns", ns.into()),
+                        ("relations", answers(relations.iter().map(|r| RELATIONS.contains(&r.as_str())).collect())),
+                        ("functions", answers(functions.into_iter().map(functions::has_substrait).collect())),
+                        ("types", answers(types.iter().map(|t| type_of(t).is_ok()).collect())),
+                    ],
+                    &[],
+                )]
+            }
             op => vec![err(
                 id,
                 ns,

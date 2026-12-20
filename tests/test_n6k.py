@@ -196,7 +196,7 @@ def url(request: pytest.FixtureRequest, hosts: Callable[[Server], str]) -> str:
         remote: OfDuckDB = request.getfixturevalue("of_duckdb")
         return remote.serve()
     server = Server()
-    server.add("src", Kept().functions, grants=EVERYTHING)
+    server.add("src", Kept().functions)
     return hosts(server)
 
 
@@ -257,7 +257,7 @@ QUERIES = [
 
 @pytest.fixture
 def remote(url: str, server: Server, host: str) -> duckdb.DuckDBPyConnection:
-    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING))
     return connect(host, "ann/1")
 
 
@@ -285,8 +285,10 @@ def test_rows_a_grant_hides(url: str, server: Server, host: str, hosts: Callable
     """Whatever of it the remote can run, and though some means another thing there."""
     direct = Server()
     grants: dict[str, dict[str, Any]] = {"main.items": {"select": select}}
-    direct.add("d", functions(), grants=grants)
-    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING), grants=grants)
+    provided = functions()
+    provided.set_grants(grants)
+    direct.add("d", provided)
+    server.add("d", N6kRemote(url).provider("src", grants=grants))
     clients = [connect(host, "ann/1"), connect(hosts(direct).removeprefix("n6k://"), "ann/1")]
     for sql in (
         "SELECT * FROM d.items ORDER BY id",
@@ -301,8 +303,8 @@ def test_rows_a_grant_hides(url: str, server: Server, host: str, hosts: Callable
 def test_work_goes_to_the_remote(server: Server, host: str, hosts: Callable[[Server], str]) -> None:
     events: list[Event] = []
     remote = Server(on_event=events.append)
-    remote.add("src", functions(), grants=EVERYTHING)
-    server.add("d", N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    remote.add("src", functions())
+    server.add("d", N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     for sql, rows in (
         ("SELECT count(*) FROM d.items", 1),
@@ -375,7 +377,7 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     con.execute(f"INSERT INTO src.types VALUES (2{', NULL' * len(TYPES)})")
     as_text = ", ".join(f"{column}::VARCHAR AS {column}" for column in ("e",))
     stored = con.execute(f"SELECT * REPLACE ({as_text}, epoch_us(tz) AS tz) FROM src.types ORDER BY n").fetchall()
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     for i, column in enumerate(TYPES, start=1):
         # Python takes one with a time zone only where `pytz` is.
@@ -392,7 +394,7 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
 
 def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     of_duckdb.con.execute("CREATE TABLE src.bits AS SELECT 1 AS a, 'x'::VARIANT AS v, ['y'::VARIANT] AS l")
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT a, v::VARCHAR, l::VARCHAR FROM d.bits") == [(1, "x", "[y]")]
     for column, named in [("v", "VARIANT"), ("l", r"VARIANT\[\]")]:
@@ -401,7 +403,7 @@ def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Se
 
 
 def read_many(url: str, server: Server, host: str, n: int) -> None:
-    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING))
     rows = run_within(connect(host, "ann/1"), "SELECT id, name FROM d.many", 60)
     assert sorted(rows) == [(i, "x" * 50) for i in range(n)]
 
@@ -411,7 +413,7 @@ def test_large_read_of_fusion(server: Server, host: str, hosts: Callable[[Server
     many = PythonDatabase()
     many.table("many", lambda: pa.table({"id": range(n), "name": ["x" * 50] * n}))
     remote = Server()
-    remote.add("src", many, grants=EVERYTHING)
+    remote.add("src", many)
     read_many(hosts(remote), server, host, n)
 
 
@@ -426,8 +428,7 @@ def test_reads_side_by_side_in_a_transaction(of_duckdb: OfDuckDB, server: Server
     of_duckdb.con.execute("CREATE TABLE src.many AS SELECT i AS id FROM range(100000) t(i)")
     server.add(
         "d",
-        N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING),
-        grants={"*": {"select": "id / 1 >= 0"}, "main.orders": {}},
+        N6kRemote(of_duckdb.serve()).provider("src", grants={"*": {"select": "id / 1 >= 0"}, "main.orders": {}}),
     )
     client = connect(host, "ann/1")
     client.execute("BEGIN")
@@ -481,8 +482,7 @@ def test_writes_do_what_they_do_here(
 ) -> None:
     server.add(
         "d",
-        N6kRemote(url).provider("src", grants=EVERYTHING),
-        grants={"main.items": GRANTED[granted], "main.orders": {"select": True}},
+        N6kRemote(url).provider("src", grants={"main.items": GRANTED[granted], "main.orders": {"select": True}}),
     )
     client = connect(host, "ann/1")
     counted = [run_within(client, sql), local.execute(sql).fetchall()]
@@ -493,7 +493,7 @@ def test_writes_do_what_they_do_here(
 
 @pytest.mark.parametrize("granted", GRANTED)
 def test_returning(url: str, server: Server, host: str, local: duckdb.DuckDBPyConnection, granted: str) -> None:
-    server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING), grants={"main.items": GRANTED[granted]})
+    server.add("d", N6kRemote(url).provider("src", grants={"main.items": GRANTED[granted]}))
     client = connect(host, "ann/1")
     for sql in (
         "INSERT INTO d.items VALUES (6, 'fay', 6.5, 'x') RETURNING id, name",
@@ -504,7 +504,7 @@ def test_returning(url: str, server: Server, host: str, local: duckdb.DuckDBPyCo
 
 
 def test_writes_in_a_transaction(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     stored = "SELECT id, price FROM src.items WHERE id IN (1, 6, 7) ORDER BY id"
     for end, after in (("ROLLBACK", [(1, 1.5)]), ("COMMIT", [(1, 7.0), (6, None)])):
@@ -521,7 +521,7 @@ def test_writes_in_a_transaction(of_duckdb: OfDuckDB, server: Server, host: str)
 def test_table_without_a_key(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     of_duckdb.con.execute("CREATE TABLE src.loose AS SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) t(n, s)")
     grants: Grants = {"main.loose": {**ALL_ROWS, "select": "n / 1 > 0"}}
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=grants)
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=grants))
     client = connect(host, "ann/1")
     assert run_within(client, "UPDATE d.loose SET s = 'c' WHERE n = 1") == [(2,)]
     assert run_within(client, "DELETE FROM d.loose WHERE n = 2") == [(1,)]
@@ -543,7 +543,7 @@ def test_error_of_a_write_does_not_tell_of_a_hidden_row(
 ) -> None:
     of_duckdb.con.execute("CREATE TABLE src.large AS SELECT * FROM (VALUES (1, 1), (2, 9000000000000000000)) t(k, v)")
     grants: dict[str, dict[str, Any]] = {"main.items": ALL_ROWS, "main.large": {"select": "k = 1"}}
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=grants)
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=grants))
     assert run_within(connect(host, "ann/1"), sql) == [(count,)]
 
 
@@ -556,9 +556,9 @@ def test_what_may_fail_is_not_sent_beside_hidden_rows(
     """The remote may try it on a row before it hides it."""
     events: list[Event] = []
     remote = Server(on_event=events.append)
-    remote.add("src", Kept().functions, grants=EVERYTHING)
+    remote.add("src", Kept().functions)
     grants: dict[str, dict[str, Any]] = {"main.items": ALL_ROWS, "main.orders": {"select": "oid < 12"}}
-    server.add("d", N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING), grants=grants)
+    server.add("d", N6kRemote(hosts(remote)).provider("src", grants=grants))
     sql = f"UPDATE d.items SET price = 1 FROM d.orders o WHERE o.item = d.items.id AND {condition}"
     assert run_within(connect(host, "ann/1"), sql) == [(1,)]
     assert_eventually_equals(lambda: [("src.main.orders" in e.tables) for e in events if e.verb == "update"], [sent])
@@ -569,7 +569,7 @@ def test_writes_of_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None
     con.execute("CREATE TYPE src.mood AS ENUM ('sad', 'it''s')")
     con.execute(f"CREATE TABLE src.types (n INTEGER, {', '.join(f'{c} {t}' for c, (t, _) in TYPES.items())})")
     grants: Grants = {"main.types": {**ALL_ROWS, "update": "n / 1 > 0"}}
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=grants)
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=grants))
     client = connect(host, "ann/1")
     for n, column in enumerate(TYPES, start=1):
         if column in NO_CONSTANTS:
@@ -592,8 +592,9 @@ def watched(hosts: Callable[[Server], str], server: Server) -> Callable[..., tup
         kept = Kept()
         events: list[Event] = []
         remote = Server(on_event=events.append)
-        remote.add("src", kept.functions, grants={"main.items": theirs})
-        server.add("d", N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING), grants={"main.items": ours})
+        kept.functions.set_grants({"main.items": theirs})
+        remote.add("src", kept.functions)
+        server.add("d", N6kRemote(hosts(remote)).provider("src", grants={"main.items": ours}))
         return kept, events
 
     return watched
@@ -672,8 +673,8 @@ def test_rpc(server: Server, host: str, hosts: Callable[[Server], str]) -> None:
 
     functions, remote = PythonDatabase(), Server()
     functions.rpc("main.scaled", scaled, returns=SCALED)
-    remote.add("src", functions, grants=EVERYTHING)
-    server.add("d", N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING), grants={"*": {"call": True}})
+    remote.add("src", functions)
+    server.add("d", N6kRemote(hosts(remote)).provider("src", grants={"*": {"call": True}}))
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT * FROM d.scaled(2)") == [(0, 0.0), (1, 2.0)]
     assert run_within(client, "SELECT * FROM d.scaled(2, factor := 10.0)") == [(0, 0.0), (1, 10.0)]
@@ -688,7 +689,7 @@ SCALED = pa.schema([("i", pa.int64()), ("v", pa.float64())])
 
 def test_rpc_of_duckdb(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     of_duckdb.con.execute("CREATE MACRO src.more(a, b := 2) AS TABLE SELECT a + b AS n, a = 1 AS one, uuid() AS u")
-    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT n, one FROM d.more(1)") == [(3, True)]
     assert run_within(client, "SELECT n, typeof(u) FROM d.more(1, b := 5)") == [(6, "UUID")]
@@ -781,12 +782,14 @@ def test_token(hosts: Callable[[Server], str], server: Server, host: str, caplog
         return {"sub": "fusion"}
 
     remote = Server()
-    remote.add("src", functions(), grants={"main.items": {"select": "id = 1 AND $sub = 'fusion'"}})
+    provided = functions()
+    provided.set_grants({"main.items": {"select": "id = 1 AND $sub = 'fusion'"}})
+    remote.add("src", provided)
     url = hosts(Hosted(remote, authenticate=authenticate))  # type: ignore[arg-type]
-    server.add("d", N6kRemote(url, token="s3cret").provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(url, token="s3cret").provider("src", grants=EVERYTHING))
     assert run_within(connect(host, "ann/1"), "SELECT id FROM d.items") == [(1,)]
     with pytest.raises(ValueError, match="<token> is no one") as refused:
-        server.add("e", N6kRemote(url, token="wr0ng").provider("src", grants=EVERYTHING), grants=EVERYTHING)
+        server.add("e", N6kRemote(url, token="wr0ng").provider("src", grants=EVERYTHING))
         wait_until_open(server)
     assert "wr0ng" not in str(refused.value) + caplog.text
 
@@ -796,11 +799,11 @@ def test_what_cannot_be_connected_to(url: str, server: Server) -> None:
         with pytest.raises(ValueError, match="n6k url"):
             N6kRemote(bad)
     with pytest.raises(ValueError, match="cannot be reached"):
-        server.add("d", N6kRemote("n6k://127.0.0.1:1").provider("src", grants=EVERYTHING), grants=EVERYTHING)
+        server.add("d", N6kRemote("n6k://127.0.0.1:1").provider("src", grants=EVERYTHING))
         wait_until_open(server)
     server.remove("d")
     with pytest.raises(ValueError, match="nope"):
-        server.add("d", N6kRemote(url).provider("nope", grants=EVERYTHING), grants=EVERYTHING)
+        server.add("d", N6kRemote(url).provider("nope", grants=EVERYTHING))
         wait_until_open(server)
 
 
@@ -819,7 +822,7 @@ def test_lost_connection(
 ) -> None:
     caplog.set_level(logging.DEBUG, "n6k_fusion")
     cut = through(url)
-    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     count = "SELECT count(*) FROM d.items"
     assert run_within(client, count) == [(5,)]
@@ -846,7 +849,7 @@ def test_commit_elsewhere_when_a_remote_it_read_is_lost(
 ) -> None:
     caplog.set_level(logging.DEBUG, "n6k_fusion.remote")
     cut = through(url)
-    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
     add_postgres(server, "pg", public__users=ALL_ROWS)
     client = connect(host, "ann/1")
     client.execute(f"ATTACH 'n6k://{host}/ann/1' AS pg (TYPE n6k)")
@@ -862,13 +865,13 @@ def test_remote_changes_are_heard(
     server: Server, host: str, hosts: Callable[[Server], str], caplog: pytest.LogCaptureFixture
 ) -> None:
     functions, remote = Kept().functions, Server()
-    remote.add("src", functions, grants=EVERYTHING)
-    server.add("d", N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    remote.add("src", functions)
+    server.add("d", N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     assert tables(client) == ["items", "orders"]
     functions.table("main.more", lambda: DATA["items"])
     assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
-    remote.set_grants("src", {"main.items": {"select": "id = 1"}})
+    functions.set_grants({"main.items": {"select": "id = 1"}})
     assert_eventually_equals(lambda: tables(client), ["items"])
     assert run_within(client, "SELECT id FROM d.items") == [(1,)]
     assert "not serving main.more: it is gone" in caplog.text
@@ -877,7 +880,8 @@ def test_remote_changes_are_heard(
     assert tables(client) == ["items"]
     with pytest.raises(duckdb.Error, match='"d" is unavailable: its remote n6k server says: .*no database named src'):
         run_within(client, "SELECT id FROM d.items")
-    remote.add("src", functions, grants=EVERYTHING)
+    functions.set_grants(EVERYTHING)
+    remote.add("src", functions)
     assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
 
@@ -886,9 +890,9 @@ def test_changes_while_the_remote_is_not_there(
     server: Server, host: str, hosts: Callable[[Server], str], through: Callable[[str], Cut]
 ) -> None:
     functions, remote = Kept().functions, Server()
-    remote.add("src", functions, grants=EVERYTHING)
+    remote.add("src", functions)
     cut = through(hosts(remote))
-    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
     assert tables(client) == ["items", "orders"]
     cut.open = False
@@ -916,9 +920,9 @@ def test_failed_sync_refuses_clients_until_one_succeeds(
     server: Server, host: str, hosts: Callable[[Server], str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     remote = Server()
-    remote.add("src", Kept().functions, grants=EVERYTHING)
+    remote.add("src", Kept().functions)
     provider = N6kRemote(hosts(remote)).provider("src", grants=EVERYTHING)
-    server.add("d", provider, grants=EVERYTHING)
+    server.add("d", provider)
     count = "SELECT count(*) FROM d.items"
     client = connect(host, "ann/1")
     assert run_within(client, count) == [(5,)]
@@ -932,42 +936,24 @@ def test_failed_sync_refuses_clients_until_one_succeeds(
             provider.sync()  # type: ignore[attr-defined]
     with pytest.raises(duckdb.Error, match="d: RuntimeError: broken"):
         run_within(client, count)
-    with pytest.raises(ValueError, match="broken"):
-        server.set_grants("d", EVERYTHING)
     provider.sync()  # type: ignore[attr-defined]
     assert run_within(client, count) == [(5,)]
 
 
-def test_sync_that_waits_holds_up_no_one(url: str, server: Server, host: str, through: Callable[[str], Cut]) -> None:
-    cut = through(url)
-    provider = N6kRemote(cut.url).provider("src", grants=EVERYTHING)
-    server.add("d", provider, grants=EVERYTHING)
-    wait_until_open(server)
-    cut.flows.clear()
-    syncing = threading.Thread(target=provider.sync, daemon=True)  # type: ignore[attr-defined]
-    syncing.start()
-    assert cut.held.wait(5)
-    began = time.monotonic()
-    server.set_grants("d", {"main.items": {"select": True}})
-    assert time.monotonic() - began < 1 and syncing.is_alive()
-    cut.flows.set()
-    syncing.join(timeout=10)
-    assert not syncing.is_alive()
-    assert tables(connect(host, "ann/1")) == ["items"]
-
-
 def test_through_a_server(url: str, server: Server, host: str) -> None:
     inner = Server()
-    inner.add("a", N6kRemote(url).provider("src", grants=EVERYTHING), grants={"main.items": {"select": "cat = 'x'"}})
-    server.add("d", inner.provider("a"), grants={"*": {"select": "id > 1"}})
+    inner.add("a", N6kRemote(url).provider("src", grants={"main.items": {"select": "cat = 'x'"}}))
+    through = inner.provider("a")
+    through.set_grants({"*": {"select": "id > 1"}})
+    server.add("d", through)
     assert run_within(connect(host, "ann/1"), "SELECT id FROM d.items") == [(3,)]
 
 
 def test_connections_end_with_it(server: Server, hosts: Callable[[Server], str]) -> None:
     remote = Server()
-    remote.add("src", functions(), grants=EVERYTHING)
+    remote.add("src", functions())
     n6k = N6kRemote(hosts(remote))
-    server.add("d", n6k.provider("src", grants=EVERYTHING), grants=EVERYTHING)
+    server.add("d", n6k.provider("src", grants=EVERYTHING))
     wait_until_open(server)
     listening = [t for t in threading.enumerate() if getattr(t, "_target", None) is _listen]
     assert listening

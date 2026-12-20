@@ -102,13 +102,16 @@ def test_everything_is_for_a_view_too(provider: Provider, server: Server, host: 
     made = provider.make(ROWS)
     made.set_grants({"*": {"select": "id > 1", "insert": True}})
     made.add_view("main.v", "SELECT id FROM main.items")
-    server.add("d", made, grants={"*": {"select": "id < 4"}})
+    made.set_grants({"*": {"select": "id > 1 AND id < 4"}})
+    server.add("d", made)
     assert ids(connect(host, "ann/1"), "d.main.v") == [2, 3]
 
 
 def test_over_what_another_server_grants(provider: Provider, server: Server, host: str) -> None:
     inner = Server()
-    inner.add("a", provider.make(ROWS), grants={"main.items": {"select": "name = $sub"}})
+    provided = provider.make(ROWS)
+    provided.set_grants({"main.items": {"select": "name = $sub"}})
+    inner.add("a", provided)
     made = inner.provider("a")
     made.view("main.v")(lambda: "SELECT id, name FROM main.items")
     made.add_view("main.closed", "SELECT id FROM main.items")
@@ -119,13 +122,13 @@ def test_over_what_another_server_grants(provider: Provider, server: Server, hos
         made.view("main.secrets")(lambda: "SELECT * FROM main.hidden")
     with pytest.raises(ValueError, match="main.secrets.*hidden"):
         made.add_view("main.secrets", "SELECT * FROM main.hidden", grants={"select": True})
-    inner.set_grants("a", {"main.items": {"select": "name = 'bob'"}})
+    provided.set_grants({"main.items": {"select": "name = 'bob'"}})
     assert ids(client, "d.main.v") == [2]
-    inner.set_grants("a", {"main.hidden": {"select": True}})
+    provided.set_grants({"main.hidden": {"select": True}})
     assert_eventually_equals(lambda: tables(client), ["hidden", "v"])
     with pytest.raises(duckdb.Error, match='"d.main.v" cannot be served'):
         ids(client, "d.main.v")
-    inner.set_grants("a", READ)
+    provided.set_grants(READ)
     assert_eventually_equals(lambda: tables(client), ["items", "v"])
 
 
@@ -142,7 +145,8 @@ def test_view_of_a_view_of_another_server(provider: Provider, server: Server, ho
 def test_client_is_held_to_its_own_functions(provider: Provider, server: Server, host: str) -> None:
     made = provider.make(ROWS)
     made.view("main.v")(lambda: "SELECT id, reverse(name) AS back FROM main.items")
-    server.add("d", made, grants={"main.v": {"select": True}})
+    made.set_grants({"main.v": {"select": True}})
+    server.add("d", made)
     client = connect(host, "ann/1")
     assert run_within(client, "SELECT back FROM d.main.v WHERE id = 2") == [("bob",)]
     with pytest.raises(duckdb.Error):
@@ -441,12 +445,8 @@ def test_grants_can_be_taken_back_while_a_view_does_not_fit(reset_postgres: None
     with held.connect() as conn:
         conn.execute("ALTER TABLE main.items RENAME COLUMN name TO who")
     made.sync()  # type: ignore[attr-defined]
-    server.set_grants("d", {"main.items": {"select": True}})
+    made.set_grants({"main.items": {"select": True}})
     assert_eventually_equals(lambda: tables(client), ["items"])
-    made.set_grants({"main.hidden": {"select": True}})
-    assert tables(client) == ["items"]
-    with pytest.raises(duckdb.Error, match='"d.main.items" cannot be served'):
-        ids(client, "d.main.items")
     with pytest.raises(ValueError, match="main.v"):
         made.set_grants({"main.v": {"select": True}})
 

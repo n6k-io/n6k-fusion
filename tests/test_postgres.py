@@ -32,14 +32,14 @@ def test_grant_for_missing_table_fails_at_opening(reset_postgres: None, server: 
 def test_unreachable_server_fails_at_opening(server: Server) -> None:
     bad = Postgres(host=PG["host"], port=1, user=PG["user"], database=PG["database"], sslmode="disable", grants={})
     with pytest.raises(ValueError, match=r"cannot connect to postgres \(sslmode=disable\)"):
-        server.add("pg", bad, grants={})
+        server.add("pg", bad)
         wait_until_open(server)
 
 
 def test_why_a_connection_fails_is_told(reset_postgres: None, server: Server) -> None:
     bad = Postgres(host=PG["host"], user=PG["user"], database="n6k_nowhere", sslmode="disable", grants={})
     with pytest.raises(ValueError, match='database "n6k_nowhere" does not exist'):
-        server.add("pg", bad, grants={})
+        server.add("pg", bad)
         wait_until_open(server)
 
 

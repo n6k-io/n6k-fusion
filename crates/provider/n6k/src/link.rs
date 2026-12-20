@@ -9,11 +9,11 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
 use n6k_fusion_core::write::Rows;
-use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::stream::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, PlanFrame, frame_rows, slice_stream, split_payload, stream_credit,
     stream_data_frames, stream_end, stream_payload,
 };
+use n6k_fusion_protocol::frame::*;
 use rmpv::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 

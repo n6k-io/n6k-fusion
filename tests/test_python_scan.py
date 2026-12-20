@@ -8,7 +8,7 @@ import n6k_fusion
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from helpers import EVERYTHING, assert_eventually_equals, connect, run_within, wait_until_open
+from helpers import assert_eventually_equals, connect, run_within, wait_until_open
 from n6k_fusion import Filter, PythonDatabase, Rows, Server
 
 PEOPLE = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
@@ -18,7 +18,7 @@ Scans = list[tuple[list[str], list[Filter]]]
 
 
 def served(server: Server, database: PythonDatabase, host: str, path: str = "ann/1") -> duckdb.DuckDBPyConnection:
-    server.add("d", database, grants=EVERYTHING)
+    server.add("d", database)
     wait_until_open(server)
     return connect(host, path)
 

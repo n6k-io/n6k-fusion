@@ -52,8 +52,8 @@ class _PythonBackend(Backend):
 
 class PythonDatabase(Provider):
     """Tables and RPCs made from Python functions. Attached clients are told of one added where it is served already, if
-    the grants of the server, where it has any, are for it. One that those do not fit is not added. Tables may be replaced
-    and removed too, also by the function of an RPC.
+    its grants are for it. One that those do not fit is not added. Tables may be replaced and removed too, also by the
+    function of an RPC.
 
     A function returns a dict of columns, each a list or a numpy array, or an Arrow table of any library (pyarrow, Polars,
     …). ``returns`` says what the columns are: ``{"id": int, "price": "DECIMAL(18,2)"}``, or an Arrow schema. A type is

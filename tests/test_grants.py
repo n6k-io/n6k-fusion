@@ -30,7 +30,8 @@ def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) ->
         database = PythonDatabase()
         database.table("main.items", lambda: ROWS, primary_keys=["id"], on_insert=recorder)
         database.table("main.hidden", lambda: ROWS)
-        server.add("g", database, grants=grants)
+        database.set_grants(grants)
+        server.add("g", database)
         client.execute(f"ATTACH 'n6k://{server_url}' AS g (TYPE n6k)")
         return recorder
 
@@ -70,5 +71,6 @@ def test_bad_grants_fail_at_opening(server: Server, grants: dict[str, dict[str, 
     database = PythonDatabase()
     database.table("main.items", lambda: ROWS)
     with pytest.raises(ValueError, match=message):
-        server.add("g", database, grants=grants)
+        database.set_grants(grants)
+        server.add("g", database)
         wait_until_open(server)

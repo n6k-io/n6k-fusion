@@ -44,7 +44,8 @@ def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) ->
             on_update=hooks.update,
             on_delete=hooks.delete,
         )
-        server.add("w", database, grants=grants or EVERYTHING)
+        database.set_grants(grants or EVERYTHING)
+        server.add("w", database)
         client.execute(f"ATTACH 'n6k://{server_url}' AS w (TYPE n6k)")
         return hooks
 

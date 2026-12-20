@@ -18,7 +18,9 @@ Attach = Callable[..., duckdb.DuckDBPyConnection]
 @pytest.fixture
 def attach(provider: Provider, server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> Attach:
     def attach(rows: list[Row] = ROWS, **grants: bool | str) -> duckdb.DuckDBPyConnection:
-        server.add("d", provider.make(rows), grants={"main.items": grants})
+        provided = provider.make(rows)
+        provided.set_grants({"main.items": grants})
+        server.add("d", provided)
         client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k)")
         return client
 
@@ -79,7 +81,9 @@ def test_update_grant_in_parts(
 ) -> None:
     def allowed(sql: str) -> bool:
         server_name = f"d{next(names)}"
-        server.add(server_name, provider.make(OPEN), grants={"main.items": {"select": True, "update": update}})
+        provided = provider.make(OPEN)
+        provided.set_grants({"main.items": {"select": True, "update": update}})
+        server.add(server_name, provided)
         client = helpers.client()
         client.execute(f"ATTACH 'n6k://{host}' AS d (TYPE n6k, catalog '{server_name}')")
         try:
@@ -98,7 +102,9 @@ def test_update_grant_in_parts(
 
 @pytest.mark.parametrize("provider", ["functions"], indirect=True)
 def test_insert_check(provider: Provider, server: Server, host: str) -> None:
-    server.add("d", provider.make([]), grants={"main.items": {"select": True, "insert": {"check": "price > 0"}}})
+    provided = provider.make([])
+    provided.set_grants({"main.items": {"select": True, "insert": {"check": "price > 0"}}})
+    server.add("d", provided)
     client = connect(host, "ann/1")
     with pytest.raises(duckdb.Error, match="insert policy"):
         run_within(client, "INSERT INTO d.main.items VALUES (1, 'a', 0, 'x')")

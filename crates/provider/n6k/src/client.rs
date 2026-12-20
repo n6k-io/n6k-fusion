@@ -15,7 +15,7 @@ use n6k_fusion_core::error::{ErrorKind, ProviderError};
 use n6k_fusion_core::net::BlockNetworks;
 use n6k_fusion_core::outage::Outage;
 use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
-use n6k_fusion_crossing::frame::*;
+use n6k_fusion_protocol::frame::*;
 use rmpv::Value;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -343,7 +343,7 @@ impl Socket {
                 ("t", FT_OPEN.into()),
                 ("ns", ns.into()),
                 ("catalog", catalog.into()),
-                ("capabilities", strings(&["has_function", "rpc_signatures", COMPAT_ESCAPE])),
+                ("capabilities", strings(&["has_function", "rpc_signatures", CAP_SUPPORTS, COMPAT_ESCAPE])),
             ],
             &[],
         ))?;

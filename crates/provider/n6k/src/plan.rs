@@ -21,9 +21,9 @@ use n6k_fusion_core::unsupported;
 use n6k_fusion_core::write::ROW_ID;
 use n6k_fusion_core::write::typed;
 use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
-use n6k_fusion_crossing::extension::{self, Relation as _, Seam, Slice};
 use n6k_fusion_crossing::types::{cast, constant, said};
 use n6k_fusion_executor_datafusion::functions::undeclared;
+use n6k_fusion_protocol::extension::{self, Relation as _, Seam, Slice};
 use serde_json::{Value as Json, json};
 
 use crate::types::{self, nullable, substrait};
@@ -176,13 +176,17 @@ pub struct Writer<'a> {
     pub calls: &'a Calls,
     /// Whether the remote reads a LIKE's `compat_escape`.
     escapes: bool,
+    /// Whether the remote reads `crossing.Granted`.
+    granted: bool,
+    /// A grant's filter is sent as a plain filter: the remote may run what is over it on a row it drops.
+    pub unfenced: bool,
     /// Those the plan calls: each is declared, and then called by its number.
     functions: Vec<String>,
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(tables: &'a Tables, calls: &'a Calls, escapes: bool) -> Self {
-        Self { tables, calls, escapes, functions: Vec::new() }
+    pub fn new(tables: &'a Tables, calls: &'a Calls, escapes: bool, granted: bool) -> Self {
+        Self { tables, calls, escapes, granted, unfenced: false, functions: Vec::new() }
     }
 
     fn table(&self, scan: &TableScan) -> Result<&'a [types::Column]> {
@@ -414,7 +418,14 @@ impl<'a> Writer<'a> {
             let schema = DFSchema::try_from(columns.arrow().as_ref().clone())?;
             let place = |c: &Column| place_of(&read, &c.name);
             let condition = self.expression(&visible, &Scope { place: Some(&place), schema: &schema })?;
-            relation = filter(relation, condition);
+            // `Granted` is over a read itself, and its condition over the remote's columns.
+            if self.granted && !casts {
+                relation =
+                    Relation { json: extension::Granted { condition }.over(relation.json), width: relation.width };
+            } else {
+                self.unfenced = true;
+                relation = filter(relation, condition);
+            }
             if read.len() > names.len().max(1) {
                 relation = project(relation, (0..names.len().max(1)).map(field).collect());
             }
@@ -851,11 +862,20 @@ pub fn refuse_if_errors_could_reveal_hidden_rows(plan: &LogicalPlan, beside: &[&
     if hides && fails { unsupported("what may fail on a hidden row") } else { Ok(()) }
 }
 
-/// A read, whole; an error if any part of it is not for the remote.
-pub fn read_statement(plan: &LogicalPlan, tables: &Tables, calls: &Calls, escapes: bool) -> Result<Statement> {
-    refuse_if_errors_could_reveal_hidden_rows(plan, &[])?;
-    let mut writer = Writer::new(tables, calls, escapes);
+/// A read, whole; an error if any part of it is not for the remote. `granted`: whether the remote reads
+/// `crossing.Granted`.
+pub fn read_statement(
+    plan: &LogicalPlan,
+    tables: &Tables,
+    calls: &Calls,
+    escapes: bool,
+    granted: bool,
+) -> Result<Statement> {
+    let mut writer = Writer::new(tables, calls, escapes, granted);
     let relation = writer.served_relation(plan)?;
+    if writer.unfenced {
+        refuse_if_errors_could_reveal_hidden_rows(plan, &[])?;
+    }
     writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
 }
 
@@ -875,7 +895,7 @@ mod tests {
         let calls = Calls::from([("~~".to_owned(), vec![Type::Text, Type::Text])]);
         let like = Expr::Like(Like::new(false, Box::new(col("name")), Box::new(lit(pattern)), Some('\\'), false));
         let plan = LogicalPlanBuilder::scan("main.items", table_source(&schema), None)?.filter(like)?.build()?;
-        read_statement(&plan, &tables, &calls, escapes)
+        read_statement(&plan, &tables, &calls, escapes, false)
     }
 
     #[test]

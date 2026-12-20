@@ -17,7 +17,7 @@ SCHEMA = pa.schema([("id", pa.int64()), ("name", pa.string())])
 @pytest.fixture
 def server(database: PythonDatabase) -> Server:
     server = Server(client_memory_limit=16 * MB)
-    server.add("db", database, grants=EVERYTHING)
+    server.add("db", database)
     return server
 
 

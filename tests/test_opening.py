@@ -144,8 +144,6 @@ def test_what_add_can_see_is_refused_there(server: Server, slow: Slow) -> None:
         server.add("d", PythonDatabase())
     with pytest.raises(ValueError, match="include"):
         server.add("e", slow, include="$sub = ")
-    with pytest.raises(ValueError, match="select"):
-        server.add("e", slow, grants={"*": {"select": 3}})  # type: ignore[dict-item]
     assert list(server._databases) == ["db", "d"]
 
 
@@ -171,7 +169,7 @@ def items() -> PythonDatabase:
 def test_server_of_a_server_waits_for_it(server: Server, host: str, slow: Slow) -> None:
     inner = Server()
     inner.add("a", slow)
-    server.add("d", inner.provider("a"), grants=EVERYTHING)
+    server.add("d", inner.provider("a"))
     slow.go.set()
     wait_until_open(server)
     assert ids(connect(host, "ann/1")) == [1]
@@ -181,12 +179,10 @@ def test_server_of_a_server_that_failed(server: Server, slow: Slow) -> None:
     inner = Server()
     slow.fails = "no luck"
     inner.add("a", slow)
-    server.add("d", inner.provider("a"), grants=EVERYTHING)
+    server.add("d", inner.provider("a"))
     slow.go.set()
     with pytest.raises(ValueError, match="d: a: RuntimeError: no luck"):
         wait_until_open(server)
-    with pytest.raises(ValueError, match="a: RuntimeError: no luck"):
-        inner.set_grants("a", {})
 
 
 def test_one_provider_of_two_servers(server: Server, host: str, slow: Slow) -> None:

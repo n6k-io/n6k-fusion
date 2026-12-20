@@ -28,7 +28,8 @@ def owned(server: Server) -> Callable[[Grants], None]:
     def add(grants: Grants) -> None:
         database = PythonDatabase()
         database.table("main.docs", lambda: DOCS)
-        server.add("d", database, grants=grants)
+        database.set_grants(grants)
+        server.add("d", database)
 
     return add
 
@@ -51,7 +52,7 @@ def test_callbacks_see_the_context(server: Server, host: str) -> None:
 
     database = PythonDatabase()
     database.table("main.docs", docs, returns=DOCS.schema, cache=False)
-    server.add("d", database, grants=EVERYTHING)
+    server.add("d", database)
     run_within(connect(host, "ann/1"), "SELECT count(*) FROM d.main.docs")
     assert seen[-1] == {"sub": "ann", "tenant": 1}
 

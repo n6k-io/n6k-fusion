@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use log::debug;
-use n6k_fusion_crossing::frame::{OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED};
+use n6k_fusion_protocol::frame::{OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
