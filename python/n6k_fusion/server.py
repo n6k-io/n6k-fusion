@@ -3,7 +3,7 @@ import inspect
 import logging
 import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 
@@ -14,7 +14,7 @@ from n6k_fusion._backend import Backend, ServingLoop, log_unserved, why_of
 from n6k_fusion._client import Authenticate, Client
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._host_sql import HostSession
-from n6k_fusion._text import TextHandler
+from n6k_fusion._text import TEXT_CAPABILITIES, Methods, OnSession, OnText
 from n6k_fusion.grants import Grants, Specs, specs_of
 from n6k_fusion.provider import Provider
 
@@ -222,7 +222,10 @@ class Server:
         context: dict[str, object] | None = None,
         *,
         authenticate: Authenticate | None = None,
-        text: Mapping[str, TextHandler] | None = None,
+        on_session: OnSession | None = None,
+        on_text: OnText | None = None,
+        on_method: Methods | None = None,
+        capabilities: Iterable[str] | None = None,
     ) -> None:
         """Serves one client, until it leaves. ``context`` is what the host knows of it after its own auth (e.g.
         ``{"sub": ..., "tenant": ...}``): grant filters read it as ``$name``, callbacks as
@@ -234,17 +237,30 @@ class Server:
         none). It may be async, and take its time. ``PermissionError(reason)`` refuses the client, who is told the
         reason; any other error is logged, and the client told only that there was one.
 
-        ``text`` is ``{"mcp": handler}``, ``{"jsonrpc": handler}`` or both, for the text frames the client sends on the
-        same socket. ``await handler(session)`` runs once for a client that offers either, and is cancelled when the
-        client leaves (``TextSession``). Both must be the same handler, which tells their messages apart by method: both
-        are JSON-RPC, and a frame does not say which it is. An error in it is logged, and the client's SQL goes on."""
+        Text frames on the same socket (``TextSession``); each callback may be async, and an error in one is logged
+        while the client's SQL goes on:
+
+        - ``on_session(session)`` runs once for every client, once it is in, and is cancelled when it leaves.
+        - ``on_text(session, frame)`` gets every text frame, in order.
+        - ``on_method`` maps a JSON-RPC method to ``fn(session, params)``; each request runs in a task of its own, and
+          its return is the result. One that raises is answered ``-32603``. A request for a method it lacks is answered
+          ``-32601``, unless there is ``on_text``.
+
+        ``capabilities`` are those of ``mcp`` and ``jsonrpc`` granted to a client that offers them: both if there is a
+        callback, none if not."""
         if context is not None and authenticate is not None:
             raise ValueError("handle takes a context or authenticate, not both")
-        if text is not None and not (text and text.keys() <= {"mcp", "jsonrpc"}):
-            raise ValueError(f"text has a handler for 'mcp', 'jsonrpc' or both, not {sorted(text)}")
-        handlers = list((text or {}).values())
-        if any(handler != handlers[0] for handler in handlers):
-            raise ValueError("text has one handler: a frame does not say whether it is for 'mcp' or 'jsonrpc'")
+        if capabilities is None:
+            given = on_session is not None or on_text is not None or on_method is not None
+            capabilities = TEXT_CAPABILITIES if given else ()
+        granted = frozenset(capabilities)
+        if not granted <= TEXT_CAPABILITIES:
+            raise ValueError(f"capabilities are 'mcp', 'jsonrpc' or both, not {sorted(granted)}")
+        for name, method in (on_method or {}).items():
+            if not isinstance(name, str):
+                raise ValueError(f"on_method is named by str, not {type(name).__name__}")
+            if not callable(method):
+                raise ValueError(f"on_method {name!r} is not callable")
         self._serve_here()
         address = "{}:{}".format(*(websocket.client or ("?", "?")))
         client = Client(
@@ -253,7 +269,10 @@ class Server:
             f"server {self._id}: client {address}",
             context=context or {},
             authenticate=authenticate,
-            text=text or {},
+            on_session=on_session,
+            on_text=on_text,
+            methods=on_method,
+            capabilities=granted,
         )
         await client.run()
 
