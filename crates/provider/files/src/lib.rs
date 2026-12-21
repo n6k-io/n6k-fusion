@@ -4,6 +4,7 @@ mod dropbox;
 mod guard;
 mod http;
 mod origin;
+pub mod probe;
 mod read;
 mod remote;
 mod table;
@@ -106,7 +107,7 @@ impl FilesDatabase {
 
 /// What the Parquet reader decodes is not counted in the client's memory, so a scan reads one file at a time.
 /// Statistics would open every file, a hidden partition's too.
-fn session(origins: &Origins) -> Result<SessionState> {
+pub(crate) fn session(origins: &Origins) -> Result<SessionState> {
     let config = SessionConfig::new().with_target_partitions(1).with_collect_statistics(false);
     let runtime = memory::runtime()?;
     origins.register(&runtime);

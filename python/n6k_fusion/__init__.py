@@ -9,16 +9,18 @@ from n6k_fusion.duckdb import DuckDB
 from n6k_fusion.files import Files
 from n6k_fusion.n6k import N6kRemote
 from n6k_fusion.postgres import Postgres
-from n6k_fusion.provider import Provider
+from n6k_fusion.provider import CheckFailed, Found, Provider
 from n6k_fusion.python import PythonDatabase
 from n6k_fusion.server import Server
 
 __all__ = [
+    "CheckFailed",
     "CustomProvider",
     "DuckDB",
     "Event",
     "Files",
     "Filter",
+    "Found",
     "HostSession",
     "N6kRemote",
     "Postgres",

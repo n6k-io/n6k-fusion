@@ -4,6 +4,7 @@ mod client;
 mod link;
 mod listen;
 mod plan;
+pub mod probe;
 mod rpc;
 mod transaction;
 mod types;

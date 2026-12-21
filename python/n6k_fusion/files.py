@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from typing import NotRequired, TypedDict
 
 from n6k_fusion import _core
-from n6k_fusion._backend import Backend
+from n6k_fusion._backend import Backend, Checked, Searched
 from n6k_fusion.grants import Grants, Verbs, specs_of, split_name
 from n6k_fusion.provider import Provider
 
@@ -44,6 +44,20 @@ class _FilesBackend(Backend):
     def open(self) -> _core.Database:
         tables = [(*of, *table) for of, table in self.paths.items()]
         return _core.open_files(tables, self.s3, self.dropbox, self.block_local_files, self.block_networks, self.env)
+
+    def check(self) -> Checked:
+        paths = [path for path, _, _ in self.paths.values()]
+        checked: Checked = _core.check_files(paths, *self._settings())
+        return checked
+
+    def search(self, query: str, limit: int, root: str | None) -> Searched:
+        if root is None:
+            raise ValueError("a search of files is of a folder: give its root")
+        found: Searched = _core.search_files(root, query, limit, *self._settings())
+        return found
+
+    def _settings(self) -> tuple[dict[str, str] | None, dict[str, str] | None, bool, list[str], dict[str, str] | None]:
+        return self.s3, self.dropbox, self.block_local_files, self.block_networks, self.env
 
     def parse_unused_name(self, name: str) -> tuple[str, str]:
         if (of := split_name(name)) in self.paths:

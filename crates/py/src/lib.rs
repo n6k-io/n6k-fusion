@@ -10,6 +10,7 @@ use n6k_fusion_core::datafusion_common::ScalarValue;
 use n6k_fusion_core::grants::{GrantSpec, Include, VerbSpec};
 use n6k_fusion_core::memory::ServerMemory;
 use n6k_fusion_core::net::BlockNetworks;
+use n6k_fusion_core::probe::{Failed, Found};
 use n6k_fusion_core::types::Columns;
 use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
@@ -20,9 +21,12 @@ use n6k_fusion_crossing::provided::{ProblemsByServedName, Provided};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
 use n6k_fusion_host_sql::{Local, Ran};
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbDatabase, Settings as DuckDbSettings};
+use n6k_fusion_provider_files::probe as files_probe;
 use n6k_fusion_provider_files::{DropboxSettings, FilesDatabase, S3Settings, Settings, TableSpec};
+use n6k_fusion_provider_n6k::probe as n6k_probe;
 use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
 use n6k_fusion_provider_postgres::PostgresDatabase;
+use n6k_fusion_provider_postgres::probe as postgres_probe;
 use n6k_fusion_provider_python::{
     PyFunctionDatabase, PyLoaded, PyRows, PySchema, Session, scalar_to_python, scan_database,
 };
@@ -104,6 +108,21 @@ impl PyDatabase {
 }
 
 /// Runs what opens a database, which may take its time.
+fn checked(py: Python<'_>, work: impl Future<Output = Result<(), Failed>> + Send) -> Option<(String, String)> {
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    let failed = py.detach(|| runtime.block_on(work)).err();
+    failed.map(|(kind, why)| (kind.as_str().to_owned(), why))
+}
+
+fn searched(
+    py: Python<'_>,
+    work: impl Future<Output = Result<Vec<(Found, String)>, Failed>> + Send,
+) -> PyResult<Vec<(String, String)>> {
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    let found = py.detach(|| runtime.block_on(work)).map_err(|(_, why)| PyValueError::new_err(why))?;
+    Ok(found.into_iter().map(|(kind, name)| (kind.as_str().to_owned(), name)).collect())
+}
+
 fn block_on_open<T: Send>(py: Python<'_>, work: impl Future<Output = Result<T, String>> + Send) -> PyResult<T> {
     let runtime = pyo3_async_runtimes::tokio::get_runtime();
     py.detach(|| runtime.block_on(work)).map_err(PyValueError::new_err)
@@ -276,6 +295,32 @@ fn open_postgres(
     block_on_open(py, async move { PostgresDatabase::connect(params, tables, &block).await }).map(PyDatabase::of)
 }
 
+/// `(kind, why)` where it cannot be connected to, as `open_postgres` would.
+#[pyfunction]
+fn check_postgres(
+    py: Python<'_>,
+    params: HashMap<String, String>,
+    block_networks: Vec<String>,
+) -> PyResult<Option<(String, String)>> {
+    let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+    Ok(checked(py, async move { postgres_probe::check(params, &block).await }))
+}
+
+/// `(kind, schema.name)` of each table and view whose name is `like`, whatever the user may read.
+#[pyfunction]
+#[pyo3(signature = (params, block_networks, like, limit, schema))]
+fn search_postgres(
+    py: Python<'_>,
+    params: HashMap<String, String>,
+    block_networks: Vec<String>,
+    like: String,
+    limit: usize,
+    schema: Option<String>,
+) -> PyResult<Vec<(String, String)>> {
+    let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+    searched(py, async move { postgres_probe::search(params, &block, &like, limit, schema.as_deref()).await })
+}
+
 /// A DuckDB database, open in this process; each of its catalogs is opened on its own.
 #[pyclass(name = "DuckDb", frozen)]
 struct PyDuckDb(Arc<DuckDb>);
@@ -301,6 +346,26 @@ impl PyDuckDb {
     #[pyo3(signature = (catalog))]
     fn open(&self, py: Python<'_>, catalog: Option<String>) -> PyResult<PyDatabase> {
         block_on_open(py, DuckDbDatabase::open(Arc::clone(&self.0), catalog)).map(PyDatabase::of)
+    }
+
+    #[pyo3(signature = (catalog))]
+    fn check(&self, py: Python<'_>, catalog: Option<String>) -> Option<(String, String)> {
+        let failed = py.detach(|| self.0.check(catalog.as_deref())).err();
+        failed.map(|(kind, why)| (kind.as_str().to_owned(), why))
+    }
+
+    #[pyo3(signature = (catalog, like, limit, schema))]
+    fn search(
+        &self,
+        py: Python<'_>,
+        catalog: Option<String>,
+        like: String,
+        limit: usize,
+        schema: Option<String>,
+    ) -> PyResult<Vec<(String, String)>> {
+        let found = py.detach(|| self.0.search(catalog.as_deref(), &like, limit, schema.as_deref()));
+        let found = found.map_err(|(_, why)| PyValueError::new_err(why))?;
+        Ok(found.into_iter().map(|(kind, name)| (kind.as_str().to_owned(), name)).collect())
     }
 }
 
@@ -334,6 +399,11 @@ impl PyRemote {
             N6kDatabase::open(&self.remote, catalog).await.map_err(|e| e.to_string())
         });
         opened.map(PyDatabase::of)
+    }
+
+    fn check(&self, py: Python<'_>, catalog: String) -> Option<(String, String)> {
+        let remote = Arc::clone(&self.remote);
+        checked(py, async move { n6k_probe::check(&remote, &catalog).await })
     }
 
     /// Waits for a catalog to change, and names it; `None` once this is closed.
@@ -383,16 +453,61 @@ fn open_files(
     block_networks: Vec<String>,
     env: Option<HashMap<String, String>>,
 ) -> PyResult<PyDatabase> {
-    let block_networks = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
     let tables = tables.into_iter().map(table_spec).collect::<PyResult<_>>()?;
+    let settings = files_settings(s3, dropbox, block_local_files, block_networks, env)?;
+    block_on_open(py, FilesDatabase::open(settings, tables)).map(PyDatabase::of)
+}
+
+/// `(kind, why)` where a file of one of `paths` cannot be reached, with `open_files`'s settings.
+#[pyfunction]
+#[pyo3(signature = (paths, s3, dropbox, block_local_files, block_networks, env))]
+fn check_files(
+    py: Python<'_>,
+    paths: Vec<String>,
+    s3: Option<HashMap<String, String>>,
+    dropbox: Option<HashMap<String, String>>,
+    block_local_files: bool,
+    block_networks: Vec<String>,
+    env: Option<HashMap<String, String>>,
+) -> PyResult<Option<(String, String)>> {
+    let settings = files_settings(s3, dropbox, block_local_files, block_networks, env)?;
+    Ok(checked(py, async move { files_probe::check(&settings, &paths).await }))
+}
+
+/// `(kind, path from root)` of each file under `root`, and each folder they are in, whose path is `like`.
+#[pyfunction]
+#[pyo3(signature = (root, like, limit, s3, dropbox, block_local_files, block_networks, env))]
+#[allow(clippy::too_many_arguments)]
+fn search_files(
+    py: Python<'_>,
+    root: String,
+    like: String,
+    limit: usize,
+    s3: Option<HashMap<String, String>>,
+    dropbox: Option<HashMap<String, String>>,
+    block_local_files: bool,
+    block_networks: Vec<String>,
+    env: Option<HashMap<String, String>>,
+) -> PyResult<Vec<(String, String)>> {
+    let settings = files_settings(s3, dropbox, block_local_files, block_networks, env)?;
+    searched(py, async move { files_probe::search(&settings, &root, &like, limit).await })
+}
+
+fn files_settings(
+    s3: Option<HashMap<String, String>>,
+    dropbox: Option<HashMap<String, String>>,
+    block_local_files: bool,
+    block_networks: Vec<String>,
+    env: Option<HashMap<String, String>>,
+) -> PyResult<Settings> {
+    let block_networks = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
     let keys = ["profile", "region", "endpoint", "access_key_id", "secret_access_key", "session_token"];
     let [profile, region, endpoint, access_key_id, secret_access_key, session_token] = settings_of("s3", s3, keys)?;
     let s3 = S3Settings { profile, region, endpoint, access_key_id, secret_access_key, session_token };
     let keys = ["app_key", "app_secret", "refresh_token", "access_token"];
     let [app_key, app_secret, refresh_token, access_token] = settings_of("dropbox", dropbox, keys)?;
     let dropbox = DropboxSettings { app_key, app_secret, refresh_token, access_token };
-    let settings = Settings { s3, dropbox, block_local_files, block_networks, env };
-    block_on_open(py, FilesDatabase::open(settings, tables)).map(PyDatabase::of)
+    Ok(Settings { s3, dropbox, block_local_files, block_networks, env })
 }
 
 /// A database whose tables `scan(schema, table, columns, filters)` computes; `insert`, `update`, `delete`
@@ -666,6 +781,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConnection>()?;
     m.add_function(wrap_pyfunction!(open_postgres, m)?)?;
     m.add_function(wrap_pyfunction!(open_files, m)?)?;
+    m.add_function(wrap_pyfunction!(check_postgres, m)?)?;
+    m.add_function(wrap_pyfunction!(search_postgres, m)?)?;
+    m.add_function(wrap_pyfunction!(check_files, m)?)?;
+    m.add_function(wrap_pyfunction!(search_files, m)?)?;
     m.add_function(wrap_pyfunction!(open_scanning, m)?)?;
     m.add_function(wrap_pyfunction!(open_functions, m)?)?;
     m.add_function(wrap_pyfunction!(token_of, m)?)?;

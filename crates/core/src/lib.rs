@@ -10,6 +10,7 @@ pub mod grants;
 pub mod memory;
 pub mod net;
 pub mod outage;
+pub mod probe;
 pub mod single;
 pub mod split;
 pub mod store;

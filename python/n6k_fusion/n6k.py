@@ -5,7 +5,7 @@ import weakref
 from collections.abc import Sequence
 
 from n6k_fusion import _core
-from n6k_fusion._backend import Backend, why_of
+from n6k_fusion._backend import Backend, Checked, why_of
 from n6k_fusion.grants import Grants
 from n6k_fusion.provider import Provider
 
@@ -100,6 +100,10 @@ class _N6kBackend(Backend):
         database = self.remote._open(self.catalog)
         self.remote._start_listener()
         return database
+
+    def check(self) -> Checked:
+        checked: Checked = self.remote._core.check(self.catalog)
+        return checked
 
     def sync_until_done(self) -> None:
         """Once, here, and if that fails on a thread, for as long as anyone has this."""

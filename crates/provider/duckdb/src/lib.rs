@@ -1,6 +1,7 @@
 //! A DuckDB database, held by this process: each of its catalogs is served on its own.
 
 mod catalog;
+mod probe;
 mod sql;
 mod transaction;
 mod types;

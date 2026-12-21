@@ -1,7 +1,8 @@
+import re
 from collections.abc import Callable
 from typing import NamedTuple
 
-from n6k_fusion._backend import Backend, log_unserved
+from n6k_fusion._backend import Backend, FailureKind, FoundKind, log_unserved
 from n6k_fusion._members import View
 from n6k_fusion.grants import Grants, Verbs, specs_of, split_name
 
@@ -16,6 +17,30 @@ class Description(NamedTuple):
     views: dict[str, dict[str, str]]
     rpcs: dict[str, list[str]]
     """The names of the parameters."""
+
+
+class CheckFailed(NamedTuple):
+    """Why ``Provider.check`` could not reach it."""
+
+    kind: FailureKind
+    reason: str
+
+
+class Found(NamedTuple):
+    """One of what ``Provider.search`` finds: ``schema.name`` of a table or view, or a path from ``root`` of a file or
+    folder."""
+
+    kind: FoundKind
+    name: str
+
+
+def _like(pattern: str) -> re.Pattern[str]:
+    """SQL LIKE: ``%`` any text, ``_`` one character, ``\\`` before either takes it as it is."""
+    parts = re.findall(r"\\.|%|_|[^\\%_]+|\\", pattern, re.DOTALL)
+    wild = {"%": ".*", "_": "."}
+    return re.compile(
+        "".join(wild.get(part) or re.escape(part.removeprefix("\\") or part) for part in parts), re.DOTALL
+    )
 
 
 class Provider:
@@ -80,17 +105,48 @@ class Provider:
         """All it has, whatever its grants; of ``Server.provider``, what that server grants. One not yet served is opened
         to find out, so ``Postgres`` and ``N6kRemote`` connect. That blocks: from async code, use
         ``asyncio.to_thread``."""
-        with self._backend.locked_after_opening():
-            served = self._backend.database()
-            database, unfit = self._backend.provided.viewed(served or self._backend.open())
-            if unfit and served is None:
-                raise ValueError("\n".join(f"{of}: {why}" for of, why in unfit))
-        listed, rpcs = database.described()
+        listed, rpcs = self._described()
         tables: dict[str, dict[str, str]] = {}
         views: dict[str, dict[str, str]] = {}
         for schema, name, is_view, columns in listed:
             (views if is_view else tables)[f"{schema}.{name}"] = dict(columns)
         return Description(tables, views, {f"{schema}.{name}": names for schema, name, names in rpcs})
+
+    def check(self) -> CheckFailed | None:
+        """Connects to its source, or finds its files, as a server opening it would, but reads no schema. ``None`` once it
+        has; otherwise why not. ``Postgres``, ``Files``, ``DuckDB`` and ``N6kRemote`` providers connect; others have
+        nothing to connect to. Blocks: from async code, use ``asyncio.to_thread``."""
+        failed = self._backend.check()
+        return None if failed is None else CheckFailed(*failed)
+
+    def search(self, query: str, limit: int = 100, root: str | None = None) -> list[Found]:
+        """The tables and views whose name is ``query``, a SQL LIKE pattern, by ``schema.name``: of the schema ``root``,
+        or of all. Its grants do not apply: ``Postgres`` finds those its user may not read too. ``Files`` finds the
+        files under the folder ``root`` instead, and the folders they are in, by their path from it, which ``query`` is
+        of. Others are searched as ``describe`` gives them, and what another server serves (``N6kRemote``,
+        ``Server.provider``) by what that server grants. Raises if it cannot be reached. Blocks: from async code, use
+        ``asyncio.to_thread``."""
+        found = self._backend.search(query, limit, root)
+        if found is None:
+            listed, _ = self._described()
+            like = _like(query)
+            of = sorted(
+                (schema, name, is_view)
+                for schema, name, is_view, _ in listed
+                if (root is None or schema == root) and like.fullmatch(name)
+            )
+            return [Found("view" if is_view else "table", f"{schema}.{name}") for schema, name, is_view in of[:limit]]
+        return [Found(*one) for one in found]
+
+    def _described(self) -> tuple[list[tuple[str, str, bool, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]:
+        with self._backend.locked_after_opening():
+            served = self._backend.database()
+            database, unfit = self._backend.provided.viewed(served or self._backend.open())
+            if unfit and served is None:
+                raise ValueError("\n".join(f"{of}: {why}" for of, why in unfit))
+        described: tuple[list[tuple[str, str, bool, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]
+        described = database.described()
+        return described
 
     def set_grants(self, grants: Grants) -> None:
         """Replaces all the grants of this, those given with a table or an RPC too, from each client's next statement on.

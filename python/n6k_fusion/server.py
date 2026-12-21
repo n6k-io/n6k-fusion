@@ -3,7 +3,7 @@ import inspect
 import logging
 import threading
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 
@@ -15,6 +15,7 @@ from n6k_fusion._client import Authenticate, Client
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._host_sql import HostSession
 from n6k_fusion._text import TEXT_CAPABILITIES, Methods, OnSession, OnText
+from n6k_fusion.grants import Grants
 from n6k_fusion.provider import Provider
 
 _log = logging.getLogger(__name__)
@@ -30,8 +31,6 @@ class _Served:
     entry: _core.Entry
     # Done once it is open, or is not going to be: then it is why.
     opening: Future[str | None] = field(default_factory=Future)
-    # What ``Server.provider`` gave of it. A weak reference, or nothing: that holds this server.
-    given: Callable[[], Provider | None] = lambda: None
 
 
 class _ServedBackend(Backend):
@@ -157,20 +156,20 @@ class Server:
         if failed := [why for served in self._databases.values() if (why := served.opening.result()) is not None]:
             raise ValueError("\n".join(failed))
 
-    def provider(self, name: str) -> Provider:
+    def provider(self, name: str, *, grants: Grants | None = None) -> Provider:
         """What this server serves as ``name``, for another server to ``add``. The grants of the provider it serves, and the
-        ``include`` here, hold there too: those set on the provider returned can only narrow them. Both read the context of
-        the other server's client, and its memory limits, ``idle_timeout`` and ``on_event`` apply, not this one's. This
-        server need not serve any client itself.
+        ``include`` here, hold there too: ``grants``, or those set later on the provider returned, can only narrow them.
+        Without ``grants`` it passes them through. Each call returns a new provider, with grants of its own. Both read the
+        context of the other server's client, and its memory limits, ``idle_timeout`` and ``on_event`` apply, not this
+        one's. This server need not serve any client itself.
 
         What changes here changes there: the provider's ``set_grants``, a ``sync``, a table added. ``remove`` removes it
         there."""
         with self._lock:
-            served = self._entry(name)
-            if (given := served.given()) is None:
-                given = Provider(_ServedBackend(self, name, served))
-                served.given = weakref.ref(given)
-            return given
+            given = Provider(_ServedBackend(self, name, self._entry(name)))
+        if grants is not None:
+            given.set_grants(grants)
+        return given
 
     def remove(self, name: str) -> None:
         """Stops serving ``name``, and tells the clients it was there for. A statement that runs on it finishes, and a

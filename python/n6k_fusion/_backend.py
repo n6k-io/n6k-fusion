@@ -8,7 +8,7 @@ import weakref
 from collections.abc import Iterator
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 from n6k_fusion import _context, _core
 from n6k_fusion.grants import Grants, specs_of
@@ -16,6 +16,10 @@ from n6k_fusion.grants import Grants, specs_of
 log = logging.getLogger(__name__)
 
 Problems = list[tuple[str, str]]
+FailureKind = Literal["unreachable", "auth", "not_found", "blocked", "timeout", "other"]
+FoundKind = Literal["table", "view", "file", "folder"]
+Checked = tuple[FailureKind, str] | None
+Searched = list[tuple[FoundKind, str]]
 # What servers do not serve of what changed, by the name it is served as: (schema.name, why, whether clients still see it,
 # and are told so).
 ProblemsByServedName = list[tuple[str, list[tuple[str, str, bool]]]]
@@ -64,6 +68,14 @@ class Backend:
     def reopen(self, database: _core.Database) -> tuple[_core.Database, Problems]:
         reopened: tuple[_core.Database, Problems] = database.reopened()
         return reopened
+
+    def check(self) -> Checked:
+        """``(kind, why)`` where its source cannot be reached."""
+        return None
+
+    def search(self, query: str, limit: int, root: str | None) -> Searched | None:
+        """``(kind, name)``s found in its source; ``None`` to search what it describes."""
+        return None
 
     def wait_until_ready(self) -> None:
         """Waits for what ``open`` needs, without the lock."""
