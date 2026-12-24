@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use duckdb::{AccessMode, Config, Connection};
 
-pub use crate::catalog::DuckDbDatabase;
+pub use crate::catalog::DuckDbProvider;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {

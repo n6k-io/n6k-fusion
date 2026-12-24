@@ -5,23 +5,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryReservation;
+use arrow::array::RecordBatch;
 use duckdb::{Connection, InterruptHandle};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::types::Columns;
-use n6k_fusion_core::{memory, transaction};
+use n6k_fusion_common::memory::{self, Reservation};
+use n6k_fusion_common::types::Columns;
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use tokio::sync::OnceCell;
 use tokio::sync::mpsc::{self, Sender, error::TrySendError};
 
 use crate::DuckDb;
 
-pub fn duck_error(e: duckdb::Error) -> DataFusionError {
+type Result<T> = std::result::Result<T, Error>;
+
+pub fn duck_error(e: duckdb::Error) -> Error {
     let said = e.to_string();
     let kind = if said.starts_with("Constraint Error") {
         ErrorKind::Constraint
@@ -30,11 +28,11 @@ pub fn duck_error(e: duckdb::Error) -> DataFusionError {
     } else {
         ErrorKind::Other
     };
-    ProviderError::of(kind, format!("duckdb: {said}"))
+    Error::new(kind, format!("duckdb: {said}"))
 }
 
-fn lost(e: impl std::fmt::Display) -> DataFusionError {
-    DataFusionError::Internal(format!("a duckdb call ended: {e}"))
+fn lost(e: impl std::fmt::Display) -> Error {
+    Error::new(ErrorKind::Internal, format!("a duckdb call ended: {e}"))
 }
 
 /// A connection, and how many statements wait for it.
@@ -73,17 +71,17 @@ impl Transaction {
     }
 
     fn connection(&self) -> Result<Connection> {
-        self.db.connection_in(&self.catalog).map_err(DataFusionError::Execution)
+        self.db.connection_in(&self.catalog).map_err(|why| Error::new(ErrorKind::Other, why))
     }
 
     async fn begun(&self) -> Result<Arc<Held>> {
         let Some(begun) = &self.begun else {
-            return Err(DataFusionError::Internal("a write in a transaction begun for a read".to_owned()));
+            return Err(Error::new(ErrorKind::Internal, "a write in a transaction begun for a read"));
         };
         let begin = async || {
             let held = Held::new(self.connection()?);
             blocking(&held, |c| c.execute_batch("BEGIN TRANSACTION")).await?;
-            Ok::<_, DataFusionError>(held)
+            Ok::<_, Error>(held)
         };
         begun.get_or_try_init(begin).await.cloned()
     }
@@ -115,9 +113,8 @@ impl Drop for Transaction {
     }
 }
 
-#[async_trait]
-impl transaction::Transaction for Transaction {
-    async fn commit(&self) -> Result<()> {
+impl Transaction {
+    pub async fn commit(&self) -> Result<()> {
         match self.begun.as_ref().and_then(OnceCell::get) {
             Some(begun) => blocking(begun, |c| c.execute_batch("COMMIT")).await,
             None => Ok(()),
@@ -128,15 +125,15 @@ impl transaction::Transaction for Transaction {
 /// How long a stream waits for its reader before it looks again whether another statement waits for its connection.
 const LOOK: Duration = Duration::from_millis(1);
 
-/// The rows of `sql`, as `schema`, a batch at a time. Those last read are counted in the memory of the client this is
+/// The rows of `sql`, given `values`, as `as_served`, a batch at a time. Those last read are counted in the memory of the client this is
 /// called for. In a transaction, a statement that waits for the connection has the rest read first, and counted.
 pub fn stream(
     transaction: Arc<Transaction>,
     sql: String,
-    schema: SchemaRef,
+    values: Vec<duckdb::types::Value>,
+    as_served: Columns,
 ) -> BoxStream<'static, Result<RecordBatch>> {
-    let (last, rest) = (memory::reservation("rows from duckdb"), memory::reservation("rows read ahead from duckdb"));
-    let as_served = Columns::of_table(&schema);
+    let (last, rest) = (memory::reservation(), memory::reservation());
     let (send, receive) = mpsc::channel::<Result<RecordBatch>>(1);
     let alone = Arc::new(Alone::default());
     let reading = Arc::clone(&alone);
@@ -151,13 +148,12 @@ pub fn stream(
             Ok(held) => held,
             Err(error) => return drop(send.send(Err(error)).await),
         };
-        tokio::task::spawn_blocking(move || read(&held, &sql, &as_served, &send, &rest));
+        tokio::task::spawn_blocking(move || read(&held, &sql, &values, &as_served, &send, &rest));
     });
-    futures::stream::unfold((receive, last, alone), |(mut receive, last, alone)| async move {
+    futures::stream::unfold((receive, last, alone), |(mut receive, mut last, alone)| async move {
         let batch = receive.recv().await?;
-        last.free();
         let batch = batch.and_then(|batch| {
-            last.try_grow(batch.get_array_memory_size())?;
+            last.try_resize(batch.get_array_memory_size())?;
             Ok(batch)
         });
         Some((batch, (receive, last, alone)))
@@ -179,13 +175,21 @@ impl Drop for Alone {
 
 /// Sends each batch while the reader keeps up, or until another statement waits for the connection: then the rest are
 /// read, counted in `rest`, and sent once it is let go.
-fn read(held: &Held, sql: &str, as_served: &Columns, send: &Sender<Result<RecordBatch>>, rest: &MemoryReservation) {
+fn read(
+    held: &Held,
+    sql: &str,
+    values: &[duckdb::types::Value],
+    as_served: &Columns,
+    send: &Sender<Result<RecordBatch>>,
+    rest: &Reservation,
+) {
     let ahead = || -> Result<Vec<RecordBatch>> {
         let connection = held.lock();
+        crate::sql::set(&connection, values).map_err(duck_error)?;
         let mut statement = connection.prepare(sql).map_err(duck_error)?;
         let mut ahead = Vec::new();
         for batch in statement.query_arrow([]).map_err(duck_error)? {
-            let mut batch = as_served.fit(&batch).map_err(|e| DataFusionError::Execution(e.to_string()))?;
+            let mut batch = as_served.fit(&batch)?;
             if !ahead.is_empty() {
                 rest.try_grow(batch.get_array_memory_size())?;
                 ahead.push(batch);

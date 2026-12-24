@@ -1,0 +1,9 @@
+# Only `wrappers` may depend on these directly. Tests may use anything.
+[graph]
+exclude-dev = true
+
+[bans]
+deny = [
+    { crate = "datafusion", wrappers = ["datafusion-substrait", "n6k-fusion-host-sql", "n6k-fusion-provider-files", "n6k-fusion-scan"] },
+    { crate = "n6k-fusion-core", wrappers = ["n6k-fusion-crossing", "n6k-fusion-host-sql", "n6k-fusion-testing"] },
+]

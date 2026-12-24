@@ -4,23 +4,21 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryReservation;
-use datafusion_table_providers::sql::db_connection_pool::dbconnection::AsyncDbConnection;
-use datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection;
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
 use futures::stream::BoxStream;
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
+use n6k_fusion_common::memory::{self, Exhausted, Reservation};
+use n6k_fusion_protocol::provider::{Context, Error, ErrorKind};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
-use tokio_postgres::types::ToSql;
-use tokio_postgres::{Row, RowStream};
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{Format, IsNull, ToSql, Type as PgType};
+use tokio_postgres::{Client, Row, RowStream, Statement};
 
-use crate::connector::{Connector, postgres_error};
-use crate::types::{Tables, decode_rows};
-use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::{memory, transaction};
+use crate::connector::{Connector, Pooled, postgres_error};
+use crate::sql::Params;
+use crate::types::{Encoded, Tables, decode_rows};
+use n6k_fusion_sql::Param;
 
 const BATCH_ROWS: usize = 2048;
 const CURSOR_ROWS: usize = 4 * BATCH_ROWS;
@@ -35,7 +33,7 @@ const ROW_BYTES: usize = 64;
 pub enum Failure {
     Postgres(tokio_postgres::Error),
     /// Here, so it may still run there.
-    Local(DataFusionError),
+    Local(Error),
 }
 
 impl From<tokio_postgres::Error> for Failure {
@@ -44,12 +42,96 @@ impl From<tokio_postgres::Error> for Failure {
     }
 }
 
+impl From<Exhausted> for Failure {
+    fn from(e: Exhausted) -> Self {
+        Self::Local(e.into())
+    }
+}
+
+/// A value a statement is given.
+#[derive(Debug)]
+pub enum Value {
+    /// As its text, of whichever type Postgres finds it is to be.
+    Text(Option<String>),
+    Encoded(Encoded),
+}
+
+impl ToSql for Value {
+    fn to_sql(&self, of: &PgType, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self {
+            Self::Text(None) => Ok(IsNull::Yes),
+            Self::Text(Some(text)) => {
+                out.extend_from_slice(text.as_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Encoded(encoded) => encoded.to_sql(of, out),
+        }
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &PgType) -> Format {
+        match self {
+            Self::Text(_) => Format::Text,
+            Self::Encoded(_) => Format::Binary,
+        }
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+/// SQL, and the values it is given beside it.
+pub struct Sql {
+    pub text: String,
+    values: Vec<Value>,
+}
+
+impl Sql {
+    /// Its `$name`s are of `context`, which is checked to have them.
+    pub fn new(text: String, params: Params, context: &Context) -> Result<Self, Error> {
+        let value = |param: Param<Encoded>| match param {
+            Param::Given(encoded) => Ok(Value::Encoded(encoded)),
+            Param::Named(name) => match n6k_fusion_common::grants::text_of(context, &name) {
+                Some(text) => Ok(Value::Text(text)),
+                None => {
+                    let needs = n6k_fusion_common::grants::needs(&name);
+                    Err(Error::new(ErrorKind::Permission, format!("a grant {needs}")))
+                }
+            },
+        };
+        let values = params.into_inner().into_iter().map(value).collect::<Result<_, _>>()?;
+        Ok(Self { text, values })
+    }
+
+    pub async fn prepare(&self, client: &Client) -> Result<Statement, tokio_postgres::Error> {
+        let of = |value: &Value| match value {
+            Value::Text(_) => PgType::UNKNOWN,
+            Value::Encoded(encoded) => encoded.data_type.clone(),
+        };
+        client.prepare_typed(&self.text, &self.values.iter().map(of).collect::<Vec<_>>()).await
+    }
+
+    fn values(&self) -> impl ExactSizeIterator<Item = &(dyn ToSql + Sync)> {
+        self.values.iter().map(|value| value as _)
+    }
+
+    pub async fn query(&self, client: &Client) -> Result<RowStream, tokio_postgres::Error> {
+        client.query_raw(&self.prepare(client).await?, self.values()).await
+    }
+}
+
+fn row_bytes(row: &Row) -> usize {
+    row.raw_size_bytes() + ROW_BYTES
+}
+
 /// What a query answers, counted in `held` as it arrives.
-pub async fn collected(rows: RowStream, held: &MemoryReservation) -> Result<Vec<Row>, Failure> {
+pub async fn collected(rows: RowStream, held: &Reservation) -> Result<Vec<Row>, Failure> {
     let mut rows = pin!(rows);
     let mut all = Vec::new();
     while let Some(row) = rows.try_next().await? {
-        held.try_grow(row.raw_size_bytes() + ROW_BYTES).map_err(Failure::Local)?;
+        held.try_grow(row_bytes(&row))?;
         all.push(row);
     }
     Ok(all)
@@ -66,24 +148,21 @@ impl Transaction {
         Self { connector: Arc::clone(connector), begun: (!single_read).then(OnceCell::new) }
     }
 
-    async fn begin_once(&self) -> Result<&Begun> {
+    async fn begin_once(&self) -> Result<&Begun, Error> {
         let Some(begun) = &self.begun else {
-            return Err(DataFusionError::Internal("a write in a transaction begun for a read".to_owned()));
+            return Err(Error::new(ErrorKind::Internal, "a write in a transaction begun for a read"));
         };
         begun.get_or_try_init(|| Begun::begin(&self.connector)).await
     }
 
     pub async fn run<T, E: Into<Failure>>(
         &self,
-        statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, E>,
-    ) -> Result<T> {
+        statement: impl AsyncFnOnce(&Client) -> Result<T, E>,
+    ) -> Result<T, Error> {
         self.begin_once().await?.run(statement).await
     }
-}
 
-#[async_trait]
-impl transaction::Transaction for Transaction {
-    async fn commit(&self) -> Result<()> {
+    pub async fn commit(&self) -> Result<(), Error> {
         match self.begun.as_ref().and_then(OnceCell::get) {
             Some(begun) => begun.commit().await,
             None => Ok(()),
@@ -92,7 +171,8 @@ impl transaction::Transaction for Transaction {
 }
 
 struct Begun {
-    connection: PostgresConnection,
+    connector: Arc<Connector>,
+    client: Client,
     /// Held for each statement: tokio-postgres can stall when results are read side by side.
     statement: AsyncMutex<()>,
     /// A statement was sent whose end has not been seen.
@@ -101,9 +181,10 @@ struct Begun {
 }
 
 impl Begun {
-    async fn begin(connector: &Connector) -> Result<Self> {
+    async fn begin(connector: &Arc<Connector>) -> Result<Self, Error> {
         let begun = Self {
-            connection: connector.connect_dedicated().await?,
+            connector: Arc::clone(connector),
+            client: connector.connect_dedicated("n6k-fusion transaction").await?,
             statement: AsyncMutex::new(()),
             running: AtomicBool::new(false),
             cursors: AtomicU64::new(0),
@@ -114,38 +195,33 @@ impl Begun {
         Ok(begun)
     }
 
-    async fn run<T, E: Into<Failure>>(
-        &self,
-        statement: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, E>,
-    ) -> Result<T> {
+    async fn run<T, E: Into<Failure>>(&self, statement: impl AsyncFnOnce(&Client) -> Result<T, E>) -> Result<T, Error> {
         let _alone = self.statement.lock().await;
         self.running.store(true, Ordering::SeqCst);
-        match statement(&self.connection.conn).await.map_err(Into::into) {
+        match statement(&self.client).await.map_err(Into::into) {
             Err(Failure::Local(error)) => Err(error),
-            done => {
+            Err(Failure::Postgres(error)) => {
                 self.running.store(false, Ordering::SeqCst);
-                done.map_err(|failure| match failure {
-                    Failure::Postgres(error) => postgres_error(error),
-                    Failure::Local(error) => error,
-                })
+                Err(postgres_error(error))
+            }
+            Ok(done) => {
+                self.running.store(false, Ordering::SeqCst);
+                Ok(done)
             }
         }
     }
 
     /// Postgres answers the `COMMIT` of an aborted transaction with `ROLLBACK`, and no error. Any other statement in it
     /// is one.
-    async fn commit(&self) -> Result<()> {
+    async fn commit(&self) -> Result<(), Error> {
         let done = self.run(async |client| client.batch_execute("SELECT 1; COMMIT").await).await;
-        done.map_err(|error| {
-            let DataFusionError::External(source) = error.find_root() else { return error };
-            match source.downcast_ref::<ProviderError>() {
-                Some(ProviderError { kind: ErrorKind::Down, .. }) => {
-                    let lost = "the connection to Postgres was lost during COMMIT: what was written there may or may not \
-                                be saved";
-                    ProviderError::of(ErrorKind::Transaction, lost)
-                }
-                _ => error,
+        done.map_err(|error| match error.kind {
+            ErrorKind::Down => {
+                let lost = "the connection to Postgres was lost during COMMIT: what was written there may or may not be \
+                            saved";
+                Error::new(ErrorKind::Transaction, lost)
             }
+            _ => error,
         })
     }
 }
@@ -154,138 +230,143 @@ impl Drop for Begun {
     /// Postgres notices a closed connection only between statements, so one still running is cancelled.
     fn drop(&mut self) {
         if *self.running.get_mut() {
-            cancel_and_retire(&self.connection);
+            self.connector.cancel(&self.client);
         }
     }
+}
+
+/// How the rows of a read are taken for those a client is sent.
+#[derive(Clone)]
+pub struct Shape {
+    pub schema: SchemaRef,
+    pub tables: Arc<Tables>,
+}
+
+impl Shape {
+    fn batch(&self, rows: &[Row]) -> Result<RecordBatch, Error> {
+        decode_rows(rows, &self.schema, &self.tables)
+    }
+}
+
+type Batches = BoxStream<'static, Result<RecordBatch, Error>>;
+
+/// The rows of `sql`. Those last read are counted in the memory of the client this is called for.
+pub fn stream(transaction: Arc<Transaction>, sql: Sql, shape: Shape) -> Batches {
+    let held = memory::reservation();
+    match transaction.begun {
+        Some(_) => stream_in(transaction, sql, shape, held).boxed(),
+        None => stream_alone(Arc::clone(&transaction.connector), sql, shape, held).boxed(),
+    }
+}
+
+struct Cursor {
+    transaction: Arc<Transaction>,
+    name: String,
+    held: Reservation,
+    /// How many rows are asked for next, and the statement that does, where it is there already.
+    count: usize,
+    fetch: Option<Statement>,
 }
 
 /// The rows of `sql` in a transaction, through a cursor: other statements can run between its batches.
 fn stream_in(
     transaction: Arc<Transaction>,
-    sql: String,
-    schema: SchemaRef,
-    tables: Arc<Tables>,
-    held: MemoryReservation,
-) -> impl Stream<Item = Result<RecordBatch>> + Send {
+    sql: Sql,
+    shape: Shape,
+    held: Reservation,
+) -> impl Stream<Item = Result<RecordBatch, Error>> + Send {
     futures::stream::once(async move {
         let begun = transaction.begin_once().await?;
-        let cursor = format!("n6k_{}", begun.cursors.fetch_add(1, Ordering::SeqCst));
-        let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR {sql}");
-        begun.run(async |client| client.batch_execute(&declare).await).await?;
-        Ok::<_, DataFusionError>(futures::stream::try_unfold(
-            Some((transaction, held, FIRST_ROWS, None)),
-            move |state| {
-                let (schema, tables, cursor) = (Arc::clone(&schema), Arc::clone(&tables), cursor.clone());
-                async move {
-                    let Some((transaction, held, count, fetch)) = state else {
-                        return Ok(None);
-                    };
-                    held.free();
-                    let begun = transaction.begin_once().await?;
-                    let (rows, fetch) = begun
-                        .run(async |client| {
-                            let fetch = match fetch {
-                                Some(fetch) => fetch,
-                                None => client.prepare(&format!("FETCH {count} FROM {cursor}")).await?,
-                            };
-                            let rows = client.query_raw(&fetch, std::iter::empty::<&(dyn ToSql + Sync)>()).await?;
-                            let rows = collected(rows, &held).await?;
-                            if rows.len() < count {
-                                client.batch_execute(&format!("CLOSE {cursor}")).await?;
-                            }
-                            Ok::<_, Failure>((rows, fetch))
-                        })
-                        .await?;
-                    let batch = decode_rows(&rows, &schema, &tables)?;
-                    if rows.len() < count {
-                        return Ok(Some((batch, None)));
-                    }
-                    let next = (READ_BYTES / (held.size() / count).max(1)).clamp(1, CURSOR_ROWS);
-                    let fetch = (next == count).then_some(fetch);
-                    Ok(Some((batch, Some((transaction, held, next, fetch)))))
+        let name = format!("n6k_{}", begun.cursors.fetch_add(1, Ordering::SeqCst));
+        let declare = Sql { text: format!("DECLARE {name} NO SCROLL CURSOR FOR {}", sql.text), values: sql.values };
+        let declared = begun.run(async |client| -> Result<(), tokio_postgres::Error> {
+            let mut none = pin!(declare.query(client).await?);
+            while none.try_next().await?.is_some() {}
+            Ok(())
+        });
+        declared.await?;
+        let cursor = Cursor { transaction, name, held, count: FIRST_ROWS, fetch: None };
+        Ok::<_, Error>(futures::stream::try_unfold(Some(cursor), move |cursor| {
+            let shape = shape.clone();
+            async move {
+                let Some(mut cursor) = cursor else { return Ok(None) };
+                cursor.held.try_resize(0)?;
+                let begun = cursor.transaction.begin_once().await?;
+                let Cursor { name, held, count, fetch, .. } = &cursor;
+                let (rows, fetch) = begun
+                    .run(async |client| {
+                        let fetch = match fetch {
+                            Some(fetch) => fetch.clone(),
+                            None => client.prepare(&format!("FETCH {count} FROM {name}")).await?,
+                        };
+                        let rows = client.query_raw(&fetch, std::iter::empty::<&(dyn ToSql + Sync)>()).await?;
+                        let rows = collected(rows, held).await?;
+                        if rows.len() < *count {
+                            client.batch_execute(&format!("CLOSE {name}")).await?;
+                        }
+                        Ok::<_, Failure>((rows, fetch))
+                    })
+                    .await?;
+                let batch = shape.batch(&rows)?;
+                if rows.len() < cursor.count {
+                    return Ok(Some((batch, None)));
                 }
-            },
-        ))
+                let next = (READ_BYTES / (cursor.held.size() / cursor.count).max(1)).clamp(1, CURSOR_ROWS);
+                cursor.fetch = (next == cursor.count).then_some(fetch);
+                cursor.count = next;
+                Ok(Some((batch, Some(cursor))))
+            }
+        }))
     })
     .try_flatten()
 }
 
-/// A connection whose query is abandoned unless `mark_finished`.
+/// A connection whose query is abandoned unless it is `finished`.
 struct Running {
-    connection: PostgresConnection,
+    connector: Arc<Connector>,
+    client: Pooled,
     finished: bool,
-}
-
-impl Running {
-    fn mark_finished(&mut self) {
-        self.finished = true;
-    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         if !self.finished {
-            cancel_and_retire(&self.connection);
+            self.client.retire(&self.connector);
         }
-    }
-}
-
-/// Cancels what the connection runs and keeps the pool from using it again. The provider does both
-/// when a query of its own is dropped part way, and offers no other way to ask.
-fn cancel_and_retire(connection: &PostgresConnection) {
-    let _ = connection.query_arrow("SELECT 1", &[], None).now_or_never();
-}
-
-/// The rows of `sql`. Those last read are counted in the memory of the client this is called for.
-pub fn stream(
-    transaction: Arc<Transaction>,
-    sql: String,
-    schema: SchemaRef,
-    tables: Arc<Tables>,
-) -> BoxStream<'static, Result<RecordBatch>> {
-    let held = memory::reservation("rows from postgres");
-    match transaction.begun {
-        Some(_) => stream_in(transaction, sql, schema, tables, held).boxed(),
-        None => stream_alone(Arc::clone(&transaction.connector), sql, schema, tables, held).boxed(),
     }
 }
 
 fn stream_alone(
     connector: Arc<Connector>,
-    sql: String,
-    schema: SchemaRef,
-    tables: Arc<Tables>,
-    held: MemoryReservation,
-) -> impl Stream<Item = Result<RecordBatch>> + Send {
+    sql: Sql,
+    shape: Shape,
+    held: Reservation,
+) -> impl Stream<Item = Result<RecordBatch, Error>> + Send {
     futures::stream::once(async move {
-        let running = Running { connection: connector.connect_pooled().await?, finished: false };
-        let rows = running
-            .connection
-            .conn
-            .query_raw(&sql, std::iter::empty::<&(dyn ToSql + Sync)>())
-            .await
-            .map_err(postgres_error)?;
+        let client = connector.connect_pooled().await?;
+        let running = Running { connector, client, finished: false };
+        let rows = sql.query(&running.client).await.map_err(postgres_error)?;
         let state = (running, Box::pin(rows), held);
-        Ok::<_, DataFusionError>(futures::stream::try_unfold(state, move |(mut running, mut rows, held)| {
-            let (schema, tables) = (Arc::clone(&schema), Arc::clone(&tables));
+        Ok::<_, Error>(futures::stream::try_unfold(state, move |(mut running, mut rows, mut held)| {
+            let shape = shape.clone();
             async move {
                 if running.finished {
                     return Ok(None);
                 }
-                held.free();
+                held.try_resize(0)?;
                 let mut batch = Vec::new();
                 while batch.len() < BATCH_ROWS && held.size() < READ_BYTES {
                     let Some(row) = rows.try_next().await.map_err(postgres_error)? else {
-                        running.mark_finished();
+                        running.finished = true;
                         break;
                     };
-                    held.try_grow(row.raw_size_bytes() + ROW_BYTES)?;
+                    held.try_grow(row_bytes(&row))?;
                     batch.push(row);
                 }
                 if batch.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some((decode_rows(&batch, &schema, &tables)?, (running, rows, held))))
+                Ok(Some((shape.batch(&batch)?, (running, rows, held))))
             }
         }))
     })

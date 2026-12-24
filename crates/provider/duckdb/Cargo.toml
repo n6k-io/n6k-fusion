@@ -5,16 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arrow.workspace = true
 async-trait.workspace = true
-datafusion.workspace = true
 duckdb = { version = ">=1.20000.1, <1.20100.0", features = ["bundled", "appender-arrow"] }
 futures.workspace = true
-n6k-fusion-core.workspace = true
-n6k-fusion-executor-datafusion.workspace = true
+n6k-fusion-common.workspace = true
+n6k-fusion-protocol.workspace = true
 n6k-fusion-sql.workspace = true
+rmpv.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
 n6k-fusion-testing.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["macros"] }

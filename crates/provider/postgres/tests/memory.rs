@@ -3,8 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use datafusion::arrow::ipc::writer::StreamWriter;
-use n6k_fusion_core::memory::ServerMemory;
+use arrow::ipc::writer::StreamWriter;
+use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::{FT_LINK_CLOSE, FT_LINK_END, FT_STREAM_CREDIT, FT_STREAM_DATA};
 use n6k_fusion_testing::client::{CONTROL, Client, Link, ROWS, payload};
 use n6k_fusion_testing::contract::Provider;
@@ -62,7 +62,7 @@ fn limits_hold() {
 /// 128 MB into 32, sent as a client sends it: each frame whole, and only as credits allow.
 async fn insert_over_the_limit_is_refused() {
     let postgres = upstream::InPostgres::make(&[]).await;
-    let served = serving_within(ServerMemory::new(1024 * MB, 32 * MB), [("pg", postgres.database())]);
+    let served = serving_within(ServerMemory::new(1024 * MB, 32 * MB), [("pg", postgres.provider())]);
     let mut client = Client::new(&served, &["pg"]).await;
     let link = client.link(1, None);
     let sending = async {
@@ -99,7 +99,7 @@ async fn select_into_is_not_held() {
     let postgres = upstream::InPostgres::make(&[]).await;
     let fill = "INSERT INTO main.items SELECT i, 'n', 1, 'x' FROM generate_series(1, 1000000) i";
     postgres.admin.batch_execute(fill).await.unwrap();
-    let served = serving_within(ServerMemory::new(1024 * MB, 8 * MB), [("pg", postgres.database())]);
+    let served = serving_within(ServerMemory::new(1024 * MB, 8 * MB), [("pg", postgres.provider())]);
     let mut client = Client::new(&served, &["pg"]).await;
     let mut functions = Functions::default();
     let id = functions.call("add", "i64", &[field(0), literal("i64", "1000000")]);
@@ -118,7 +118,7 @@ async fn wide_rows_are_read_a_few_at_a_time() {
     let postgres = upstream::InPostgres::make(&[]).await;
     let fill = "INSERT INTO main.items SELECT i, repeat(md5(i::text), 1250), 1, 'x' FROM generate_series(1, 2000) i";
     postgres.admin.batch_execute(fill).await.unwrap();
-    let served = serving_within(ServerMemory::new(1024 * MB, 32 * MB), [("pg", postgres.database())]);
+    let served = serving_within(ServerMemory::new(1024 * MB, 32 * MB), [("pg", postgres.provider())]);
     let mut client = Client::new(&served, &["pg"]).await;
     let all = all_of(&["pg", "main", "items"]);
     client.with_patience(60);

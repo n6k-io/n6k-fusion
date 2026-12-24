@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_provider_postgres::PostgresDatabase;
+use n6k_fusion_common::grants::VERBS;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_protocol::provider::{self, Commits, GrantSpec, Provider as _, Table};
+use n6k_fusion_provider_postgres::PostgresProvider;
 use n6k_fusion_testing::contract::Provider;
-use n6k_fusion_testing::memory::{Row, SECRET};
+use n6k_fusion_testing::memory::{Row, SECRET, everything};
+use n6k_fusion_testing::suite::Makes;
+use n6k_fusion_testing::wrapped::Wrapped;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::{Client, NoTls};
 
@@ -28,33 +31,40 @@ pub async fn connect(database: &str, port: u16) -> Result<Client, tokio_postgres
 
 pub struct InPostgres {
     pub admin: Client,
-    pub served: Arc<PostgresDatabase>,
+    pub served: Arc<PostgresProvider>,
     _alone: MutexGuard<'static, ()>,
 }
 
-/// `tables` of `main`, as the server opens them.
-pub async fn open(database: &str, port: u16, tables: &[&str]) -> Arc<PostgresDatabase> {
+/// `tables` of `main`, all of each granted.
+pub async fn open(database: &str, port: u16, tables: &[&str]) -> Arc<PostgresProvider> {
     let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
     opened(&std::env::var("USER").unwrap(), database, port, Some(tables)).await
 }
 
+pub fn table(provider: &dyn provider::Provider, schema: &str, name: &str) -> Table {
+    provider.tables().into_iter().find(|table| (&*table.schema, &*table.name) == (schema, name)).unwrap()
+}
+
 /// All that `user` may read.
-pub async fn open_all(user: &str) -> Arc<PostgresDatabase> {
+pub async fn open_all(user: &str) -> Arc<PostgresProvider> {
     opened(user, DATABASE, PORT, None).await
 }
 
-pub async fn try_open(user: &str, tables: Option<&[&str]>) -> Result<PostgresDatabase, String> {
+pub async fn try_open(user: &str, tables: Option<&[&str]>) -> Result<PostgresProvider, String> {
     let tables = tables.map(|tables| tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect());
-    PostgresDatabase::connect(params(user, DATABASE, PORT), tables, &BlockNetworks::default()).await
+    PostgresProvider::connect(params(user, DATABASE, PORT), tables, &BlockNetworks::default()).await
 }
 
-pub async fn try_open_blocking(block: &BlockNetworks) -> Result<PostgresDatabase, String> {
+pub async fn try_open_blocking(block: &BlockNetworks) -> Result<PostgresProvider, String> {
     let user = std::env::var("USER").unwrap();
-    PostgresDatabase::connect(params(&user, DATABASE, PORT), None, block).await
+    PostgresProvider::connect(params(&user, DATABASE, PORT), None, block).await
 }
 
-async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<PostgresDatabase> {
-    Arc::new(PostgresDatabase::connect(params(user, database, port), tables, &BlockNetworks::default()).await.unwrap())
+async fn opened(user: &str, database: &str, port: u16, tables: Option<Vec<(String, String)>>) -> Arc<PostgresProvider> {
+    let anywhere = BlockNetworks::default();
+    let opened = PostgresProvider::connect(params(user, database, port), tables, &anywhere).await.unwrap();
+    assert_eq!(opened.set_grants(everything()).await.unwrap(), []);
+    Arc::new(opened)
 }
 
 fn params(user: &str, database: &str, port: u16) -> HashMap<String, String> {
@@ -65,6 +75,8 @@ fn params(user: &str, database: &str, port: u16) -> HashMap<String, String> {
 }
 
 impl Provider for InPostgres {
+    const VERBS: &[&str] = &VERBS;
+
     async fn make(rows: &[Row]) -> Self {
         let alone = TABLES.lock().await;
         let postgres = connect("postgres", PORT).await.expect("these tests need a Postgres on localhost");
@@ -92,7 +104,7 @@ impl Provider for InPostgres {
         Self { admin, served: open(DATABASE, PORT, &["items", "hidden"]).await, _alone: alone }
     }
 
-    fn database(&self) -> Arc<dyn Database> {
+    fn provider(&self) -> Arc<dyn provider::Provider> {
         Arc::clone(&self.served) as _
     }
 
@@ -123,5 +135,22 @@ impl InPostgres {
             assert!(since.elapsed() < Duration::from_secs(5), "a transaction is left open");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+/// For `provider_suite!`.
+pub struct Made;
+
+impl Makes for Made {
+    const ITEMS: &[&str] = &["main", "items"];
+
+    async fn make(rows: &[Row], grants: Vec<GrantSpec>) -> Arc<dyn provider::Provider> {
+        let postgres = InPostgres::make(rows).await;
+        assert_eq!(postgres.served.set_grants(grants).await.unwrap(), []);
+        let (served, held) = (Arc::clone(&postgres.served), Arc::new(postgres));
+        Wrapped::provider(served, Commits::Transactions, move |begun| {
+            let _tables = &held;
+            begun
+        })
     }
 }

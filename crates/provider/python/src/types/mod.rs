@@ -1,4 +1,4 @@
-//! What each type is in Python. Each has a file of its own, as in `n6k_fusion_core::types`.
+//! What each type is in Python. Each has a file of its own, as in `n6k_fusion_common::types`.
 
 mod bignum;
 mod binary;
@@ -30,8 +30,8 @@ mod uuid;
 pub use float::FLOAT;
 pub use int::INT;
 
-use datafusion::arrow::array::{Array, ArrayRef};
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, ArrayRef};
+use n6k_fusion_common::types::Type;
 use pyo3::prelude::*;
 
 use crate::column::Cell;

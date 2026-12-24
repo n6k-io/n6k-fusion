@@ -166,19 +166,6 @@ def test_table_with_derived_is_not_removed(functions: PythonDatabase, con: duckd
     assert_eventually_equals(lambda: columns(con), [("twice", "id", "BIGINT")])
 
 
-def test_view_of_a_changed_table(
-    functions: PythonDatabase, con: duckdb.DuckDBPyConnection, caplog: pytest.LogCaptureFixture
-) -> None:
-    functions.add_view("v", "SELECT id FROM items", grants={"select": True})
-    functions.remove_table("items")
-    assert "main.v cannot be served" in caplog.text
-    assert_eventually_equals(lambda: columns(con), [("v", "id", "BIGINT")])
-    with pytest.raises(duckdb.Error, match='"d.main.v" cannot be served: it is a view'):
-        rows(con, "v")
-    functions.table("items", lambda: {"id": [2], "n": [3]})
-    assert_eventually_equals(lambda: rows(con, "v"), [(2,)])
-
-
 @pytest.mark.parametrize("returns", [None, {"id": int}], ids=["inferred", "declared"])
 def test_before_it_is_served(server: Server, host: str, returns: Any) -> None:
     functions = PythonDatabase()

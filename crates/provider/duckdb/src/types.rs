@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use duckdb::Connection;
-use n6k_fusion_core::types::{self, Columns, Type};
+use n6k_fusion_common::types::{self, Columns, Type};
 use n6k_fusion_sql::Served;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,16 +22,8 @@ impl Served for Column {
         &self.name
     }
 
-    fn data_type(&self) -> &Type {
-        &self.data_type
-    }
-
     fn is_supported(&self) -> bool {
         self.is_supported
-    }
-
-    fn is_cast(&self) -> bool {
-        false
     }
 }
 

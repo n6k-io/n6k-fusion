@@ -15,11 +15,11 @@ use datafusion::parquet::arrow::ArrowWriter;
 use futures::{SinkExt, StreamExt};
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use n6k_fusion_core::database::Database;
 use n6k_fusion_crossing::frame::{self, *};
-use n6k_fusion_provider_n6k::{N6kDatabase, Remote, WebSocket};
+use n6k_fusion_protocol::provider::Provider;
+use n6k_fusion_provider_n6k::{N6kProvider, Remote, WebSocket};
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{batch, row, rows};
+use n6k_fusion_testing::memory::{batch, everything, row, rows};
 use n6k_fusion_testing::plans::all_of;
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value, json};
@@ -144,14 +144,17 @@ impl Exe {
         assert!(Command::new("kill").args([name, &self.child.id().to_string()]).status().unwrap().success());
     }
 
-    async fn open(&self, token: &str, catalog: &str) -> Result<N6kDatabase, String> {
+    /// All of what the server grants.
+    async fn open(&self, token: &str, catalog: &str) -> Result<N6kProvider, String> {
         let remote = Remote::new(WebSocket::new(&format!("n6k://{}", self.at)).unwrap(), token);
-        N6kDatabase::open(&remote, catalog).await.map_err(|e| e.to_string())
+        let provider = N6kProvider::open(&remote, catalog).await.map_err(|e| e.to_string())?;
+        assert_eq!(provider.set_grants(everything()).await.unwrap(), []);
+        Ok(provider)
     }
 
     /// The ids of `main.items`.
     async fn read(&self, token: &str, catalog: &str) -> Result<Vec<i64>, String> {
-        let database: Arc<dyn Database> = Arc::new(self.open(token, catalog).await?);
+        let database: Arc<dyn Provider> = Arc::new(self.open(token, catalog).await?);
         let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
         let read = client.alone(1, &all_of(&["main", "items"])).await?;
         let mut ids: Vec<i64> = rows(&read).into_iter().map(|row| row.0).collect();
@@ -197,7 +200,7 @@ fn serves_what_is_granted() {
     let exe = folder.start(&["--api-key", "s3cret"]);
     run(async {
         assert_eq!(exe.read("s3cret", "lake").await, Ok(vec![1, 2]));
-        let names = |database: &N6kDatabase| database.tables().into_iter().map(|t| t.name).collect::<Vec<_>>();
+        let names = |database: &N6kProvider| database.tables().into_iter().map(|t| t.name).collect::<Vec<_>>();
         assert_eq!(names(&exe.open("s3cret", "lake").await.unwrap()), ["items"]);
         assert!(exe.open("s3cret", "pond").await.is_err());
         for token in ["", "wr0ng"] {
@@ -242,7 +245,7 @@ fn upstream_that_is_down_or_refuses() {
     let (mut stays, mut stops) = (stays.start(&["--no-auth"]), stops.start(&["--no-auth"]));
     let items = all_of(&["main", "items"]);
     run(async {
-        let database: Arc<dyn Database> = Arc::new(stays.open("", "up").await.unwrap());
+        let database: Arc<dyn Provider> = Arc::new(stays.open("", "up").await.unwrap());
         let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
         assert!(client.alone(1, &items).await.is_ok());
 
@@ -313,7 +316,7 @@ fn catalogs_of_one_duckdb_are_served_and_written() {
     run(async {
         assert_eq!(exe.read("", "a").await, Ok(vec![1, 2]));
         assert_eq!(exe.read("", "b").await, Ok(vec![7]));
-        let database: Arc<dyn Database> = Arc::new(exe.open("", "b").await.unwrap());
+        let database: Arc<dyn Provider> = Arc::new(exe.open("", "b").await.unwrap());
         let mut client = Client::new(&serving([("it", database)]), &["it"]).await;
         let link = client.link(1, None);
         client.insert(link, "", &batch(&[row(8, "d", 4.0, "y")])).await.unwrap();

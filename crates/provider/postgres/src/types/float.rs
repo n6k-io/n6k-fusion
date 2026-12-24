@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float32Array, Float64Array};
-use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
-use n6k_fusion_core::types::{Float, Type};
+use arrow::array::{Array, ArrayRef, AsArray, Float32Array, Float64Array};
+use arrow::datatypes::{DataType, Float32Type, Float64Type};
+use n6k_fusion_common::types::{Float, Type};
 use tokio_postgres::types::Type as PgType;
 
 use super::codec::{CodecResult, Items, each, fixed, not_written};
@@ -44,15 +44,5 @@ impl InPostgres for Float {
                 Items::new((PgType::FLOAT8_ARRAY, PgType::FLOAT8), values, |v| Ok(v.to_be_bytes().to_vec()))
             }
         })
-    }
-
-    /// DataFusion's `inf` is a name.
-    fn constant(&self, value: &dyn Array) -> CodecResult<Option<String>> {
-        let float = match self {
-            Self::F16 => return Ok(None),
-            Self::F32 => value.as_primitive::<Float32Type>().value(0).into(),
-            Self::F64 => value.as_primitive::<Float64Type>().value(0),
-        };
-        Ok((!float.is_finite()).then(|| float.to_string()))
     }
 }

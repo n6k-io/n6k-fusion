@@ -19,7 +19,7 @@ class _PostgresBackend(Backend):
         self.tables = tables
         self.block_networks = block_networks
 
-    def open(self) -> _core.Database:
+    def open(self) -> _core.Provider:
         return _core.open_postgres(self.params, self.tables, self.block_networks)
 
     def check(self) -> Checked:

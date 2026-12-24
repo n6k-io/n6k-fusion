@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, UInt32Array, make_array};
-use datafusion::arrow::datatypes::DataType;
-use n6k_fusion_core::types::{Labels, Type};
+use arrow::array::{Array, ArrayRef, AsArray, UInt32Array, make_array};
+use arrow::datatypes::DataType;
+use n6k_fusion_common::types::{Labels, Type};
 use tokio_postgres::types::{Kind, Type as PgType};
 
 use super::codec::{CodecResult, Items};
@@ -39,9 +39,12 @@ impl InPostgres for Labels {
         Ok(Items::new((PgType::TEXT_ARRAY, PgType::TEXT), texts.into_iter(), |v| Ok(v.into_bytes())))
     }
 
-    /// DataFusion would write its place.
-    fn constant_as_text(&self, value: &dyn Array) -> CodecResult<Option<String>> {
+    fn constant(&self, value: &ArrayRef) -> CodecResult<Option<String>> {
         Ok(Some(labels(self, value)?.as_string::<i32>().value(0).to_owned()))
+    }
+
+    fn is_nameless(&self) -> bool {
+        true
     }
 }
 

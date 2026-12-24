@@ -1,5 +1,5 @@
-use datafusion::arrow::array::ArrayRef;
-use n6k_fusion_core::types::Type;
+use arrow::array::ArrayRef;
+use n6k_fusion_common::types::Type;
 use pyo3::prelude::*;
 
 use super::InPython;

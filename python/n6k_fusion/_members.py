@@ -132,13 +132,3 @@ class Rpc[**P, R](Member):
     def ref(self, **arguments: object) -> str:
         """SQL of a call, for a client. Only within ``catalogs``."""
         return f"{self._select()}({self._parameters.sql(arguments)})"
-
-
-class View(Member):
-    """A view of a provider, whose rows only a client's query gives."""
-
-    _is_callable = False
-
-    def ref(self) -> str:
-        """SQL of all its rows, for a client. Only within ``catalogs``."""
-        return self._select()

@@ -1,17 +1,14 @@
 //! A remote's RPCs.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::ipc::reader::StreamDecoder;
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::error::DataFusionError;
+use arrow::buffer::Buffer;
+use arrow::ipc::reader::StreamDecoder;
+use arrow::record_batch::RecordBatch;
 use futures::{StreamExt, stream};
-use n6k_fusion_core::database::{Answer, Param, RpcFunction};
 use n6k_fusion_protocol::frame::{Header, OP_RPC_SCALAR};
+use n6k_fusion_protocol::provider::{self, Error, Param, RpcSignature};
 use rmpv::Value;
 
 use crate::client::{Lent, Remote, RemoteError, Reply};
@@ -45,48 +42,36 @@ pub fn params(row: &Header) -> Result<Vec<Param>, String> {
     }
 }
 
-pub struct Call {
-    remote: Arc<Remote>,
-    catalog: String,
-    schema: String,
-    name: String,
-    params: Vec<String>,
-}
-
-impl Call {
-    pub fn new(remote: &Arc<Remote>, catalog: &str, schema: &str, name: &str, params: &[Param]) -> Self {
-        Self {
-            remote: Arc::clone(remote),
-            catalog: catalog.to_owned(),
-            schema: schema.to_owned(),
-            name: name.to_owned(),
-            params: params.iter().map(|p| p.name.clone()).collect(),
+/// Runs `rpc` of `catalog`, a request of its own.
+pub async fn call(
+    remote: &Arc<Remote>,
+    catalog: &str,
+    rpc: &RpcSignature,
+    given: Vec<(String, Value)>,
+) -> Result<provider::Rows, Error> {
+    // By place as far as there are any, since some have no name to be given by.
+    let find = |param: &Param| given.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value.clone());
+    let args: Vec<Value> = rpc.params.iter().map_while(find).collect();
+    let named = rpc.params.iter().skip(args.len()).filter_map(|p| Some((p.name.as_str().into(), find(p)?))).collect();
+    let (lent, opened) = remote.lend_to_client(catalog).await?;
+    let fields = vec![
+        ("function", rpc.name.as_str().into()),
+        ("schema", rpc.schema.as_str().into()),
+        ("args", Value::Array(args)),
+        ("named", Value::Map(named)),
+    ];
+    let reply = lent.ask(opened.ns, OP_RPC_SCALAR, fields)?;
+    let mut rows = Rows { reply, decoder: StreamDecoder::new(), ahead: VecDeque::new() };
+    let schema = loop {
+        if let Some(schema) = rows.decoder.schema() {
+            break schema;
         }
-    }
-
-    async fn run(&self, given: Vec<(String, Value)>) -> Result<(SchemaRef, Rows), DataFusionError> {
-        // By place as far as there are any, since some have no name to be given by.
-        let find = |name: &String| given.iter().find(|(n, _)| n == name).map(|(_, value)| value.clone());
-        let args: Vec<Value> = self.params.iter().map_while(find).collect();
-        let named = self.params.iter().skip(args.len()).filter_map(|p| Some((p.as_str().into(), find(p)?))).collect();
-        let (lent, opened) = self.remote.lend_to_client(&self.catalog).await?;
-        let fields = vec![
-            ("function", self.name.as_str().into()),
-            ("schema", self.schema.as_str().into()),
-            ("args", Value::Array(args)),
-            ("named", Value::Map(named)),
-        ];
-        let reply = lent.ask(opened.ns, OP_RPC_SCALAR, fields)?;
-        let mut rows = Rows { reply, decoder: StreamDecoder::new(), ahead: Vec::new() };
-        loop {
-            if let Some(schema) = rows.decoder.schema() {
-                return Ok((schema, rows));
-            }
-            if !rows.read().await? {
-                return Err(RemoteError::unexpected("rows of no schema").into());
-            }
+        if !rows.read().await? {
+            return Err(RemoteError::unexpected("rows of no schema").into());
         }
-    }
+    };
+    let batches = stream::try_unfold(rows, |mut rows| async { Ok(rows.next().await?.map(|batch| (batch, rows))) });
+    Ok(provider::Rows { schema, batches: batches.boxed() })
 }
 
 /// What the remote answers, as it comes.
@@ -94,47 +79,29 @@ struct Rows {
     reply: Reply<Lent>,
     decoder: StreamDecoder,
     /// Decoded, and not yet given.
-    ahead: Vec<RecordBatch>,
+    ahead: VecDeque<RecordBatch>,
 }
 
 impl Rows {
     /// Takes one frame; `false` if there was no more.
-    async fn read(&mut self) -> Result<bool, DataFusionError> {
+    async fn read(&mut self) -> Result<bool, Error> {
         let Some(frame) = self.reply.next().await? else {
             return Ok(false);
         };
         let mut arrow = Buffer::from_vec(frame.body);
-        while let Some(batch) = self.decoder.decode(&mut arrow)? {
-            self.ahead.push(batch);
+        while let Some(batch) = self.decoder.decode(&mut arrow).map_err(RemoteError::unexpected)? {
+            self.ahead.push_back(batch);
         }
         Ok(true)
     }
 
-    async fn next(&mut self) -> Result<Option<Vec<RecordBatch>>, DataFusionError> {
+    async fn next(&mut self) -> Result<Option<RecordBatch>, Error> {
         while self.ahead.is_empty() {
             if !self.read().await? {
                 return Ok(None);
             }
         }
-        Ok(Some(std::mem::take(&mut self.ahead)))
-    }
-}
-
-fn root_message(error: DataFusionError) -> String {
-    match error.find_root() {
-        DataFusionError::External(said) => said.to_string(),
-        other => other.to_string(),
-    }
-}
-
-#[async_trait]
-impl RpcFunction for Call {
-    async fn call(&self, args: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
-        let (schema, rows) = self.run(args).await.map_err(root_message)?;
-        let answer = stream::try_unfold(rows, |mut rows| async {
-            Ok(rows.next().await.map_err(root_message)?.map(|batches| (batches, rows)))
-        });
-        Ok((schema, answer.boxed()))
+        Ok(self.ahead.pop_front())
     }
 }
 

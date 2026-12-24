@@ -1,5 +1,7 @@
 //! Links, each a transaction's: its statements, one at a time, then its end.
 
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
 /// `(ns, link)`
@@ -91,11 +93,10 @@ impl Link {
         let (out, (ns, link)) = (self.out.clone(), self.key);
         self.task = Some(runtime.spawn(context::scope(scope, async move {
             let _busy = busy;
-            let transactions = &transaction.transactions;
             let committing = commits.then(|| transaction.begin_commit());
-            let done = if commits { commit(transactions).await } else { Ok(()) };
+            let done = if commits { commit(&transaction).await } else { Ok(()) };
             if !commits || done.is_err() {
-                transactions.roll_back();
+                transaction.open.roll_back();
             }
             transaction.log.end(match &done {
                 Ok(()) if commits => Ending::committed(),
@@ -206,7 +207,7 @@ impl Connection {
         self.links.values_mut().for_each(Link::release_finished_statement);
         let open = self.links.values().filter(|link| link.out.stage() != Stage::Ended);
         if open.count() >= MAX_LINKS {
-            let mut refused = Link::new(key, &self.outbound, Arc::default());
+            let mut refused = Link::new(key, &self.outbound, Arc::new(ClientTransaction::new(self.runtime.clone())));
             let refusal = format!("too many links open on this connection (limit {MAX_LINKS})");
             refused.fail(&LinkError::invalid_input(refusal));
             self.links.insert(key, refused);
@@ -224,7 +225,7 @@ impl Connection {
     }
 
     fn new_transaction(&self) -> Arc<ClientTransaction> {
-        let transaction = Arc::default();
+        let transaction = Arc::new(ClientTransaction::new(self.runtime.clone()));
         self.watched.add(&transaction);
         transaction
     }
@@ -259,16 +260,17 @@ impl Connection {
         if let Some(why) = session.gone.clone() {
             return Err(LinkError::invalid_input(why));
         }
-        let (catalog, database) = (session.name.clone(), Arc::clone(&session.database));
-        let mut others: Vec<(String, Arc<dyn Database>)> = Vec::new();
+        let catalog = session.name.clone();
+        let mut open = vec![(catalog.clone(), Arc::clone(&session.database))];
         let mut gone: Vec<(String, String)> = Vec::new();
         for other in self.sessions.values() {
             if let Some(why) = &other.gone {
                 gone.push((other.name.clone(), why.clone()));
-            } else if other.name != catalog && !others.iter().any(|(name, _)| *name == other.name) {
-                others.push((other.name.clone(), Arc::clone(&other.database)));
+            } else if !open.iter().any(|(name, _)| *name == other.name) {
+                open.push((other.name.clone(), Arc::clone(&other.database)));
             }
         }
+        self.core.serve(open);
         let mut credits = Vec::new();
         let state = self.links.get_mut(&key).expect("checked by link_frame");
         for &slice in &frame.slices {
@@ -280,8 +282,8 @@ impl Connection {
                 }
             }
         }
-        let (incoming, incoming_rx) = unbounded_channel();
         let busy = state.transaction.begin_work()?;
+        let (incoming, incoming_rx) = unbounded_channel();
         state.incoming = Some(incoming);
         state.uncredited = Arc::default();
         state.transaction.log.start(&self.served.events, &self.context);
@@ -293,19 +295,17 @@ impl Connection {
             ns,
             link,
             catalog,
-            database,
-            others,
+            core: self.core.clone(),
             gone,
             frame,
             credits,
             incoming: incoming_rx,
             uncredited: Arc::clone(&state.uncredited),
-            transactions: Arc::clone(&state.transaction.transactions),
+            wrote: AtomicBool::new(false),
             transaction: Arc::clone(&state.transaction),
             _busy: busy,
             facts: Arc::clone(&facts),
             continues: std::mem::replace(&mut state.used, true),
-            wrote: AtomicBool::new(false),
             outbound: state.out.clone(),
         };
         state.out.enter(Stage::Running);
@@ -325,14 +325,13 @@ fn append_piece(
     stream: i64,
     body: &[u8],
     header: &Header,
-) -> Result<Option<(Vec<u8>, MemoryReservation)>, LinkError> {
+) -> Result<Option<(Vec<u8>, Reservation)>, LinkError> {
     let most = if carries_rows_to_far(stream) { memory.client_limit() / 2 } else { MAX_CONTROL_BYTES };
     let mut more = body.len();
     let mut partials = partial.lock().expect("partial lock poisoned");
     let (pieces, held) = partials.entry(stream).or_insert_with(|| {
         more += PARTIAL_BYTES;
-        let memory = Arc::clone(memory) as Arc<dyn MemoryPool>;
-        (Vec::new(), MemoryConsumer::new("frame").register(&memory))
+        (Vec::new(), Reservation::new(Arc::clone(memory)))
     });
     if pieces.len() + body.len() > most {
         let refusal = format!("a frame is larger than {} MB: send fewer rows at a time", most >> 20);

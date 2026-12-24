@@ -1,4 +1,4 @@
-use n6k_fusion_core::types::Type;
+use n6k_fusion_common::types::Type;
 
 use super::{Declared, InMySql};
 
@@ -12,9 +12,5 @@ impl InMySql for Text {
 
     fn cast_as(&self) -> Option<String> {
         Some("CHAR".to_owned())
-    }
-
-    fn literal_as_is(&self) -> bool {
-        true
     }
 }

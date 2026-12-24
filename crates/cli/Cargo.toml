@@ -9,22 +9,26 @@ name = "n6k-fusion"
 path = "src/main.rs"
 
 [dependencies]
+arrow.workspace = true
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.6", features = ["derive", "env"] }
-datafusion.workspace = true
 futures.workspace = true
 humantime = "2"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 minijinja = "3"
-n6k-fusion-core.workspace = true
+n6k-fusion-common.workspace = true
 n6k-fusion-crossing.workspace = true
 n6k-fusion-host-sql.workspace = true
 n6k-fusion-provider-duckdb.workspace = true
 n6k-fusion-provider-files.workspace = true
 n6k-fusion-provider-mysql.workspace = true
 n6k-fusion-provider-n6k.workspace = true
+n6k-fusion-provider-narrowed.workspace = true
 n6k-fusion-provider-postgres.workspace = true
+n6k-fusion-protocol.workspace = true
+n6k-fusion-sql.workspace = true
+rmpv.workspace = true
 percent-encoding = "2"
 pgwire = { version = "0.43", default-features = false, features = ["server-api-ring"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
@@ -48,6 +52,8 @@ getrandom = "0.4"
 openssl = { version = "0.10", features = ["vendored"] }
 
 [dev-dependencies]
+datafusion.workspace = true
+n6k-fusion-scan.workspace = true
 n6k-fusion-testing.workspace = true
 tempfile = "3"
 tokio-postgres = "0.7"

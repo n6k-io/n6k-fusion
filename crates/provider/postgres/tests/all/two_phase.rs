@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use n6k_fusion_core::database::Database;
+use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_testing::client::{Client, ipc};
 use n6k_fusion_testing::memory::{batch, row};
 use n6k_fusion_testing::plans::captured;
@@ -67,7 +67,7 @@ impl Temporary {
         Self { server, data, port, admin }
     }
 
-    async fn database(&self) -> Arc<dyn Database> {
+    async fn database(&self) -> Arc<dyn Provider> {
         open("postgres", self.port, &["items"]).await
     }
 

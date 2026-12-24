@@ -36,7 +36,7 @@ class _PythonBackend(Backend):
         # Tables whose grants are only what their hooks allow.
         self.granted_by_default: set[tuple[str, str]] = set()
 
-    def open(self) -> _core.Database:
+    def open(self) -> _core.Provider:
         while self.unopened:
             of, table = next(iter(self.unopened.items()))
             columns = table.columns()
@@ -46,7 +46,7 @@ class _PythonBackend(Backend):
                 del self.unopened[of]
         return _core.open_functions(self.core)
 
-    def database(self) -> _core.Database | None:
+    def database(self) -> _core.Provider | None:
         return None if self.unopened else self.open()
 
 

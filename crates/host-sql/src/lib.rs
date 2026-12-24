@@ -1,6 +1,7 @@
-//! SQL from the host, planned by DataFusion and run as a client of a given context would run it.
+//! SQL from the host, planned by DataFusion into the Substrait a client sends, and run as a client of a given context
+//! would run it.
 
 mod local;
 mod plan;
 
-pub use local::{Local, Ran, Script};
+pub use local::{Local, Ran, Rows, Script};

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::event::Events;
 use n6k_fusion_crossing::served::Served;
 use serde_json::{Value, json};

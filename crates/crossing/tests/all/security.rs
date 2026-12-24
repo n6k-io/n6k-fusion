@@ -1,15 +1,13 @@
 //! What a plan's relations may reach, and the requests that are never served.
 
-use std::sync::Arc;
-
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, row, rows};
+use n6k_fusion_testing::memory::{holding, row, rows};
 use n6k_fusion_testing::{plans, run, serving};
 use serde_json::{Value as Json, json};
 
 async fn client() -> Client {
-    Client::new(&serving([("db", Arc::new(Memory::new(&[row(1, "a", 1.5, "x")])))]), &["db"]).await
+    Client::new(&serving([("db", holding(&[row(1, "a", 1.5, "x")]))]), &["db"]).await
 }
 
 async fn refused(plan: &Json) {
@@ -104,7 +102,7 @@ fn granted(input: Json, condition: Json) -> Json {
 fn what_is_over_a_granted_read_never_runs_on_a_row_it_drops() {
     let held = [row(1, "a", 1.0, "y"), row(2, "b", 2.0, "y"), row(9, "HIDDEN", 9.0, "x")];
     run(async {
-        let mut client = Client::new(&serving([("db", Arc::new(Memory::new(&held)))]), &["db"]).await;
+        let mut client = Client::new(&serving([("db", holding(&held))]), &["db"]).await;
         let mut functions = plans::Functions::captured();
         let is_y = functions.call("equal", "bool", &[plans::field(3), plans::literal("string", "y")]);
         let sum = functions.call("add", "i64", &[plans::field(0), plans::literal("i64", i64::MAX - 5)]);
@@ -126,5 +124,23 @@ fn granted_over_what_is_not_a_read_is_refused() {
         let plan = functions.declared_in(plans::query(granted(filtered, is_y), plans::WIDTH));
         let error = client().await.alone(1, &plan).await.unwrap_err();
         assert!(error.contains("a Granted over what is not a read"), "{error}");
+    });
+}
+
+/// Wherever a plan names it: here, in a subquery of a condition.
+#[test]
+fn unregistered_table_of_a_subquery_is_refused() {
+    let within = |names: &[&str]| {
+        json!({ "subquery": { "setPredicate": {
+        "predicateOp": "PREDICATE_OP_EXISTS", "tuples": plans::table(names)
+    } } })
+    };
+    run(async {
+        let items = plans::table(&["db", "main", "items"]);
+        for names in [&["other", "main", "items"], &["db", "main", "nope"]] {
+            refused(&plans::query(plans::filter(items.clone(), within(names)), 4)).await;
+        }
+        let own = plans::query(plans::filter(items.clone(), within(&["main", "items"])), 4);
+        assert_eq!(client().await.alone(1, &own).await.unwrap()[0].num_rows(), 1);
     });
 }

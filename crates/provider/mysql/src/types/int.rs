@@ -1,4 +1,4 @@
-use n6k_fusion_core::types::{Int, Type};
+use n6k_fusion_common::types::{Int, Type};
 
 use super::{Declared, InMySql};
 
@@ -25,9 +25,5 @@ impl InMySql for Int {
             Int::U8 | Int::U16 | Int::U32 | Int::U64 => Some("UNSIGNED".to_owned()),
             Int::I128 | Int::U128 => None,
         }
-    }
-
-    fn literal_as_is(&self) -> bool {
-        true
     }
 }

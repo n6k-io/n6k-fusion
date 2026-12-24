@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, IntervalMonthDayNanoArray};
-use datafusion::arrow::datatypes::{IntervalMonthDayNano, IntervalMonthDayNanoType};
-use n6k_fusion_core::types::Type;
+use arrow::array::{ArrayRef, AsArray, IntervalMonthDayNanoArray};
+use arrow::datatypes::{IntervalMonthDayNano, IntervalMonthDayNanoType};
+use n6k_fusion_common::types::Type;
 use pyo3::prelude::*;
 
 use super::InPython;

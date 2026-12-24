@@ -5,7 +5,7 @@ use datafusion::arrow::array::{BooleanArray, Scalar, StringArray};
 use datafusion::arrow::compute::kernels::comparison::like;
 use datafusion::datasource::listing::ListingTableUrl;
 use futures::TryStreamExt;
-use n6k_fusion_core::probe::{self, Failed, Failure, Found};
+use n6k_fusion_common::probe::{self, Failed, Failure, Found};
 use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::origin::{Origins, listing_url};

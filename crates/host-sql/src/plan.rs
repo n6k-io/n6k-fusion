@@ -1,60 +1,39 @@
-//! The host's SQL, planned by DataFusion over the tables of a `Session`, and held to what a client's plan is.
+//! The host's SQL, planned by DataFusion over the tables a `Core` serves, and written as the Substrait a client sends.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
-use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{CatalogProvider, TableProvider};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchema, TableReference};
+use datafusion::common::tree_node::TreeNode;
+use datafusion::common::{DFSchemaRef, TableReference};
 use datafusion::datasource::empty::EmptyTable;
-use datafusion::datasource::provider_as_source;
+use datafusion::error::DataFusionError;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Projection, WriteOp, col};
+use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, Projection, WriteOp};
+use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
-
-use n6k_fusion_core::align::{aligned, aligned_expr};
-use n6k_fusion_core::database::{Database, TableInfo};
-use n6k_fusion_core::unsupported;
-use n6k_fusion_core::view;
-use n6k_fusion_core::write::{Action, ROW_ID, TARGET, coerced};
+use datafusion_substrait::logical_plan::producer::{
+    DefaultSubstraitProducer, SubstraitProducer, to_substrait_plan, to_substrait_rex,
+};
+use n6k_fusion_common::types::{Columns, to_substrait};
 use n6k_fusion_crossing::error::LinkError;
-use n6k_fusion_crossing::security::{check_calls, check_functions, check_logical};
-use n6k_fusion_crossing::session::{Name, Session};
-use n6k_fusion_executor_datafusion::functions;
+use n6k_fusion_protocol::extension::{Verb, Write};
+use n6k_fusion_protocol::plan;
+use n6k_fusion_protocol::provider::{Change, Declared, ROW_ID, Source, Table};
+use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
+use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 
 /// The schema a name without one is of.
 const SCHEMA: &str = "main";
 
 pub enum Planned {
-    Read(LogicalPlan),
-    Write(Box<Written>),
-}
-
-pub struct Written {
-    pub catalog: String,
-    pub database: Arc<dyn Database>,
-    pub table: TableInfo,
-    pub action: Action,
-    pub condition: Option<Expr>,
-    /// Of an INSERT: its rows, as `c0, c1, …`.
-    pub source: Option<LogicalPlan>,
-}
-
-impl Written {
-    pub fn verb(&self) -> &'static str {
-        match self.action {
-            Action::Insert(_) => "insert",
-            Action::Update(_) => "update",
-            Action::Delete => "delete",
-            Action::Merge(_) => "merge",
-        }
-    }
+    Read(Box<proto::Plan>),
+    Write(Box<Change>),
 }
 
 /// The statements of `sql`, in the dialect they are planned in.
@@ -66,156 +45,196 @@ pub fn statements(sql: &str) -> Result<Vec<Statement>, LinkError> {
     let mut parser = DFParserBuilder::new(sql)
         .with_dialect(dialect.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit.get())
-        .build()?;
-    Ok(parser.parse_statements()?.into())
+        .build()
+        .map_err(failed)?;
+    Ok(parser.parse_statements().map_err(failed)?.into())
 }
 
-/// `default` is the catalog of a name without one. Also the tables it reads, which the client may read.
+fn failed(error: DataFusionError) -> LinkError {
+    match error.find_root() {
+        DataFusionError::NotImplemented(why) => LinkError::not_implemented(why.clone()),
+        _ => LinkError::invalid_input(error.strip_backtrace()),
+    }
+}
+
+/// `default` is the catalog of a name without one, and `gone` those that cannot be used, and why. Also the tables it
+/// names, as `catalog.schema.name`.
 pub async fn plan(
-    session: &Session,
+    tables: &[Table],
+    gone: &[(String, String)],
     default: Option<&str>,
     statement: Statement,
-) -> Result<(Planned, Vec<Name>), LinkError> {
-    let mut state = session.context.state();
+) -> Result<(Planned, Vec<String>), LinkError> {
+    let context = SessionContext::new();
+    let mut state = context.state();
     let options = state.config_mut().options_mut();
     options.catalog.default_catalog = default.unwrap_or_default().to_owned();
     options.catalog.default_schema = SCHEMA.to_owned();
     let mut named = Vec::new();
     let mut catalogs: HashMap<String, Arc<MemoryCatalogProvider>> = HashMap::new();
-    for reference in state.resolve_table_references(&statement)? {
+    for reference in state.resolve_table_references(&statement).map_err(failed)? {
         let resolved = reference.clone().resolve(default.unwrap_or_default(), SCHEMA);
         let (catalog, schema, name) = (&*resolved.catalog, &*resolved.schema, &*resolved.table);
-        if let Some(why) = session.why_broken(Some(catalog), schema, name) {
-            return Err(LinkError::invalid_input(why));
-        }
-        let Some((part, table)) = session.find(Some(catalog), schema, name) else {
-            if let Some(why) = session.why_gone(catalog) {
-                return Err(LinkError::invalid_input(why));
+        let found = tables
+            .iter()
+            .find(|table| table.catalog.as_deref() == Some(catalog) && table.schema == schema && table.name == name);
+        let Some(table) = found else {
+            if let Some((_, why)) = gone.iter().find(|(gone, _)| gone == catalog) {
+                return Err(LinkError::invalid_input(why.clone()));
             }
             return Err(LinkError::refused(format!("the table {reference}")));
         };
-        let provider: Arc<dyn TableProvider> = match Session::provider(part, &table)? {
-            Some(provider) => {
-                named.push((part.name.clone(), table.schema.clone(), table.name.clone()));
-                // Scanned by its whole name, which the database knows it by, and without the row id a client names alone.
-                let whole = TableReference::full(catalog, schema, name);
-                let scan = LogicalPlanBuilder::scan(whole, provider_as_source(provider), None)?;
-                let columns =
-                    visible(&table).fields().iter().map(|f| col(Column::from_name(f.name()))).collect::<Vec<_>>();
-                Arc::new(ViewTable::new(scan.project(columns)?.build()?, None))
-            }
-            // Only for a write to name: a scan of it is refused.
-            None => Arc::new(EmptyTable::new(visible(&table))),
-        };
+        named.push(format!("{catalog}.{schema}.{name}"));
         let held = catalogs.entry(catalog.to_owned()).or_insert_with(|| {
             let held = Arc::new(MemoryCatalogProvider::new());
-            session.context.register_catalog(catalog, Arc::clone(&held) as _);
+            context.register_catalog(catalog, Arc::clone(&held) as _);
             held
         });
         if held.schema(schema).is_none() {
-            held.register_schema(schema, Arc::new(MemorySchemaProvider::new()))?;
+            held.register_schema(schema, Arc::new(MemorySchemaProvider::new())).map_err(failed)?;
         }
         let schema = held.schema(schema).expect("registered above");
         if !schema.table_exist(name) {
-            schema.register_table(name.to_owned(), provider)?;
+            let empty: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(visible(table)));
+            schema.register_table(name.to_owned(), empty).map_err(failed)?;
         }
     }
-    let plan = state.statement_to_plan(statement).await?;
-    let planned = match plan {
-        LogicalPlan::Dml(dml) => Planned::Write(Box::new(write(&state, session, default, dml, &named)?)),
-        read => Planned::Read(checked(&state, read, &named)?),
+    let planned = state.statement_to_plan(statement).await.map_err(failed)?;
+    let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
+    let default = default.unwrap_or_default();
+    let planned = match planned {
+        LogicalPlan::Dml(dml) => Planned::Write(Box::new(write(&state, tables, default, dml)?)),
+        LogicalPlan::Ddl(_)
+        | LogicalPlan::Statement(_)
+        | LogicalPlan::Explain(_)
+        | LogicalPlan::Analyze(_)
+        | LogicalPlan::Copy(_) => {
+            return Err(LinkError::not_implemented("n6k-fusion serves SELECT, INSERT, UPDATE and DELETE"));
+        }
+        read => Planned::Read(Box::new(substrait(&state, tables, default, &read)?)),
     };
     Ok((planned, named))
 }
 
-/// What a client's read is held to, once typed as DataFusion runs it.
-fn checked(state: &SessionState, plan: LogicalPlan, named: &[Name]) -> Result<LogicalPlan, LinkError> {
-    check_logical(&plan, named, &[])?;
-    let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
-    check_functions(&plan)?;
-    let plan = functions::as_listed(plan)?;
-    unsupported::refuse_any(plan.schema())?;
-    Ok(view::expanded(aligned(plan)?)?)
+/// `read` as Substrait, whose tables are named in full and read as the types they are served as.
+fn substrait(
+    state: &SessionState,
+    tables: &[Table],
+    default: &str,
+    read: &LogicalPlan,
+) -> Result<proto::Plan, LinkError> {
+    let mut plan = *to_substrait_plan(read, state).map_err(failed)?;
+    plan::walk(&mut plan, |read| served_as(read, tables, default))?;
+    Ok(plan)
 }
 
-fn write(
-    state: &SessionState,
-    session: &Session,
-    default: Option<&str>,
-    dml: DmlStatement,
-    named: &[Name],
-) -> Result<Written, LinkError> {
-    let resolved = dml.table_name.clone().resolve(default.unwrap_or_default(), SCHEMA);
-    let (part, table) = session
-        .find(Some(&resolved.catalog), &resolved.schema, &resolved.table)
-        .ok_or_else(|| LinkError::refused(format!("the table {}", dml.table_name)))?;
-    let (catalog, database) = (part.name.clone(), Arc::clone(&part.database));
-    let whole = TableReference::full(catalog.as_str(), table.schema.as_str(), table.name.as_str());
-    let target = Arc::new(target_schema(&table)?);
-    let expr = |expr: Expr| own_expr(expr, &target);
+fn served_as(read: &mut ReadRel, tables: &[Table], default: &str) {
+    let Some(proto::read_rel::ReadType::NamedTable(named)) = &mut read.read_type else { return };
+    let whole = TableReference::from(named.names.join(".")).resolve(default, SCHEMA);
+    named.names = vec![whole.catalog.to_string(), whole.schema.to_string(), whole.table.to_string()];
+    let [catalog, schema, name] = &named.names[..] else { return };
+    let found = tables
+        .iter()
+        .find(|table| table.catalog.as_ref() == Some(catalog) && table.schema == *schema && table.name == *name);
+    let Some(table) = found else { return };
+    let columns = Columns::of_table(&visible(table));
+    let types = columns.iter().map(|column| to_substrait(&column.data_type)).collect();
+    let names = columns.iter().map(|column| column.name.clone()).collect();
+    let nullability = Nullability::Required as i32;
+    read.base_schema = Some(NamedStruct { names, r#struct: Some(Struct { types, nullability, ..Struct::default() }) });
+}
+
+fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatement) -> Result<Change, LinkError> {
+    let names: Vec<&str> = match &dml.table_name {
+        TableReference::Full { catalog, schema, table } => vec![catalog, schema, table],
+        other => return Err(LinkError::refused(format!("the table {other}"))),
+    };
+    let [catalog, schema, name] = names[..] else { unreachable!("three names") };
+    let found = tables
+        .iter()
+        .find(|table| table.catalog.as_deref() == Some(catalog) && table.schema == schema && table.name == name);
+    let table = found.ok_or_else(|| LinkError::refused(format!("the table {}", dml.table_name)))?;
+    let mut write = Write {
+        catalog: Some(catalog.to_owned()),
+        schema: schema.to_owned(),
+        table: name.to_owned(),
+        verb: Verb::Insert,
+        merge: false,
+        on_conflict: 0,
+        target_columns: Vec::new(),
+        source_width: 0,
+        condition: None,
+        set_columns: Vec::new(),
+        values: Vec::new(),
+        returning: Vec::new(),
+        returning_types: Vec::new(),
+        actions: Vec::new(),
+    };
     let input = Arc::unwrap_or_clone(dml.input);
-    let (action, condition, source) = match dml.op {
+    let mut producer = DefaultSubstraitProducer::new(state);
+    let mut source = None;
+    match dml.op {
         WriteOp::Insert(InsertOp::Append) => {
-            let (columns, source) = inserted(input, &table)?;
-            (Action::Insert(columns), None, Some(checked(state, source, named)?))
+            let (columns, rows) = inserted(input, table)?;
+            let mut plan = substrait(state, tables, default, &rows)?;
+            let Some(plan_rel::RelType::Root(root)) = plan.relations.pop().and_then(|of| of.rel_type) else {
+                return Err(LinkError::invalid_input("an INSERT's rows are no plan"));
+            };
+            let rel: Rel = root.input.ok_or_else(|| LinkError::invalid_input("an INSERT's rows are no plan"))?;
+            write.source_width = columns.len();
+            write.set_columns = columns;
+            source = Some((Source::Plan(Box::new(rel)), plan.extensions));
         }
         WriteOp::Update => {
             let LogicalPlan::Projection(Projection { expr: values, input, .. }) = input else {
                 return Err(LinkError::not_implemented("n6k-fusion does not serve this UPDATE"));
             };
-            let condition = condition_of(Arc::unwrap_or_clone(input), &whole)?;
-            let fields = visible(&table);
-            let mut set = Vec::new();
-            for (value, field) in values.into_iter().zip(fields.fields()) {
+            let over = Arc::clone(input.schema());
+            let condition = condition_of(Arc::unwrap_or_clone(input), &dml.table_name)?;
+            write.verb = Verb::Update;
+            write.target_columns = names_of(table);
+            for (value, column) in values.into_iter().zip(names_of(table)) {
                 let value = value.unalias();
-                if !matches!(&value, Expr::Column(column) if column.name == *field.name()) {
-                    set.push((field.name().clone(), expr(value)?));
+                if !matches!(&value, Expr::Column(of) if of.name == column) {
+                    write.values.push(rex(&mut producer, &value, &over)?);
+                    write.set_columns.push(column);
                 }
             }
-            if set.is_empty() {
+            if write.set_columns.is_empty() {
                 return Err(LinkError::invalid_input("an UPDATE sets no column"));
             }
-            (Action::Update(set), condition.map(expr).transpose()?, None)
+            write.condition = condition.map(|(of, over)| rex(&mut producer, &of, &over)).transpose()?;
         }
-        WriteOp::Delete => (Action::Delete, condition_of(input, &whole)?.map(expr).transpose()?, None),
+        WriteOp::Delete => {
+            write.verb = Verb::Delete;
+            write.target_columns = names_of(table);
+            let condition = condition_of(input, &dml.table_name)?;
+            write.condition = condition.map(|(of, over)| rex(&mut producer, &of, &over)).transpose()?;
+        }
         op => return Err(LinkError::not_implemented(format!("n6k-fusion does not serve {}", op.name()))),
-    };
-    Ok(Written { catalog, database, table, action, condition, source })
-}
-
-/// The columns of `table`, as a write's expressions name them.
-fn target_schema(table: &TableInfo) -> Result<DFSchema, LinkError> {
-    let readable = visible(table);
-    let fields = readable
-        .fields()
-        .iter()
-        .map(|f| (Some(TableReference::bare(TARGET)), f.as_ref().clone().with_nullable(true).into()));
-    Ok(DFSchema::new_with_metadata(fields.collect(), HashMap::new())?)
-}
-
-/// `expr`, over the table a write names, as a client's write would give it.
-fn own_expr(expr: Expr, target: &Arc<DFSchema>) -> Result<Expr, LinkError> {
-    let reads_more =
-        expr.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::InSubquery(_) | Expr::Exists(_))))?;
-    if reads_more {
-        return Err(LinkError::not_implemented("n6k-fusion does not serve a subquery in an UPDATE or DELETE"));
     }
-    let expr = expr
-        .transform(|e| match e {
-            Expr::Column(column) => Ok(Transformed::yes(Expr::Column(Column::new(Some(TARGET), column.name)))),
-            other => Ok(Transformed::no(other)),
-        })?
-        .data;
-    let expr = coerced(expr.unalias(), target)?;
-    check_calls(&expr, target)?;
-    unsupported::check_expr(&expr, target)?;
-    Ok(aligned_expr(expr, target)?.data)
+    let (source, declared): (Option<Source>, Vec<Declared>) = match source {
+        Some((source, declared)) => (Some(source), declared),
+        None => (None, producer.get_extensions().into()),
+    };
+    Ok(Change { write, declared, source, continues: false, more: false })
 }
 
-/// The condition of an UPDATE's or a DELETE's rows, over a scan of the table it writes and nothing else.
-fn condition_of(input: LogicalPlan, written: &TableReference) -> Result<Option<Expr>, LinkError> {
+fn rex(
+    producer: &mut DefaultSubstraitProducer,
+    expr: &Expr,
+    over: &DFSchemaRef,
+) -> Result<proto::Expression, LinkError> {
+    to_substrait_rex(producer, expr, over).map_err(failed)
+}
+
+/// The condition of an UPDATE's or a DELETE's rows, and what it is over: a scan of the table it writes and nothing else.
+fn condition_of(input: LogicalPlan, written: &TableReference) -> Result<Option<(Expr, DFSchemaRef)>, LinkError> {
     let (condition, scanned) = match input {
-        LogicalPlan::Filter(filter) => (Some(filter.predicate), Arc::unwrap_or_clone(filter.input)),
+        LogicalPlan::Filter(filter) => {
+            let over = Arc::clone(filter.input.schema());
+            (Some((filter.predicate, over)), Arc::unwrap_or_clone(filter.input))
+        }
         other => (None, other),
     };
     let mut scanned = &scanned;
@@ -225,7 +244,19 @@ fn condition_of(input: LogicalPlan, written: &TableReference) -> Result<Option<E
             LogicalPlan::Projection(projection) if projection.expr.iter().all(|e| matches!(e, Expr::Column(_))) => {
                 &projection.input
             }
-            LogicalPlan::TableScan(scan) if scan.table_name == *written => return Ok(condition),
+            LogicalPlan::TableScan(scan) if scan.table_name == *written => {
+                if let Some((condition, _)) = &condition {
+                    let reads_more = condition
+                        .exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::InSubquery(_) | Expr::Exists(_))))
+                        .map_err(failed)?;
+                    if reads_more {
+                        return Err(LinkError::not_implemented(
+                            "n6k-fusion does not serve a subquery in an UPDATE or DELETE",
+                        ));
+                    }
+                }
+                return Ok(condition);
+            }
             _ => {
                 return Err(LinkError::not_implemented(
                     "n6k-fusion serves an UPDATE or DELETE of one table and no other",
@@ -236,14 +267,13 @@ fn condition_of(input: LogicalPlan, written: &TableReference) -> Result<Option<E
 }
 
 /// The columns an INSERT sets, and its rows: DataFusion's fill those it does not set with their default.
-fn inserted(input: LogicalPlan, table: &TableInfo) -> Result<(Vec<String>, LogicalPlan), LinkError> {
+fn inserted(input: LogicalPlan, table: &Table) -> Result<(Vec<String>, LogicalPlan), LinkError> {
     let LogicalPlan::Projection(Projection { expr: values, input, .. }) = input else {
         return Err(LinkError::not_implemented("n6k-fusion does not serve this INSERT"));
     };
-    let fields = visible(table);
     let mut columns = Vec::new();
     let mut set = Vec::new();
-    for (value, field) in values.into_iter().zip(fields.fields()) {
+    for (value, column) in values.into_iter().zip(names_of(table)) {
         let value = value.unalias();
         let mut given = &value;
         while let Expr::Cast(cast) = given {
@@ -251,15 +281,18 @@ fn inserted(input: LogicalPlan, table: &TableInfo) -> Result<(Vec<String>, Logic
         }
         if matches!(given, Expr::Column(_)) {
             set.push(value.alias(format!("c{}", columns.len())));
-            columns.push(field.name().clone());
+            columns.push(column);
         }
     }
-    Ok((columns, LogicalPlan::Projection(Projection::try_new(set, input)?)))
+    Ok((columns, LogicalPlan::Projection(Projection::try_new(set, input).map_err(failed)?)))
 }
 
 /// The columns of `table` but its row id.
-fn visible(table: &TableInfo) -> SchemaRef {
-    let readable = table.readable();
-    let fields = readable.fields().iter().filter(|f| f.name() != ROW_ID).cloned();
+fn visible(table: &Table) -> SchemaRef {
+    let fields = table.columns.fields().iter().filter(|f| f.name() != ROW_ID).cloned();
     Arc::new(Schema::new(fields.collect::<Vec<_>>()))
+}
+
+fn names_of(table: &Table) -> Vec<String> {
+    visible(table).fields().iter().map(|field| field.name().clone()).collect()
 }

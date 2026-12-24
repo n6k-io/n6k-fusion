@@ -1,105 +1,105 @@
-use std::collections::BTreeSet;
+//! The rows of a table's files, as they are served: a value that does not fit its column's type fails the read only
+//! where the client may see its row.
+
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, new_null_array};
+use datafusion::arrow::compute::filter_record_batch;
+use datafusion::arrow::datatypes::Schema;
 use datafusion::common::{Column, DFSchema};
-use datafusion::error::Result;
-use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
-use datafusion::logical_expr::utils::{conjunction, split_conjunction};
+use datafusion::execution::SessionState;
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
-use datafusion::physical_expr::expressions::Column as Place;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
-use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::limit::GlobalLimitExec;
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr, execute_stream};
-use futures::{StreamExt, TryStreamExt};
-use n6k_fusion_core::checked::with_overflow_errors;
-use n6k_fusion_core::store::ScanRequest;
-use n6k_fusion_core::types::{self, Columns};
-use n6k_fusion_core::write::typed;
+use datafusion::physical_plan::{PhysicalExpr, execute_stream};
+use datafusion::prelude::SessionContext;
+use futures::StreamExt;
+use n6k_fusion_common::types::{ColumnError, Columns, TypeError};
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
+use n6k_fusion_scan::ScannedRows;
 
 use crate::table::Table;
 
-pub async fn read(state: &SessionState, table: &Table, scanned: ScanRequest<'_>) -> Result<SendableRecordBatchStream> {
-    let ScanRequest { scan, visible, predicate } = scanned;
-    // As the files hold them: what is done before the grant's filter may not fail, as a cast can.
-    let all = &table.files.schema();
-    let visible = visible.map(|v| typed(v, all)).transpose()?;
-    let asked: Vec<&Expr> = predicate.into_iter().chain(&scan.filters).flat_map(split_conjunction).collect();
-    let wanted =
-        scan.projected_schema.fields().iter().map(|f| all.index_of(f.name())).collect::<Result<Vec<_>, _>>()?;
-
-    let mut columns: BTreeSet<usize> = wanted.iter().copied().collect();
-    for column in visible.iter().flat_map(Expr::column_refs) {
-        columns.insert(all.index_of(&column.name)?);
-    }
-    let columns: Vec<usize> = columns.into_iter().collect();
-    let mut first: Vec<Expr> = visible.iter().flat_map(split_conjunction).cloned().collect();
-    first.extend(asked.iter().filter_map(|e| infallible_comparison(e, all)));
-    let mut plan = table.files.scan(state, Some(&columns), &first, None).await?;
-    if let Some(first) = conjunction(first) {
-        let schema = DFSchema::try_from(all.project(&columns)?)?;
-        plan = Arc::new(FilterExec::try_new(state.create_physical_expr(first, &schema)?, plan)?);
-        plan = FilterPushdown::new().optimize(plan, state.config_options())?;
-    }
-
-    // No rule may run from here on: one could move what the client asks to before the grant's filter, and an error it
-    // makes on a hidden row would tell of it.
-    let places = wanted.iter().map(|at| {
-        let place = columns.binary_search(at).expect("every wanted column is read");
-        let name = all.field(*at).name();
-        (Arc::new(Place::new(name, place)) as Arc<dyn PhysicalExpr>, name.clone())
-    });
-    plan = Arc::new(ProjectionExec::try_new(places.collect::<Vec<_>>(), plan)?);
-    plan = served(plan, wanted.iter().map(|at| table.info.columns.iter().nth(*at).expect("it is of them").clone()))?;
-    if let Some(asked) = conjunction(asked.into_iter().cloned()) {
-        let asked = with_overflow_errors(asked, &scan.projected_schema)?.data;
-        plan = Arc::new(FilterExec::try_new(state.create_physical_expr(asked, &scan.projected_schema)?, plan)?);
-    }
-    if scan.skip.is_some() || scan.fetch.is_some() {
-        plan = Arc::new(GlobalLimitExec::new(plan, scan.skip.unwrap_or(0), scan.fetch));
-    }
-    execute_stream(plan, state.task_ctx())
+fn failed(error: impl std::fmt::Display) -> Error {
+    Error::new(ErrorKind::Other, error.to_string())
 }
 
-/// What files hold, as the types they are served as.
-#[derive(Debug)]
-struct Served {
-    held: Arc<dyn ExecutionPlan>,
-    columns: Columns,
-}
-
-impl PartitionStream for Served {
-    fn schema(&self) -> &SchemaRef {
-        self.columns.arrow()
-    }
-
-    fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let columns = self.columns.clone();
-        let rows = futures::stream::once(std::future::ready(execute_stream(Arc::clone(&self.held), context)));
-        let rows = rows.try_flatten().map(move |batch| Ok(columns.fit(&batch?)?));
-        Box::pin(RecordBatchStreamAdapter::new(Arc::clone(self.columns.arrow()), rows))
-    }
-}
-
-fn served(
-    held: Arc<dyn ExecutionPlan>,
-    columns: impl Iterator<Item = types::Column>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let columns = Columns::new(columns.collect());
-    let schema = Arc::clone(columns.arrow());
+/// `columns` of `table`'s rows. Of `filters`, those that cannot fail are used to read less.
+pub async fn read(
+    state: &SessionState,
+    table: &Table,
+    columns: &[String],
+    filters: &[Expr],
+    visible: Option<&Expr>,
+) -> Result<ScannedRows, Error> {
+    let held = table.files.schema();
+    let places = columns.iter().map(|name| held.index_of(name)).collect::<Result<Vec<_>, _>>().map_err(failed)?;
     let served =
-        StreamingTableExec::try_new(schema, vec![Arc::new(Served { held, columns })], None, None, false, None)?;
-    Ok(Arc::new(served))
+        Columns::new(places.iter().map(|at| table.info.columns.iter().nth(*at).expect("one each").clone()).collect());
+    let pruning: Vec<Expr> =
+        filters.iter().filter_map(|filter| infallible_comparison(filter, &held, &table.info.columns)).collect();
+    let plan = table.files.scan(state, Some(&places), &pruning, None).await.map_err(failed)?;
+    let rows = execute_stream(plan, state.task_ctx()).map_err(failed)?;
+    let check = match visible.filter(|_| table.info.reading_can_fail) {
+        Some(visible) => {
+            let schema = DFSchema::try_from(served.arrow().as_ref().clone()).map_err(failed)?;
+            Some(SessionContext::new().create_physical_expr(visible.clone(), &schema).map_err(failed)?)
+        }
+        None => None,
+    };
+    let rows = rows.map(move |batch| fitted(&batch.map_err(failed)?, &served, check.as_ref()));
+    Ok(ScannedRows::Stream(rows.boxed()))
 }
 
-/// `asked`, if it compares a column with a value of the type it is held as: that fails on no row, so it may be used to
-/// read less.
-fn infallible_comparison(asked: &Expr, held: &SchemaRef) -> Option<Expr> {
+/// `batch` as `served`. A value that does not fit is an error only in a row `visible` keeps; a row it does not keep is
+/// left out.
+fn fitted(
+    batch: &RecordBatch,
+    served: &Columns,
+    visible: Option<&Arc<dyn PhysicalExpr>>,
+) -> Result<RecordBatch, Error> {
+    let Some(visible) = visible else { return Ok(served.fit(batch)?) };
+    if let Ok(fitted) = served.fit(batch) {
+        return Ok(fitted);
+    }
+    // Each value that does not fit, as a NULL, and which rows had one.
+    let mut unfit = vec![false; batch.num_rows()];
+    let mut columns: Vec<ArrayRef> = Vec::new();
+    let mut first = None;
+    for (at, column) in served.iter().enumerate() {
+        let values = batch.column(at);
+        let field = batch.schema_ref().field(at).clone();
+        match column.data_type.fit_of(&field, values) {
+            Ok(values) => columns.push(values),
+            Err(error) => {
+                let mut each = Vec::new();
+                for (row, unfit) in unfit.iter_mut().enumerate() {
+                    match column.data_type.fit_of(&field, &values.slice(row, 1)) {
+                        Ok(one) => each.push(one),
+                        Err(_) => {
+                            *unfit = true;
+                            each.push(new_null_array(&column.data_type.storage(), 1));
+                        }
+                    }
+                }
+                first.get_or_insert(ColumnError { column: column.name.clone(), error });
+                let each: Vec<&dyn Array> = each.iter().map(AsRef::as_ref).collect();
+                columns.push(datafusion::arrow::compute::concat(&each).map_err(failed)?);
+            }
+        }
+    }
+    let fields = served.arrow().fields().iter().map(|field| field.as_ref().clone().with_nullable(true));
+    let nulled = RecordBatch::try_new(Arc::new(Schema::new(fields.collect::<Vec<_>>())), columns).map_err(failed)?;
+    let keeps = visible.evaluate(&nulled).and_then(|keeps| keeps.into_array(nulled.num_rows())).map_err(failed)?;
+    let keeps: &BooleanArray = keeps.as_boolean();
+    if (0..nulled.num_rows()).any(|row| unfit[row] && keeps.value(row) && keeps.is_valid(row)) {
+        return Err(first.unwrap_or(ColumnError { column: String::new(), error: TypeError::Missing }).into());
+    }
+    let shown = BooleanArray::from((0..nulled.num_rows()).map(|row| !unfit[row]).collect::<Vec<_>>());
+    Ok(served.fit(&filter_record_batch(&nulled, &shown).map_err(failed)?)?)
+}
+
+/// `asked`, if it compares a column with a value of the type it is held and served as: that fails on no row, so it may
+/// be used to read less.
+fn infallible_comparison(asked: &Expr, held: &Schema, served: &Columns) -> Option<Expr> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = asked else {
         return None;
     };
@@ -111,7 +111,9 @@ fn infallible_comparison(asked: &Expr, held: &SchemaRef) -> Option<Expr> {
     };
     let compares =
         matches!(op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq);
-    let same = held.field_with_name(&column.name).is_ok_and(|f| *f.data_type() == value.data_type());
+    let held_as = held.field_with_name(&column.name).ok()?.data_type();
+    let served_as = served.get(&column.name)?.data_type.storage();
+    let same = *held_as == value.data_type() && *held_as == served_as;
     let bare = |e: &Expr| match e {
         Expr::Column(c) => Box::new(Expr::Column(Column::from_name(&c.name))),
         other => Box::new(other.clone()),

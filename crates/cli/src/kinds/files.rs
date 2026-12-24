@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use n6k_fusion_core::types::Type;
-use n6k_fusion_provider_files::{FilesDatabase, Settings, TableSpec};
+use n6k_fusion_common::types::Type;
+use n6k_fusion_provider_files::{FilesProvider, Settings, TableSpec};
 use serde_yaml_ng::Value;
 use url::Url;
 
@@ -40,7 +40,7 @@ fn parse(
 #[async_trait]
 impl Connection for Files {
     async fn open(&self, _: &str, _: Option<Shared>) -> Result<Opened, String> {
-        let database = FilesDatabase::open(self.settings.clone(), self.tables.clone()).await?;
+        let database = FilesProvider::open(self.settings.clone(), self.tables.clone()).await?;
         Ok(Opened { database: Arc::new(database), watch: Box::new(Still), outage: None })
     }
 

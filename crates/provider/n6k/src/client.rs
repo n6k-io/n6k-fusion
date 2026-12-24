@@ -8,14 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use datafusion::error::DataFusionError;
 use futures::{SinkExt, StreamExt};
 use log::debug;
-use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_core::outage::Outage;
-use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::outage::Outage;
+use n6k_fusion_protocol::extension::{COMPAT_ESCAPE, COMPAT_SINGLE_ROWS};
 use n6k_fusion_protocol::frame::*;
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use rmpv::Value;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -74,11 +73,11 @@ impl RemoteError {
     }
 }
 
-impl From<RemoteError> for DataFusionError {
+impl From<RemoteError> for Error {
     fn from(error: RemoteError) -> Self {
         if let RemoteError::Lost(why) = &error {
             log::warn!(target: LOG, "the connection to a remote n6k server was lost: {why}");
-            return ProviderError::of(ErrorKind::Down, UNREACHABLE);
+            return Error::new(ErrorKind::Down, UNREACHABLE);
         }
         let kind = match &error {
             // Spelled one way on a link, and another in a reply.
@@ -88,11 +87,15 @@ impl From<RemoteError> for DataFusionError {
                 "Permission" => ErrorKind::Permission,
                 "Not implemented" | "NotImplemented" => ErrorKind::NotImplemented,
                 "IO" => ErrorKind::Unavailable,
+                "Invalid Input" | "InvalidInput" => ErrorKind::Invalid,
+                "Conversion" => ErrorKind::Conversion,
+                "Out of Range" | "OutOfRange" => ErrorKind::OutOfRange,
+                "Out of Memory" | "OutOfMemory" => ErrorKind::Exhausted,
                 _ => ErrorKind::Other,
             },
             RemoteError::Unexpected(_) | RemoteError::NotServed(_) | RemoteError::Lost(_) => ErrorKind::Other,
         };
-        ProviderError::of(kind, error.to_string())
+        Error::new(kind, error.to_string())
     }
 }
 
@@ -343,7 +346,10 @@ impl Socket {
                 ("t", FT_OPEN.into()),
                 ("ns", ns.into()),
                 ("catalog", catalog.into()),
-                ("capabilities", strings(&["has_function", "rpc_signatures", CAP_SUPPORTS, COMPAT_ESCAPE])),
+                (
+                    "capabilities",
+                    strings(&["has_function", "rpc_signatures", CAP_SUPPORTS, COMPAT_ESCAPE, COMPAT_SINGLE_ROWS]),
+                ),
             ],
             &[],
         ))?;
@@ -365,13 +371,7 @@ impl Socket {
     }
 
     /// Everything the remote answers a request with, up to its end: each header, and the Arrow parts as one.
-    pub async fn request(
-        &self,
-        ns: i64,
-        op: i64,
-        fields: Vec<(&str, Value)>,
-        mut room: impl FnMut(usize) -> Result<(), DataFusionError>,
-    ) -> Result<(Vec<Header>, Vec<u8>), DataFusionError> {
+    pub async fn request(&self, ns: i64, op: i64, fields: Vec<(&str, Value)>) -> Result<(Vec<Header>, Vec<u8>), Error> {
         let mut reply = Reply::to(self, ns, op, fields)?;
         let (socket, id, began) = (self.id, reply.id, Instant::now());
         debug!(target: LOG, "socket {socket}: request {id}: op {op} of ns {ns}");
@@ -382,7 +382,6 @@ impl Socket {
                 debug!(target: LOG, "socket {socket}: request {id}: failed after {:?}: {error}", began.elapsed());
             }
             let Some(Frame { header, body }) = next? else { break };
-            room(body.len())?;
             arrow.extend_from_slice(&body);
             headers.push(header);
         }
@@ -414,7 +413,7 @@ impl<S: Deref<Target = Socket>> Reply<S> {
     }
 
     /// `None` after its end, which is given too.
-    pub async fn next(&mut self) -> Result<Option<Frame>, DataFusionError> {
+    pub async fn next(&mut self) -> Result<Option<Frame>, Error> {
         if self.over {
             return Ok(None);
         }
@@ -564,7 +563,7 @@ impl Remote {
     }
 
     /// As `lend`, with an error for clients.
-    pub async fn lend_to_client(self: &Arc<Self>, catalog: &str) -> Result<(Lent, Opened), DataFusionError> {
+    pub async fn lend_to_client(self: &Arc<Self>, catalog: &str) -> Result<(Lent, Opened), Error> {
         let lent = self.lend(catalog).await;
         lent.map_err(|error| self.outage(catalog).begin(error.told(), error.to_string()))
     }

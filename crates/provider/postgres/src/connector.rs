@@ -4,24 +4,22 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io::ErrorKind as ErrorKindOfIo;
 use std::net::IpAddr;
-use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use datafusion::error::{DataFusionError, Result};
-use datafusion_table_providers::sql::db_connection_pool::dbconnection::postgresconn::PostgresConnection;
-use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
-use datafusion_table_providers::util::secrets::to_secret_map;
-use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_core::outage::Outage;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::outage::Outage;
+use n6k_fusion_protocol::provider::{Error as ProviderError, ErrorKind};
 use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::{MakeTlsConnector, TlsStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, Config, Connection, Socket};
 
-/// With its causes, which neither `tokio_postgres` nor the pool displays.
+type Result<T> = std::result::Result<T, ProviderError>;
+
+/// With its causes, which `tokio_postgres` does not display.
 pub fn with_causes(error: &(dyn Error + 'static)) -> String {
     let mut said = error.to_string();
     let mut cause = error.source();
@@ -60,15 +58,15 @@ fn refused_as_full<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a tokio_pos
     None
 }
 
-pub fn postgres_error(e: tokio_postgres::Error) -> DataFusionError {
+pub fn postgres_error(e: tokio_postgres::Error) -> ProviderError {
     if is_lost(&e) {
         log::warn!(target: "n6k_fusion", "a connection to Postgres was lost: {}", with_causes(&e));
-        return ProviderError::of(ErrorKind::Down, UNREACHABLE);
+        return ProviderError::new(ErrorKind::Down, UNREACHABLE);
     }
     let Some(db) = e.as_db_error() else {
-        return ProviderError::of(ErrorKind::Other, format!("postgres: {}", with_causes(&e)));
+        return ProviderError::new(ErrorKind::Other, format!("postgres: {}", with_causes(&e)));
     };
-    ProviderError::of(kind(db.code().code()), said(db))
+    ProviderError::new(kind(db.code().code()), said(db))
 }
 
 /// What Postgres said, as Postgres said it.
@@ -90,51 +88,90 @@ fn kind(sqlstate: &str) -> ErrorKind {
 
 const KEEPALIVE: Duration = Duration::from_secs(30);
 const CONNECTS: Duration = Duration::from_secs(10);
-/// How long a connection of the pool is waited for before Postgres is asked whether it is there: the pool does not tell
-/// that from having none left.
+/// How long a connection of the pool is waited for before Postgres is asked whether it is there: those that have one may
+/// wait for a server that is gone.
 const SUSPECT: Duration = Duration::from_secs(2);
+/// How long it is waited for at the most.
+const WAITS: Duration = Duration::from_secs(30);
+/// How many reads outside a transaction run at once.
+const POOLED: usize = 10;
 
 /// Reads outside a transaction share a pool. A transaction has a connection to itself, closed when it
 /// ends: Postgres rolls back whatever was not committed.
 pub struct Connector {
+    /// As `in_connection_string` gives them.
     params: HashMap<String, String>,
-    pool: PostgresConnectionPool,
+    places: Arc<Semaphore>,
+    idle: Arc<Mutex<Vec<Client>>>,
     pub outage: Arc<Outage>,
 }
 
+/// One that goes back to the pool once it is dropped, unless it is retired.
+pub struct Pooled {
+    client: Option<Client>,
+    idle: Arc<Mutex<Vec<Client>>>,
+    _place: OwnedSemaphorePermit,
+}
+
+impl std::ops::Deref for Pooled {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        self.client.as_ref().expect("there until it is retired or dropped")
+    }
+}
+
+impl Pooled {
+    /// It is not used again: what it runs is cancelled.
+    pub fn retire(&mut self, connector: &Connector) {
+        if let Some(client) = self.client.take() {
+            connector.cancel(&client);
+        }
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take().filter(|client| !client.is_closed()) {
+            self.idle.lock().expect("idle lock poisoned").push(client);
+        }
+    }
+}
+
 impl Connector {
-    /// `params` are the pool's: `host`, `port`, `user`, `pass`, `db`, `sslmode`, `sslrootcert`.
+    /// `params` are `host`, `port`, `user`, `pass`, `db`, `sslmode` and `sslrootcert`.
     /// Outside `block`, at the address `host` resolves to now: later connections do not resolve it again.
     pub async fn connect(params: HashMap<String, String>, block: &BlockNetworks) -> Result<Self> {
         let param = |name: &str| params.get(name).map_or("?", String::as_str);
         let outage = Outage::new(format!("Postgres database {} at {}:{}", param("db"), param("host"), param("port")));
+        let cannot = |why: String| ProviderError::new(ErrorKind::Other, format!("cannot connect to postgres: {why}"));
         let pinned = match (block.is_empty(), params.get("host")) {
             (false, Some(host)) => {
-                let port = params.get("port").map_or(Ok(5432), |port| port.parse()).map_err(|_| {
-                    DataFusionError::Execution(format!("cannot connect to postgres: port {:?}", param("port")))
-                })?;
-                let found = block.resolve(host, port).await;
-                let found =
-                    found.map_err(|why| DataFusionError::Execution(format!("cannot connect to postgres: {why}")))?;
-                Some(found[0].ip())
+                let port = params.get("port").map_or(Ok(5432), |port| port.parse());
+                let port = port.map_err(|_| cannot(format!("port {:?}", param("port"))))?;
+                Some(block.resolve(host, port).await.map_err(cannot)?[0].ip())
             }
             _ => None,
         };
         let params = in_connection_string(params, pinned);
-        let sslmode = params.get("sslmode").map_or(SSLMODE, String::as_str);
-        let pool = PostgresConnectionPool::new(to_secret_map(params.clone())).await.map_err(cannot_connect(sslmode))?;
-        outage.end();
-        Ok(Self { params, pool, outage: Arc::new(outage) })
+        let connector =
+            Self { params, places: Arc::new(Semaphore::new(POOLED)), idle: Arc::default(), outage: Arc::new(outage) };
+        let sslmode = connector.params.get("sslmode").map_or(SSLMODE, String::as_str);
+        let (client, connection) = connect_direct(&connector.params, POOL).await?.map_err(cannot_connect(sslmode))?;
+        tokio::spawn(connection);
+        connector.idle.lock().expect("idle lock poisoned").push(client);
+        connector.outage.end();
+        Ok(connector)
     }
 
-    fn noted<T, E: Error + 'static>(&self, connected: Result<T, E>) -> Result<T> {
+    fn noted<T, E: Error + 'static>(&self, connected: std::result::Result<T, E>) -> Result<T> {
         match connected {
             Ok(connected) => {
                 self.outage.end();
                 Ok(connected)
             }
             Err(error) => Err(match refused_as_full(&error) {
-                Some(said) => ProviderError::of(ErrorKind::Other, format!("postgres: {}", said.message())),
+                Some(said) => ProviderError::new(ErrorKind::Other, format!("postgres: {}", said.message())),
                 None => self.outage.begin(UNREACHABLE, with_causes(&error)),
             }),
         }
@@ -145,35 +182,36 @@ impl Connector {
         self.listening("n6k-fusion probe").await.map(drop)
     }
 
-    pub async fn connect_pooled(&self) -> Result<PostgresConnection> {
+    pub async fn connect_pooled(&self) -> Result<Pooled> {
         if self.outage.down().is_some() {
             self.probe().await?;
         }
-        let mut connecting = pin!(self.pool.connect_direct());
-        let connected = match timeout(SUSPECT, &mut connecting).await {
-            Ok(connected) => connected,
+        let place = || Arc::clone(&self.places).acquire_owned();
+        let place = match timeout(SUSPECT, place()).await {
+            Ok(place) => place,
             Err(_) => {
                 self.probe().await?;
-                connecting.await
+                let waited = timeout(WAITS, place()).await;
+                let said = "too many reads wait for a connection to Postgres";
+                waited.map_err(|_| ProviderError::new(ErrorKind::Other, said))?
             }
         };
-        match connected {
-            // Postgres was there meanwhile.
-            Err(error) if with_causes(&error).contains("Timed out in bb8") => {
-                self.probe().await?;
-                let said = "too many reads wait for a connection to Postgres";
-                Err(ProviderError::of(ErrorKind::Other, said))
+        let place = place.expect("it is never closed");
+        let idle = || self.idle.lock().expect("idle lock poisoned").pop();
+        while let Some(client) = idle() {
+            if !client.is_closed() {
+                return Ok(Pooled { client: Some(client), idle: Arc::clone(&self.idle), _place: place });
             }
-            connected => self.noted(connected),
         }
+        let client = self.connect_dedicated(POOL).await?;
+        Ok(Pooled { client: Some(client), idle: Arc::clone(&self.idle), _place: place })
     }
 
-    /// The provider connects only through a pool: one of one, which goes when its connection does.
-    pub async fn connect_dedicated(&self) -> Result<PostgresConnection> {
-        let mut params = self.params.clone();
-        params.insert("connection_pool_size".to_owned(), "1".to_owned());
-        let pool = self.noted(PostgresConnectionPool::new(to_secret_map(params)).await)?;
-        self.noted(pool.connect_direct().await)
+    /// One that closes once it is dropped.
+    pub async fn connect_dedicated(&self, name: &str) -> Result<Client> {
+        let (client, connection) = self.listening(name).await?;
+        tokio::spawn(connection);
+        Ok(client)
     }
 
     /// One that its caller drives, and so hears what Postgres notifies it of.
@@ -181,10 +219,23 @@ impl Connector {
         let connecting = connect_direct(&self.params, name).await?;
         self.noted(connecting)
     }
+
+    /// Asks Postgres to stop what `client` runs, which it otherwise notices only between statements.
+    pub fn cancel(&self, client: &Client) {
+        let (token, params) = (client.cancel_token(), self.params.clone());
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        runtime.spawn(async move {
+            if let Ok(tls) = tls(&params).await {
+                let _ = token.cancel_query(tls).await;
+            }
+        });
+    }
 }
 
-/// `params` with `host`, `user` and `db` quoted, and `host` at `pinned`: the pool and `connect_direct` both put `host`
-/// into a connection string as it is.
+/// What the connections of the pool are called at the server.
+const POOL: &str = "n6k-fusion";
+
+/// `params` with `host`, `user` and `db` quoted, and `host` at `pinned`, as they go into a connection string.
 pub(crate) fn in_connection_string(
     mut params: HashMap<String, String>,
     pinned: Option<IpAddr>,
@@ -202,7 +253,7 @@ pub(crate) fn in_connection_string(
 
 pub(crate) type Direct = std::result::Result<(Client, Connection<Socket, TlsStream<Socket>>), tokio_postgres::Error>;
 
-/// A connection outside the pool, by `params` as `in_connection_string` gives them. The outer error is of its settings.
+/// A connection, by `params` as `in_connection_string` gives them. The outer error is of its settings.
 pub(crate) async fn connect_direct(params: &HashMap<String, String>, name: &str) -> Result<Direct> {
     let param = |name: &str| params.get(name).map(String::as_str);
     let mode = param("sslmode").unwrap_or(SSLMODE);
@@ -219,8 +270,13 @@ pub(crate) async fn connect_direct(params: &HashMap<String, String>, name: &str)
     if let Some(password) = param("pass") {
         config.password(password);
     }
+    Ok(config.connect(tls(params).await?).await)
+}
+
+async fn tls(params: &HashMap<String, String>) -> Result<MakeTlsConnector> {
+    let mode = params.get("sslmode").map_or(SSLMODE, String::as_str);
     let mut tls = TlsConnector::builder();
-    if let Some(path) = param("sslrootcert") {
+    if let Some(path) = params.get("sslrootcert") {
         let held = tokio::fs::read(path).await.map_err(cannot_connect(mode))?;
         let of_pem = Certificate::stack_from_pem(&held).ok().filter(|all| !all.is_empty());
         let all = of_pem.map_or_else(|| Certificate::from_der(&held).map(|one| vec![one]), Ok);
@@ -230,8 +286,7 @@ pub(crate) async fn connect_direct(params: &HashMap<String, String>, name: &str)
     }
     tls.danger_accept_invalid_hostnames(mode != "verify-full");
     tls.danger_accept_invalid_certs(!["verify-full", "verify-ca"].contains(&mode));
-    let tls = MakeTlsConnector::new(tls.build().map_err(cannot_connect(mode))?);
-    Ok(config.connect(tls).await)
+    Ok(MakeTlsConnector::new(tls.build().map_err(cannot_connect(mode))?))
 }
 
 /// As a value in a connection string.
@@ -242,8 +297,11 @@ fn quoted(value: &str) -> String {
 /// Which a connection is made with when none is given.
 const SSLMODE: &str = "verify-full";
 
-fn cannot_connect<E: Error + 'static>(sslmode: &str) -> impl Fn(E) -> DataFusionError + '_ {
-    move |e| DataFusionError::Execution(format!("cannot connect to postgres (sslmode={sslmode}): {}", with_causes(&e)))
+fn cannot_connect<E: Error + 'static>(sslmode: &str) -> impl Fn(E) -> ProviderError + '_ {
+    move |e| {
+        let why = format!("cannot connect to postgres (sslmode={sslmode}): {}", with_causes(&e));
+        ProviderError::new(ErrorKind::Other, why)
+    }
 }
 
 #[cfg(test)]

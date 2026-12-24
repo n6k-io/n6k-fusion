@@ -1,8 +1,8 @@
 //! What a host declares the columns of its rows to be.
 
+use arrow::datatypes::Schema;
 use arrow::ffi::FFI_ArrowSchema;
-use datafusion::arrow::datatypes::Schema;
-use n6k_fusion_core::types::{Column, Columns, Type};
+use n6k_fusion_common::types::{Column, Columns, Type};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyString};

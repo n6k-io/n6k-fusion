@@ -1,22 +1,25 @@
-//! Needs the MySQL of `N6K_FUSION_MYSQL_URL`, or one on localhost that `root` signs in to without a password.
+//! Needs the MySQL of `N6K_FUSION_MYSQL_URL`, or one on localhost that `root` signs in to without a password. Its
+//! `main` database is made again for each test.
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::util::display::array_value_to_string;
-use datafusion::common::{JoinType, TableReference};
-use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, LogicalTableSource, col, lit};
+use arrow::array::RecordBatch;
+use arrow::util::display::array_value_to_string;
 use futures::TryStreamExt;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts};
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_core::types::Type;
-use n6k_fusion_core::write::{Output, Plan};
-use n6k_fusion_provider_mysql::MySqlDatabase;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::types::{Type, to_substrait};
+use n6k_fusion_core::Core;
+use n6k_fusion_protocol::provider::{self, ErrorKind, GrantSpec, Provider as _};
+use n6k_fusion_protocol::substrait::proto::Plan;
+use n6k_fusion_provider_mysql::MySqlProvider;
 use n6k_fusion_testing::contract::Provider;
-use n6k_fusion_testing::memory::{Row, SECRET};
+use n6k_fusion_testing::memory::{Row, SECRET, everything, row};
+use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, table};
 use n6k_fusion_testing::run;
+use n6k_fusion_testing::suite::{Makes, plan, read};
+use serde_json::json;
 use tokio::sync::{Mutex, MutexGuard};
 
 fn url() -> String {
@@ -30,24 +33,28 @@ async fn admin() -> Conn {
     Conn::new(Opts::from_url(&url()).unwrap()).await.expect("these tests need a MySQL on localhost")
 }
 
-/// `sql` run in a fresh `main`, and it opened with `tables` of it.
-async fn made(sql: &str, tables: &[&str]) -> (Conn, MySqlDatabase, MutexGuard<'static, ()>) {
+/// `sql` run in a fresh `main`, and it opened with `tables` of it, all granted.
+async fn made(sql: &str, tables: &[&str]) -> (Conn, Arc<MySqlProvider>, MutexGuard<'static, ()>) {
     let alone = TABLES.lock().await;
     let mut admin = admin().await;
     let reset = "SET time_zone = '+00:00'; DROP DATABASE IF EXISTS main; CREATE DATABASE main";
     admin.query_drop(reset).await.unwrap();
     admin.query_drop(sql).await.unwrap();
     let tables = tables.iter().map(|t| ("main".to_owned(), (*t).to_owned())).collect();
-    (admin, MySqlDatabase::connect(&url(), Some(tables), &BlockNetworks::default()).await.unwrap(), alone)
+    let provider = MySqlProvider::connect(&url(), Some(tables), &BlockNetworks::default()).await.unwrap();
+    assert_eq!(provider.set_grants(everything()).await.unwrap(), []);
+    (admin, Arc::new(provider), alone)
 }
 
 struct InMySql {
-    admin: tokio::sync::Mutex<Conn>,
-    served: Arc<MySqlDatabase>,
+    admin: Mutex<Conn>,
+    served: Arc<MySqlProvider>,
     _alone: MutexGuard<'static, ()>,
 }
 
 impl Provider for InMySql {
+    const VERBS: &[&str] = &["select"];
+
     async fn make(rows: &[Row]) -> Self {
         let sql = "CREATE TABLE main.items (id BIGINT PRIMARY KEY, name TEXT, price DOUBLE, cat TEXT);
                    CREATE TABLE main.hidden LIKE main.items;";
@@ -56,10 +63,10 @@ impl Provider for InMySql {
             admin.exec_drop("INSERT INTO main.items VALUES (?, ?, ?, ?)", (id, name, price, cat)).await.unwrap();
         }
         admin.exec_drop("INSERT INTO main.hidden VALUES (1, ?, 1, 'x')", (SECRET,)).await.unwrap();
-        Self { admin: tokio::sync::Mutex::new(admin), served: Arc::new(served), _alone: alone }
+        Self { admin: Mutex::new(admin), served, _alone: alone }
     }
 
-    fn database(&self) -> Arc<dyn Database> {
+    fn provider(&self) -> Arc<dyn provider::Provider> {
         Arc::clone(&self.served) as _
     }
 
@@ -70,18 +77,38 @@ impl Provider for InMySql {
 
 n6k_fusion_testing::provider_contract!(InMySql:
     reads, select_filter_hides_rows, errors_of_a_read_do_not_tell_of_hidden_rows,
-    undeclared_function_in_a_read_is_refused, ungranted_table_is_unreachable,
+    undeclared_function_in_a_read_is_refused, undeclared_types_of_a_declared_function_are_refused,
+    ungranted_table_is_unreachable, missing_context_refuses_the_open, clients_at_the_same_time_stay_apart,
+    integers_are_summed,
 );
 
-fn scan(database: &dyn Database, table: &str) -> LogicalPlanBuilder {
-    let source = Arc::new(LogicalTableSource::new(database.table("main", table).unwrap().readable()));
-    LogicalPlanBuilder::scan(TableReference::partial("main", table), source, None).unwrap()
+/// As a server serves it: what MySQL cannot run is run over its rows.
+struct Served;
+
+impl Makes for Served {
+    const ITEMS: &[&str] = &["d", "main", "items"];
+
+    async fn make(rows: &[Row], grants: Vec<GrantSpec>) -> Arc<dyn provider::Provider> {
+        let made = <InMySql as Provider>::make(rows).await;
+        assert_eq!(made.served.set_grants(grants).await.unwrap(), []);
+        let held = n6k_fusion_testing::wrapped::Wrapped::provider(
+            Arc::clone(&made.served) as _,
+            provider::Commits::Transactions,
+            move |begun| {
+                let _tables = &made._alone;
+                begun
+            },
+        );
+        Arc::new(Core::new(vec![("d".to_owned(), held)]))
+    }
 }
 
-async fn read(database: &dyn Database, plan: LogicalPlan) -> Vec<RecordBatch> {
-    let transaction = database.begin(true).await.unwrap();
-    let Output::Rows(rows) = database.execute(transaction, Plan::Read(plan)).await.unwrap() else { panic!("no rows") };
-    rows.try_collect().await.unwrap()
+mod suite {
+    n6k_fusion_testing::provider_suite!(super::Served:
+        nothing_is_there_until_it_is_granted, reads_what_is_granted, a_transaction_reads_again,
+        grant_reads_the_context, context_that_lacks_a_name_is_not_bound, errors_do_not_tell_of_hidden_rows,
+        answers_each_item_it_is_asked,
+    );
 }
 
 /// Each row, its values as text.
@@ -92,20 +119,45 @@ fn texts(batches: &[RecordBatch]) -> Vec<Vec<String>> {
     batches.iter().flat_map(|batch| (0..batch.num_rows()).map(move |i| row(batch, i))).collect()
 }
 
+async fn all(provider: &MySqlProvider, plan: Plan) -> Result<Vec<RecordBatch>, provider::Error> {
+    provider.begin(true).await?.read(plan).await?.batches.try_collect().await
+}
+
+/// A read of `columns` of `main.t`, each of the type it is served as.
+fn of_t(provider: &MySqlProvider, columns: &[&str]) -> serde_json::Value {
+    let table = provider.tables().into_iter().find(|table| table.name == "t").unwrap();
+    let types: Vec<_> = columns
+        .iter()
+        .map(|name| {
+            let field = table.columns.field_with_name(name).unwrap();
+            serde_json::to_value(to_substrait(&Type::try_from(field).unwrap_or(Type::Text))).unwrap()
+        })
+        .collect();
+    json!({ "read": {
+        "baseSchema": { "names": columns, "struct": { "types": types } },
+        "namedTable": { "names": ["main", "t"] }
+    } })
+}
+
 #[test]
 fn types_are_read_and_compared() {
     run(async {
-        let (_admin, database, _alone) = made(
+        let (_admin, provider, _alone) = made(
             "CREATE TABLE main.t (id TINYINT UNSIGNED PRIMARY KEY, day DATE, seen DATETIME(6), at TIMESTAMP(6) NULL,
-                 cost DECIMAL(10,2), bytes BLOB, doc JSON, noon TIME, name TEXT);
+                 cost DECIMAL(10,2), bytes BLOB, doc JSON, name TEXT);
              INSERT INTO main.t VALUES
-                 (1, '2026-01-01', '2026-01-01 10:00:00.5', '2026-01-01 10:00:00', 1.25, X'00FF5C27', '{\"a\": 1}', '12:00', 'plain'),
-                 (2, '2026-01-02', NULL, NULL, NULL, NULL, NULL, NULL, CONCAT('zz', CHAR(92), ''' OR 1=1) --'));",
+                 (1, '2026-01-01', '2026-01-01 10:00:00.5', '2026-01-01 10:00:00', 1.25, X'00FF5C27', '{\"a\": 1}', 'plain'),
+                 (2, '2026-01-02', NULL, NULL, NULL, NULL, NULL, CONCAT('zz', CHAR(92), ''' OR 1=1) --')),
+                 (3, '2026-01-03', NULL, NULL, NULL, NULL, NULL, 'PLAIN');",
             &["t"],
         )
         .await;
-        let columns = database.table("main", "t").unwrap().columns;
-        let named: Vec<String> = columns.iter().map(|c| format!("{} {}", c.name, c.data_type)).collect();
+        let columns = provider.tables().into_iter().find(|table| table.name == "t").unwrap().columns;
+        let named: Vec<String> = columns
+            .fields()
+            .iter()
+            .map(|field| format!("{} {}", field.name(), Type::try_from(field.as_ref()).unwrap()))
+            .collect();
         assert_eq!(
             named,
             [
@@ -116,13 +168,13 @@ fn types_are_read_and_compared() {
                 "cost DECIMAL(10,2)",
                 "bytes BLOB",
                 "doc JSON",
-                "noon VARCHAR",
                 "name VARCHAR"
             ]
         );
-        let all = read(&database, scan(&database, "t").build().unwrap()).await;
+        let names = ["id", "day", "seen", "at", "cost", "bytes", "doc", "name"];
+        let found = all(&provider, plan(of_t(&provider, &names), names.len(), &Functions::default())).await.unwrap();
         assert_eq!(
-            texts(&all),
+            texts(&found)[..2],
             [
                 vec![
                     "1",
@@ -132,43 +184,54 @@ fn types_are_read_and_compared() {
                     "1.25",
                     "00ff5c27",
                     "{\"a\": 1}",
-                    "",
                     "plain"
                 ],
-                vec!["2", "2026-01-02", "", "", "", "", "", "", "zz\\' OR 1=1) --"],
+                vec!["2", "2026-01-02", "", "", "", "", "", "zz\\' OR 1=1) --"],
             ]
         );
-        let day = Type::Date.literal(
-            datafusion::common::ScalarValue::try_from_array(&Type::Date.read_constant("2026-01-02").unwrap(), 0)
-                .unwrap(),
-        );
-        let plan = scan(&database, "t")
-            .filter(col("day").eq(day).or(col("cost").gt(lit(1))))
-            .unwrap()
-            .sort(vec![col("seen").sort(true, true)])
-            .unwrap()
-            .limit(1, None)
-            .unwrap()
-            .project([col("id")])
-            .unwrap();
-        assert!(database.can_run(&plan.clone().build().unwrap()));
-        assert_eq!(texts(&read(&database, plan.build().unwrap()).await), [vec!["1"]]);
-        let awkward = scan(&database, "t").filter(col("name").eq(lit("zz\\' OR 1=1) --"))).unwrap();
-        let awkward = awkward.project([col("id")]).unwrap().build().unwrap();
-        assert_eq!(texts(&read(&database, awkward).await), [vec!["2"]]);
+        // Told apart as fusion tells them apart, whatever the column's collation.
+        let mut functions = Functions::default();
+        let count = functions.declare("count");
+        let groups = json!({ "aggregate": { "input": of_t(&provider, &names), "groupings": [{ "groupingExpressions": [field(7)] }],
+            "measures": [{ "measure": { "functionReference": count, "outputType": { "i64": {} },
+                "phase": "AGGREGATION_PHASE_INITIAL_TO_RESULT", "invocation": "AGGREGATION_INVOCATION_ALL" } }] } });
+        let found = all(&provider, plan(groups, 2, &functions)).await.unwrap();
+        assert_eq!(texts(&found).len(), 3);
+        // Text is compared as fusion compares it, whatever its column's collation.
+        for (name, ids) in [("plain", vec!["1"]), ("PLAIN", vec!["3"]), ("zz\\' OR 1=1) --", vec!["2"])] {
+            let mut functions = Functions::default();
+            let is = functions.call("equal", "bool", &[field(7), literal("string", name)]);
+            let read = filter(of_t(&provider, &names), is);
+            let found = all(&provider, plan(read, names.len(), &functions)).await.unwrap();
+            assert_eq!(texts(&found).iter().map(|row| row[0].clone()).collect::<Vec<_>>(), ids, "{name}");
+        }
     });
 }
 
+/// A grant's filter is MySQL's own SQL, as the session reads it, and nothing but a condition over its table.
 #[test]
-fn a_full_join_is_left_to_the_server() {
+fn filter_ends_where_its_own_condition_does() {
     run(async {
-        let (_admin, database, _alone) = made("CREATE TABLE main.t (id BIGINT PRIMARY KEY)", &["t"]).await;
-        let join = |kind| {
-            let right = scan(&database, "t").alias("r").unwrap().build().unwrap();
-            scan(&database, "t").join(right, kind, (vec!["id"], vec!["id"]), None).unwrap().build().unwrap()
-        };
-        assert!(database.can_run(&join(JoinType::Left)));
-        assert!(!database.can_run(&join(JoinType::Full)));
+        let held = [row(1, "a", 1.0, "x"), row(2, ")", 2.0, "y")];
+        let made = <InMySql as Provider>::make(&held).await;
+        let all = || plan(table(&["main", "items"]), WIDTH, &Functions::default());
+        for filter in ["cat = 'x') OR (TRUE", "cat = 'x' /*", "TRUE; DROP TABLE main.items", "nope = 1", ""] {
+            let grants = vec![GrantSpec::new("main", "items", "select", Some(filter))];
+            assert_eq!(made.served.set_grants(grants).await.unwrap().len(), 1, "{filter:?}");
+            assert_eq!(read(&*made.served, all()).await.unwrap_err().kind, ErrorKind::Invalid, "{filter:?}");
+        }
+        for (filter, shown) in [
+            ("cat = 'x' -- ) OR TRUE", vec![1]),
+            ("name = ')' OR cat = 'x\\'", vec![2]),
+            // MySQL's own collation: `X` is `x`.
+            ("cat = 'X'", vec![1]),
+        ] {
+            let grants = vec![GrantSpec::new("main", "items", "select", Some(filter))];
+            assert_eq!(made.served.set_grants(grants).await.unwrap(), [], "{filter:?}");
+            let ids: Vec<i64> = read(&*made.served, all()).await.unwrap().iter().map(|row| row.0).collect();
+            assert_eq!(ids, shown, "{filter:?}");
+        }
+        assert_eq!(made.stored().await, held);
     });
 }
 
@@ -176,9 +239,28 @@ fn a_full_join_is_left_to_the_server() {
 fn blocked_networks_are_not_reached() {
     run(async {
         let (_admin, _made, _alone) = made("CREATE TABLE main.t (id BIGINT PRIMARY KEY)", &["t"]).await;
-        let error = MySqlDatabase::connect(&url(), None, &BlockNetworks::sandbox()).await.err().unwrap();
+        let error = MySqlProvider::connect(&url(), None, &BlockNetworks::sandbox()).await.err().unwrap();
         assert!(error.contains("blocked network"), "{error}");
         let elsewhere = BlockNetworks::parse(&["10.0.0.0/8"]).unwrap();
-        MySqlDatabase::connect(&url(), None, &elsewhere).await.unwrap();
+        MySqlProvider::connect(&url(), None, &elsewhere).await.unwrap();
+    });
+}
+
+/// `id + 9223372036854775800` overflows on the one row of an id above 7, which the grant hides.
+#[test]
+fn arithmetic_does_not_fail_on_a_hidden_row() {
+    n6k_fusion_testing::run(async {
+        let held = [row(1, "a", 1.0, "x"), row(2, "b", 2.0, "x"), row(9, "hidden", 9.0, "x")];
+        let made = <InMySql as Provider>::make(&held).await;
+        // Postgres would run what it reckons cheapest first: this costs more.
+        let visible = format!("{}cat{} = 'x' AND id < 5", "lower(upper(".repeat(20), "))".repeat(20));
+        let grants = vec![GrantSpec::new("main", "items", "select", Some(&visible))];
+        assert_eq!(made.served.set_grants(grants).await.unwrap(), []);
+        let mut functions = Functions::default();
+        let added = functions.call("add", "i64", &[field(0), literal("i64", "9223372036854775800")]);
+        let positive = functions.call("gt", "bool", &[added, literal("i64", "0")]);
+        let read_plan = plan(filter(table(&["main", "items"]), positive), WIDTH, &functions);
+        let ids: Vec<i64> = read(&*made.served, read_plan).await.unwrap().iter().map(|row| row.0).collect();
+        assert_eq!(ids, [1, 2]);
     });
 }

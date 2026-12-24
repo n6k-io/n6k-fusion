@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_provider_postgres::{CHANNEL, Changes, PostgresDatabase, TRIGGER, WatchError};
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_provider_postgres::{CHANNEL, Changes, PostgresProvider, TRIGGER, WatchError};
 use percent_encoding::percent_decode_str;
 use serde_yaml_ng::Value;
 use url::Url;
@@ -26,7 +26,7 @@ pub enum Refresh {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Postgres {
-    /// `PostgresDatabase::connect`'s.
+    /// `PostgresProvider::connect`'s.
     pub params: HashMap<String, String>,
     pub refresh: Refresh,
     pub block: BlockNetworks,
@@ -56,14 +56,14 @@ fn parse(
 #[async_trait]
 impl Connection for Postgres {
     async fn open(&self, name: &str, _: Option<Shared>) -> Result<Opened, String> {
-        let mut database = PostgresDatabase::connect(self.params.clone(), None, &self.block).await?;
+        let mut database = PostgresProvider::connect(self.params.clone(), None, &self.block).await?;
         let watch: Box<dyn Watch> = match self.refresh {
             Refresh::Off => Box::new(Still),
             Refresh::Poll(every) => Box::new(Polled(every)),
             Refresh::Listen => {
                 let changes = database.changes().await.map_err(|why| cannot_watch(name, &why))?;
                 // It may have changed before anyone listened.
-                if let Some((now, _)) = database.refreshed().await? {
+                if let Some((now, _)) = database.refreshed().await.map_err(|e| e.to_string())? {
                     database = now;
                 }
                 Box::new(Listening(changes))

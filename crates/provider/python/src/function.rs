@@ -3,17 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Expr;
-
-use n6k_fusion_core::context::blocking;
-use n6k_fusion_core::database::{DatabaseError, Deleter, Inserter, Merger, Rpc, TableInfo, Updater};
-use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
-use n6k_fusion_core::types::Columns;
-
-use crate::scan::{FilterHint, hint};
+use n6k_fusion_common::context::blocking;
+use n6k_fusion_common::types::Columns;
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
+use n6k_fusion_scan::hint::{FilterHint, hints};
+use n6k_fusion_scan::{
+    Deleter, Expr, Inserter, Merger, Rpc, ScannedRows, Source, SourceTable, Updater, can_have_row_ids,
+};
 
 /// Called for each scan of the table, so more than once by a query that joins it to itself; blocking. Returns `columns`
 /// only, in that order; `filters` may be used to read less, and the rows are filtered again.
@@ -43,18 +41,14 @@ pub struct FunctionTable {
 }
 
 impl FunctionTable {
-    fn verbs(&self) -> Vec<&'static str> {
-        let mut verbs = vec!["select"];
-        if self.inserter.is_some() {
-            verbs.push("insert");
-        }
-        if self.updater.is_some() {
-            verbs.push("update");
-        }
-        if self.deleter.is_some() {
-            verbs.push("delete");
-        }
-        verbs
+    fn verbs(&self) -> Vec<String> {
+        let takes = [
+            ("insert", self.inserter.is_some()),
+            ("update", self.updater.is_some()),
+            ("delete", self.deleter.is_some()),
+        ];
+        let takes = takes.into_iter().filter_map(|(verb, takes)| takes.then_some(verb));
+        ["select"].into_iter().chain(takes).map(str::to_owned).collect()
     }
 }
 
@@ -62,7 +56,7 @@ impl FunctionTable {
 #[derive(Default)]
 pub struct FunctionDatabase {
     tables: RwLock<BTreeMap<(String, String), Arc<FunctionTable>>>,
-    rpcs: RwLock<BTreeMap<(String, String), Arc<Rpc>>>,
+    rpcs: RwLock<BTreeMap<(String, String), Rpc>>,
 }
 
 impl Clone for FunctionDatabase {
@@ -75,12 +69,13 @@ impl Clone for FunctionDatabase {
 }
 
 impl FunctionDatabase {
-    pub fn add_table(&self, schema: &str, name: &str, table: FunctionTable) -> Result<(), DatabaseError> {
+    pub fn add_table(&self, schema: &str, name: &str, table: FunctionTable) -> Result<(), String> {
         insert_new(&self.tables, schema, name, Arc::new(table))
     }
 
-    pub fn add_rpc(&self, schema: &str, name: &str, rpc: Rpc) -> Result<(), DatabaseError> {
-        insert_new(&self.rpcs, schema, name, Arc::new(rpc))
+    pub fn add_rpc(&self, rpc: Rpc) -> Result<(), String> {
+        let (schema, name) = (rpc.signature.schema.clone(), rpc.signature.name.clone());
+        insert_new(&self.rpcs, &schema, &name, rpc)
     }
 
     pub fn remove_table(&self, schema: &str, name: &str) {
@@ -97,28 +92,28 @@ impl FunctionDatabase {
 }
 
 fn insert_new<T>(
-    map: &RwLock<BTreeMap<(String, String), Arc<T>>>,
+    map: &RwLock<BTreeMap<(String, String), T>>,
     schema: &str,
     name: &str,
-    value: Arc<T>,
-) -> Result<(), DatabaseError> {
+    value: T,
+) -> Result<(), String> {
     let mut map = map.write().expect("lock poisoned");
     let key = (schema.to_owned(), name.to_owned());
     if map.contains_key(&key) {
-        return Err(DatabaseError::Duplicate { schema: schema.to_owned(), name: name.to_owned() });
+        return Err(format!("{schema}.{name} is already registered"));
     }
     map.insert(key, value);
     Ok(())
 }
 
 #[async_trait]
-impl Store for FunctionDatabase {
-    fn tables(&self) -> Vec<TableInfo> {
+impl Source for FunctionDatabase {
+    fn tables(&self) -> Vec<SourceTable> {
         self.tables
             .read()
             .expect("tables lock poisoned")
             .iter()
-            .map(|((schema, name), table)| TableInfo {
+            .map(|((schema, name), table)| SourceTable {
                 schema: schema.clone(),
                 name: name.clone(),
                 columns: table.columns.clone(),
@@ -126,38 +121,44 @@ impl Store for FunctionDatabase {
                 unique_keys: Vec::new(),
                 row_ids: can_have_row_ids(&table.primary_keys, &table.columns),
                 verbs: table.verbs(),
+                reading_can_fail: false,
             })
             .collect()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<ScannedRows> {
-        let table = self
-            .function_table(schema, table)
-            .ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{table}")))?;
+    async fn scan(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: &[String],
+        filters: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
+        let table =
+            self.function_table(schema, table).ok_or_else(|| Error::invalid(format!("no table {schema}.{table}")))?;
         let function = Arc::clone(&table.function);
-        let hints: Vec<FilterHint> = filters.iter().filter_map(hint).collect();
+        let hints = hints(filters);
         let wanted = columns.to_vec();
-        let ScannedRows { batches, shared } = blocking(move || function.batches(&wanted, hints))
+        let scanned = blocking(move || function.batches(&wanted, hints))
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .map_err(DataFusionError::Execution)?;
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
+            .map_err(|e| Error::new(ErrorKind::Upstream, e))?;
+        let ScannedRows::Held { batches, shared } = scanned else {
+            return Err(Error::new(ErrorKind::Internal, "a table function's rows are held"));
+        };
         let all = table.columns.arrow();
-        let indices = columns.iter().map(|c| all.index_of(c)).collect::<Result<Vec<_>, _>>()?;
-        let schema = Arc::new(all.project(&indices)?);
+        let invalid = |e: arrow::error::ArrowError| Error::new(ErrorKind::Upstream, e.to_string());
+        let indices = columns.iter().map(|c| all.index_of(c)).collect::<Result<Vec<_>, _>>().map_err(invalid)?;
+        let schema = Arc::new(all.project(&indices).map_err(invalid)?);
         let batches = batches.iter().map(|batch| {
             // Checks the types a function returned against those it declared.
-            Ok(RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec())?)
+            RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()).map_err(invalid)
         });
-        Ok(ScannedRows { batches: batches.collect::<Result<_>>()?, shared })
+        Ok(ScannedRows::Held { batches: batches.collect::<Result<_, _>>()?, shared })
     }
 
-    fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
-        self.rpcs
-            .read()
-            .expect("rpcs lock poisoned")
-            .iter()
-            .map(|((s, n), r)| (s.clone(), n.clone(), Arc::clone(r)))
-            .collect()
+    fn rpcs(&self) -> Vec<Rpc> {
+        self.rpcs.read().expect("rpcs lock poisoned").values().cloned().collect()
     }
 
     fn inserter(&self, schema: &str, table: &str) -> Option<Arc<dyn Inserter>> {

@@ -65,6 +65,7 @@ class OfDuckDB:
         for name, rows in DATA.items():
             self.con.register("given", rows)
             self.con.execute(f"CREATE TABLE src.{name} AS FROM given")
+            self.con.execute(f"ALTER TABLE src.{name} ADD PRIMARY KEY ({rows.column_names[0]})")
             self.con.unregister("given")
 
     def serve(self) -> str:
@@ -518,14 +519,19 @@ def test_writes_in_a_transaction(of_duckdb: OfDuckDB, server: Server, host: str)
         assert of_duckdb.con.cursor().execute(stored).fetchall() == after
 
 
-def test_table_without_a_key(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
+def test_write_a_grant_narrows_of_a_table_without_a_key_is_refused(
+    of_duckdb: OfDuckDB, server: Server, host: str
+) -> None:
     of_duckdb.con.execute("CREATE TABLE src.loose AS SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) t(n, s)")
     grants: Grants = {"main.loose": {**ALL_ROWS, "select": "n / 1 > 0"}}
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=grants))
     client = connect(host, "ann/1")
-    assert run_within(client, "UPDATE d.loose SET s = 'c' WHERE n = 1") == [(2,)]
-    assert run_within(client, "DELETE FROM d.loose WHERE n = 2") == [(1,)]
-    assert of_duckdb.con.cursor().execute("FROM src.loose").fetchall() == [(1, "c"), (1, "c")]
+    for sql in ["UPDATE d.loose SET s = 'c' WHERE n = 1", "DELETE FROM d.loose WHERE n = 2"]:
+        with pytest.raises(duckdb.Error, match="main.loose, which has no primary key"):
+            run_within(client, sql)
+    assert run_within(client, "INSERT INTO d.loose VALUES (3, 'c')") == [(1,)]
+    rows = [(1, "a"), (1, "a"), (2, "b"), (3, "c")]
+    assert sorted(of_duckdb.con.cursor().execute("FROM src.loose").fetchall()) == rows
 
 
 @pytest.mark.parametrize(
@@ -567,7 +573,9 @@ def test_what_may_fail_is_not_sent_beside_hidden_rows(
 def test_writes_of_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     con = of_duckdb.con
     con.execute("CREATE TYPE src.mood AS ENUM ('sad', 'it''s')")
-    con.execute(f"CREATE TABLE src.types (n INTEGER, {', '.join(f'{c} {t}' for c, (t, _) in TYPES.items())})")
+    con.execute(
+        f"CREATE TABLE src.types (n INTEGER PRIMARY KEY, {', '.join(f'{c} {t}' for c, (t, _) in TYPES.items())})"
+    )
     grants: Grants = {"main.types": {**ALL_ROWS, "update": "n / 1 > 0"}}
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=grants))
     client = connect(host, "ann/1")
@@ -605,7 +613,7 @@ def watched(hosts: Callable[[Server], str], server: Server) -> Callable[..., tup
     [
         ("INSERT INTO d.items VALUES (6, 'ok', 1, 'x'), (7, 'no', 1, 'y')", "insert policy"),
         ("UPDATE d.items SET cat = 'y' WHERE id = 1", "update policy"),
-        ("INSERT INTO d.items (id) VALUES (6)", "must give cat"),
+        ("INSERT INTO d.items (id) VALUES (6)", "insert policy"),
         ("INSERT INTO d.items VALUES (6, 'no', -1, 'x') RETURNING id", "RETURNING"),
     ],
 )
@@ -950,12 +958,14 @@ def test_through_a_server(url: str, server: Server, host: str) -> None:
 
 
 def test_connections_end_with_it(server: Server, hosts: Callable[[Server], str]) -> None:
+    # Those of remotes of other tests end with them.
+    before = set(threading.enumerate())
     remote = Server()
     remote.add("src", functions())
     n6k = N6kRemote(hosts(remote))
     server.add("d", n6k.provider("src", grants=EVERYTHING))
     wait_until_open(server)
-    listening = [t for t in threading.enumerate() if getattr(t, "_target", None) is _listen]
+    listening = [t for t in set(threading.enumerate()) - before if getattr(t, "_target", None) is _listen]
     assert listening
     server.remove("d")
     del n6k

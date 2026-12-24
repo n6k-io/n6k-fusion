@@ -3,18 +3,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::datafusion_common::ScalarValue;
-use n6k_fusion_core::grants::{Governed, GrantSpec, Include};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
+use n6k_fusion_protocol::provider::{GrantSpec, Provider};
+use n6k_fusion_scan::grants::Include;
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, batch, row};
+use n6k_fusion_testing::memory::{Memory, batch, granted, holding, row};
 use n6k_fusion_testing::plans;
 use n6k_fusion_testing::{run, serving};
 
-fn database() -> Arc<dyn Database> {
-    Arc::new(Memory::new(&[row(2, "b", 2.0, "y")]))
+fn database() -> Arc<dyn Provider> {
+    holding(&[row(2, "b", 2.0, "y")])
 }
 
 /// `db` is open, and `late` is not yet.
@@ -118,7 +117,7 @@ fn client_that_leaves_is_let_go_of() {
 fn one_that_is_not_there_for_a_client_says_so_at_once() {
     run(async {
         let served = serving([]);
-        served.add("late", vec![Include::new("$sub = 'hr'").unwrap()]).unwrap();
+        served.add("late", vec![Box::new(Include::new("$sub = 'hr'").unwrap())]).unwrap();
         let mut client = Client::new(&served, &[]).await;
         let said = client.open(1, "late").await;
         assert_eq!(said.frame_type(), FT_OPEN_ERR);
@@ -133,11 +132,11 @@ fn grant_that_needs_more_of_the_context_refuses_once_it_is_open() {
         let mut client = Client::new(&served, &[]).await;
         client.open(1, "late").await;
         let own = GrantSpec::new("main", "items", "select", Some("name = $sub"));
-        served.finish_opening("late", &late, Arc::new(Governed::new(database(), vec![own]).unwrap()));
+        served.finish_opening("late", &late, granted(Memory::new(&[row(2, "b", 2.0, "y")]), vec![own]));
         let said = client.recv().await.0;
         assert_eq!(said.frame_type(), FT_OPEN_ERR);
         assert!(said.str("exception_message").unwrap().contains("sub"));
-        let context = Arc::new([("sub".to_owned(), ScalarValue::from("b"))].into());
+        let context = Arc::new([("sub".to_owned(), "b".into())].into());
         Client::with_context(&served, context, &["late"]).await;
     });
 }

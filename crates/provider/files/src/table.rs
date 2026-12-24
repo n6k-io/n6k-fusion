@@ -9,8 +9,8 @@ use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
 use datafusion::execution::SessionState;
 use futures::TryStreamExt;
-use n6k_fusion_core::database::TableInfo;
-use n6k_fusion_core::types::{Cast, Column, Columns, Type};
+use n6k_fusion_common::types::{Cast, Column, Columns, Type};
+use n6k_fusion_scan::SourceTable;
 use object_store::ObjectStoreExt;
 
 use crate::origin::listing_url;
@@ -31,7 +31,7 @@ fn format_of(extension: &str) -> Result<Arc<dyn FileFormat>, String> {
 }
 
 pub struct Table {
-    pub info: TableInfo,
+    pub info: SourceTable,
     pub files: Arc<dyn TableProvider>,
 }
 
@@ -79,14 +79,17 @@ impl Table {
         if held.fields().is_empty() {
             return Err(format!("{path}: its files have no columns"));
         }
-        let info = TableInfo {
+        let served = served(&held, columns).map_err(|e| format!("{path}: {e}"))?;
+        let reading_can_fail = reading_can_fail(&held, &served);
+        let info = SourceTable {
             schema: schema.clone(),
             name: name.clone(),
-            columns: served(&held, columns).map_err(|e| format!("{path}: {e}"))?,
+            columns: served,
             primary_keys: Vec::new(),
             unique_keys: Vec::new(),
             row_ids: false,
-            verbs: vec!["select"],
+            verbs: vec!["select".to_owned()],
+            reading_can_fail,
         };
         Ok(Self { info, files })
     }
@@ -107,14 +110,14 @@ impl Table {
         };
         ListingTable::try_new(config).map_err(explain)
     }
+}
 
-    /// Whether a value may not fit the type its column is served as.
-    pub fn reading_can_fail(&self) -> bool {
-        self.files.schema().fields().iter().zip(self.info.columns.arrow().fields()).any(|(held, served)| {
-            let lossless = matches!(Type::try_from(served.as_ref()), Ok(Type::Text | Type::Binary));
-            held.data_type() != served.data_type() && !lossless
-        })
-    }
+/// Whether a value may not fit the type its column is served as.
+fn reading_can_fail(held: &Schema, served: &Columns) -> bool {
+    held.fields().iter().zip(served.arrow().fields()).any(|(held, served)| {
+        let lossless = matches!(Type::try_from(served.as_ref()), Ok(Type::Text | Type::Binary));
+        held.data_type() != served.data_type() && !lossless
+    })
 }
 
 /// The columns as `held`, but those named in `given` as the type given; a value that does not fit is an error of the

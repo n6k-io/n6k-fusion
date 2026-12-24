@@ -6,27 +6,43 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast;
-use futures::FutureExt;
+use futures::{FutureExt, TryStreamExt};
 use log::warn;
+use n6k_fusion_common::context::{self, Context, Scope};
+use n6k_fusion_common::memory::{ClientMemory, RowReservation};
+use n6k_fusion_core::Core;
+use n6k_fusion_crossing::connection::warn_aside;
+use n6k_fusion_crossing::error::{LinkError, log_panic};
+use n6k_fusion_crossing::event::{Ending, Facts, Kind, Outcome};
+use n6k_fusion_crossing::idle::{ClientTransaction, IdleWatcher};
+use n6k_fusion_crossing::run::{Logged, commit};
+use n6k_fusion_crossing::served::{Served, State};
+use n6k_fusion_protocol::provider::{Provider, Written};
+use n6k_fusion_protocol::substrait::proto::plan_rel;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
 use crate::plan::{self, Planned};
-use n6k_fusion_core::context::{self, Context, Scope};
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::error::of_database;
-use n6k_fusion_core::grants::warn_aside;
-use n6k_fusion_core::memory::ClientMemory;
-use n6k_fusion_core::transaction::Transactions;
-use n6k_fusion_core::write::{Output, Plan, Rows, Source};
-use n6k_fusion_crossing::error::{LinkError, log_panic};
-use n6k_fusion_crossing::event::{Ending, Facts, Kind, Outcome};
-use n6k_fusion_crossing::idle::{ClientTransaction, IdleWatcher};
-use n6k_fusion_crossing::run::{Logged, begin_write, collected, commit, granted_write, noted, source_within};
-use n6k_fusion_crossing::served::{Served, State};
-use n6k_fusion_crossing::session::{Name, Session};
+
+/// The rows of a read, all held, and counted against the client's memory for as long.
+pub struct Rows {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+    _kept: RowReservation,
+}
+
+impl Rows {
+    pub fn count(&self) -> usize {
+        self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+}
+
+/// A provider, by the name it is served as.
+type Named = (String, Arc<dyn Provider>);
 
 struct Current {
     transaction: Arc<ClientTransaction>,
@@ -35,13 +51,10 @@ struct Current {
 }
 
 impl Current {
-    fn fresh() -> Self {
-        Self { transaction: Arc::default(), watched: false }
+    fn fresh(runtime: &Handle) -> Self {
+        Self { transaction: Arc::new(ClientTransaction::new(runtime.clone())), watched: false }
     }
 }
-
-/// A database, by the name it is served as.
-type Named = (String, Arc<dyn Database>);
 
 pub struct Local {
     served: Arc<Served>,
@@ -49,6 +62,8 @@ pub struct Local {
     kept: Option<Arc<dyn Any + Send + Sync>>,
     memory: Arc<ClientMemory>,
     watcher: IdleWatcher,
+    core: Core,
+    runtime: Handle,
     /// Held while a statement runs: one at a time.
     current: Mutex<Current>,
 }
@@ -64,7 +79,8 @@ impl Local {
     pub fn new(served: Arc<Served>, context: Context, runtime: Handle) -> Self {
         let memory = Arc::new(ClientMemory::new(Arc::clone(&served.memory)));
         let watcher = IdleWatcher::new(served.idle_timeout, &runtime);
-        Self { served, context, kept: None, memory, watcher, current: Mutex::new(Current::fresh()) }
+        let current = Mutex::new(Current::fresh(&runtime));
+        Self { served, context, kept: None, memory, watcher, core: Core::default(), runtime, current }
     }
 
     /// `kept` is there for the callbacks its statements run.
@@ -75,6 +91,10 @@ impl Local {
 
     fn scope(&self) -> Scope {
         Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory) as _, kept: self.kept.clone() }
+    }
+
+    fn fresh(&self) -> Current {
+        Current::fresh(&self.runtime)
     }
 
     /// The rows of a statement that writes nothing.
@@ -150,7 +170,7 @@ impl Local {
     /// Rolls back, unless it already has, so that what follows fails until ROLLBACK.
     async fn abort(&self, error: &LinkError) {
         let current = self.current.lock().await;
-        if current.transaction.transactions.ensure_not_rolled_back().is_ok() {
+        if current.transaction.open.ensure_not_rolled_back().is_ok() {
             current
                 .transaction
                 .roll_back_unless_committing(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
@@ -159,13 +179,13 @@ impl Local {
 
     /// Once begun it ends, if its caller stops waiting too.
     pub async fn commit(&self) -> Result<(), LinkError> {
-        let transaction = std::mem::replace(&mut *self.current.lock().await, Current::fresh()).transaction;
+        let transaction = std::mem::replace(&mut *self.current.lock().await, self.fresh()).transaction;
         let busy = transaction.begin_work()?;
         let committing = transaction.begin_commit();
         let ending = async move {
-            let done = commit(&transaction.transactions).await;
+            let done = commit(&transaction).await;
             if done.is_err() {
-                transaction.transactions.roll_back();
+                transaction.open.roll_back();
             }
             transaction.log.end(match &done {
                 Ok(()) => Ending::committed(),
@@ -181,7 +201,7 @@ impl Local {
     }
 
     pub async fn rollback(&self) {
-        let transaction = std::mem::replace(&mut *self.current.lock().await, Current::fresh()).transaction;
+        let transaction = std::mem::replace(&mut *self.current.lock().await, self.fresh()).transaction;
         transaction.roll_back_unless_committing(Ending::rolled_back(Outcome::Ok, None));
     }
 
@@ -198,11 +218,9 @@ impl Local {
         let entry = self.served.events.start(Kind::Statement, &self.context);
         let mut logged = Logged { entry, facts: Arc::clone(&facts), transaction: Arc::clone(&transaction) };
         let mut stopped = Stopped(Some(Arc::clone(&transaction)));
-        let transactions = &transaction.transactions;
         let work = async {
-            let (session, planned, read) =
-                self.prepare(statement, writes, transactions).await.map_err(|e| (e, false))?;
-            Self::perform(&session, planned, &read, transactions, &facts).await.map_err(|e| (e, true))
+            let planned = self.prepare(statement, writes, &transaction).await.map_err(|e| (e, false))?;
+            self.perform(planned, &transaction, &facts).await.map_err(|e| (e, true))
         };
         let ran = AssertUnwindSafe(context::scope(self.scope(), work)).catch_unwind().await.unwrap_or_else(|panic| {
             log_panic("a statement", &*panic);
@@ -228,16 +246,16 @@ impl Local {
         }
     }
 
-    /// Those there for the context, and those of them that cannot be used, and why.
-    fn databases(&self) -> (Vec<Named>, Vec<(String, String)>) {
+    /// Those there for the context, bound to it, and those of them that cannot be used, and why.
+    fn providers(&self) -> (Vec<Named>, Vec<(String, String)>) {
         let (mut open, mut gone) = (Vec::new(), Vec::new());
         for name in self.served.names(&self.context) {
             let Some(source) = self.served.get(&name, &self.context) else { continue };
             match &source.state {
                 State::Opening => gone.push((name.clone(), format!("{name} is not open yet"))),
                 State::Failed(why) => gone.push((name, why.clone())),
-                State::Open(database) => match database.bind(&self.context) {
-                    Ok(bound) => open.push((name, bound.unwrap_or_else(|| Arc::clone(database)))),
+                State::Open(provider) => match provider.bind(&self.context) {
+                    Ok(bound) => open.push((name, bound.unwrap_or_else(|| Arc::clone(provider)))),
                     Err(unbound) => {
                         warn_aside(format!("the host may not use {name}: {}", unbound.logged));
                         gone.push((name.clone(), format!("{name}: {}", unbound.told)));
@@ -252,66 +270,61 @@ impl Local {
         &self,
         statement: Statement,
         writes: Option<bool>,
-        transactions: &Arc<Transactions>,
-    ) -> Result<(Session, Planned, Vec<Name>), LinkError> {
-        transactions.ensure_not_rolled_back()?;
-        let (databases, gone) = self.databases();
-        let names: Vec<&String> =
-            databases.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)).collect();
+        transaction: &ClientTransaction,
+    ) -> Result<(Planned, Vec<String>), LinkError> {
+        transaction.open.ensure_not_rolled_back()?;
+        let (open, gone) = self.providers();
+        let names: Vec<&String> = open.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)).collect();
         let default = match names[..] {
             [only] => Some(only.clone()),
             _ => None,
         };
-        let session = Session::new(databases, gone, Some(transactions))?;
-        let (planned, read) = plan::plan(&session, default.as_deref(), statement).await?;
+        self.core.serve(open);
+        let (planned, named) = plan::plan(&self.core.tables(), &gone, default.as_deref(), statement).await?;
         match (&planned, writes) {
-            (Planned::Read(_), Some(true)) => {
-                return Err(LinkError::invalid_input("this writes nothing: run it with query"));
-            }
-            (Planned::Write(_), Some(false)) => {
-                return Err(LinkError::invalid_input("this writes: run it with execute"));
-            }
-            _ => {}
+            (Planned::Read(_), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
+            (Planned::Write(_), Some(false)) => Err(LinkError::invalid_input("this writes: run it with execute")),
+            _ => Ok((planned, named)),
         }
-        for (catalog, _, _) in &read {
-            transactions.may_read(catalog)?;
-        }
-        Ok((session, planned, read))
     }
 
     async fn perform(
-        session: &Session,
-        planned: Planned,
-        read: &[Name],
-        transactions: &Transactions,
+        &self,
+        (planned, named): (Planned, Vec<String>),
+        transaction: &ClientTransaction,
         facts: &Facts,
     ) -> Result<Ran, LinkError> {
+        let _ = facts.tables.set(named);
         match planned {
             Planned::Read(plan) => {
-                noted(facts, Vec::new(), read);
-                let rows = collected(plan, Vec::new(), session).await?;
+                let _ = facts.verb.set("select");
+                let names = match plan.relations.first().and_then(|of| of.rel_type.as_ref()) {
+                    Some(plan_rel::RelType::Root(root)) => root.names.clone(),
+                    _ => Vec::new(),
+                };
+                let read = transaction.open.read(&self.core, *plan).await?;
+                let (mut batches, mut kept) = (Vec::new(), RowReservation::default());
+                let mut stream = read.batches;
+                while let Some(batch) = stream.try_next().await? {
+                    kept.add(&batch)?;
+                    batches.push(batch);
+                }
+                let schema = called(&read.schema, &names);
+                let batches = batches
+                    .into_iter()
+                    .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()));
+                let batches =
+                    batches.collect::<Result<Vec<_>, _>>().map_err(|e| LinkError::invalid_input(e.to_string()))?;
+                let rows = Rows { schema, batches, _kept: kept };
                 facts.sent.fetch_add(rows.count() as u64, Ordering::SeqCst);
                 Ok(Ran::Rows(rows))
             }
-            Planned::Write(written) => {
-                let verb = written.verb();
-                let plan::Written { catalog, database, table, action, condition, source } = *written;
-                noted(facts, vec![(format!("{catalog}.{}.{}", table.schema, table.name), verb)], read);
-                let source = match source {
-                    None => None,
-                    Some(source) => Some(match source_within(&catalog, &source, session)? {
-                        Some((pushed_down, _)) => pushed_down,
-                        None => Source::Rows(collected(source, Vec::new(), session).await?),
-                    }),
-                };
-                let mut write = granted_write(&*database, table.schema, table.name, action, condition);
-                write.source = source;
-                let begun = begin_write(transactions, &catalog, &*database, &write).await?;
-                let tables = [write.name()];
-                let named = |error| of_database(&catalog, &tables, error);
-                let count = match database.execute(begun, Plan::Write(Box::new(write))).await.map_err(named)? {
-                    Output::Count(count) => count as u64,
-                    Output::Rows(_) => return Err(LinkError::invalid_input("a write gave rows it was not asked for")),
+            Planned::Write(change) => {
+                let verb = change.write.verb();
+                let _ = facts.verb.set(verb);
+                let count = match transaction.open.write(&self.core, *change).await? {
+                    Written::Count(count) => count,
+                    Written::Rows(_) => return Err(LinkError::invalid_input("a write gave rows it was not asked for")),
                 };
                 facts.written.fetch_add(count, Ordering::SeqCst);
                 Ok(Ran::Written { verb, count })
@@ -344,6 +357,15 @@ pub enum Ran {
 pub struct Script {
     pub ran: Vec<Ran>,
     pub error: Option<LinkError>,
+}
+
+/// `schema`, its columns called `names` where there are as many.
+fn called(schema: &SchemaRef, names: &[String]) -> SchemaRef {
+    if names.len() != schema.fields().len() {
+        return Arc::clone(schema);
+    }
+    let fields = schema.fields().iter().zip(names).map(|(field, name)| field.as_ref().clone().with_name(name));
+    Arc::new(Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone()))
 }
 
 fn one(sql: &str) -> Result<Statement, LinkError> {

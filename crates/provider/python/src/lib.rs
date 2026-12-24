@@ -14,6 +14,6 @@ mod schema;
 mod types;
 
 pub use callbacks::{PyFunctionDatabase, scan_database};
-pub use convert::{PyLoaded, Session, scalar_to_python};
+pub use convert::{PyLoaded, Session, to_python};
 pub use rows::PyRows;
 pub use schema::PySchema;

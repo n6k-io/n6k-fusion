@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::datafusion_common::ScalarValue;
+use n6k_fusion_common::context::Context;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse,
@@ -46,12 +45,12 @@ impl Server {
     }
 }
 
-fn json_of(value: &ScalarValue) -> Value {
+fn json_of(value: &rmpv::Value) -> Value {
     match value {
-        ScalarValue::Utf8(text) => json!(text),
-        ScalarValue::Int64(number) => json!(number),
-        ScalarValue::Float64(number) => json!(number),
-        ScalarValue::Boolean(is) => json!(is),
+        rmpv::Value::String(text) => json!(text.as_str()),
+        rmpv::Value::Integer(number) => number.as_i64().map_or(Value::Null, |number| json!(number)),
+        rmpv::Value::F64(number) => json!(number),
+        rmpv::Value::Boolean(is) => json!(is),
         _ => Value::Null,
     }
 }

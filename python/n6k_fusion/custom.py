@@ -17,10 +17,11 @@ class _CustomBackend(Backend):
         # Whoever opens it holds the provider.
         self.provider = weakref.ref(provider)
 
-    def reopen(self, database: _core.Database) -> tuple[_core.Database, Problems]:
-        return self.open(), []
+    def reopen(self, database: _core.Provider) -> tuple[_core.Provider, Problems]:
+        provider = self.open()
+        return provider, self.provided.govern(provider, database)
 
-    def open(self) -> _core.Database:
+    def open(self) -> _core.Provider:
         provider = self.provider()
         assert provider is not None
         schemas = {split_name(table): _schema_of(table, schema) for table, schema in provider.tables().items()}

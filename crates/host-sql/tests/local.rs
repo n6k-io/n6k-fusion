@@ -2,15 +2,27 @@
 
 use std::sync::Arc;
 
-use datafusion::common::ScalarValue;
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::grants::{Governed, GrantSpec};
+use datafusion::arrow::record_batch::RecordBatch;
+use futures::FutureExt;
+use n6k_fusion_common::context::Context;
 use n6k_fusion_crossing::served::Served;
-use n6k_fusion_host_sql::{Local, Ran};
-use n6k_fusion_testing::memory::{self, Memory, Row, row};
+use n6k_fusion_host_sql::{Local, Ran, Rows};
+use n6k_fusion_protocol::provider::{GrantSpec, Provider};
+use n6k_fusion_scan::Scanned;
+use n6k_fusion_testing::memory::{self, Memory, Row, everything, row};
 use n6k_fusion_testing::{run, serving};
 use tokio::runtime::Handle;
+
+/// `memory`, under `grants`.
+fn granted(memory: &Arc<Memory>, grants: Vec<GrantSpec>) -> Arc<dyn Provider> {
+    let provider = Scanned::new(Arc::clone(memory) as _);
+    assert_eq!(provider.set_grants(grants).now_or_never().unwrap().unwrap(), []);
+    Arc::new(provider)
+}
+
+fn open(memory: &Arc<Memory>) -> Arc<dyn Provider> {
+    granted(memory, everything())
+}
 
 fn three() -> Vec<Row> {
     vec![row(1, "a", 1.0, "x"), row(2, "b", 2.0, "y"), row(3, "c", 3.0, "x")]
@@ -53,7 +65,7 @@ async fn write_refusal(local: &Local, sql: &str) -> String {
 fn select_reads_what_is_served() {
     run(async {
         let memory = Arc::new(Memory::new(&three()));
-        let served = serving([("db", memory as _)]);
+        let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let read = rows(&local, "SELECT * FROM db.main.items WHERE price > 1 ORDER BY id").await;
         assert_eq!(read, three()[1..].to_vec());
@@ -65,7 +77,7 @@ fn select_reads_what_is_served() {
 #[test]
 fn one_database_may_go_unnamed() {
     run(async {
-        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         let local = local(&served);
         assert_eq!(rows(&local, "SELECT * FROM main.items WHERE id = 1").await, vec![three()[0].clone()]);
         assert_eq!(rows(&local, "SELECT * FROM items WHERE id = 1").await, vec![three()[0].clone()]);
@@ -76,9 +88,8 @@ fn one_database_may_go_unnamed() {
 fn grants_filter_what_is_read() {
     run(async {
         let grants = vec![GrantSpec::new("main", "items", "select", Some("cat = $cat"))];
-        let governed = Governed::new(Arc::new(Memory::new(&three())), grants).unwrap();
-        let served = serving([("db", Arc::new(governed) as Arc<dyn Database>)]);
-        let context: Context = Arc::new([("cat".to_owned(), ScalarValue::from("x"))].into());
+        let served = serving([("db", granted(&Arc::new(Memory::new(&three())), grants))]);
+        let context: Context = Arc::new([("cat".to_owned(), "x".into())].into());
         let local = Local::new(Arc::clone(&served), context, Handle::current());
         let read = rows(&local, "SELECT * FROM db.main.items ORDER BY id").await;
         assert_eq!(read, vec![three()[0].clone(), three()[2].clone()]);
@@ -90,7 +101,7 @@ fn grants_filter_what_is_read() {
 #[test]
 fn what_is_not_a_read_is_refused() {
     run(async {
-        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         let local = local(&served);
         for sql in ["CREATE TABLE t (a INT)", "EXPLAIN SELECT 1", "SET datafusion.execution.batch_size = 1"] {
             let refused = refusal(&local, sql).await;
@@ -102,9 +113,8 @@ fn what_is_not_a_read_is_refused() {
 #[test]
 fn insert_update_delete_then_commit() {
     run(async {
-        // `Memory` has no transactions: one write in each.
         let memory = Arc::new(Memory::new(&three()));
-        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let served = serving([("db", open(&memory))]);
         let local = local(&served);
         assert_eq!(count(&local, "INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z')").await, 1);
         local.commit().await.unwrap();
@@ -131,7 +141,7 @@ fn insert_update_delete_then_commit() {
 fn insert_from_a_select() {
     run(async {
         let memory = Arc::new(Memory::new(&three()));
-        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let sql = "INSERT INTO db.main.items SELECT id + 10, name, price, cat FROM db.main.items WHERE cat = 'y'";
         assert_eq!(count(&local, sql).await, 1);
@@ -144,8 +154,7 @@ fn insert_from_a_select() {
 fn writes_keep_to_grants() {
     run(async {
         let grants = vec![GrantSpec::new("main", "items", "select", None)];
-        let governed = Governed::new(Arc::new(Memory::new(&three())), grants).unwrap();
-        let served = serving([("db", Arc::new(governed) as Arc<dyn Database>)]);
+        let served = serving([("db", granted(&Arc::new(Memory::new(&three())), grants))]);
         let local = local(&served);
         let refused = write_refusal(&local, "DELETE FROM db.main.items WHERE id = 1").await;
         assert!(refused.starts_with("Permission"), "{refused}");
@@ -155,9 +164,8 @@ fn writes_keep_to_grants() {
 #[test]
 fn a_write_reads_nothing_it_may_not() {
     run(async {
-        let grants = vec![GrantSpec::everything("insert", None), GrantSpec::new("main", "items", "select", None)];
-        let governed = Governed::new(Arc::new(Memory::new(&three())), grants).unwrap();
-        let served = serving([("db", Arc::new(governed) as Arc<dyn Database>)]);
+        let grants = ["select", "insert"].map(|verb| GrantSpec::new("main", "items", verb, None)).to_vec();
+        let served = serving([("db", granted(&Arc::new(Memory::new(&three())), grants))]);
         let local = local(&served);
         let refused = write_refusal(&local, "INSERT INTO db.main.items SELECT * FROM db.main.hidden").await;
         assert!(refused.contains("hidden"), "{refused}");
@@ -168,7 +176,7 @@ fn a_write_reads_nothing_it_may_not() {
 fn query_runs_no_write_and_execute_no_read() {
     run(async {
         let memory = Arc::new(Memory::new(&three()));
-        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let refused = refusal(&local, "DELETE FROM db.main.items").await;
         assert!(refused.contains("execute"), "{refused}");
@@ -179,7 +187,7 @@ fn query_runs_no_write_and_execute_no_read() {
     });
 }
 
-fn text_of(rows: &n6k_fusion_core::write::Rows) -> Vec<String> {
+fn text_of(rows: &Rows) -> Vec<String> {
     let batch = datafusion::arrow::compute::concat_batches(&rows.schema, &rows.batches).unwrap();
     (0..batch.num_rows())
         .map(|i| datafusion::arrow::util::display::array_value_to_string(batch.column(0), i).unwrap())
@@ -196,7 +204,7 @@ fn integers_sum_without_wrapping() {
     run(async {
         let big = i64::MAX - 1;
         let served =
-            serving([("db", Arc::new(Memory::new(&[row(big, "a", 1.0, "x"), row(big - 1, "b", 2.0, "y")])) as _)]);
+            serving([("db", open(&Arc::new(Memory::new(&[row(big, "a", 1.0, "x"), row(big - 1, "b", 2.0, "y")]))))]);
         let local = local(&served);
         assert_eq!(one(&local, "SELECT sum(id) FROM db.main.items").await, "18446744073709551611");
     });
@@ -205,7 +213,7 @@ fn integers_sum_without_wrapping() {
 #[test]
 fn functions_only_datafusion_has_run() {
     run(async {
-        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         let local = local(&served);
         assert_eq!(one(&local, "SELECT power(price, 2.0) FROM db.main.items WHERE id = 3").await, "9.0");
         assert_eq!(one(&local, "SELECT iszero(price) FROM db.main.items WHERE id = 1").await, "false");
@@ -228,7 +236,7 @@ fn shape(ran: &[Ran]) -> Vec<String> {
 fn run_gives_each_statement_its_result() {
     run(async {
         let memory = Arc::new(Memory::new(&three()));
-        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let script = local
             .run("SELECT * FROM db.main.items; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z'); COMMIT; SELECT * FROM db.main.items")
@@ -242,7 +250,7 @@ fn run_gives_each_statement_its_result() {
 fn run_begin_and_commit() {
     run(async {
         let memory = Arc::new(Memory::new(&three()));
-        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let script = local.run("BEGIN; DELETE FROM db.main.items WHERE id = 2; COMMIT").await;
         assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
@@ -255,7 +263,7 @@ fn run_begin_and_commit() {
 fn run_stops_at_an_error_and_aborts_until_rollback() {
     run(async {
         let memory = Arc::new(Memory::new(&three()));
-        let served = serving([("db", Arc::clone(&memory) as _)]);
+        let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let script = local
             .run("SELECT 1; SELECT * FROM db.main.nothing; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z')")
@@ -275,7 +283,7 @@ fn run_stops_at_an_error_and_aborts_until_rollback() {
 #[test]
 fn run_refuses_savepoints_and_ddl() {
     run(async {
-        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         for sql in ["SAVEPOINT a", "ROLLBACK TO a", "CREATE TABLE t (a INT)", "COMMIT AND CHAIN"] {
             let local = local(&served);
             let error = local.run(sql).await.error.unwrap_or_else(|| panic!("{sql} ran"));
@@ -291,8 +299,126 @@ fn run_refuses_savepoints_and_ddl() {
 #[test]
 fn query_takes_one_statement() {
     run(async {
-        let served = serving([("db", Arc::new(Memory::new(&three())) as _)]);
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         let local = local(&served);
         refusal(&local, "SELECT 1; SELECT 2").await;
+    });
+}
+
+/// As DataFusion runs `sql` over the same rows, planned directly.
+async fn directly(sql: &str, held: &[Row]) -> Vec<String> {
+    use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider};
+    let context = datafusion::prelude::SessionContext::new();
+    let schema = Arc::new(MemorySchemaProvider::new());
+    for (name, rows) in [("items", held.to_vec()), ("hidden", vec![row(1, memory::SECRET, 1.0, "x")])] {
+        let rows = memory::batch(&rows);
+        let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+        schema.register_table(name.to_owned(), Arc::new(table)).unwrap();
+    }
+    let catalog = Arc::new(MemoryCatalogProvider::new());
+    catalog.register_schema("main", schema).unwrap();
+    context.register_catalog("db", catalog);
+    let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
+    lines(&batches)
+}
+
+fn lines(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Vec<String> {
+    let shown = datafusion::arrow::util::pretty::pretty_format_batches(batches).unwrap().to_string();
+    let mut lines: Vec<String> =
+        shown.lines().skip(3).filter(|line| !line.starts_with('+')).map(str::to_owned).collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn reads_give_what_datafusion_gives_planned_directly() {
+    run(async {
+        let held = [three(), vec![row(4, "d", 4.0, "z"), (5, Some("e".to_owned()), None, None)]].concat();
+        let served = serving([("db", open(&Arc::new(Memory::new(&held))))]);
+        let local = local(&served);
+        for sql in [
+            "SELECT * FROM db.main.items",
+            "SELECT id, price * 2 AS twice, upper(name) FROM db.main.items WHERE price >= 2 OR price IS NULL",
+            "SELECT cat, count(*), sum(price), avg(price), min(name), max(id) FROM db.main.items GROUP BY cat",
+            "SELECT cat, count(DISTINCT name) FROM db.main.items GROUP BY cat HAVING count(*) > 1",
+            "SELECT a.id, b.id FROM db.main.items a JOIN db.main.items b ON a.cat = b.cat AND a.id < b.id",
+            "SELECT a.id, b.name FROM db.main.items a LEFT JOIN db.main.items b ON a.id = b.id + 1",
+            "SELECT id FROM db.main.items WHERE id IN (SELECT id FROM db.main.items WHERE cat = 'x')",
+            "SELECT id FROM db.main.items i WHERE EXISTS (SELECT 1 FROM db.main.items j WHERE j.id = i.id + 1)",
+            "SELECT id, (SELECT max(price) FROM db.main.items) FROM db.main.items",
+            "SELECT id, row_number() OVER (PARTITION BY cat ORDER BY id) FROM db.main.items",
+            "SELECT id, sum(price) OVER (ORDER BY id) FROM db.main.items",
+            "SELECT id FROM db.main.items UNION SELECT id + 10 FROM db.main.items",
+            "SELECT id FROM db.main.items UNION ALL SELECT id FROM db.main.items",
+            "SELECT id FROM db.main.items ORDER BY price DESC NULLS LAST LIMIT 2 OFFSET 1",
+            "SELECT CASE WHEN price > 2 THEN 'big' WHEN price IS NULL THEN 'none' ELSE 'small' END FROM db.main.items",
+            "SELECT DISTINCT cat FROM db.main.items",
+            "SELECT id FROM db.main.items WHERE name LIKE '%a%' OR name IN ('d', 'e')",
+            "SELECT CAST(id AS DOUBLE) / 2, CAST(price AS BIGINT) FROM db.main.items",
+            "SELECT coalesce(cat, 'none'), price IS NOT NULL FROM db.main.items",
+            "WITH t AS (SELECT cat, sum(price) AS total FROM db.main.items GROUP BY cat) SELECT * FROM t WHERE total > 1",
+            "SELECT 1, 'a', 2.5",
+        ] {
+            let through = match local.query(sql).await {
+                Ok(rows) => lines(&rows.batches),
+                Err(e) => panic!("{sql}: {}", said(&e)),
+            };
+            assert!(!through.is_empty(), "{sql}");
+            assert_eq!(through, directly(sql, &held).await, "{sql}");
+        }
+    });
+}
+
+/// `main.typed`: `id`, `j` JSON and `u` UUID.
+struct Typed(RecordBatch);
+
+#[async_trait::async_trait]
+impl n6k_fusion_scan::Source for Typed {
+    fn tables(&self) -> Vec<n6k_fusion_scan::SourceTable> {
+        vec![memory::info("typed", &self.0.schema(), &["select"])]
+    }
+
+    async fn scan(
+        &self,
+        _: &str,
+        _: &str,
+        columns: &[String],
+        _: &[n6k_fusion_scan::Expr],
+        _: Option<&n6k_fusion_scan::Expr>,
+    ) -> Result<n6k_fusion_scan::ScannedRows, n6k_fusion_protocol::provider::Error> {
+        let wanted: Vec<usize> = columns.iter().map(|c| self.0.schema().index_of(c).unwrap()).collect();
+        Ok(vec![self.0.project(&wanted).unwrap()].into())
+    }
+}
+
+#[test]
+fn columns_are_read_as_the_types_they_are_served_as() {
+    use datafusion::arrow::array::{FixedSizeBinaryArray, Int64Array, StringArray};
+    use n6k_fusion_common::types::{Column, Columns, Type};
+    run(async {
+        let columns = Columns::new(vec![
+            Column::new("id", Type::Int(n6k_fusion_common::types::Int::I64), true),
+            Column::new("j", Type::Json, true),
+            Column::new("u", Type::Uuid, true),
+        ]);
+        let held = RecordBatch::try_new(
+            Arc::clone(columns.arrow()),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![r#"{"a":1}"#, "[]"])),
+                Arc::new(FixedSizeBinaryArray::try_from_iter([[1u8; 16], [2u8; 16]].into_iter()).unwrap()),
+            ],
+        )
+        .unwrap();
+        let other = open(&Arc::new(Memory::new(&three())));
+        let served = serving([("db", n6k_fusion_testing::memory::open_to_all(Typed(held))), ("other", other)]);
+        let local = local(&served);
+        // Split, and each part typed as the client's are.
+        let sql = "SELECT t.j, t.u FROM db.main.typed t JOIN other.main.items i ON t.id = i.id WHERE i.id = 2";
+        let rows = local.query(sql).await.unwrap_or_else(|e| panic!("{}", said(&e)));
+        let read = Columns::of_table(&rows.schema);
+        let types: Vec<&Type> = read.iter().map(|column| &column.data_type).collect();
+        assert_eq!(types, [&Type::Json, &Type::Uuid]);
+        assert_eq!(rows.count(), 1);
     });
 }

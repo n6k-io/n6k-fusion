@@ -2,15 +2,13 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::ArrowWriter;
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::grants::{Governed, GrantSpec};
-use n6k_fusion_core::types::Type;
-use n6k_fusion_provider_files::{FilesDatabase, Settings, TableSpec};
+use n6k_fusion_common::types::Type;
+use n6k_fusion_protocol::provider::{self, GrantSpec, Provider as _};
+use n6k_fusion_provider_files::{FilesProvider, Settings, TableSpec};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::contract::Provider;
-use n6k_fusion_testing::memory::{Row, SECRET, batch, row, rows};
+use n6k_fusion_testing::memory::{Row, SECRET, batch, everything, row, rows};
 use n6k_fusion_testing::{plans, run, serving};
 use tempfile::TempDir;
 
@@ -21,17 +19,32 @@ fn write(path: &Path, rows: &[Row]) {
     writer.close().unwrap();
 }
 
-async fn opened(name: &str, path: String) -> Result<FilesDatabase, String> {
-    FilesDatabase::open(Settings::default(), vec![TableSpec::new("main", name, path)]).await
+/// `provider`, under `grants`.
+async fn governed(provider: Arc<FilesProvider>, grants: Vec<GrantSpec>) -> Arc<dyn provider::Provider> {
+    assert_eq!(provider.set_grants(grants).await.unwrap(), []);
+    provider
+}
+
+/// All of it granted.
+async fn open(settings: Settings, tables: Vec<TableSpec>) -> Result<FilesProvider, String> {
+    let provider = FilesProvider::open(settings, tables).await?;
+    assert_eq!(provider.set_grants(everything()).await.unwrap(), []);
+    Ok(provider)
+}
+
+async fn opened(name: &str, path: String) -> Result<FilesProvider, String> {
+    open(Settings::default(), vec![TableSpec::new("main", name, path)]).await
 }
 
 struct Files {
     _directory: TempDir,
-    database: Arc<FilesDatabase>,
+    database: Arc<FilesProvider>,
     rows: Vec<Row>,
 }
 
 impl Provider for Files {
+    const VERBS: &[&str] = &["select"];
+
     async fn make(rows: &[Row]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let at = |name: &str| directory.path().join(name);
@@ -42,11 +55,11 @@ impl Provider for Files {
         write(&at("hidden.parquet"), &[row(1, SECRET, 1.0, "x")]);
         let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
         let tables = vec![table("items", "items/*.parquet"), table("hidden", "hidden.parquet")];
-        let database = Arc::new(FilesDatabase::open(Settings::default(), tables).await.unwrap());
+        let database = Arc::new(open(Settings::default(), tables).await.unwrap());
         Self { _directory: directory, database, rows: rows.to_vec() }
     }
 
-    fn database(&self) -> Arc<dyn Database> {
+    fn provider(&self) -> Arc<dyn provider::Provider> {
         Arc::clone(&self.database) as _
     }
 
@@ -69,9 +82,9 @@ fn each_client_reaches_its_own_rows() {
         let held = [row(1, "ann", 1.0, "x"), row(2, "bob", 1.0, "x"), row(3, HOSTILE, 1.0, "x")];
         let files = Files::make(&held).await;
         let grants = vec![GrantSpec::new("main", "items", "select", Some("name = $sub"))];
-        let served = serving([("d", Arc::new(Governed::new(files.database(), grants).unwrap()) as _)]);
+        let served = serving([("d", governed(Arc::clone(&files.database), grants).await)]);
         for (who, own) in ["ann", "bob", HOSTILE].into_iter().zip(&held) {
-            let context = Arc::new([("sub".to_owned(), ScalarValue::from(who))].into());
+            let context = Arc::new([("sub".to_owned(), who.into())].into());
             let mut client = Client::with_context(&served, context, &["d"]).await;
             let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
             assert_eq!(rows(&found), std::slice::from_ref(own));
@@ -113,7 +126,7 @@ fn what_cannot_be_served_is_refused() {
     });
 }
 
-fn names(database: &dyn Database) -> Vec<String> {
+fn names(database: &dyn provider::Provider) -> Vec<String> {
     database.tables().into_iter().map(|t| t.name).collect()
 }
 
@@ -126,18 +139,24 @@ fn reopened_is_as_the_files_are_now() {
         let mut writer = ArrowWriter::try_new(File::create(&hidden).unwrap(), ids.schema(), None).unwrap();
         writer.write(&ids).unwrap();
         writer.close().unwrap();
-        let (changed, problems) = files.database().reopened().await.unwrap().unwrap();
-        assert_eq!(changed.table("main", "hidden").unwrap().columns.iter().count(), 1);
+        let (changed, problems) = files.provider().reopened().await.unwrap().unwrap();
+        assert_eq!(changed.tables().iter().find(|table| table.name == "hidden").unwrap().columns.fields().len(), 1);
         assert_eq!(problems, []);
 
         std::fs::remove_file(&hidden).unwrap();
         let (gone, problems) = changed.reopened().await.unwrap().unwrap();
-        assert_eq!(names(&*gone), ["items"]);
+        // Clients knew it: what reads it is told why it cannot be.
+        assert_eq!(names(&*gone), ["items", "hidden"]);
+        assert!(
+            gone.unservable().iter().any(|of| of.name == "hidden" && of.told.contains("files")),
+            "{:?}",
+            gone.unservable()
+        );
         assert!(problems[0].0 == "main.hidden" && problems[0].1.contains("no files"), "{problems:?}");
 
         write(&hidden, &[row(1, SECRET, 1.0, "x")]);
         let (back, problems) = gone.reopened().await.unwrap().unwrap();
-        assert_eq!((names(&*back), problems), (names(&*files.database()), vec![]));
+        assert_eq!((names(&*back), problems), (names(&*files.provider()), vec![]));
     });
 }
 
@@ -224,6 +243,8 @@ fn items_sheet(rows: &[Row]) -> Vec<Vec<Option<Cell>>> {
 struct Csv(Files);
 
 impl Provider for Csv {
+    const VERBS: &[&str] = &["select"];
+
     async fn make(rows: &[Row]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let at = |name: &str| directory.path().join(name);
@@ -234,12 +255,12 @@ impl Provider for Csv {
         write_csv(&at("hidden.csv"), &[row(1, SECRET, 1.0, "x")]);
         let table = |name: &str, path: &str| TableSpec::new("main", name, at(path).display().to_string());
         let tables = vec![table("items", "items/*.csv"), table("hidden", "hidden.csv")];
-        let database = Arc::new(FilesDatabase::open(Settings::default(), tables).await.unwrap());
+        let database = Arc::new(open(Settings::default(), tables).await.unwrap());
         Self(Files { _directory: directory, database, rows: rows.to_vec() })
     }
 
-    fn database(&self) -> Arc<dyn Database> {
-        self.0.database()
+    fn provider(&self) -> Arc<dyn provider::Provider> {
+        self.0.provider()
     }
 
     async fn stored(&self) -> Vec<Row> {
@@ -250,6 +271,8 @@ impl Provider for Csv {
 struct Xlsx(Files);
 
 impl Provider for Xlsx {
+    const VERBS: &[&str] = &["select"];
+
     async fn make(rows: &[Row]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let at = |name: &str| directory.path().join(name);
@@ -260,14 +283,12 @@ impl Provider for Xlsx {
             ..TableSpec::new("main", name, at(path).display().to_string())
         };
         let items = TableSpec { sheet: Some("items".to_owned()), ..table("items", "book.xlsx") };
-        let database = Arc::new(
-            FilesDatabase::open(Settings::default(), vec![items, table("hidden", "hidden.xlsx")]).await.unwrap(),
-        );
+        let database = Arc::new(open(Settings::default(), vec![items, table("hidden", "hidden.xlsx")]).await.unwrap());
         Self(Files { _directory: directory, database, rows: rows.to_vec() })
     }
 
-    fn database(&self) -> Arc<dyn Database> {
-        self.0.database()
+    fn provider(&self) -> Arc<dyn provider::Provider> {
+        self.0.provider()
     }
 
     async fn stored(&self) -> Vec<Row> {
@@ -293,9 +314,12 @@ mod xlsx {
     );
 }
 
-fn types_of(database: &dyn Database, name: &str) -> Vec<(String, String)> {
-    let table = database.table("main", name).unwrap();
-    table.columns.iter().map(|c| (c.name.clone(), c.data_type.to_string())).collect()
+fn types_of(database: &dyn provider::Provider, name: &str) -> Vec<(String, String)> {
+    let table = database.tables().into_iter().find(|table| table.name == name).unwrap();
+    let field = |field: &Arc<arrow::datatypes::Field>| {
+        (field.name().clone(), Type::try_from(field.as_ref()).map_or_else(|e| e.to_string(), |of| of.to_string()))
+    };
+    table.columns.fields().iter().map(field).collect()
 }
 
 fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -360,27 +384,47 @@ fn columns_are_served_as_the_types_given() {
             columns: columns.iter().map(|(name, of)| ((*name).to_owned(), of.parse::<Type>().unwrap())).collect(),
             ..TableSpec::new("main", "t", at(path))
         };
-        let database = FilesDatabase::open(
-            Settings::default(),
-            vec![typed("t.csv", &[("year", "INTEGER"), ("target", "BIGINT")])],
-        );
+        let database = open(Settings::default(), vec![typed("t.csv", &[("year", "INTEGER"), ("target", "BIGINT")])]);
         let database = database.await.unwrap();
         assert_eq!(types_of(&database, "t"), pairs(&[("year", "INTEGER"), ("target", "BIGINT"), ("note", "VARCHAR")]));
 
-        let error =
-            FilesDatabase::open(Settings::default(), vec![typed("t.csv", &[("none", "INTEGER")])]).await.err().unwrap();
+        let error = open(Settings::default(), vec![typed("t.csv", &[("none", "INTEGER")])]).await.err().unwrap();
         assert!(error.contains("no column \"none\""), "{error}");
 
-        let bad = Arc::new(
-            FilesDatabase::open(Settings::default(), vec![typed("bad.csv", &[("price", "DOUBLE")])]).await.unwrap(),
-        );
-        let served = serving([(
-            "d",
-            Arc::new(Governed::new(bad, vec![GrantSpec::new("main", "t", "select", None)]).unwrap()) as _,
-        )]);
+        let bad = Arc::new(open(Settings::default(), vec![typed("bad.csv", &[("price", "DOUBLE")])]).await.unwrap());
+        let served = serving([("d", governed(bad, vec![GrantSpec::new("main", "t", "select", None)]).await)]);
         let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
         let error = client.alone(1, &plans::all_of(&["d", "main", "t"])).await.expect_err("x is not a DOUBLE");
         assert!(error.to_string().contains("DOUBLE"), "{error}");
+    });
+}
+
+#[test]
+fn values_that_do_not_fit_fail_only_where_seen() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bad.csv");
+        std::fs::write(&path, "id,name,price,cat\n1,a,1.5,c\n2,b,x,c\n").unwrap();
+        let spec = TableSpec {
+            columns: vec![("price".to_owned(), "DOUBLE".parse().unwrap())],
+            ..TableSpec::new("main", "t", path.display().to_string())
+        };
+        let hiding = || vec![GrantSpec::new("main", "t", "select", Some("name <> 'b'"))];
+        let files = Arc::new(open(Settings::default(), vec![spec.clone()]).await.unwrap());
+        assert!(files.tables()[0].reading_can_fail);
+        let seen = async |served| {
+            let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
+            let found = client.alone(1, &plans::all_of(&["d", "main", "t"])).await.unwrap();
+            found.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        };
+
+        let own = serving([("d", governed(Arc::clone(&files), hiding()).await)]);
+        assert_eq!(seen(own).await, 1);
+
+        let held: Arc<dyn provider::Provider> = Arc::new(open(Settings::default(), vec![spec]).await.unwrap());
+        let catalog = n6k_fusion_provider_narrowed::Narrowed::new(held);
+        assert_eq!(catalog.set_grants(hiding()).await.unwrap(), []);
+        assert_eq!(seen(serving([("d", Arc::new(catalog) as _)])).await, 1);
     });
 }
 
@@ -409,10 +453,8 @@ fn what_cannot_be_served_of_a_sheet_is_refused() {
             (sheet("t.csv", "s"), "only an xlsx file has sheets"),
         ] {
             let path = spec.path.clone();
-            let error = FilesDatabase::open(Settings::default(), vec![spec])
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("{path} was served"));
+            let error =
+                open(Settings::default(), vec![spec]).await.err().unwrap_or_else(|| panic!("{path} was served"));
             assert!(error.contains(why), "{path}: {error}");
         }
     });
@@ -456,9 +498,9 @@ fn files_are_read_over_http() {
 
         for file in ["items.parquet", "items.csv", "items.xlsx"] {
             let spec = TableSpec::new("main", "items", format!("{at}/{file}?key=k"));
-            let database = Arc::new(FilesDatabase::open(Settings::default(), vec![spec]).await.unwrap());
+            let database = Arc::new(open(Settings::default(), vec![spec]).await.unwrap());
             let grants = vec![GrantSpec::new("main", "items", "select", None)];
-            let served = serving([("d", Arc::new(Governed::new(database, grants).unwrap()) as _)]);
+            let served = serving([("d", governed(database, grants).await)]);
             let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
             let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
             assert_eq!(rows(&found), held, "{file}");
@@ -520,9 +562,9 @@ fn files_are_read_from_s3() {
         let settings = Settings { s3, ..Default::default() };
         for path in ["s3://n6k-test/items.csv", "s3://n6k-test/items.xlsx", "s3://n6k-test/orders/*.parquet"] {
             let spec = TableSpec::new("main", "items", path);
-            let database = Arc::new(FilesDatabase::open(settings.clone(), vec![spec]).await.unwrap());
+            let database = Arc::new(open(settings.clone(), vec![spec]).await.unwrap());
             let grants = vec![GrantSpec::new("main", "items", "select", None)];
-            let served = serving([("d", Arc::new(Governed::new(database, grants).unwrap()) as _)]);
+            let served = serving([("d", governed(database, grants).await)]);
             let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
             let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
             let mut found = rows(&found);
@@ -530,7 +572,7 @@ fn files_are_read_from_s3() {
             assert_eq!(found, held, "{path}");
         }
         let none = TableSpec::new("main", "t", "s3://n6k-test/none/*.csv");
-        let error = FilesDatabase::open(settings, vec![none]).await.err().unwrap();
+        let error = open(settings, vec![none]).await.err().unwrap();
         assert!(error.contains("no files"), "{error}");
     });
 }
@@ -547,9 +589,9 @@ fn files_are_read_from_dropbox() {
         let held = [row(1, "ann", 1.5, "x"), row(2, "bob", 2.5, "y"), row(3, "cy", 3.5, "z")];
         for path in ["dropbox:///test/parquet/*.parquet", "dropbox:///test/csv/*.csv"] {
             let spec = TableSpec::new("main", "items", path);
-            let database = Arc::new(FilesDatabase::open(Settings::default(), vec![spec]).await.unwrap());
+            let database = Arc::new(open(Settings::default(), vec![spec]).await.unwrap());
             let grants = vec![GrantSpec::new("main", "items", "select", None)];
-            let served = serving([("d", Arc::new(Governed::new(database, grants).unwrap()) as _)]);
+            let served = serving([("d", governed(database, grants).await)]);
             let mut client = Client::with_context(&served, Arc::new([].into()), &["d"]).await;
             let found = client.alone(1, &plans::all_of(&["d", "main", "items"])).await.unwrap();
             let mut found = rows(&found);
@@ -566,7 +608,7 @@ fn files_are_read_from_dropbox() {
 fn blocking() -> Settings {
     Settings {
         block_local_files: true,
-        block_networks: n6k_fusion_core::net::BlockNetworks::sandbox(),
+        block_networks: n6k_fusion_common::net::BlockNetworks::sandbox(),
         env: Some(Default::default()),
         ..Default::default()
     }
@@ -580,7 +622,7 @@ fn local_files_are_blocked() {
         let at = directory.path().display();
         for path in [format!("{at}/items.parquet"), format!("{at}/*.parquet"), format!("file://{at}/items.parquet")] {
             let spec = TableSpec::new("main", "t", path.clone());
-            let error = FilesDatabase::open(blocking(), vec![spec]).await.err().unwrap_or_else(|| panic!("{path}"));
+            let error = open(blocking(), vec![spec]).await.err().unwrap_or_else(|| panic!("{path}"));
             assert!(error.contains("local files are blocked"), "{path}: {error}");
         }
     });
@@ -595,7 +637,7 @@ fn blocked_networks_are_not_reached() {
         let port = at.rsplit(':').next().unwrap();
         for path in [format!("{at}/items.parquet?key=k"), format!("http://localhost:{port}/items.parquet?key=k")] {
             let spec = TableSpec::new("main", "t", path.clone());
-            let error = FilesDatabase::open(blocking(), vec![spec]).await.err().unwrap_or_else(|| panic!("{path}"));
+            let error = open(blocking(), vec![spec]).await.err().unwrap_or_else(|| panic!("{path}"));
             assert!(error.contains("blocked network"), "{path}: {error}");
         }
     });
@@ -615,11 +657,11 @@ fn redirects_into_blocked_networks_are_not_followed() {
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let settings = Settings {
-            block_networks: n6k_fusion_core::net::BlockNetworks::parse(&["::1/128"]).unwrap(),
+            block_networks: n6k_fusion_common::net::BlockNetworks::parse(&["::1/128"]).unwrap(),
             ..Default::default()
         };
         let spec = TableSpec::new("main", "t", redirecting.clone());
-        let error = FilesDatabase::open(settings, vec![spec]).await.err().unwrap_or_else(|| panic!("{redirecting}"));
+        let error = open(settings, vec![spec]).await.err().unwrap_or_else(|| panic!("{redirecting}"));
         assert!(error.contains("blocked network"), "{error}");
     });
 }
@@ -628,7 +670,7 @@ fn redirects_into_blocked_networks_are_not_followed() {
 fn dropbox_credentials_come_from_env_when_given() {
     run(async {
         let spec = TableSpec::new("main", "t", "dropbox:///none.csv");
-        let error = FilesDatabase::open(blocking(), vec![spec]).await.err().unwrap();
+        let error = open(blocking(), vec![spec]).await.err().unwrap();
         assert!(error.contains("there are no Dropbox credentials"), "{error}");
     });
 }

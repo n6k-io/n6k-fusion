@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, FixedSizeBinaryArray};
-use datafusion::arrow::datatypes::DataType;
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, ArrayRef, AsArray, FixedSizeBinaryArray};
+use arrow::datatypes::DataType;
+use n6k_fusion_common::types::Type;
 use tokio_postgres::types::Type as PgType;
 
 use super::codec::{CodecResult, Items, each, fixed};
@@ -26,11 +26,6 @@ impl InPostgres for Uuid {
 
     fn sendable(&self) -> Option<Type> {
         Some(Type::Uuid)
-    }
-
-    /// DataFusion casts to no 16 bytes in SQL.
-    fn constant_as_text(&self, value: &dyn Array) -> CodecResult<Option<String>> {
-        Ok(Type::Uuid.write_constant(&datafusion::arrow::array::make_array(value.to_data())))
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

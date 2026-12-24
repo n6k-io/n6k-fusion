@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use n6k_fusion_core::types::{self, Columns, Float, Type};
+use n6k_fusion_common::types::{self, Columns, Float, Type};
 use tokio_postgres::{Client, Row};
 
 use super::{Base, of_base, of_labels};
@@ -32,8 +32,8 @@ impl Column {
     }
 }
 
-/// The columns of each `(schema, table)` served.
-pub type Tables = HashMap<(String, String), Vec<Column>>;
+/// Those served, by `(schema, table)`.
+pub type Tables = n6k_fusion_sql::Tables<Column>;
 
 /// As they are served.
 pub fn served(columns: &[Column]) -> Columns {

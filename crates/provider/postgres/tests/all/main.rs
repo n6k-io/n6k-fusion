@@ -1,13 +1,19 @@
-//! One program: each links all of DataFusion. Needs a Postgres on localhost, as the Python tests do.
+//! One program: linking each takes long. Needs a Postgres on localhost, as the Python tests do.
 
 mod aborted;
+mod alike;
 mod changes;
 mod contract;
+mod filters;
 mod idle;
 mod intervals;
+mod kinds;
+mod merges;
 mod opening;
 mod several;
 mod shared;
+mod split;
+mod suite;
 mod two_phase;
 mod upstream;
 mod watching;

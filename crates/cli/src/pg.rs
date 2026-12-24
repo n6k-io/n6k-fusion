@@ -4,16 +4,16 @@ use std::fmt::{self, Debug};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arrow::array::Array;
+use arrow::datatypes::{DataType, Schema};
+use arrow::util::display::{ArrayFormatter, FormatOptions};
 use async_trait::async_trait;
-use datafusion::arrow::array::Array;
-use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use futures::{Sink, SinkExt, stream};
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::types::{Cast, Type};
-use n6k_fusion_core::write::Rows;
+use n6k_fusion_common::context::Context;
+use n6k_fusion_common::types::{Cast, Type};
+
 use n6k_fusion_crossing::error::LinkError;
-use n6k_fusion_host_sql::{Local, Ran};
+use n6k_fusion_host_sql::{Local, Ran, Rows};
 use pgwire::api::auth::driver::AuthOutcome;
 use pgwire::api::auth::mechanism::{AuthMechanism, AuthState};
 use pgwire::api::auth::sasl::oauth::{Oauth, OauthValidator, ValidatorModuleResult};
@@ -366,7 +366,7 @@ fn response(rows: Rows) -> PgWireResult<QueryResponse> {
 
 fn fields(schema: &Schema, types: &[Type]) -> Vec<FieldInfo> {
     let field = |(f, of): (&Arc<_>, &Type)| {
-        let f: &datafusion::arrow::datatypes::Field = f;
+        let f: &arrow::datatypes::Field = f;
         let pg = n6k_fusion_provider_postgres::pg_type(of).unwrap_or(PgType::TEXT);
         FieldInfo::new(f.name().clone(), None, None, pg, FieldFormat::Text)
     };

@@ -3,24 +3,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::datatypes::SchemaRef;
+use arrow::ipc::convert::try_schema_from_ipc_buffer;
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::ipc::convert::try_schema_from_ipc_buffer;
-use datafusion::error::DataFusionError;
-use datafusion::logical_expr::Expr;
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{Answer, RpcFunction, TableInfo};
-use n6k_fusion_core::store::{ScannedRows, Store};
+use n6k_fusion_common::context::Context;
 use n6k_fusion_crossing::frame::*;
+use n6k_fusion_protocol::provider::Error;
+use n6k_fusion_scan::{Answer, Expr, RpcFunction, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, payload};
-use n6k_fusion_testing::memory::{Memory, info, items};
+use n6k_fusion_testing::memory::{Memory, holding, info, items, open_to_all};
 use n6k_fusion_testing::{plans, run, serving};
 use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 async fn client() -> Client {
-    Client::new(&serving([("db", Arc::new(Memory::new(&[])))]), &["db"]).await
+    Client::new(&serving([("db", holding(&[]))]), &["db"]).await
 }
 
 fn request(id: i64, op: i64) -> Vec<(&'static str, Value)> {
@@ -72,7 +70,7 @@ fn unknown_table_is_a_catalog_error() {
 fn first_frame_must_be_hello_of_this_version() {
     let hello = |version: i64| vec![("t", FT_HELLO.into()), ("protocol_version", version.into())];
     run(async {
-        let served = serving([("db", Arc::new(Memory::new(&[])))]);
+        let served = serving([("db", holding(&[]))]);
         for first in [vec![("t", FT_OPEN.into()), ("ns", 1.into())], hello(PROTOCOL_VERSION + 1), hello(0)] {
             let mut client = Client::silent(&served, Context::default());
             assert!(client.raw(&encode(first, &[])).is_err());
@@ -84,7 +82,7 @@ fn first_frame_must_be_hello_of_this_version() {
 #[test]
 fn offers_only_the_capabilities_it_has() {
     run(async {
-        let mut client = Client::silent(&serving([("db", Arc::new(Memory::new(&[])))]), Context::default());
+        let mut client = Client::silent(&serving([("db", holding(&[]))]), Context::default());
         let asked = |known: &[&str]| strings(&[known, &["jsonrpc"]].concat());
         let hello = vec![("t", FT_HELLO.into()), ("protocol_version", PROTOCOL_VERSION.into())];
         client.send([hello, vec![("capabilities", asked(&["crossing"]))]].concat(), &[]);
@@ -98,7 +96,7 @@ fn offers_only_the_capabilities_it_has() {
 
 #[test]
 fn has_function_answers() {
-    let cases: [(&str, &[&str], bool); 17] = [
+    let cases: [(&str, &[&str], bool); 18] = [
         ("*", &["DOUBLE", "DOUBLE"], true),
         // DuckDB's gives inf where fusion's raises an error.
         ("**", &["DOUBLE", "DOUBLE"], false),
@@ -120,6 +118,8 @@ fn has_function_answers() {
         ("sum", &["UBIGINT"], false),
         ("count", &["STRUCT(a INTEGER)"], true),
         ("count", &["STRUCT(a VARIANT)"], false),
+        // Of a column whose values are not read: its nulls are counted.
+        ("count", &["n6k_unsupported"], true),
     ];
     run(async {
         let mut client = client().await;
@@ -142,7 +142,7 @@ fn answers(header: &Header, key: &str) -> Vec<bool> {
 
 #[test]
 fn supports_answers_each_in_order() {
-    let relations = ["read", "crossing.Granted", "window", "crossing.NoSuch", "join", "crossing.Slice"];
+    let relations = ["read", "crossing.Granted", "window", "crossing.Seam", "join", "crossing.Slice"];
     let functions = ["add:i64_i64", "equal", "no_such_function", "like", "Upper", "is_not_null"];
     let types = ["DOUBLE", "NOT_A_TYPE", "n6k_unsupported", "STRUCT(a INTEGER)"];
     run(async {
@@ -199,30 +199,6 @@ impl Unending {
     }
 }
 
-struct Waits(Unending);
-
-#[async_trait]
-impl RpcFunction for Waits {
-    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
-        self.0.run().await
-    }
-}
-
-#[test]
-fn cancelled_rpc_ends_cancelled() {
-    run(async {
-        let work = Unending::default();
-        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits(work.clone())));
-        let mut client = Client::new(&serving([("db", Arc::new(database))]), &["db"]).await;
-        client.send([request(5, OP_RPC_SCALAR), vec![("function", "slow".into())]].concat(), &[]);
-        work.has_begun().await;
-        client.send(vec![("t", FT_CANCEL.into()), ("id", 5.into()), ("ns", 1.into())], &[]);
-        let (end, _) = client.recv().await;
-        assert_eq!((end.frame_type(), end.int("id"), end.bool("cancelled")), (FT_RESP_END, Some(5), Some(true)));
-        work.is_stopped().await;
-    });
-}
-
 #[test]
 fn cancel_of_id_zero_closes_the_session_without_a_reply() {
     run(async {
@@ -275,12 +251,12 @@ fn commit_may_follow_done_at_once() {
 struct Endless(Unending);
 
 #[async_trait]
-impl Store for Endless {
-    fn tables(&self) -> Vec<TableInfo> {
+impl Source for Endless {
+    fn tables(&self) -> Vec<SourceTable> {
         vec![info("items", &items(), &["select"])]
     }
 
-    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr]) -> Result<ScannedRows, DataFusionError> {
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr], _: Option<&Expr>) -> Result<ScannedRows, Error> {
         self.0.run().await
     }
 }
@@ -289,7 +265,7 @@ impl Store for Endless {
 fn cancelled_link_interrupts_its_statement() {
     run(async {
         let work = Unending::default();
-        let mut client = Client::new(&serving([("db", Arc::new(Endless(work.clone())))]), &["db"]).await;
+        let mut client = Client::new(&serving([("db", open_to_all(Endless(work.clone())))]), &["db"]).await;
         let link = client.link(1, None);
         client.control(link, &format!("PLAN\n1\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
         work.has_begun().await;
@@ -346,6 +322,60 @@ fn nothing_follows_the_end_of_a_link() {
     });
 }
 
+#[test]
+fn cancel_of_nothing_closes_the_socket() {
+    run(async {
+        let cancel = encode(vec![("t", FT_CANCEL.into()), ("ns", 1.into())], &[]);
+        assert!(client().await.raw(&cancel).unwrap_err().to_string().contains("no id"));
+    });
+}
+
+#[test]
+fn stream_that_ends_within_a_frame_is_an_error() {
+    run(async {
+        let mut client = client().await;
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n0\n1\n0\n{}", plans::captured("insert", &[])));
+        client.data(link, ROWS, false, &[0; 10]);
+        client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
+        assert!(client.reply(link).await.unwrap_err().contains("within a frame"));
+    });
+}
+
+#[test]
+fn plan_frame_that_may_or_may_not_end_its_transaction_is_refused() {
+    run(async {
+        let mut client = client().await;
+        let link = client.link(1, None);
+        client.control(link, &format!("PLAN\n2\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
+        assert!(client.reply(link).await.unwrap_err().contains("malformed PLAN frame"));
+    });
+}
+
+struct Waits(Unending);
+
+#[async_trait]
+impl RpcFunction for Waits {
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        self.0.run().await
+    }
+}
+
+#[test]
+fn cancelled_rpc_ends_cancelled() {
+    run(async {
+        let work = Unending::default();
+        let database = Memory::new(&[]).with_rpc("slow", Arc::new(Waits(work.clone())));
+        let mut client = Client::new(&serving([("db", open_to_all(database))]), &["db"]).await;
+        client.send([request(5, OP_RPC_SCALAR), vec![("function", "slow".into())]].concat(), &[]);
+        work.has_begun().await;
+        client.send(vec![("t", FT_CANCEL.into()), ("id", 5.into()), ("ns", 1.into())], &[]);
+        let (end, _) = client.recv().await;
+        assert_eq!((end.frame_type(), end.int("id"), end.bool("cancelled")), (FT_RESP_END, Some(5), Some(true)));
+        work.is_stopped().await;
+    });
+}
+
 struct Panics;
 
 #[async_trait]
@@ -357,7 +387,7 @@ impl RpcFunction for Panics {
 
 async fn with_rpc(function: impl RpcFunction + 'static) -> Client {
     let database = Memory::new(&[]).with_rpc("f", Arc::new(function));
-    Client::new(&serving([("db", Arc::new(database))]), &["db"]).await
+    Client::new(&serving([("db", open_to_all(database))]), &["db"]).await
 }
 
 #[test]
@@ -388,36 +418,6 @@ fn malformed_requests_are_refused() {
                 answer.str("exception_message")
             );
         }
-    });
-}
-
-#[test]
-fn cancel_of_nothing_closes_the_socket() {
-    run(async {
-        let cancel = encode(vec![("t", FT_CANCEL.into()), ("ns", 1.into())], &[]);
-        assert!(client().await.raw(&cancel).unwrap_err().to_string().contains("no id"));
-    });
-}
-
-#[test]
-fn stream_that_ends_within_a_frame_is_an_error() {
-    run(async {
-        let mut client = client().await;
-        let link = client.link(1, None);
-        client.control(link, &format!("PLAN\n0\n1\n0\n{}", plans::captured("insert", &[])));
-        client.data(link, ROWS, false, &[0; 10]);
-        client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
-        assert!(client.reply(link).await.unwrap_err().contains("within a frame"));
-    });
-}
-
-#[test]
-fn plan_frame_that_may_or_may_not_end_its_transaction_is_refused() {
-    run(async {
-        let mut client = client().await;
-        let link = client.link(1, None);
-        client.control(link, &format!("PLAN\n2\n1\n0\n{}", plans::all_of(&["db", "main", "items"])));
-        assert!(client.reply(link).await.unwrap_err().contains("malformed PLAN frame"));
     });
 }
 

@@ -1,4 +1,4 @@
-use n6k_fusion_core::types::{Float, Type};
+use n6k_fusion_common::types::{Float, Type};
 
 use super::{Declared, InMySql};
 
@@ -13,9 +13,5 @@ impl InMySql for Float {
 
     fn cast_as(&self) -> Option<String> {
         Some("DOUBLE".to_owned())
-    }
-
-    fn literal_as_is(&self) -> bool {
-        true
     }
 }

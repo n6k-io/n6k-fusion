@@ -3,7 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use n6k_fusion_crossing::frame::OP_CATALOG_LIST;
-use n6k_fusion_provider_n6k::{N6kDatabase, Remote, WebSocket};
+use n6k_fusion_protocol::provider::Provider;
+use n6k_fusion_provider_n6k::{N6kProvider, Remote, WebSocket};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use url::Url;
@@ -94,8 +95,7 @@ pub async fn connected(server: &str, api_key: Option<&str>, env_file: &Path) -> 
     };
     let remote = Remote::new(WebSocket::new(server)?, &token);
     let socket = remote.connect().await.map_err(|e| format!("{server}: {e}"))?;
-    let (headers, _) =
-        socket.request(0, OP_CATALOG_LIST, Vec::new(), |_| Ok(())).await.map_err(|e| format!("{server}: {e}"))?;
+    let (headers, _) = socket.request(0, OP_CATALOG_LIST, Vec::new()).await.map_err(|e| format!("{server}: {e}"))?;
     let names: Vec<String> = headers.iter().flat_map(|header| header.strings("catalogs")).collect();
     let mut out = String::new();
     let _ = writeln!(out, "Server\n  {server}, {how}\n");
@@ -104,8 +104,14 @@ pub async fn connected(server: &str, api_key: Option<&str>, env_file: &Path) -> 
         let _ = writeln!(out, "  none");
     }
     for name in &names {
-        match N6kDatabase::open(&remote, name).await {
-            Ok(database) => catalogs::describe(&mut out, name, &database),
+        let opened = match N6kProvider::open(&remote, name).await {
+            Ok(provider) => {
+                provider.set_grants(catalogs::everything()).await.map(|_| provider).map_err(|e| e.to_string())
+            }
+            Err(why) => Err(why.to_string()),
+        };
+        match opened {
+            Ok(provider) => catalogs::describe(&mut out, name, &provider),
             Err(why) => {
                 let _ = writeln!(out, "{name}\n  cannot be opened: {why}");
             }

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_provider_mysql::MySqlDatabase;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_provider_mysql::MySqlProvider;
 use serde_yaml_ng::Value;
 use url::Url;
 
@@ -38,7 +38,7 @@ fn parse(
 #[async_trait]
 impl Connection for MySql {
     async fn open(&self, _: &str, _: Option<Shared>) -> Result<Opened, String> {
-        let database = MySqlDatabase::connect(&self.url, None, &self.block).await?;
+        let database = MySqlProvider::connect(&self.url, None, &self.block).await?;
         Ok(Opened { database: Arc::new(database), watch: Box::new(Still), outage: None })
     }
 

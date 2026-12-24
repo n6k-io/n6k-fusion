@@ -46,12 +46,17 @@ class _ServedBackend(Backend):
     def wait_until_ready(self) -> None:
         wait([self.served.opening])
 
-    def open(self) -> _core.Database:
+    def open(self) -> _core.Provider:
         if (why := self.served.opening.result()) is not None:
             raise ValueError(why)
-        if (database := self.provided.source()) is None:
+        if (source := self.provided.source()) is None:
             raise ValueError(f"the server it is of no longer serves {self.name}")
-        return database
+        reads = _core.Served(source)
+        # What is served reads the source as that changes.
+        if self.provided.provider is None:
+            self.provided.reads = reads
+        provider: _core.Provider = reads.provider()
+        return provider
 
     def context_conditions(self) -> list[str]:
         return self.served.includes

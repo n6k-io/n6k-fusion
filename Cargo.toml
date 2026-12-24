@@ -1,31 +1,33 @@
 [workspace]
 resolver = "3"
 
-members = ["crates/cli", "crates/core", "crates/crossing", "crates/executor/datafusion", "crates/host-sql", "crates/protocol", "crates/provider/duckdb", "crates/provider/files", "crates/provider/mysql", "crates/provider/n6k", "crates/provider/postgres", "crates/provider/python", "crates/py", "crates/sql", "crates/testing"]
+members = ["crates/cli", "crates/py", "crates/common", "crates/core", "crates/crossing", "crates/protocol", "crates/host-sql", "crates/provider/duckdb", "crates/provider/files", "crates/provider/mysql", "crates/provider/n6k", "crates/provider/narrowed", "crates/provider/postgres", "crates/provider/python", "crates/scan", "crates/sql", "crates/testing"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+n6k-fusion-common = { path = "crates/common" }
 n6k-fusion-core = { path = "crates/core" }
 n6k-fusion-crossing = { path = "crates/crossing" }
-n6k-fusion-executor-datafusion = { path = "crates/executor/datafusion" }
 n6k-fusion-host-sql = { path = "crates/host-sql" }
 n6k-fusion-protocol = { path = "crates/protocol" }
 n6k-fusion-provider-duckdb = { path = "crates/provider/duckdb" }
 n6k-fusion-provider-files = { path = "crates/provider/files" }
 n6k-fusion-provider-mysql = { path = "crates/provider/mysql" }
 n6k-fusion-provider-n6k = { path = "crates/provider/n6k" }
+n6k-fusion-provider-narrowed = { path = "crates/provider/narrowed" }
 n6k-fusion-provider-postgres = { path = "crates/provider/postgres" }
 n6k-fusion-provider-python = { path = "crates/provider/python" }
+n6k-fusion-scan = { path = "crates/scan" }
 n6k-fusion-sql = { path = "crates/sql" }
 n6k-fusion-testing = { path = "crates/testing" }
 
+arrow = { version = "60.2", default-features = false, features = ["chrono-tz", "ipc"] }
 async-trait = "0.1.92"
 datafusion = "56"
-datafusion-federation = "0.6"
 futures = "0.3.34"
 log = "0.4.35"
 pyo3 = "0.30.1"

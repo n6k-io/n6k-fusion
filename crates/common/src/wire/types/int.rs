@@ -1,0 +1,30 @@
+use crate::types::{Int, Type};
+use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::{Int8Type, Int16Type, Int32Type, Int64Type};
+use serde_json::{Value as Json, json};
+
+use super::{InPlan, literal, named, substrait};
+
+impl InPlan for Int {
+    fn said(&self) -> Json {
+        match self {
+            Self::I8 => substrait("i8", json!({})),
+            Self::I16 => substrait("i16", json!({})),
+            Self::I32 => substrait("i32", json!({})),
+            Self::I64 => substrait("i64", json!({})),
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::I128 | Self::U128 => {
+                named(&Type::Int(*self).to_string())
+            }
+        }
+    }
+
+    fn literal(&self, value: &ArrayRef) -> Option<Json> {
+        Some(match self {
+            Self::I8 => literal("i8", value.as_primitive::<Int8Type>().value(0).into()),
+            Self::I16 => literal("i16", value.as_primitive::<Int16Type>().value(0).into()),
+            Self::I32 => literal("i32", value.as_primitive::<Int32Type>().value(0).into()),
+            Self::I64 => literal("i64", value.as_primitive::<Int64Type>().value(0).to_string().into()),
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::I128 | Self::U128 => return None,
+        })
+    }
+}

@@ -1,19 +1,18 @@
 //! What a host is told of what its clients do.
 
-use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::ScalarValue;
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{Answer, RpcFunction};
-use n6k_fusion_core::memory::ServerMemory;
+use arrow::datatypes::SchemaRef;
+use async_trait::async_trait;
+use n6k_fusion_common::context::Context;
+use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_scan::{Answer, RpcFunction};
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, batch, row};
+use n6k_fusion_testing::memory::{Memory, batch, open_to_all, row};
 use n6k_fusion_testing::plans::{all_of, captured};
 use n6k_fusion_testing::{run, serving_by};
 use rmpv::Value;
@@ -24,7 +23,7 @@ use tokio::time::timeout;
 const ITEMS: &[&str] = &["db", "main", "items"];
 
 fn ann() -> Context {
-    Arc::new([("sub".to_owned(), ScalarValue::from("ann"))].into())
+    Arc::new([("sub".to_owned(), "ann".into())].into())
 }
 
 struct Fails;
@@ -43,8 +42,10 @@ impl Host {
     async fn start(idle: Option<Duration>) -> (Self, Client) {
         let (events, receiver) = Events::new();
         let rows = [1, 2, 3].map(|id| row(id, "n", 1.0, "x"));
-        let memory = Memory::new(&rows).with_rpc("fails", Arc::new(Fails));
-        let served = serving_by(Served::within(ServerMemory::default(), idle, events), [("db", Arc::new(memory) as _)]);
+        let served = serving_by(
+            Served::within(ServerMemory::default(), idle, events),
+            [("db", open_to_all(Memory::new(&rows).with_rpc("fails", Arc::new(Fails))))],
+        );
         (Self(receiver), Client::with_context(&served, ann(), &["db"]).await)
     }
 

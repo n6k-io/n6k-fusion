@@ -1,9 +1,8 @@
-//! A database that a remote n6k server serves.
+//! A catalog that a remote n6k server serves: a plan goes there as it came.
 
 mod client;
 mod link;
 mod listen;
-mod plan;
 pub mod probe;
 mod rpc;
 mod transaction;
@@ -12,63 +11,69 @@ mod write;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+use arrow::datatypes::Schema;
+use arrow::ipc::reader::StreamReader;
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use datafusion::arrow::array::AsArray;
-use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
-use datafusion::arrow::ipc::reader::StreamReader;
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::{DFSchema, TableReference};
-use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::SendableRecordBatchStream;
-use datafusion::logical_expr::{Expr, LogicalPlan, TableScan};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::prelude::SessionContext;
-use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use n6k_fusion_core::checked::with_overflow_errors;
-use n6k_fusion_core::database::{Commits, Database, Param, Problems, Rpc, TableInfo, Unservable};
-use n6k_fusion_core::functions;
-use n6k_fusion_core::outage::Outage;
-use n6k_fusion_core::split;
-use n6k_fusion_core::transaction::Transaction as Part;
-use n6k_fusion_core::types::{ColumnError, Columns, Float, Type};
-use n6k_fusion_core::write::typed;
-use n6k_fusion_core::write::{Output, Plan};
+use n6k_fusion_common::functions;
+use n6k_fusion_common::grants::{Grants, VERBS};
+use n6k_fusion_common::outage::Outage;
+use n6k_fusion_common::types::{self as own, Columns, Type, UNSUPPORTED_NAME};
+use n6k_fusion_common::typing;
+use n6k_fusion_common::wire::types::off_wire_batch;
+use n6k_fusion_protocol::extension::{COMPAT_ESCAPE, COMPAT_SINGLE_ROWS};
 use n6k_fusion_protocol::frame::*;
+use n6k_fusion_protocol::plan::{self, RELATIONS, Uses};
+use n6k_fusion_protocol::provider::Declared;
+use n6k_fusion_protocol::provider::{
+    self, Change, Commits, Context, Error, GrantSpec, Problems, Provider, ROW_ID, Rows, RpcSignature, Supported,
+    Supports, Table, Unbound, Unservable, Written,
+};
+use n6k_fusion_protocol::substrait::proto::extensions::simple_extension_declaration::MappingType;
+use n6k_fusion_protocol::substrait::proto::{Plan, ReadRel, plan_rel};
+use rmpv::Value;
 
 pub use crate::client::{Dial, Remote, RemoteError, WebSocket, Wire};
 use crate::client::{Opened, Socket};
 pub use crate::listen::Listener;
-use crate::plan::{Calls, Operation, Root, Statement, Tables, Writer};
 use crate::transaction::Transaction;
 use crate::types::Column;
-use n6k_fusion_crossing::connection::COMPAT_ESCAPE;
-use rmpv::Value;
 
-const VERBS: [&str; 4] = ["select", "insert", "update", "delete"];
-/// As `SUPPORTS` names it.
-const GRANTED: &str = "crossing.Granted";
-
-pub struct N6kDatabase {
+pub struct N6kProvider {
     remote: Arc<Remote>,
     catalog: String,
-    tables: Vec<TableInfo>,
-    columns: Tables,
-    calls: Calls,
-    /// Whether the remote reads a LIKE's `compat_escape`.
-    escapes: bool,
-    /// Whether the remote reads `crossing.Granted`.
-    granted: bool,
-    rpcs: Vec<(String, String, Arc<Rpc>)>,
-    unservable: Vec<Unservable>,
+    listed: Arc<Listed>,
+    grants: Arc<RwLock<Granted>>,
 }
 
-impl N6kDatabase {
-    /// Connects, and opens `catalog`.
+/// And as they were given, for this as it is once it is opened again.
+#[derive(Default)]
+struct Granted {
+    grants: Grants<()>,
+    specs: Vec<GrantSpec>,
+}
+
+/// As it was when it was opened.
+struct Listed {
+    tables: Vec<Table>,
+    /// By `(schema, table)`.
+    columns: HashMap<(String, String), Vec<Column>>,
+    rpcs: Vec<RpcSignature>,
+    unservable: Vec<Unservable>,
+    relations: HashSet<&'static str>,
+    /// By Substrait's names.
+    functions: HashSet<&'static str>,
+    /// What the remote knows a function as, where it does not go by Substrait's name.
+    renamed: HashMap<&'static str, &'static str>,
+    /// Whether it reads a LIKE's `compat_escape`.
+    escapes: bool,
+}
+
+impl N6kProvider {
+    /// Connects, and opens `catalog`. Nothing of it is granted yet.
     pub async fn open(remote: &Arc<Remote>, catalog: &str) -> Result<Self, RemoteError> {
         let (lent, opened) = remote.lend(catalog).await?;
         let listed = match fetch_listing(&lent, &opened).await {
@@ -84,275 +89,179 @@ impl N6kDatabase {
                 return Err(RemoteError::Unexpected(error.to_string()));
             }
         };
-        let Listed { tables, columns, calls, granted, rpcs, unservable } = listed;
-        let rpcs = rpcs.into_iter().map(|(schema, name, params)| {
-            let function = rpc::Call::new(remote, catalog, &schema, &name, &params);
-            (schema, name, Arc::new(Rpc { params, function: Arc::new(function) }))
-        });
-        let rpcs = rpcs.collect();
-        let escapes = opened.capabilities.iter().any(|c| c == COMPAT_ESCAPE);
         let (remote, catalog) = (Arc::clone(remote), catalog.to_owned());
-        Ok(Self { remote, catalog, tables, columns, calls, escapes, granted, rpcs, unservable })
+        Ok(Self { remote, catalog, listed: Arc::new(listed), grants: Arc::default() })
     }
 
     pub fn outage(&self) -> Arc<Outage> {
         self.remote.outage(&self.catalog)
     }
 
-    async fn read(&self, transaction: Arc<Transaction>, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
-        let schema = Arc::new(plan.schema().as_arrow().clone());
-        let rows = match (
-            plan::read_statement(&plan, &self.columns, &self.calls, self.escapes, self.granted),
-            split::scan(&plan),
-        ) {
-            (Ok(written), _) => answer(transaction.read(written).await?, &schema)?,
-            (Err(_), Some((scan, visible))) => self.scan(transaction, scan, visible).await?,
-            (Err(error), _) => return Err(error),
-        };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
+    fn grants(&self) -> Grants<()> {
+        self.grants.read().expect("grants lock poisoned").grants.clone()
     }
 
-    /// The columns a remote table has here, and there.
-    fn table_and_columns(&self, name: &TableReference) -> Result<(TableInfo, &[Column])> {
-        let key = (name.schema().unwrap_or("main").to_owned(), name.table().to_owned());
-        match (self.table(&key.0, &key.1), self.columns.get(&key)) {
-            (Some(table), Some(columns)) => Ok((table, columns)),
-            _ => Err(DataFusionError::Plan(format!("the remote has no table {name}"))),
-        }
-    }
-
-    /// `names` of the rows that meet `visible`, then any more columns it takes to tell, and what is still to be applied
-    /// of it here.
-    fn rows_statement(
-        &self,
-        name: &TableReference,
-        mut names: Vec<String>,
-        visible: Option<&Expr>,
-    ) -> Result<(Statement, SchemaRef, Option<Expr>)> {
-        let (table, columns) = self.table_and_columns(name)?;
-        let readable = table.readable();
-        let visible = visible.map(|v| typed(v, &readable)).transpose()?;
-        let sent = |names: &[String], visible: Option<&Expr>| {
-            let mut writer = Writer::new(&self.columns, &self.calls, self.escapes, self.granted);
-            let relation = writer.read(name, columns, names, visible)?;
-            writer.statement(vec![Root { does: Operation::Read(relation.json), width: relation.width }])
-        };
-        let (written, here) = match sent(&names, visible.as_ref()) {
-            Ok(written) => (written, None),
-            Err(_) => {
-                add_columns(&mut names, &visible);
-                (sent(&names, None)?, visible)
-            }
-        };
-        let fields = names.iter().map(|n| readable.field_with_name(n).cloned()).collect::<Result<Vec<_>, _>>()?;
-        Ok((written, Arc::new(Schema::new(fields)), here))
-    }
-
-    /// A scan some part of which is not for the remote: what that is of runs here. Its grant's filter comes first, so that
-    /// nothing of the client's meets a hidden row.
-    async fn scan(
-        &self,
-        transaction: Arc<Transaction>,
-        scan: &TableScan,
-        visible: Option<&Expr>,
-    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-        let wanted: Vec<String> = scan.projected_schema.fields().iter().map(|f| f.name().clone()).collect();
-        let mut names = wanted.clone();
-        add_columns(&mut names, &scan.filters);
-        let (written, schema, here) = self.rows_statement(&scan.table_name, names, visible)?;
-        let checks =
-            here.iter().map(|v| condition(v, &schema)).chain(scan.filters.iter().map(|f| condition(f, &schema)));
-        let checks = checks.collect::<Result<Vec<_>>>()?;
-        let rows = answer(transaction.read(written).await?, &schema)?;
-        let places: Vec<usize> = (0..wanted.len()).collect();
-        let state = (rows, checks, scan.skip.unwrap_or(0), scan.fetch.unwrap_or(usize::MAX));
-        let rows = futures::stream::try_unfold(state, move |(mut rows, checks, mut skip, mut left)| {
-            let places = places.clone();
-            async move {
-                if left == 0 {
-                    return Ok(None);
-                }
-                let Some(mut batch) = rows.try_next().await? else { return Ok(None) };
-                for check in &checks {
-                    let keeps = check.evaluate(&batch)?.into_array(batch.num_rows())?;
-                    let keeps = keeps.as_boolean_opt();
-                    let keeps = keeps.ok_or_else(|| DataFusionError::Plan("a filter is not a condition".to_owned()))?;
-                    batch = filter_record_batch(&batch, keeps)?;
-                }
-                let skipped = skip.min(batch.num_rows());
-                skip -= skipped;
-                let batch = batch.slice(skipped, left.min(batch.num_rows() - skipped));
-                left -= batch.num_rows();
-                Ok::<_, DataFusionError>(Some((batch.project(&places)?, (rows, checks, skip, left))))
-            }
-        });
-        Ok(rows.boxed())
+    /// Its grants, over what is listed now; `before` is what clients knew.
+    fn fit(&self, specs: Vec<GrantSpec>, before: &[Table]) -> Problems {
+        let Listed { tables, rpcs, unservable, .. } = &*self.listed;
+        let (grants, problems) =
+            Grants::new(tables, rpcs, unservable, specs.clone(), before, |_, spec| match (&spec.filter, &spec.check) {
+                (None, None) => Ok(()),
+                _ => Err("has a filter, which a table of a remote n6k server takes none of".to_owned()),
+            });
+        *self.grants.write().expect("grants lock poisoned") = Granted { grants, specs };
+        problems
     }
 }
 
-fn add_columns<'a>(names: &mut Vec<String>, exprs: impl IntoIterator<Item = &'a Expr>) {
-    for column in exprs.into_iter().flat_map(Expr::column_refs) {
-        if !names.contains(&column.name) {
-            names.push(column.name.clone());
-        }
+/// What answers a request that is only asked: its headers.
+async fn asked(socket: &Socket, ns: i64, op: i64, fields: Vec<(&str, Value)>) -> Result<Vec<Header>, Error> {
+    socket.request(ns, op, fields).await.map(|(headers, _)| headers)
+}
+
+async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error> {
+    let answers = asked(socket, opened.ns, OP_TABLES_LIST, vec![("table_functions", true.into())]).await?;
+    let lists: Vec<_> = answers.iter().filter_map(|header| header.get("tables")?.as_array()).collect();
+    if lists.is_empty() {
+        return Err(RemoteError::unexpected("no tables").into());
     }
-}
-
-/// `expr` over the columns of `schema`, whatever table it says they are of.
-fn condition(expr: &Expr, schema: &SchemaRef) -> Result<Arc<dyn PhysicalExpr>> {
-    let of = DFSchema::try_from(schema.as_ref().clone())?;
-    SessionContext::new().create_physical_expr(with_overflow_errors(typed(expr, schema)?, &of)?.data, &of)
-}
-
-/// What the remote answers, by place, as the columns of `schema`. It may send one for the rows to be counted by.
-fn answer(
-    rows: BoxStream<'static, Result<RecordBatch>>,
-    schema: &SchemaRef,
-) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let columns = Columns::try_from(schema.as_ref())?;
-    Ok(rows.map(move |batch| served(&batch?, &columns)).boxed())
-}
-
-fn served(batch: &RecordBatch, columns: &Columns) -> Result<RecordBatch> {
-    let (sent, expected) = (batch.num_columns(), columns.arrow().fields().len());
-    if sent < expected {
-        return Err(RemoteError::unexpected(format!("{sent} columns in place of {expected}")).into());
-    }
-    let batch = n6k_fusion_crossing::types::off_wire_batch(batch).map_err(RemoteError::unexpected)?;
-    Ok(columns.fit(&batch)?)
-}
-
-struct Listed {
-    tables: Vec<TableInfo>,
-    columns: Tables,
-    calls: Calls,
-    /// Whether the remote reads `crossing.Granted`.
-    granted: bool,
-    rpcs: Vec<(String, String, Vec<Param>)>,
-    unservable: Vec<Unservable>,
-}
-
-async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed> {
-    let free = |_: usize| Ok(());
-    let (answers, _) = socket.request(opened.ns, OP_TABLES_LIST, vec![("table_functions", true.into())], free).await?;
-    let rows = |key: &str| -> Result<Vec<Header>, RemoteError> {
-        let lists: Vec<_> = answers.iter().filter_map(|h| h.get(key)?.as_array()).collect();
-        if lists.is_empty() {
-            return Err(RemoteError::unexpected(format!("no {key}")));
-        }
-        let row = |row: &Value| row.as_map().map(|row| Header::of(row.clone()));
-        let rows = lists.into_iter().flatten().map(|given| row(given).ok_or(key));
-        rows.collect::<Result<_, _>>().map_err(|key| RemoteError::unexpected(format!("a row of {key} that is no map")))
-    };
-    let (mut tables, mut columns, mut unservable) = (Vec::new(), HashMap::new(), Vec::new());
-    let mut asked = VecDeque::new();
-    for row in rows("tables")? {
+    let mut to_describe = VecDeque::new();
+    for row in lists.into_iter().flatten() {
+        let row = row.as_map().ok_or_else(|| RemoteError::unexpected("a row of tables that is no map"))?;
+        let row = Header::of(row.clone());
         let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a table without a name"))?.to_owned();
-        asked.push_back((row.str("schema").unwrap_or("main").to_owned(), name, row));
+        to_describe.push_back((row.str("schema").unwrap_or("main").to_owned(), name, row));
     }
-    for (schema, name, row) in asked {
+    let (mut tables, mut columns, mut unservable) = (Vec::new(), HashMap::new(), Vec::new());
+    for (schema, name, row) in to_describe {
         let of = vec![("schema", schema.as_str().into()), ("table", name.as_str().into())];
-        let (_, arrow) = socket.request(opened.ns, OP_TABLE_SCHEMA, of, free).await?;
-        let remote = StreamReader::try_new(Cursor::new(arrow), None)?.schema();
+        let (_, arrow) = socket.request(opened.ns, OP_TABLE_SCHEMA, of).await?;
+        let remote = StreamReader::try_new(Cursor::new(arrow), None).map_err(RemoteError::unexpected)?.schema();
         let served = remote
             .fields()
             .iter()
-            .map(|field| Column::of(field).map_err(|error| ColumnError { column: field.name().clone(), error }));
+            .map(|field| Column::of(field).map_err(|error| own::ColumnError { column: field.name().clone(), error }));
         let served = match served.collect::<Result<Vec<_>, _>>() {
             Ok(served) => served,
             Err(error) => {
-                let told = "its schema has a type that is not supported";
+                let told = "its schema has a type that is not supported".to_owned();
                 unservable.push(Unservable { schema, name, is_rpc: false, why: error.to_string(), told });
                 continue;
             }
         };
         let verbs = row.strings("verbs");
-        let unique = row.get("unique_keys").and_then(|k| k.as_array()).into_iter().flatten();
+        let unique = row.get("unique_keys").and_then(|keys| keys.as_array()).into_iter().flatten();
         let names = |key: &Value| key.as_array()?.iter().map(|c| c.as_str().map(str::to_owned)).collect();
         let unique = unique.map(names).collect::<Option<Vec<Vec<String>>>>();
-        let unique_keys = unique.ok_or_else(|| RemoteError::unexpected("a unique key that is not names"))?;
-        tables.push(TableInfo {
+        tables.push(Table {
+            catalog: None,
             schema: schema.clone(),
             name: name.clone(),
-            columns: plan::served(&served),
+            columns: Arc::clone(types::served(&served).arrow()),
             primary_keys: row.strings("primary_keys"),
-            unique_keys,
-            row_ids: row.bool("row_ids").unwrap_or(true)
-                && !served.iter().any(|c| c.name.eq_ignore_ascii_case("rowid")),
-            verbs: VERBS.into_iter().filter(|verb| verbs.iter().any(|v| v == verb)).collect(),
+            unique_keys: unique.ok_or_else(|| RemoteError::unexpected("a unique key that is not names"))?,
+            row_ids: row.bool("row_ids").unwrap_or(true) && !served.iter().any(|c| c.name.eq_ignore_ascii_case(ROW_ID)),
+            // A remote that does not say, such as DuckDB's, reads what it holds.
+            reading_can_fail: row.bool("reading_can_fail").unwrap_or(false),
+            refused: Vec::new(),
+            verbs: VERBS.into_iter().filter(|verb| verbs.iter().any(|v| v == verb)).map(str::to_owned).collect(),
         });
         columns.insert((schema, name), served);
     }
-    let mut calls = Calls::new();
-    let mut granted = false;
-    if opened.capabilities.iter().any(|c| c == CAP_SUPPORTS) {
-        let all = functions::calls();
-        let mut names: Vec<&str> = all.iter().map(|(_, substrait, _)| *substrait).collect();
-        names.sort_unstable();
-        names.dedup();
-        let ask = vec![("functions", strings(&names)), ("relations", strings(&[GRANTED]))];
-        let (answers, _) = socket.request(opened.ns, OP_SUPPORTS, ask, free).await?;
-        let said = |key: &str| -> Result<Vec<bool>, RemoteError> {
-            let each = answers.iter().find_map(|h| h.get(key)?.as_array().cloned()).unwrap_or_default();
-            each.iter()
-                .map(Value::as_bool)
-                .collect::<Option<_>>()
-                .ok_or_else(|| RemoteError::unexpected(format!("{key} that are not all answers")))
-        };
-        let supported: HashSet<&str> =
-            names.iter().zip(said("functions")?).filter(|(_, yes)| *yes).map(|(name, _)| *name).collect();
-        calls.extend(
-            all.into_iter()
-                .filter(|(_, substrait, _)| supported.contains(substrait))
-                .map(|(name, _, args)| (name.to_owned(), args)),
-        );
-        granted = said("relations")?.first() == Some(&true);
-    } else if opened.capabilities.iter().any(|c| c == "has_function") {
-        for (name, _, args) in functions::calls() {
-            let ask =
-                vec![("name", name.into()), ("args", strings(&args.iter().map(Type::to_string).collect::<Vec<_>>()))];
-            let (answers, _) = socket.request(opened.ns, OP_HAS_FUNCTION, ask, free).await?;
-            if answers.iter().any(|h| h.bool("exists") == Some(true)) {
-                calls.insert((name.to_owned(), args));
-            }
-        }
-    }
     let mut rpcs = Vec::new();
-    if opened.capabilities.iter().any(|c| c == "rpc_signatures") {
-        for row in rows("table_functions")? {
-            let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a function without a name"))?.to_owned();
-            let schema = row.str("schema").unwrap_or("main").to_owned();
-            match rpc::params(&row) {
-                Ok(params) => rpcs.push((schema, name, params)),
-                Err(why) => {
-                    let told = "its parameters are not supported";
-                    unservable.push(Unservable { schema, name, is_rpc: true, why, told });
-                }
+    let functions = answers.iter().filter_map(|header| header.get("table_functions")?.as_array()).flatten();
+    for row in functions {
+        let row = row.as_map().ok_or_else(|| RemoteError::unexpected("a row of table_functions that is no map"))?;
+        let row = Header::of(row.clone());
+        let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a function without a name"))?.to_owned();
+        let schema = row.str("schema").unwrap_or("main").to_owned();
+        match rpc::params(&row) {
+            Ok(params) => rpcs.push(RpcSignature { schema, name, params }),
+            Err(why) => {
+                let told = "its parameters are not supported".to_owned();
+                unservable.push(Unservable { schema, name, is_rpc: true, why, told });
             }
         }
     }
-    Ok(Listed { tables, columns, calls, granted, rpcs, unservable })
+    let has = |capability: &str| opened.capabilities.iter().any(|c| c == capability);
+    let (mut relations, functions, renamed) = if has(CAP_SUPPORTS) {
+        let (relations, functions) = supported(socket, opened.ns).await?;
+        (relations, functions, HashMap::new())
+    } else {
+        // It does not say which: one that lacks a relation refuses it when it is sent.
+        let relations = RELATIONS.iter().copied().filter(|name| *name != "crossing.Granted").collect();
+        let (functions, renamed) =
+            if has("has_function") { called(socket, opened.ns).await? } else { Default::default() };
+        (relations, functions, renamed)
+    };
+    if !has(COMPAT_SINGLE_ROWS) {
+        relations.remove("crossing.Compat");
+    }
+    if !has("rpc_signatures") {
+        rpcs.clear();
+    }
+    Ok(Listed { tables, columns, rpcs, unservable, relations, functions, renamed, escapes: has(COMPAT_ESCAPE) })
+}
+
+type Names = HashSet<&'static str>;
+
+/// The relations and functions the remote says it supports.
+async fn supported(socket: &Socket, ns: i64) -> Result<(Names, Names), Error> {
+    let functions = functions::substrait_names();
+    let ask = vec![("relations", strings(RELATIONS)), ("functions", strings(&functions))];
+    let answers = asked(socket, ns, OP_SUPPORTS, ask).await?;
+    let of = |key: &str, names: &[&'static str]| -> Result<Names, Error> {
+        let each = answers.iter().find_map(|header| header.get(key)?.as_array()).map_or(&[][..], Vec::as_slice);
+        let each = each.iter().map(Value::as_bool).collect::<Option<Vec<_>>>();
+        let each = each.filter(|each| each.len() == names.len());
+        let each = each.ok_or_else(|| RemoteError::unexpected(format!("{key} that are not an answer to each")))?;
+        Ok(names.iter().zip(each).filter(|(_, yes)| *yes).map(|(name, _)| *name).collect())
+    };
+    Ok((of("relations", RELATIONS)?, of("functions", &functions)?))
+}
+
+/// The functions a remote that does not know `SUPPORTS` has, and what it knows them as. It goes by DuckDB's names, but
+/// for those a client sends without asking.
+async fn called(socket: &Socket, ns: i64) -> Result<(Names, HashMap<&'static str, &'static str>), Error> {
+    let calls = functions::calls();
+    let mut found: Names = functions::substrait_names().into_iter().collect();
+    found.retain(|name| calls.iter().all(|(_, substrait, _)| substrait != name));
+    let mut renamed = HashMap::new();
+    for (name, substrait, args) in calls {
+        let args: Vec<String> = args.iter().map(Type::to_string).collect();
+        let ask = vec![("name", name.into()), ("args", strings(&args))];
+        let answers = asked(socket, ns, OP_HAS_FUNCTION, ask).await?;
+        if !answers.iter().any(|header| header.bool("exists") == Some(true)) {
+            continue;
+        }
+        found.insert(substrait);
+        // An operator goes by Substrait's name there too.
+        let is_word = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_word && name != substrait && name != "count_star" {
+            renamed.insert(substrait, name);
+        }
+    }
+    Ok((found, renamed))
 }
 
 #[async_trait]
-impl Database for N6kDatabase {
-    fn tables(&self) -> Vec<TableInfo> {
-        self.tables.clone()
+impl Provider for N6kProvider {
+    fn tables(&self) -> Vec<Table> {
+        self.grants().shown(self.listed.tables.clone())
     }
 
     fn unservable(&self) -> Vec<Unservable> {
-        self.unservable.clone()
+        self.grants().unservable()
     }
 
-    /// A numeric of Postgres's is read as a double, or fails. The remote does not say which those are.
-    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
-        let table = self.table(schema, table);
-        table.is_some_and(|t| t.columns.iter().any(|c| c.data_type == Type::Float(Float::F64)))
+    /// Of tables and verbs alone: a filter is for the remote to have, or for whoever serves this.
+    async fn set_grants(&self, grants: Vec<GrantSpec>) -> Result<Problems, Error> {
+        let before = self.tables();
+        Ok(self.fit(grants, &before))
     }
 
-    fn can_run(&self, read: &LogicalPlan) -> bool {
-        split::scan(read).is_some()
-            || plan::read_statement(read, &self.columns, &self.calls, self.escapes, self.granted).is_ok()
+    fn rpcs(&self) -> Vec<RpcSignature> {
+        self.grants().callable(self.listed.rpcs.clone())
     }
 
     /// One that has none refuses what would need them itself: the protocol does not say which do.
@@ -360,25 +269,176 @@ impl Database for N6kDatabase {
         Commits::Transactions
     }
 
-    async fn begin(&self, single_read: bool) -> Result<Arc<dyn Part>> {
-        Ok(Arc::new(Transaction::new(&self.remote, &self.catalog, single_read)))
+    /// An error too where the remote does not serve it: that may be for a while.
+    async fn reopened(&self) -> Result<Option<(Arc<dyn Provider>, Problems)>, Error> {
+        let opened = Self::open(&self.remote, &self.catalog).await?;
+        let specs = self.grants.read().expect("grants lock poisoned").specs.clone();
+        let problems = opened.fit(specs, &self.tables());
+        Ok(Some((Arc::new(opened), problems)))
     }
 
-    async fn execute(&self, transaction: Arc<dyn Part>, plan: Plan) -> Result<Output> {
-        let transaction = n6k_fusion_core::transaction::of::<Transaction>(transaction)?;
-        match plan {
-            Plan::Read(plan) => Ok(Output::Rows(self.read(transaction, plan).await?)),
-            Plan::Write(write) => self.write(transaction, *write).await,
+    /// A type the remote lacks is refused when it is sent: `SUPPORTS` is asked as this opens, before any is known.
+    fn supports(&self, asked: &Supports) -> Supported {
+        let bare = |name: &str| name.split_once(':').map_or(name, |(bare, _)| bare).to_lowercase();
+        let known = |name: &String| name == UNSUPPORTED_NAME || name.parse::<Type>().is_ok();
+        Supported {
+            relations: asked.relations.iter().map(|name| self.listed.relations.contains(name.as_str())).collect(),
+            functions: asked.functions.iter().map(|name| self.listed.functions.contains(bare(name).as_str())).collect(),
+            types: asked.types.iter().map(known).collect(),
         }
     }
 
-    /// An error too where the remote does not serve it: that may be for a while.
-    async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
-        let opened = Self::open(&self.remote, &self.catalog).await.map_err(|e| e.to_string())?;
-        Ok(Some((Arc::new(opened), Problems::new())))
+    fn bind(&self, _: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
+        Ok(None)
     }
 
-    fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
-        self.rpcs.clone()
+    async fn begin(&self, single_read: bool) -> Result<Box<dyn provider::Transaction>, Error> {
+        let on = Transaction::new(&self.remote, &self.catalog, single_read);
+        let (remote, catalog) = (Arc::clone(&self.remote), self.catalog.clone());
+        Ok(Box::new(Begun { on, remote, catalog, listed: Arc::clone(&self.listed), grants: Arc::clone(&self.grants) }))
     }
+}
+
+struct Begun {
+    on: Transaction,
+    remote: Arc<Remote>,
+    catalog: String,
+    listed: Arc<Listed>,
+    grants: Arc<RwLock<Granted>>,
+}
+
+impl Begun {
+    fn grants(&self) -> Grants<()> {
+        self.grants.read().expect("grants lock poisoned").grants.clone()
+    }
+
+    /// Reads each table as the remote is to be asked for it; the first a client may not read is `refused`.
+    fn asked<'a>(&'a self, refused: &'a mut Option<Error>) -> impl FnMut(&mut ReadRel) + 'a {
+        let grants = self.grants();
+        move |read| {
+            let names = plan::names(read);
+            let granted = match &names[..] {
+                [schema, table] if grants.get(schema, table, "select").is_some() => {
+                    self.listed.columns.get(&(schema.clone(), table.clone()))
+                }
+                _ => None,
+            };
+            let Some(own) = granted else {
+                let broken = match &names[..] {
+                    [schema, table] => grants.why_broken(schema, table),
+                    _ => None,
+                };
+                let why = broken.map(Error::invalid);
+                refused.get_or_insert_with(|| why.unwrap_or_else(|| Error::refused(format!("the table {names:?}"))));
+                return;
+            };
+            // The remote refuses a read that names another type than its own.
+            let Some(columns) = &mut read.base_schema else { return };
+            for (name, given) in columns.names.iter().zip(columns.r#struct.iter_mut().flat_map(|of| &mut of.types)) {
+                if let Some(column) = own.iter().find(|column| column.name == *name) {
+                    *given = column.remote.clone();
+                }
+            }
+        }
+    }
+
+    /// An error if the remote does not read an option of what `uses` tells of.
+    fn check_options(&self, uses: &Uses) -> Result<(), Error> {
+        if !self.listed.escapes && uses.options.iter().any(|option| option == COMPAT_ESCAPE) {
+            return Err(Error::not_implemented("this remote n6k server does not read a LIKE's escape character"));
+        }
+        Ok(())
+    }
+
+    /// Gives each function the name the remote has for it.
+    fn rename(&self, declared: &mut [Declared]) {
+        for declared in declared {
+            let Some(MappingType::ExtensionFunction(function)) = &mut declared.mapping_type else { continue };
+            if let Some(name) = self.listed.renamed.get(function.name.as_str()) {
+                function.name = (*name).to_owned();
+            }
+        }
+    }
+
+    /// Why a column `plan` gives as it is, of a type the remote has and fusion does not, cannot be read: the remote would
+    /// send it as its own. `None` where that is not known.
+    fn unreadable(&self, plan: &Plan) -> Option<Error> {
+        let tables = |schema: &str, name: &str| {
+            let own = self.listed.columns.get(&(schema.to_owned(), name.to_owned()));
+            let own = own.ok_or_else(|| Error::refused(format!("the table {:?}", [schema, name])))?;
+            let column = |column: &Column| typing::Column {
+                name: column.name.clone(),
+                of: column.data_type.clone(),
+                // One the remote marks so, it refuses itself, saying more.
+                unread: column.unsupported.clone().filter(|named| named != UNSUPPORTED_NAME).map(|named| {
+                    own::ColumnError { column: column.name.clone(), error: own::TypeError::Unsupported(named) }
+                }),
+            };
+            Ok(own.iter().map(column).collect())
+        };
+        let Some(plan_rel::RelType::Root(root)) = plan.relations.first()?.rel_type.as_ref() else { return None };
+        let given = typing::Reader::new(&plan.extensions, &tables).relation(root.input.as_ref()?).ok()?;
+        given.columns.into_iter().find_map(|column| column.unread).map(Error::from)
+    }
+
+    /// `plan` as the remote is to have it, whose tables a client may read.
+    fn sent(&self, mut plan: Plan) -> Result<Plan, Error> {
+        let mut refused = None;
+        let uses = plan::walk(&mut plan, self.asked(&mut refused))?;
+        refused.map_or(Ok(()), Err)?;
+        self.check_options(&uses)?;
+        self.rename(&mut plan.extensions);
+        Ok(plan)
+    }
+}
+
+/// `first`, and those that come after it, as they are here.
+fn served(first: RecordBatch) -> Result<(Columns, RecordBatch), Error> {
+    let first = off_wire_batch(&first).map_err(RemoteError::unexpected)?;
+    let columns = Columns::try_from(first.schema_ref().as_ref())?.supported()?;
+    let first = columns.fit(&first)?;
+    Ok((columns, first))
+}
+
+fn fitted(batch: &RecordBatch, columns: &Columns) -> Result<RecordBatch, Error> {
+    let batch = off_wire_batch(batch).map_err(RemoteError::unexpected)?;
+    if batch.num_columns() != columns.arrow().fields().len() {
+        return Err(RemoteError::unexpected("rows of another width than those before").into());
+    }
+    Ok(columns.fit(&batch)?)
+}
+
+#[async_trait]
+impl provider::Transaction for Begun {
+    /// Without columns, where the remote answers with no rows: it does not say which they would have.
+    async fn read(&mut self, plan: Plan) -> Result<Rows, Error> {
+        if let Some(unread) = self.unreadable(&plan) {
+            return Err(unread);
+        }
+        let mut batches = self.on.read(self.sent(plan)?).await?;
+        let Some(first) = batches.try_next().await? else {
+            return Ok(Rows { schema: Arc::new(Schema::empty()), batches: futures::stream::empty().boxed() });
+        };
+        let (columns, first) = served(first)?;
+        let schema = Arc::clone(columns.arrow());
+        let rest = batches.map(move |batch| fitted(&batch?, &columns));
+        Ok(Rows { schema, batches: futures::stream::iter([Ok(first)]).chain(rest).boxed() })
+    }
+
+    async fn write(&mut self, change: Change) -> Result<Written, Error> {
+        write::write(self, change).await
+    }
+
+    async fn call(&mut self, schema: &str, name: &str, args: Vec<(String, Value)>) -> Result<Rows, Error> {
+        let callable = self.grants().callable(self.listed.rpcs.clone());
+        let rpc = callable.iter().find(|rpc| rpc.schema == schema && rpc.name == name);
+        let rpc = rpc.ok_or_else(|| Error::refused(format!("the function {schema}.{name}")))?;
+        rpc::call(&self.remote, &self.catalog, rpc, args).await
+    }
+
+    async fn commit(self: Box<Self>) -> Result<(), Error> {
+        self.on.commit().await
+    }
+
+    async fn rollback(self: Box<Self>) {}
 }

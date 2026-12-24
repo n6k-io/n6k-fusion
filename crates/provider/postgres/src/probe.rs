@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_core::probe::{self, Failed, Failure, Found};
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::probe::{self, Failed, Failure, Found};
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
@@ -14,7 +14,7 @@ WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition
   AND c.relname LIKE $1 AND ($2::text IS NULL OR n.nspname = $2)
 ORDER BY n.nspname COLLATE "C", c.relname COLLATE "C" LIMIT $3"#;
 
-/// Connects as `PostgresDatabase::connect` would, and asks it one thing.
+/// Connects as `PostgresProvider::connect` would, and asks it one thing.
 pub async fn check(params: HashMap<String, String>, block: &BlockNetworks) -> Result<(), Failed> {
     probe::within(async {
         let client = connected(params, block).await?;

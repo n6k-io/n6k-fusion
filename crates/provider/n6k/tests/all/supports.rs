@@ -4,8 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use n6k_fusion_protocol::frame::{CAP_SUPPORTS, FT_OPEN_ACK, FT_REQ, OP_HAS_FUNCTION, OP_SUPPORTS, decode};
-use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
-use n6k_fusion_testing::memory::Memory;
+use n6k_fusion_protocol::provider::{GrantSpec, Provider, Supports};
+use n6k_fusion_provider_n6k::{Dial, N6kProvider, Remote, Wire};
+use n6k_fusion_testing::memory::{holding, row};
+use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, table};
+use n6k_fusion_testing::suite::{plan, read};
 use n6k_fusion_testing::{run, serving};
 use rmpv::Value;
 use tokio::sync::mpsc::unbounded_channel;
@@ -67,12 +70,18 @@ impl Dial for Counted {
     }
 }
 
+async fn joined(older: bool) -> (N6kProvider, Arc<Mutex<Vec<i64>>>) {
+    let ops = Arc::default();
+    let here = Here(serving([("remote", holding(&[row(1, "a", 1.0, "x"), row(2, "bcd", 1.0, "x")]))]));
+    let remote = Remote::new(Counted { here, older, ops: Arc::clone(&ops) }, "");
+    let provider = N6kProvider::open(&remote, "remote").await.unwrap();
+    assert_eq!(provider.set_grants(vec![GrantSpec::everything("select", None)]).await.unwrap(), []);
+    (provider, ops)
+}
+
 /// The ops of the requests the client sends as it opens.
 async fn asked(older: bool) -> Vec<i64> {
-    let ops = Arc::default();
-    let here = Here(serving([("remote", Arc::new(Memory::new(&[])) as _)]));
-    let remote = Remote::new(Counted { here, older, ops: Arc::clone(&ops) }, "");
-    N6kDatabase::open(&remote, "remote").await.unwrap();
+    let (_, ops) = joined(older).await;
     ops.lock().unwrap().clone()
 }
 
@@ -91,5 +100,29 @@ fn asks_of_each_call_where_supports_is_not_offered() {
         let ops = asked(true).await;
         assert!(!ops.contains(&OP_SUPPORTS));
         assert!(ops.contains(&OP_HAS_FUNCTION));
+    });
+}
+
+/// `character_length`, which a remote that is asked by DuckDB's names has as `length`.
+#[test]
+fn both_are_sent_what_they_know_a_function_as() {
+    run(async {
+        for older in [false, true] {
+            let (provider, _) = joined(older).await;
+            let each = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            let asked = Supports {
+                relations: each(&["read", "crossing.Granted"]),
+                functions: each(&["character_length", "equal", "row_number", "no_such_function"]),
+                ..Supports::default()
+            };
+            let supported = provider.supports(&asked);
+            assert_eq!(supported.relations, [true, !older]);
+            assert_eq!(supported.functions, [true, true, true, false]);
+            let mut functions = Functions::default();
+            let length = functions.call("character_length", "i64", &[field(1)]);
+            let is_three = functions.call("equal", "bool", &[length, literal("i64", 3)]);
+            let long = plan(filter(table(&["main", "items"]), is_three), WIDTH, &functions);
+            assert_eq!(read(&provider, long).await.unwrap(), [row(2, "bcd", 1.0, "x")], "older: {older}");
+        }
     });
 }

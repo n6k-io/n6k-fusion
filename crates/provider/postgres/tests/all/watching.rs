@@ -2,19 +2,18 @@
 
 use std::time::Duration;
 
-use n6k_fusion_core::database::Database;
-use n6k_fusion_provider_postgres::{PostgresDatabase, TRIGGER, WatchError};
+use n6k_fusion_provider_postgres::{PostgresProvider, TRIGGER, WatchError};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::run;
 use tokio::time::timeout;
 
-use crate::upstream::InPostgres;
+use crate::upstream::{InPostgres, table};
 
 const SOON: Duration = Duration::from_secs(5);
 const DROP: &str = "DROP EVENT TRIGGER IF EXISTS n6k_ddl; DROP FUNCTION IF EXISTS n6k_notify()";
 
-fn columns(database: &PostgresDatabase) -> usize {
-    database.table("main", "items").unwrap().columns.iter().count()
+fn columns(database: &PostgresProvider) -> usize {
+    table(database, "main", "items").columns.fields().len()
 }
 
 #[test]

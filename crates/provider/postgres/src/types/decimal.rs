@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float64Array};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type, i256};
-use n6k_fusion_core::types::{Decimal, Float, Type};
+use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float64Array};
+use arrow::datatypes::{DataType, Decimal128Type, Decimal256Type, i256};
+use n6k_fusion_common::types::{Decimal, Float, Type};
 use tokio_postgres::types::Type as PgType;
 
 use super::codec::{CodecResult, Items, each, fixed};
@@ -24,6 +24,10 @@ impl InPostgres for Decimal {
 
     fn sendable(&self) -> Option<Type> {
         Some(Type::Decimal(*self))
+    }
+
+    fn cast_name(&self) -> Option<String> {
+        Some(format!("numeric({}, {})", self.precision(), self.scale()))
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

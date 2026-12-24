@@ -2,12 +2,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
 use futures::{StreamExt, stream};
-use n6k_fusion_core::context::blocking;
-use n6k_fusion_core::database::{Answer, RpcFunction};
+use n6k_fusion_common::context::blocking;
+use n6k_fusion_scan::{Answer, RpcFunction};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rmpv::Value;

@@ -5,12 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-arrow = { version = "=60.2.0", default-features = false, features = ["ffi"] }
+arrow = { workspace = true, features = ["ffi"] }
 async-trait.workspace = true
-datafusion.workspace = true
 futures.workspace = true
-n6k-fusion-core.workspace = true
-n6k-fusion-executor-datafusion.workspace = true
+n6k-fusion-common.workspace = true
+n6k-fusion-protocol.workspace = true
+n6k-fusion-scan.workspace = true
 pyo3.workspace = true
 rmpv.workspace = true
 tokio.workspace = true

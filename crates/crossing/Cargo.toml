@@ -5,15 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-async-trait.workspace = true
+arrow.workspace = true
 base64 = "0.22"
-datafusion.workspace = true
-datafusion-federation.workspace = true
-datafusion-substrait = "56"
 futures.workspace = true
 log.workspace = true
+n6k-fusion-common.workspace = true
 n6k-fusion-core.workspace = true
-n6k-fusion-executor-datafusion.workspace = true
 n6k-fusion-protocol.workspace = true
 rmpv.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -22,4 +19,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+n6k-fusion-scan.workspace = true
 n6k-fusion-testing.workspace = true

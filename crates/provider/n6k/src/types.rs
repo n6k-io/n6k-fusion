@@ -2,29 +2,33 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field};
-use n6k_fusion_core::types::{Type, TypeError, UNSUPPORTED};
-use n6k_fusion_crossing::types::{named, of_duckdb_type, said};
-use serde_json::{Value as Json, json};
+use arrow::datatypes::{DataType, Field};
+use n6k_fusion_common::types::{self, Type, TypeError, UNSUPPORTED};
+use n6k_fusion_common::wire::types::{named, of_duckdb_type};
+use n6k_fusion_protocol::substrait::proto;
+use serde_json::Value as Json;
 
 pub struct Column {
     pub name: String,
     pub data_type: Type,
     /// In a plan, exactly as the remote has it: it refuses a read that names another.
-    pub remote: Json,
-    /// It is read through a cast to `data_type`.
-    pub cast: bool,
+    pub remote: proto::Type,
     /// What its own type is called, if that is not supported: it is then read as text.
     pub unsupported: Option<String>,
 }
 
-pub fn nullable(kind: &str) -> Json {
-    json!({ kind: { "nullability": "NULLABILITY_NULLABLE" } })
+/// A type of the remote's own, called `name` there.
+fn of_remote(name: &str) -> proto::Type {
+    serde_json::from_value(named(name)).expect("it is a type")
 }
 
-/// In a plan.
-pub fn substrait(field: &Field) -> Result<Json, TypeError> {
-    Type::try_from(field).map(|of| said(&of))
+/// As they are served.
+pub fn served(columns: &[Column]) -> types::Columns {
+    let column = |c: &Column| match &c.unsupported {
+        Some(named) => types::Column::read_at_source(&c.name, named, true),
+        None => types::Column::new(&c.name, c.data_type.clone(), true),
+    };
+    types::Columns::new(columns.iter().map(column).collect())
 }
 
 /// What DuckDB calls a type that Arrow has none for.
@@ -64,29 +68,29 @@ impl Column {
         let metadata = field.extension_type_metadata().unwrap_or_default();
         let name = field.name().clone();
         let as_text = |name, remote, called: &str| {
-            Ok(Self { name, data_type: Type::Text, remote, cast: true, unsupported: Some(called.to_owned()) })
+            Ok(Self { name, data_type: Type::Text, remote, unsupported: Some(called.to_owned()) })
         };
         if let Ok(data_type) = Type::try_from(field) {
-            return Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None });
+            return Ok(Self { name, remote: types::to_substrait(&data_type), data_type, unsupported: None });
         }
         match field.extension_type_name() {
             Some("arrow.opaque") => {
                 if let Some(called) = opaque(metadata) {
-                    return as_text(name, named(&called), &called);
+                    return as_text(name, of_remote(&called), &called);
                 }
             }
             Some("n6k.duckdb_type") if metadata == UNSUPPORTED => {
-                return as_text(name, nullable("string"), "n6k_unsupported");
+                return as_text(name, types::to_substrait(&Type::Text), "n6k_unsupported");
             }
             Some("n6k.duckdb_type") => {
                 if let Some(data_type) = of_duckdb_type(metadata) {
-                    return Ok(Self { name, remote: said(&data_type), data_type, cast: false, unsupported: None });
+                    return Ok(Self { name, remote: types::to_substrait(&data_type), data_type, unsupported: None });
                 }
             }
             _ => {}
         }
         match remote_name(field) {
-            Some(called) => as_text(name, named(&called), &called),
+            Some(called) => as_text(name, of_remote(&called), &called),
             None => Err(Type::try_from(field).expect_err("it is not supported")),
         }
     }

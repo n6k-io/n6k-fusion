@@ -249,7 +249,9 @@ def test_column_not_supported_is_cast_from_its_own_type(
     assert run_within(client, sql) == [(1, Decimal("12.34")), (2, Decimal("-1.50")), (3, None)]
     before = len(statements())
     assert run_within(client, "SELECT n FROM paid.public.paid WHERE m::DECIMAL(10,2) > 0") == [(1,)]
-    assert any("WHERE ((CAST(" in s and "AS NUMERIC) > " in s for s in statements()[before:]), statements()[before:]
+    assert any("WHERE (CAST(CAST(" in s and " AS numeric(10, 2))" in s for s in statements()[before:]), statements()[
+        before:
+    ]
     assert run_within(client, "SELECT m::VARCHAR FROM paid.public.paid ORDER BY n") == [
         ("$12.34",),
         ("-$1.50",),
@@ -361,5 +363,5 @@ def test_column_not_supported_is_read_by_postgres_alone(
     before = len(statements())
     assert run_within(client, "SELECT n FROM pg.public.types WHERE citext_ = 'mixed'") == [(1,)]
     assert any("WHERE" in s for s in statements()[before:]), statements()[before:]
-    with pytest.raises(duckdb.Error, match="citext is not a type n6k-fusion supports"):
+    with pytest.raises(duckdb.Error, match="a cast to UTINYINT in postgres"):
         run_within(client, "SELECT citext_::UTINYINT FROM pg.public.types")

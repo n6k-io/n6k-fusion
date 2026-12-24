@@ -50,6 +50,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  rust-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans
+
   python-lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10

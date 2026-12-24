@@ -1,10 +1,7 @@
 //! DuckDB's single join, of a subquery used as a value: one row at most for each left row.
 
-use std::sync::Arc;
-
-use n6k_fusion_core::database::Database;
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, row};
+use n6k_fusion_testing::memory::{holding, row};
 use n6k_fusion_testing::plans::{Functions, WIDTH, field, query, table};
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value as Json, json};
@@ -27,8 +24,8 @@ fn rows(value: &str) -> Json {
 }
 
 async fn answer(plan: &Json) -> Result<usize, String> {
-    let memory = Memory::new(&[row(1, "a", 1.0, "x"), row(2, "b", 2.0, "x"), row(3, "c", 3.0, "y")]);
-    let mut client = Client::new(&serving([("d", Arc::new(memory) as Arc<dyn Database>)]), &["d"]).await;
+    let provider = holding(&[row(1, "a", 1.0, "x"), row(2, "b", 2.0, "x"), row(3, "c", 3.0, "y")]);
+    let mut client = Client::new(&serving([("d", provider)]), &["d"]).await;
     client.alone(1, plan).await.map(|batches| batches.iter().map(|b| b.num_rows()).sum())
 }
 

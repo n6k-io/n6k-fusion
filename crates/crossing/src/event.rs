@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use n6k_fusion_core::context::Context;
+use n6k_fusion_common::context::Context;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 /// More that wait for the host are dropped.

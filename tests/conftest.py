@@ -1,6 +1,7 @@
 import gc
 import itertools
 import os
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -184,7 +185,14 @@ def postgres_log() -> Callable[[], list[str]]:
         with PG_LOG.open(errors="replace") as log:
             log.seek(start)
             lines = log.read().splitlines()
-        return [line for line in lines if "statement: " in line or "execute " in line]
+        # A statement's later lines do not begin with a time.
+        entries: list[str] = []
+        for line in lines:
+            if entries and not re.match(r"\d{4}-\d\d-\d\d ", line):
+                entries[-1] += "\n" + line
+            else:
+                entries.append(line)
+        return [entry for entry in entries if "statement: " in entry or "execute " in entry]
 
     return read
 

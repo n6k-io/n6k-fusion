@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use n6k_fusion_provider_duckdb::{DuckDb as Db, DuckDbDatabase, Settings as DuckDbSettings};
+use n6k_fusion_provider_duckdb::{DuckDb as Db, DuckDbProvider, Settings as DuckDbSettings};
 use serde_yaml_ng::Value;
 
 use super::{Connection, Kind, Opened, Reading, Shared, Still};
@@ -46,7 +46,7 @@ impl Connection for DuckDb {
             Some(db) => db,
             None => opened(self.settings.clone()).await?,
         };
-        let database = DuckDbDatabase::open(db, self.catalog.clone()).await?;
+        let database = DuckDbProvider::open(db, self.catalog.clone()).await?;
         Ok(Opened { database: Arc::new(database), watch: Box::new(Still), outage: None })
     }
 

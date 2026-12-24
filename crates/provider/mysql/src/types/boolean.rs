@@ -7,8 +7,4 @@ impl InMySql for Boolean {
     fn held(&self) -> bool {
         true
     }
-
-    fn literal_as_is(&self) -> bool {
-        true
-    }
 }
