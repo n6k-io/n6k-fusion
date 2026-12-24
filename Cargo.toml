@@ -4,7 +4,7 @@ resolver = "3"
 members = ["crates/cli", "crates/py", "crates/common", "crates/core", "crates/crossing", "crates/protocol", "crates/host-sql", "crates/provider/duckdb", "crates/provider/files", "crates/provider/mysql", "crates/provider/n6k", "crates/provider/narrowed", "crates/provider/postgres", "crates/provider/python", "crates/scan", "crates/sql", "crates/testing"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
