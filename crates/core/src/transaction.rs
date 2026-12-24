@@ -221,7 +221,7 @@ impl Begun {
             at += 1;
         }
         let left = parts::plan(relation, names, declared, &self.template)?;
-        n6k_fusion_scan::run(left, Arc::new(Readings(readings)), grants).await
+        n6k_fusion_scan::run(left, Arc::new(Readings(readings)), grants, Arc::default()).await
     }
 
     /// An error if what is left of a plan does not run here.

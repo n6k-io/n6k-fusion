@@ -21,7 +21,7 @@ use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::functions;
 use n6k_fusion_common::grants::{Grants, VERBS};
 use n6k_fusion_common::outage::Outage;
-use n6k_fusion_common::types::{self as own, Columns, Float, Type, UNSUPPORTED_NAME};
+use n6k_fusion_common::types::{self as own, Columns, Type, UNSUPPORTED_NAME};
 use n6k_fusion_common::typing;
 use n6k_fusion_common::wire::types::off_wire_batch;
 use n6k_fusion_protocol::extension::{COMPAT_ESCAPE, COMPAT_SINGLE_ROWS};
@@ -161,10 +161,8 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error
             primary_keys: row.strings("primary_keys"),
             unique_keys: unique.ok_or_else(|| RemoteError::unexpected("a unique key that is not names"))?,
             row_ids: row.bool("row_ids").unwrap_or(true) && !served.iter().any(|c| c.name.eq_ignore_ascii_case(ROW_ID)),
-            // A remote that does not say: a numeric of Postgres's is read as a double, or fails.
-            reading_can_fail: row
-                .bool("reading_can_fail")
-                .unwrap_or_else(|| served.iter().any(|column| column.data_type == Type::Float(Float::F64))),
+            // A remote that does not say, such as DuckDB's, reads what it holds.
+            reading_can_fail: row.bool("reading_can_fail").unwrap_or(false),
             refused: Vec::new(),
             verbs: VERBS.into_iter().filter(|verb| verbs.iter().any(|v| v == verb)).map(str::to_owned).collect(),
         });

@@ -246,6 +246,16 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
             Ok(labelled(made, &results.iter().collect::<Vec<_>>(), schema))
         }
         Expr::Cast(cast) => {
+            // Arrow casts a value to a list as a list of it.
+            if let Expr::Literal(value, _) = &*cast.expr
+                && value.is_null()
+                && matches!(
+                    cast.field.data_type(),
+                    DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)
+                )
+            {
+                return Ok(Transformed::yes(Expr::Literal(ScalarValue::try_from(cast.field.data_type())?, None)));
+            }
             let to = Type::try_from(cast.field.as_ref());
             match (type_of(&cast.expr, schema), to) {
                 // A call its source finds, which DataFusion does not drop as a cast to what the column seems to be.
@@ -479,6 +489,15 @@ mod tests {
     fn written(sql: &str) -> Result<String> {
         let expr = SessionContext::new().parse_sql_expr(sql, &schema()).unwrap();
         aligned_expr(expr, &schema()).map(|aligned| aligned.data.to_string())
+    }
+
+    #[test]
+    fn a_cast_null_is_a_null_of_its_type() {
+        let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+        let null = Expr::Literal(ScalarValue::Utf8(None), None);
+        let cast = Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(null), list.clone()));
+        let made = aligned_expr(cast, &schema()).unwrap().data;
+        assert_eq!(made, Expr::Literal(ScalarValue::try_from(&list).unwrap(), None));
     }
 
     #[test]

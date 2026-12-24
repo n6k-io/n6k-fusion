@@ -10,7 +10,7 @@ use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::types::Columns;
 use n6k_fusion_protocol::extension::Verb;
 use n6k_fusion_protocol::provider::{
-    Change, Declared, Error, ErrorKind, ROW_ID, Rows as Batches, Source as Given, Table, Transaction, Write, Written,
+    Change, Declared, Error, ErrorKind, Rows as Batches, Source as Given, Table, Transaction, Write, Written,
 };
 use n6k_fusion_protocol::substrait::proto::extensions::SimpleExtensionDeclaration;
 use n6k_fusion_protocol::substrait::proto::extensions::simple_extension_declaration::{ExtensionFunction, MappingType};
@@ -20,7 +20,7 @@ use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
-use crate::condition::{Condition, columns_of, passed, read};
+use crate::condition::{Condition, columns_of, numbered, passed, read};
 
 /// The transaction begun beneath.
 pub type Shared = Arc<Mutex<Box<dyn Transaction>>>;
@@ -32,20 +32,6 @@ pub struct Beneath {
     /// It applies a `Granted`.
     pub granted: bool,
     pub runtime: Handle,
-    /// The table a write is worked out of here, and whether that names its row id, which it then has.
-    pub written: Option<(String, String, bool)>,
-}
-
-/// Its columns, its row id too where `row_id`, and the key its rows are written by: its primary key, or its row id.
-fn keyed(table: &Table, row_id: bool) -> (Columns, Vec<String>) {
-    let row_id = row_id && table.row_ids;
-    let columns = columns_of(table);
-    let columns = Columns::new(columns.iter().filter(|column| row_id || column.name != ROW_ID).cloned().collect());
-    let key = match &table.primary_keys[..] {
-        [] if row_id => vec![ROW_ID.to_owned()],
-        own => own.to_vec(),
-    };
-    (columns, key)
 }
 
 impl Beneath {
@@ -54,18 +40,10 @@ impl Beneath {
         table.ok_or_else(|| Error::refused(format!("the table {:?}", [schema, name])))
     }
 
-    /// Whether it has `table`'s row id as a column.
-    fn row_id(&self, table: &Table) -> bool {
-        match &self.written {
-            Some((schema, name, row_id)) if (schema, name) == (&table.schema, &table.name) => *row_id,
-            _ => table.row_ids,
-        }
-    }
-
     fn hook(&self, schema: &str, table: &str, verb: &str) -> Option<Arc<Hook>> {
         let table = self.table(schema, table).ok()?;
-        let (on, row_id, runtime) = (Arc::clone(&self.on), self.row_id(table), self.runtime.clone());
-        table.verbs.iter().any(|of| of == verb).then(|| Arc::new(Hook { on, table: table.clone(), row_id, runtime }))
+        let (on, runtime) = (Arc::clone(&self.on), self.runtime.clone());
+        table.verbs.iter().any(|of| of == verb).then(|| Arc::new(Hook { on, table: table.clone(), runtime }))
     }
 }
 
@@ -78,18 +56,15 @@ fn plan(input: proto::Rel, names: Vec<String>, declared: Vec<Declared>) -> proto
 #[async_trait]
 impl Source for Beneath {
     fn tables(&self) -> Vec<SourceTable> {
-        let table = |table: &Table| {
-            let (columns, primary_keys) = keyed(table, self.row_id(table));
-            SourceTable {
-                schema: table.schema.clone(),
-                name: table.name.clone(),
-                columns,
-                primary_keys,
-                unique_keys: table.unique_keys.clone(),
-                row_ids: false,
-                verbs: table.verbs.clone(),
-                reading_can_fail: table.reading_can_fail,
-            }
+        let table = |table: &Table| SourceTable {
+            schema: table.schema.clone(),
+            name: table.name.clone(),
+            columns: columns_of(table),
+            primary_keys: table.primary_keys.clone(),
+            unique_keys: table.unique_keys.clone(),
+            row_ids: numbered(table),
+            verbs: table.verbs.clone(),
+            reading_can_fail: table.reading_can_fail,
         };
         self.tables.iter().map(table).collect()
     }
@@ -103,9 +78,7 @@ impl Source for Beneath {
         visible: Option<&Expr>,
     ) -> Result<ScannedRows, Error> {
         let table = self.table(schema, name)?;
-        let row_id = columns.iter().any(|name| name == ROW_ID);
         let all = columns_of(table);
-        let all = Columns::new(all.iter().filter(|column| row_id || column.name != ROW_ID).cloned().collect());
         let place = |wanted: &String| all.iter().position(|column| column.name == *wanted);
         let places = columns.iter().map(place).collect::<Option<Vec<_>>>();
         let places = places.ok_or_else(|| Error::new(ErrorKind::Internal, "a column that is not there"))?;
@@ -155,8 +128,6 @@ impl Source for Beneath {
 struct Hook {
     on: Shared,
     table: Table,
-    /// It has its row id as a column.
-    row_id: bool,
     runtime: Handle,
 }
 
@@ -188,11 +159,7 @@ fn call(anchor: u32, arguments: Vec<Expression>) -> Expression {
 impl Hook {
     /// Its columns, as a write names them.
     fn columns(&self) -> Vec<String> {
-        keyed(&self.table, self.row_id).0.iter().map(|column| column.name.clone()).collect()
-    }
-
-    fn key(&self) -> Vec<String> {
-        keyed(&self.table, self.row_id).1
+        columns_of(&self.table).iter().map(|column| column.name.clone()).collect()
     }
 
     fn write(&self, verb: Verb, source: &SchemaRef) -> Write {
@@ -222,19 +189,14 @@ impl Hook {
             let at = columns.iter().position(|column| column == name).ok_or("a key that is not a column")?;
             Ok::<_, String>(call(EQUAL, vec![passed(at), passed(width + i)]))
         };
-        let each = self.key().iter().take(keys).enumerate().map(key).collect::<Result<Vec<_>, _>>()?;
+        let each = self.table.primary_keys.iter().take(keys).enumerate().map(key).collect::<Result<Vec<_>, _>>()?;
         if each.is_empty() {
             return Err(format!("{}.{} has no primary key to write its rows by", self.table.schema, self.table.name));
         }
         Ok(if each.len() == 1 { each.into_iter().next().expect("one") } else { call(AND, each) })
     }
 
-    /// A row id is the provider's own to give.
     fn insert_of(&self, (schema, batches): Held) -> Result<Change, String> {
-        let kept: Vec<usize> = (0..schema.fields().len()).filter(|at| schema.field(*at).name() != ROW_ID).collect();
-        let schema = Arc::new(schema.project(&kept).map_err(|e| e.to_string())?);
-        let batches = batches.iter().map(|batch| batch.project(&kept).map_err(|e| e.to_string()));
-        let batches = batches.collect::<Result<Vec<_>, _>>()?;
         let mut write = self.write(Verb::Insert, &schema);
         write.target_columns = Vec::new();
         write.set_columns = schema.fields().iter().map(|field| field.name().clone()).collect();

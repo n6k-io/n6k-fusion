@@ -27,4 +27,5 @@ pub use scanned::{
     Answer, Deleter, Inserter, Merger, Rpc, RpcFunction, Scanned, ScannedRows, Source, SourceTable, Updater,
     can_have_row_ids, run, state, supports,
 };
+pub use table::RowIds;
 pub use write::Rows;

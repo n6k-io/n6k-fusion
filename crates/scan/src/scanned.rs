@@ -182,6 +182,8 @@ pub trait Source: Send + Sync + 'static {
 struct Shared {
     source: Arc<dyn Source>,
     grants: RwLock<Arc<Grants>>,
+    /// Those of every transaction begun on it, where set; otherwise each has its own.
+    row_ids: Option<Arc<RowIds>>,
 }
 
 /// A source, of which nothing is granted until `set_grants`.
@@ -193,7 +195,13 @@ pub struct Scanned {
 
 impl Scanned {
     pub fn new(source: Arc<dyn Source>) -> Self {
-        let shared = Shared { source, grants: RwLock::default() };
+        let shared = Shared { source, grants: RwLock::default(), row_ids: None };
+        Self { shared: Arc::new(shared), context: Arc::default() }
+    }
+
+    /// Over `source`, whose transactions give its rows the ids of `row_ids`.
+    pub fn numbered(source: Arc<dyn Source>, row_ids: Arc<RowIds>) -> Self {
+        let shared = Shared { source, grants: RwLock::default(), row_ids: Some(row_ids) };
         Self { shared: Arc::new(shared), context: Arc::default() }
     }
 
@@ -255,7 +263,8 @@ impl Provider for Scanned {
     }
 
     async fn begin(&self, _: bool) -> Result<Box<dyn Transaction>, Error> {
-        Ok(Box::new(Held { of: self.clone(), row_ids: Arc::default(), statements: Vec::new() }))
+        let row_ids = self.shared.row_ids.clone().unwrap_or_default();
+        Ok(Box::new(Held { of: self.clone(), row_ids, statements: Vec::new() }))
     }
 }
 
@@ -323,8 +332,13 @@ pub fn supports(asked: &Supports) -> Supported {
 }
 
 /// The rows of `plan`, over the tables of `source` that `grants`, which are bound, show.
-pub async fn run(plan: proto::Plan, source: Arc<dyn Source>, grants: Grants) -> Result<provider::Rows, Error> {
-    rows(plan, &Tables::new(source, grants, Arc::default())).await.map_err(said)
+pub async fn run(
+    plan: proto::Plan,
+    source: Arc<dyn Source>,
+    grants: Grants,
+    row_ids: Arc<RowIds>,
+) -> Result<provider::Rows, Error> {
+    rows(plan, &Tables::new(source, grants, row_ids)).await.map_err(said)
 }
 
 pub(crate) async fn rows(plan: proto::Plan, tables: &Tables) -> DataFusionResult<provider::Rows> {

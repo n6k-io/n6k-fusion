@@ -88,7 +88,7 @@ mod tests {
         TimestampSecondArray,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer};
-    use arrow::datatypes::{Float64Type, Int8Type, Int64Type};
+    use arrow::datatypes::{Float64Type, Int8Type, Int32Type, Int64Type};
 
     use super::*;
 
@@ -233,6 +233,12 @@ mod tests {
     fn nulls_are_of_every_type() {
         fits(NullArray::new(2), "INTEGER", Int32Array::from(vec![None, None]));
         fits(NullArray::new(2), "\"NULL\"", NullArray::new(2));
+        fits(
+            NullArray::new(1),
+            "INTEGER[]",
+            ListArray::from_iter_primitive::<Int32Type, _, _>(vec![None::<Vec<Option<i32>>>]),
+        );
+        assert!(cast(Int32Array::from(vec![None]), "INTEGER[]").is_err());
         let nulls: ArrayRef = Arc::new(NullArray::new(2));
         let item = Arc::new(Field::new("item", DataType::Null, true));
         let lists = ListArray::new(item, OffsetBuffer::from_lengths([2, 0]), Arc::clone(&nulls), None);

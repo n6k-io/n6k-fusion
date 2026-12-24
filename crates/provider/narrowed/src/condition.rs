@@ -5,11 +5,8 @@ use n6k_fusion_common::types::{Column, Columns, Type, to_substrait};
 use n6k_fusion_protocol::extension::{self, Relation as _};
 use n6k_fusion_protocol::provider::{Declared, Error, ErrorKind, ROW_ID, Table};
 use n6k_fusion_protocol::substrait::proto::expression::field_reference::{ReferenceType, RootReference, RootType};
-use n6k_fusion_protocol::substrait::proto::expression::mask_expression::{StructItem, StructSelect};
 use n6k_fusion_protocol::substrait::proto::expression::reference_segment::{self, StructField};
-use n6k_fusion_protocol::substrait::proto::expression::{
-    FieldReference, MaskExpression, ReferenceSegment, RexType, ScalarFunction,
-};
+use n6k_fusion_protocol::substrait::proto::expression::{FieldReference, ReferenceSegment, RexType, ScalarFunction};
 use n6k_fusion_protocol::substrait::proto::extensions::simple_extension_declaration::{ExtensionFunction, MappingType};
 use n6k_fusion_protocol::substrait::proto::function_argument::ArgType;
 use n6k_fusion_protocol::substrait::proto::read_rel::{NamedTable, ReadType};
@@ -19,20 +16,34 @@ use n6k_fusion_protocol::substrait::proto::r#type;
 use n6k_fusion_protocol::substrait::proto::{
     Expression, ExtensionSingleRel, FilterRel, FunctionArgument, NamedStruct, ProjectRel, ReadRel, Rel, RelCommon,
 };
-use n6k_fusion_scan::Expr;
 use n6k_fusion_scan::grants::in_plan;
+use n6k_fusion_scan::{Expr, can_have_row_ids};
 
-/// What `table` has, its `ROW_ID` too.
+/// What `table` has beneath.
 pub fn columns_of(table: &Table) -> Columns {
-    let mut columns: Vec<Column> = Columns::try_from(table.columns.as_ref())
-        .unwrap_or_else(|_| Columns::of_table(&table.columns))
-        .iter()
-        .cloned()
-        .collect();
-    if table.row_ids {
+    Columns::try_from(table.columns.as_ref()).unwrap_or_else(|_| Columns::of_table(&table.columns))
+}
+
+/// Whether its rows have ids here: `scan`'s, of their primary key.
+pub fn numbered(table: &Table) -> bool {
+    can_have_row_ids(&table.primary_keys, &columns_of(table))
+}
+
+/// What `table` has here, its `ROW_ID` too.
+pub fn served_columns(table: &Table) -> Columns {
+    let mut columns: Vec<Column> = columns_of(table).iter().cloned().collect();
+    if numbered(table) {
         columns.push(Column::new(ROW_ID, Type::Int(n6k_fusion_common::types::Int::I64), true));
     }
     Columns::new(columns)
+}
+
+/// Whether `read` names its table's row id: as a column, or one place past the last.
+pub fn names_row_id(read: &ReadRel) -> bool {
+    let names: &[String] = read.base_schema.as_ref().map_or(&[], |schema| &schema.names);
+    let selected = read.projection.iter().flat_map(|mask| mask.select.iter().flat_map(|select| &select.struct_items));
+    names.iter().any(|name| name == ROW_ID)
+        || selected.into_iter().any(|item| usize::try_from(item.field).is_ok_and(|at| at >= names.len()))
 }
 
 pub fn schema_of(columns: &Columns) -> NamedStruct {
@@ -42,19 +53,11 @@ pub fn schema_of(columns: &Columns) -> NamedStruct {
     NamedStruct { names: columns.iter().map(|column| column.name.clone()).collect(), r#struct: Some(r#struct) }
 }
 
-/// A read of all of the table `names`, whose columns are `columns`. A row id among them is read as a client reads it: not
-/// named, but selected one place past the last that is.
+/// A read of all of the table `names`, whose columns are `columns`.
 pub fn read(names: Vec<String>, columns: &Columns) -> Rel {
     let table = NamedTable { names, advanced_extension: None };
-    let named = Columns::new(columns.iter().filter(|column| column.name != ROW_ID).cloned().collect());
-    let projection = (named.iter().count() < columns.iter().count()).then(|| {
-        let item = |at: usize| StructItem { field: i32::try_from(at).expect("a table has fewer columns"), child: None };
-        let select = StructSelect { struct_items: (0..columns.iter().count()).map(item).collect() };
-        MaskExpression { select: Some(select), maintain_singular_struct: false }
-    });
     let read = ReadRel {
-        base_schema: Some(schema_of(&named)),
-        projection,
+        base_schema: Some(schema_of(columns)),
         read_type: Some(ReadType::NamedTable(table)),
         ..ReadRel::default()
     };
@@ -135,10 +138,7 @@ impl Condition {
     /// `read`, of only the rows that meet it: nothing else of `read` runs on another.
     pub fn over(&self, read: &ReadRel) -> Result<Rel, Error> {
         let names = read.base_schema.iter().flat_map(|schema| &schema.names);
-        // What a plan is said as names it only where it is read.
-        let row_id = names.clone().any(|name| name == ROW_ID);
         let columns = columns_of(&self.table);
-        let columns = Columns::new(columns.iter().filter(|column| row_id || column.name != ROW_ID).cloned().collect());
         let width = columns.iter().count();
         let all = match &read.read_type {
             Some(ReadType::NamedTable(table)) => self::read(table.names.clone(), &columns),
