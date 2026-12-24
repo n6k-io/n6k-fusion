@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, AsArray, BinaryArray};
-use datafusion::arrow::datatypes::DataType;
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, ArrayRef, AsArray, BinaryArray};
+use arrow::datatypes::DataType;
+use n6k_fusion_common::types::Type;
 use tokio_postgres::types::Type as PgType;
 
 use super::codec::{CodecResult, Items};
@@ -28,8 +28,7 @@ impl InPostgres for Binary {
         Ok(Items::new(of, values.as_binary::<i32>().iter(), |v| Ok(v.to_vec())))
     }
 
-    /// DataFusion's `X'…'` is a bit string.
-    fn constant(&self, value: &dyn Array) -> CodecResult<Option<String>> {
+    fn constant(&self, value: &ArrayRef) -> CodecResult<Option<String>> {
         let hex: String = value.as_binary::<i32>().value(0).iter().map(|b| format!("{b:02x}")).collect();
         Ok(Some(format!("\\x{hex}")))
     }

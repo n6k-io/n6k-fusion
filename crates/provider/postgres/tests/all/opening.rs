@@ -1,13 +1,14 @@
 //! Which of the upstream's tables are served, and how they are read again.
 
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::net::BlockNetworks;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_protocol::provider::{self, GrantSpec, Provider as _};
 use n6k_fusion_testing::contract::Provider;
+use n6k_fusion_testing::memory::everything;
 use n6k_fusion_testing::run;
 
-use crate::upstream::{InPostgres, open, open_all, try_open, try_open_blocking};
+use crate::upstream::{InPostgres, open, open_all, table, try_open, try_open_blocking};
 
-fn names(database: &dyn Database) -> Vec<String> {
+fn names(database: &dyn provider::Provider) -> Vec<String> {
     database.tables().into_iter().map(|t| format!("{}.{}", t.schema, t.name)).collect()
 }
 
@@ -35,9 +36,9 @@ fn all_of_them_are_opened_where_none_are_named() {
             .unwrap();
         let reader = open_all(user).await;
         assert_eq!(names(&*reader), ["main.items", "side.parted", "side.seen"]);
-        let items = reader.table("main", "items").unwrap();
+        let items = table(&*reader, "main", "items");
         assert_eq!((items.primary_keys, items.row_ids), (vec!["id".to_owned()], true));
-        assert!(!reader.table("side", "parted").unwrap().row_ids);
+        assert!(!table(&*reader, "side", "parted").row_ids);
 
         postgres
             .admin
@@ -70,9 +71,14 @@ fn what_the_user_has_no_privilege_for() {
         assert_eq!(error, "main.hidden: the user has no SELECT privilege on it");
 
         let items = try_open(user, Some(&["items"])).await.unwrap();
-        let refused =
-            ["select", "insert", "update", "delete"].map(|verb| items.refuses("main", "items", verb).is_some());
-        assert_eq!(refused, [false, false, true, true]);
+        assert_eq!(items.set_grants(everything()).await.unwrap(), []);
+        let limited = table(&items, "main", "items");
+        assert_eq!(limited.verbs, ["select", "insert"]);
+        assert_eq!(limited.refused.iter().map(|(verb, _)| verb.as_str()).collect::<Vec<_>>(), ["update", "delete"]);
+        let named = vec![GrantSpec::new("main", "items", "update", None)];
+        let problems = items.set_grants(named).await.unwrap();
+        assert!(problems[0].1.contains("no UPDATE privilege"), "{problems:?}");
+        items.set_grants(everything()).await.unwrap();
         postgres.admin.batch_execute(&format!("REVOKE ALL ON main.items FROM {user}")).await.unwrap();
         let (again, _) = items.refreshed().await.unwrap().unwrap();
         assert_eq!(again.unservable().len(), 1);
@@ -89,9 +95,9 @@ fn named_table_that_is_gone_is_a_problem() {
             .batch_execute("DROP TABLE main.hidden; ALTER TABLE main.items ADD COLUMN more int")
             .await
             .unwrap();
-        let (again, problems) = postgres.database().reopened().await.unwrap().unwrap();
+        let (again, problems) = postgres.provider().reopened().await.unwrap().unwrap();
         assert_eq!(names(&*again), ["main.items"]);
-        assert_eq!(again.table("main", "items").unwrap().columns.iter().count(), 5);
+        assert_eq!(table(&*again, "main", "items").columns.fields().len(), 5);
         assert_eq!(problems.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["main.hidden"]);
     });
 }
@@ -117,6 +123,7 @@ fn blocked_networks_are_not_reached() {
         assert!(error.contains("blocked network"), "{error}");
         let elsewhere = BlockNetworks::parse(&["10.0.0.0/8"]).unwrap();
         let opened = try_open_blocking(&elsewhere).await.unwrap();
+        opened.set_grants(everything()).await.unwrap();
         assert!(!opened.tables().is_empty());
     });
 }

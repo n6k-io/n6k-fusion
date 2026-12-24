@@ -1,7 +1,7 @@
 //! Days and microseconds, of Python's dates and times.
 
-use datafusion::arrow::array::{ArrayRef, AsArray};
-use datafusion::arrow::datatypes::TimestampMicrosecondType;
+use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::TimestampMicrosecondType;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 

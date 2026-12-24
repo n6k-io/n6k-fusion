@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, Time64MicrosecondArray, Time64NanosecondArray};
-use datafusion::arrow::datatypes::{Time64MicrosecondType, TimeUnit};
-use n6k_fusion_core::types::Type;
+use arrow::array::{ArrayRef, AsArray, Time64MicrosecondArray, Time64NanosecondArray};
+use arrow::datatypes::{Time64MicrosecondType, TimeUnit};
+use n6k_fusion_common::types::Type;
 use pyo3::prelude::*;
 
 use super::InPython;

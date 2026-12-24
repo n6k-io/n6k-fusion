@@ -2,15 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
+use arrow::array::{Int8Array, Int64Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
-use datafusion::arrow::array::{Int8Array, Int64Array, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::error::DataFusionError;
-use datafusion::logical_expr::Expr;
-use n6k_fusion_core::database::{TableInfo, Updater};
-use n6k_fusion_core::store::{ScannedRows, Store};
+use n6k_fusion_protocol::provider::Error;
+use n6k_fusion_scan::{Expr, ScannedRows, Source, SourceTable, Updater};
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::info;
+use n6k_fusion_testing::memory::{info, open_to_all};
 use n6k_fusion_testing::plans::{captured, literal};
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value as Json, json};
@@ -32,17 +30,24 @@ impl Updater for Updates {
 }
 
 #[async_trait]
-impl Store for Small {
-    fn tables(&self) -> Vec<TableInfo> {
+impl Source for Small {
+    fn tables(&self) -> Vec<SourceTable> {
         vec![info("items", &self.schema, &["select", "update"])]
     }
 
-    async fn scan(&self, _: &str, _: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows, DataFusionError> {
-        let held: Vec<Arc<dyn datafusion::arrow::array::Array>> =
+    async fn scan(
+        &self,
+        _: &str,
+        _: &str,
+        columns: &[String],
+        _: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
+        let held: Vec<Arc<dyn arrow::array::Array>> =
             vec![Arc::new(Int64Array::from(vec![1])), Arc::new(Int8Array::from(vec![5]))];
         let held = RecordBatch::try_new(Arc::clone(&self.schema), held).unwrap();
         let wanted: Vec<usize> = columns.iter().map(|c| self.schema.index_of(c).unwrap()).collect();
-        Ok(vec![held.project(&wanted)?].into())
+        Ok(vec![held.project(&wanted).unwrap()].into())
     }
 
     fn updater(&self, _: &str, _: &str) -> Option<Arc<dyn Updater>> {
@@ -54,7 +59,7 @@ async fn set_small(value: &str) -> (Result<(), String>, Vec<RecordBatch>) {
     let fields = vec![Field::new("id", DataType::Int64, true), Field::new("small", DataType::Int8, true)];
     let updates = Arc::new(Updates::default());
     let database = Small { schema: Arc::new(Schema::new(fields)), updates: Arc::clone(&updates) };
-    let mut client = Client::new(&serving([("db", Arc::new(database))]), &["db"]).await;
+    let mut client = Client::new(&serving([("db", open_to_all(database))]), &["db"]).await;
     let plan = captured(
         "update",
         &[

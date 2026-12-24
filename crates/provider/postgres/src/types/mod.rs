@@ -1,4 +1,4 @@
-//! What each type is in Postgres. Each has a file of its own, as in `n6k_fusion_core::types`.
+//! What each type is in Postgres. Each has a file of its own, as in `n6k_fusion_common::types`.
 
 mod bignum;
 mod binary;
@@ -25,11 +25,10 @@ mod timestamp_tz;
 mod timetz;
 mod uuid;
 
-use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
-use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
-use datafusion::common::ScalarValue;
-use datafusion::error::{DataFusionError, Result};
-use n6k_fusion_core::types::{Decimal, Fields, Float, Int, Labels, Map, Members, Type};
+use arrow::array::{Array, ArrayRef, new_empty_array};
+use arrow::datatypes::{DataType, Field, TimeUnit};
+use n6k_fusion_common::types::{Decimal, Fields, Float, Int, Labels, Map, Members, Type};
+use n6k_fusion_protocol::provider::Error;
 use tokio_postgres::types::{Kind, Type as PgType};
 
 pub use codec::{Encoded, decode_rows, encode, encode_plain};
@@ -93,15 +92,19 @@ trait InPostgres {
         not_written(values.data_type())
     }
 
-    /// A value of it, in an array of one, as Postgres reads its text; `None` where DataFusion writes it as well.
-    fn constant(&self, _value: &dyn Array) -> CodecResult<Option<String>> {
+    /// A value of it, in an array of one, as Postgres reads its text; `None` where that is as fusion writes it.
+    fn constant(&self, _value: &ArrayRef) -> CodecResult<Option<String>> {
         Ok(None)
     }
 
-    /// A value of it, in an array of one, as text that Postgres takes for the type of what it is beside, uncast:
-    /// DataFusion writes no cast to some types.
-    fn constant_as_text(&self, _value: &dyn Array) -> CodecResult<Option<String>> {
-        Ok(None)
+    /// The name of its own that a cast to it has, where that is not what it is sent as.
+    fn cast_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether Postgres has no name for it, and takes the text of one for the type of what it is beside.
+    fn is_nameless(&self) -> bool {
+        false
     }
 }
 
@@ -192,8 +195,9 @@ fn decode(sent: &PgType, wanted: &DataType, values: &[Option<&[u8]>]) -> CodecRe
     found.unwrap_or_else(|| Err(format!("n6k-fusion does not read {sent} values")))
 }
 
-fn type_of(held: &DataType) -> Result<Type> {
-    Ok(Type::try_from(&Field::new("", held.clone(), true))?)
+fn type_of(held: &DataType) -> CodecResult<Type> {
+    let field = Field::new("", held.clone(), true);
+    Type::try_from(&field).map_err(|e| e.to_string())
 }
 
 /// What Postgres calls the type `encode` gives values of `data_type`.
@@ -229,39 +233,41 @@ pub fn has(of: &Type) -> bool {
     sendable(of).as_ref() == Some(of)
 }
 
-/// How a constant is written for Postgres where DataFusion's own would not do.
-pub enum Constant {
-    /// Cast to the constant's type.
-    Cast(String),
-    /// As it is: Postgres takes it for the type of what it is beside.
-    Text(String),
+/// What a cast to `of` names; `None` if Postgres has no name for it.
+pub fn cast_name(of: &Type) -> Option<String> {
+    if let Type::List(item) = of {
+        return Some(format!("{}[]", cast_name(item)?));
+    }
+    let own = in_postgres(of);
+    if own.is_nameless() {
+        return None;
+    }
+    own.cast_name().or_else(|| sent_as(of).ok())
 }
 
-/// How Postgres is to read `value`, of type `of`; `None` where DataFusion writes it as well.
-pub fn constant(value: &ScalarValue, of: &Type) -> Result<Option<Constant>> {
-    if of.storage() != value.data_type() {
-        return Ok(None);
+/// The text of `value`, of type `of`, in an array of one, and the type it is then of: `of`, or one Postgres has that
+/// holds it exactly.
+pub fn constant(value: &ArrayRef, of: &Type) -> Result<(String, Type), Error> {
+    if !has(of) {
+        // A number wider than Postgres's own is one of those where it is small enough.
+        let whole = Type::Int(Int::I64);
+        let fitted = whole.fit_from(of, value).ok().filter(|_| matches!(of, Type::Int(_))).map(|value| (value, whole));
+        let fitted = fitted.or_else(|| sendable(of).and_then(|to| Some((to.fit_from(of, value).ok()?, to))));
+        let (value, of) =
+            fitted.ok_or_else(|| Error::not_implemented(format!("postgres has no {of} of this value")))?;
+        return constant(&value, &of);
     }
-    let (value, of) = (value.to_array()?, in_postgres(of));
-    if let Some(text) = of.constant_as_text(value.as_ref()).map_err(DataFusionError::Plan)? {
-        return Ok(Some(Constant::Text(text)));
-    }
-    Ok(of.constant(value.as_ref()).map_err(DataFusionError::Plan)?.map(Constant::Cast))
-}
-
-/// `value`, of type `of`, as a type Postgres has, if one holds it.
-pub fn exactly(value: &ScalarValue, of: &Type) -> Result<Option<ScalarValue>> {
-    let held = value.to_array()?;
-    let fitted = Type::Int(Int::I64).fit_from(of, &held).ok().filter(|_| matches!(of, Type::Int(_)));
-    let fitted = fitted.or_else(|| sendable(of)?.fit_from(of, &held).ok());
-    fitted.map(|fitted| ScalarValue::try_from_array(&fitted, 0)).transpose()
+    let own = in_postgres(of).constant(value).map_err(Error::invalid)?;
+    let text = own.or_else(|| of.write_constant(value));
+    let text = text.ok_or_else(|| Error::not_implemented(format!("n6k-fusion does not serve {of} constants yet")))?;
+    Ok((text, of.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{TimestampNanosecondArray, UInt64Array};
+    use arrow::array::{TimestampNanosecondArray, UInt64Array};
 
     use super::*;
 

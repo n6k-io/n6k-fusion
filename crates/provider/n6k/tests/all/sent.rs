@@ -3,20 +3,21 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::grants::{Governed, GrantSpec};
+use n6k_fusion_common::wire;
+use n6k_fusion_common::wire::plan::{From, Slice, Work};
 use n6k_fusion_protocol::frame::{FT_STREAM_DATA, decode};
-use n6k_fusion_provider_n6k::{Dial, N6kDatabase, Remote, Wire};
-use n6k_fusion_testing::client::{Client, Link};
-use n6k_fusion_testing::memory::{Memory, batch, row};
+use n6k_fusion_protocol::plan;
+use n6k_fusion_protocol::provider::Provider;
+use n6k_fusion_protocol::substrait::proto::{Plan, ReadRel};
+use n6k_fusion_provider_n6k::{Dial, N6kProvider, Remote, Wire};
+use n6k_fusion_testing::client::Client;
+use n6k_fusion_testing::memory::{batch, everything, holding, row};
 use n6k_fusion_testing::plans::{self, Functions, WIDTH, captured, field, fixture, literal, nullable_type};
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::remote::Here;
-
-const ALL: [&str; 4] = ["select", "insert", "update", "delete"];
 
 /// Joined to as `Here`, and keeps what it is told on each control stream.
 struct Overheard {
@@ -46,155 +47,61 @@ impl Dial for Overheard {
     }
 }
 
-/// The remote here refuses some writes, once it has been sent them.
-async fn statement(client: &mut Client, link: Link, plan: &Json) -> Result<(), String> {
-    if plan.to_string().contains("crossing.Seam") {
-        client.insert(link, "", &batch(&[row(9, "n", 1.5, "x")])).await
-    } else {
-        client.run(link, plan).await.map(drop)
-    }
-}
-
-/// The plans the remote is sent as `plan` runs, with every verb granted for the rows `filter` keeps.
-async fn sent(filter: Option<&str>, plan: &Json) -> Vec<Json> {
-    let memory = Memory::new(&[row(1, "a", 1.0, "y"), row(2, "b", 2.0, "x"), row(4, "d", 4.0, "x")]);
+/// The plans the remote is sent as `plan` runs, and how many rows come back.
+async fn sent(plan: &Json) -> (Vec<Json>, usize) {
     let told = Arc::default();
-    let here = Here(serving([("remote", Arc::new(memory) as _)]));
+    let held = [row(1, "apple", 1.0, "y"), row(2, "b", 2.0, "x"), row(4, "d", 4.0, "x")];
+    let here = Here(serving([("remote", holding(&held))]));
     let remote = Remote::new(Overheard { here, told: Arc::clone(&told) }, "");
-    let database: Arc<dyn Database> = Arc::new(N6kDatabase::open(&remote, "remote").await.unwrap());
-    let grants = ALL.map(|verb| GrantSpec::new("main", "items", verb, filter));
-    let governed = Arc::new(Governed::new(database, grants.into()).unwrap());
-    let mut client = Client::new(&serving([("db", governed as _)]), &["db"]).await;
+    let provider = N6kProvider::open(&remote, "remote").await.unwrap();
+    assert_eq!(provider.set_grants(everything()).await.unwrap(), []);
+    let mut client = Client::new(&serving([("db", Arc::new(provider) as _)]), &["db"]).await;
     let link = client.link(1, None);
-    let _ = statement(&mut client, link, plan).await;
+    let rows = if plan.to_string().contains("crossing.Seam") {
+        client.insert(link, "", &batch(&[row(9, "n", 1.5, "x")])).await.map(|()| Vec::new())
+    } else {
+        client.run(link, plan).await
+    };
+    let rows = rows.unwrap();
     let told = told.lock().unwrap();
-    told.iter().map(|frame| serde_json::from_str(frame.splitn(5, '\n').nth(4).unwrap()).unwrap()).collect()
+    let plans = told.iter().map(|frame| serde_json::from_str(frame.splitn(5, '\n').nth(4).unwrap()).unwrap());
+    (plans.collect(), rows.iter().map(|batch| batch.num_rows()).sum())
 }
 
-const X: Option<&str> = Some("cat = 'x'");
-const READS: [&str; 7] = ["scan", "project_filter", "agg", "cte", "in_like_case", "limit_sort", "window"];
-const CHANGES: [&str; 5] = ["update", "delete", "merge_same", "update_from_same", "delete_using_same"];
-
-/// A captured write, of `main.items` alone.
-fn of_items(name: &str) -> Json {
-    serde_json::from_str(&fixture(name).to_string().replace("\"more\"", "\"items\"")).unwrap()
+/// `plan` in process, its tables without their catalog.
+fn read_as(plan: &Json) -> Plan {
+    let mut slices = wire::plan::parse(&plan.to_string()).unwrap();
+    assert_eq!(slices.len(), 1);
+    let Work::Read(mut plan) = slices.remove(0).work else { panic!("a write") };
+    plan::walk(&mut plan, unqualify).unwrap();
+    *plan
 }
 
-const GRANTED: &str = "type.googleapis.com/crossing.Granted";
+fn unqualify(read: &mut ReadRel) {
+    let names = plan::names(read);
+    names.drain(..names.len() - 2);
+}
 
-/// Each `read` in `node`, and the condition of the filter, or `Granted`, directly over it.
-fn reads<'a>(node: &'a Json, over: Option<&'a Json>, found: &mut Vec<(&'a Json, Option<&'a Json>)>) {
-    match node {
-        Json::Object(of) => {
-            for (key, value) in of {
-                match key.as_str() {
-                    "read" => found.push((value, over)),
-                    "filter" => reads(&value["input"], Some(&value["condition"]), found),
-                    "extensionSingle" if value["detail"]["@type"] == GRANTED => {
-                        reads(&value["input"], Some(&value["detail"]["condition"]), found)
-                    }
-                    _ => reads(value, None, found),
-                }
-            }
-        }
-        Json::Array(of) => of.iter().for_each(|value| reads(value, None, found)),
-        _ => {}
+/// `plan`, a write, as JSON that has its source's tables without their catalog.
+fn written_as(plan: &Json) -> Json {
+    let mut slices = wire::plan::parse(&plan.to_string()).unwrap();
+    let Work::Write(mut written) = slices.remove(0).work else { panic!("a read") };
+    written.write.catalog = None;
+    if let Some(From::Relation(source)) = &mut written.source {
+        plan::walk_relation(source, &written.declared, unqualify).unwrap();
     }
-}
-
-/// The function `call` calls, and its arguments.
-fn called<'a>(plan: &'a Json, call: &'a Json) -> (&'a str, Vec<&'a Json>) {
-    let call = &call["scalarFunction"];
-    let declared = plan["extensions"].as_array().unwrap().iter().map(|e| &e["extensionFunction"]);
-    let function = declared.into_iter().find(|f| f["functionAnchor"] == call["functionReference"]).unwrap();
-    let arguments = call["arguments"].as_array().unwrap().iter().map(|a| &a["value"]).collect();
-    (function["name"].as_str().unwrap(), arguments)
-}
-
-fn column(expression: &Json) -> usize {
-    let field = expression.pointer("/selection/directReference/structField/field").unwrap();
-    field.as_u64().unwrap().try_into().unwrap()
-}
-
-/// Every read of `plan` is directly under `cat = 'x'`.
-fn reads_only_x(plan: &Json) -> bool {
-    let mut found = Vec::new();
-    reads(plan, None, &mut found);
-    !found.is_empty()
-        && found.iter().all(|(read, over)| {
-            let Some(over) = over else { return false };
-            let (function, arguments) = called(plan, over);
-            let of = &read["projection"]["select"]["structItems"][column(arguments[0])]["field"];
-            let name = &read["baseSchema"]["names"][of.as_u64().unwrap() as usize];
-            function == "equal" && name == "cat" && *arguments[1] == literal("string", "x")
-        })
-}
-
-/// The change `plan` makes, if it makes one.
-fn write(plan: &Json) -> Option<&Json> {
-    let of = plan.pointer("/relations/0/root/input/extensionSingle/input")?.as_object()?.values().next()?;
-    (of["detail"]["@type"] == "type.googleapis.com/crossing.Write").then_some(of)
+    let declared = written.declared.clone();
+    wire::plan::said(vec![Slice { id: 0, work: Work::Write(written) }], declared).unwrap()
 }
 
 #[test]
-fn every_read_is_under_the_grants_filter() {
+fn remote_is_sent_the_clients_write_but_for_the_catalog() {
     run(async {
-        for name in READS {
-            let sent = sent(X, &fixture(name)).await;
-            assert!(!sent.is_empty() && sent.iter().all(reads_only_x), "{name}: {sent:?}");
-        }
-    });
-}
-
-/// The remote is sent what may fail on a hidden row, under `Granted`, in place of running it here.
-#[test]
-fn read_that_may_fail_on_a_hidden_row_is_sent_under_granted() {
-    run(async {
-        let mut functions = Functions::captured();
-        let overflows = functions.call("add", "i64", &[field(0), literal("i64", i64::MAX)]);
-        let positive = functions.call("gt", "bool", &[overflows, literal("i64", 0)]);
-        let plan =
-            functions.declared_in(plans::query(plans::filter(plans::table(&["main", "items"]), positive), WIDTH));
-        let sent = sent(X, &plan).await;
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert!(reads_only_x(&sent[0]), "{sent:?}");
-        let text = sent[0].to_string();
-        assert!(text.contains(GRANTED) && text.contains("\"add\""), "{text}");
-    });
-}
-
-#[test]
-fn read_of_every_row_is_not_filtered() {
-    run(async {
-        let sent = sent(None, &fixture("scan")).await;
-        let mut found = Vec::new();
-        reads(&sent[0], None, &mut found);
-        assert!(sent.len() == 1 && found.len() == 1 && found[0].1.is_none(), "{sent:?}");
-    });
-}
-
-#[test]
-fn change_of_any_row_is_sent_whole() {
-    run(async {
-        for name in CHANGES {
-            let sent = sent(None, &of_items(name)).await;
-            assert!(sent.len() == 1 && write(&sent[0]).is_some(), "{name}: {sent:?}");
-        }
-    });
-}
-
-/// By the ids of rows read under the filter, and not by the client's condition.
-#[test]
-fn change_under_a_filter_is_of_rows_read_under_it() {
-    run(async {
-        for name in CHANGES {
-            let sent = sent(X, &of_items(name)).await;
-            let (last, before) = sent.split_last().unwrap();
-            assert!(!before.is_empty() && before.iter().all(reads_only_x), "{name}: {before:?}");
-            let detail = &write(last).unwrap_or_else(|| panic!("{name}: {last}"))["detail"];
-            let (function, arguments) = called(last, &detail["condition"]);
-            assert_eq!((function, detail["targetColumns"][column(arguments[0])].as_str()), ("equal", Some("rowid")));
-            assert_eq!(column(arguments[1]), detail["targetColumns"].as_array().unwrap().len(), "{name}");
+        for name in ["insert", "update", "delete", "update_from_same", "delete_using_same"] {
+            let plan: Json = serde_json::from_str(&fixture(name).to_string().replace("\"more\"", "\"items\"")).unwrap();
+            let (sent, _) = sent(&plan).await;
+            assert_eq!(sent.len(), 1, "{name}");
+            assert_eq!(written_as(&sent[0]), written_as(&plan), "{name}");
         }
     });
 }
@@ -204,21 +111,75 @@ fn returning_is_asked_of_the_remote() {
     let names = json!(["id", "name", "price", "cat"]);
     let types = ["i64", "string", "fp64", "string"].map(nullable_type);
     run(async {
-        for verb in ["update", "delete"] {
+        for (verb, rows) in [("update", 1), ("delete", 1)] {
             let plan = captured(verb, &[("returning", names.clone()), ("returningTypes", json!(types))]);
-            let sent = sent(None, &plan).await;
-            assert_eq!(sent.len(), 1, "{verb}");
-            assert_eq!(write(&sent[0]).unwrap()["detail"]["returning"], names, "{verb}");
+            let (sent, returned) = sent(&plan).await;
+            assert_eq!((sent.len(), returned), (1, rows), "{verb}");
+            assert!(sent[0].to_string().contains(&format!("\"returning\":{names}")), "{verb}: {}", sent[0]);
         }
     });
 }
 
 #[test]
-fn like_with_a_backslash_states_its_escape() {
+fn remote_is_sent_the_clients_plan_but_for_the_catalog() {
     run(async {
-        let plan = fixture("in_like_case").to_string().replace(r#""c%""#, r#""%\\%""#);
-        let sent = Json::Array(sent(None, &serde_json::from_str(&plan).unwrap()).await).to_string();
-        assert!(sent.contains(r#"{"name":"compat_escape","preference":["\\"]}"#), "{sent}");
-        assert!(sent.contains(r#""%\\\\%""#), "{sent}");
+        for name in ["scan", "project_filter", "agg", "cte", "in_like_case", "limit_sort", "window"] {
+            let (sent, _) = sent(&fixture(name)).await;
+            assert_eq!(sent.len(), 1, "{name}");
+            assert_eq!(read_as(&sent[0]), read_as(&fixture(name)), "{name}");
+            assert!(!sent[0].to_string().contains("\"db\""), "{name}: {}", sent[0]);
+        }
+    });
+}
+
+/// A `Granted` too, which whoever serves this may put over a read.
+#[test]
+fn granted_is_sent_as_it_is() {
+    run(async {
+        let mut functions = Functions::captured();
+        let is_x = functions.call("equal", "bool", &[field(3), literal("string", "x")]);
+        let granted = json!({ "extensionSingle": {
+            "input": plans::table(&["main", "items"]),
+            "detail": { "@type": "type.googleapis.com/crossing.Granted", "condition": is_x }
+        } });
+        let plan = functions.declared_in(plans::query(granted, WIDTH));
+        let (sent, rows) = sent(&plan).await;
+        assert_eq!((read_as(&sent[0]), rows), (read_as(&plan), 2));
+    });
+}
+
+#[test]
+fn like_states_its_escape() {
+    run(async {
+        let mut functions = Functions::default();
+        let mut like = functions.call("like", "bool", &[field(1), literal("string", "a!%%")]);
+        like["scalarFunction"]["options"] = json!([{ "name": "compat_escape", "preference": ["!"] }]);
+        let plan = functions.declared_in(plans::query(plans::filter(plans::table(&["main", "items"]), like), WIDTH));
+        let (sent, rows) = sent(&plan).await;
+        assert!(sent[0].to_string().contains(r#"{"name":"compat_escape","preference":["!"]}"#), "{}", sent[0]);
+        assert_eq!(rows, 0);
+    });
+}
+
+/// Of rows the remote is sent, after a read on the same link: they are of the slice of the write that takes them.
+#[test]
+fn rows_are_sent_for_the_slice_that_reads_them() {
+    run(async {
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let here = Here(serving([("remote", holding(&[row(1, "a", 1.0, "x")]))]));
+        let remote = Remote::new(Overheard { here, told: Arc::clone(&told) }, "");
+        let provider = N6kProvider::open(&remote, "remote").await.unwrap();
+        assert_eq!(provider.set_grants(everything()).await.unwrap(), []);
+        let mut client = Client::new(&serving([("db", Arc::new(provider) as _)]), &["db"]).await;
+        let link = client.link(1, None);
+        client.run(link, &plans::all_of(&["main", "items"])).await.unwrap();
+        client.insert(link, "", &batch(&[row(9, "n", 1.5, "x")])).await.unwrap();
+        let told = told.lock().unwrap();
+        let written: Json = serde_json::from_str(told.last().unwrap().splitn(5, '\n').nth(4).unwrap()).unwrap();
+        let slice = written.pointer("/relations/0/root/input/extensionSingle/detail/id").cloned();
+        let text = written.to_string();
+        let seam = text.split("crossing.Seam").next().and_then(|before| before.rsplit("\"id\":").next());
+        let seam = seam.and_then(|id| id.split(|c: char| !c.is_ascii_digit()).next()).unwrap_or_default();
+        assert_eq!(slice.map(|id| id.to_string()), Some(seam.to_owned()), "{written}");
     });
 }

@@ -200,9 +200,9 @@ def test_change_made_while_it_opens_waits(server: Server, host: str, slow: Slow)
     server.add("d", slow)
     threading.Timer(0.1, slow.go.set).start()
     with pytest.raises(ValueError, match="nope"):
-        slow.add_view("main.v", "SELECT nope FROM main.items")
-    slow.add_view("main.v", "SELECT id + 1 AS id FROM main.items")
-    assert ids(connect(host, "ann/1"), "d.main.v") == [2]
+        slow.set_grants({"main.nope": {"select": True}})
+    slow.set_grants({"main.items": {"select": "id > 1"}})
+    assert ids(connect(host, "ann/1")) == []
 
 
 # Functions that tell the columns of their tables
@@ -217,12 +217,11 @@ def test_function_is_called_once_it_is_served(server: Server, host: str) -> None
         return {"id": [1, 2]}
 
     rows.derive("main.twice")(lambda rows: {"id": [i * 2 for i in rows["id"]]})
-    database.add_view("main.v", "SELECT id FROM main.twice", grants={"select": "id > 2"})
     assert calls == []
     server.add("d", database)
     wait_until_open(server)
     client = connect(host, "ann/1")
-    assert (ids(client), ids(client, "d.main.twice"), ids(client, "d.main.v")) == ([1, 2], [2, 4], [4])
+    assert (ids(client), ids(client, "d.main.twice")) == ([1, 2], [2, 4])
     assert len(calls) == 1 and calls[0] is not threading.current_thread()
 
 
@@ -238,9 +237,8 @@ def test_describe_calls_it_too() -> None:
         (lambda db: db.table("t", lambda: {"id": []}), "main.t: id: .*returns="),
         (lambda db: db.table("t", lambda: {"id": [1]}, primary_keys=["nope"]), "primary keys .*nope"),
         (lambda db: db.table("t", lambda: {"id": [1]}, grants={"select": "nope = 1"}), "main.t: .*nope"),
-        (lambda db: db.add_view("v", "SELECT nope FROM items"), "main.v: .*nope"),
     ],
-    ids=["raises", "no type", "primary key", "filter", "view"],
+    ids=["raises", "no type", "primary key", "filter"],
 )
 def test_what_is_wrong_with_them_is_told_when_it_is_served(
     server: Server, add: Callable[[PythonDatabase], object], why: str

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::record_batch::RecordBatch;
+use arrow::record_batch::RecordBatch;
 use n6k_fusion_crossing::frame::{FT_LINK_CANCEL, FT_LINK_CLOSE, FT_STREAM_END};
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::{Client, Link, ROWS, ipc, payload};
 use n6k_fusion_testing::contract::Provider;
-use n6k_fusion_testing::memory::{Memory, Row, batch, row};
+use n6k_fusion_testing::memory::{Row, batch, holding, row};
 use n6k_fusion_testing::plans::{self, captured};
 use n6k_fusion_testing::{run, serving};
 
@@ -22,7 +22,7 @@ fn held() -> Vec<Row> {
 
 async fn start() -> (InPostgres, Arc<Served>, Client) {
     let postgres = InPostgres::make(&held()).await;
-    let served = serving([("db", Arc::new(Memory::new(&[]))), ("pg", postgres.database())]);
+    let served = serving([("db", holding(&[])), ("pg", postgres.provider())]);
     let client = Client::new(&served, &["db", "pg"]).await;
     (postgres, served, client)
 }

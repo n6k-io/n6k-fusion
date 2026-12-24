@@ -1,24 +1,23 @@
 //! A link: one transaction on the remote, and the statements it runs, one at a time.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 
-use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::ipc::reader::StreamDecoder;
-use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::error::{DataFusionError, Result};
-use n6k_fusion_core::write::Rows;
-use n6k_fusion_crossing::stream::{
+use arrow::buffer::Buffer;
+use arrow::ipc::reader::StreamDecoder;
+use arrow::ipc::writer::StreamWriter;
+use arrow::record_batch::RecordBatch;
+use n6k_fusion_common::wire;
+use n6k_fusion_common::wire::plan::{From, Slice, Work};
+use n6k_fusion_protocol::frame::*;
+use n6k_fusion_protocol::provider::{Declared, Error, ErrorKind};
+use n6k_fusion_protocol::stream::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, PlanFrame, frame_rows, slice_stream, split_payload, stream_credit,
     stream_data_frames, stream_end, stream_payload,
 };
-use n6k_fusion_protocol::frame::*;
 use rmpv::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::client::{AnswerTo, Frame, Lent, RemoteError};
-use crate::plan::Statement;
 
 /// What the remote says of a statement.
 enum Said {
@@ -51,7 +50,7 @@ pub struct Link {
     alone: bool,
     over: bool,
     /// Why a statement failed, which no one may have waited to hear.
-    failure: Option<Arc<DataFusionError>>,
+    failure: Option<Error>,
 }
 
 impl Link {
@@ -90,52 +89,56 @@ impl Link {
         frames.into_iter().try_for_each(|frame| self.lent.send(frame))
     }
 
-    /// Runs a statement whose slices are numbered from 0, as they are to what calls this. `alone`: it is all of its
+    /// Runs a statement of these slices, which are numbered from 0 to what calls this. `alone`: it is all of its
     /// transaction.
-    pub fn start(&mut self, statement: &Statement, alone: bool) -> Result<()> {
+    pub fn start(&mut self, work: Vec<Work>, declared: Vec<Declared>, alone: bool) -> Result<(), Error> {
         self.ensure_idle()?;
+        let (first, next) = (self.next, self.next + work.len() as i64);
+        let slices = work.into_iter().zip(first..).map(|(mut work, id)| {
+            // Its rows are sent on its own stream.
+            if let Work::Write(written) = &mut work
+                && let Some(From::Seam(seam)) = &mut written.source
+            {
+                seam.id = id;
+            }
+            Slice { id, work }
+        });
+        let slices = slices.collect();
+        let plan = wire::plan::said(slices, declared)?.to_string();
         (self.running, self.arrow, self.stashed, self.ended) = (true, HashMap::new(), VecDeque::new(), HashSet::new());
-        self.alone = alone;
-        (self.first, self.next) = (self.next, self.next + statement.slices() as i64);
-        let frame = PlanFrame {
-            ends_transaction: alone,
-            streams: 1,
-            slices: (self.first..self.next).collect(),
-            plan: statement.plan(self.first).to_string(),
-        };
+        (self.alone, self.first, self.next) = (alone, first, next);
+        let frame = PlanFrame { ends_transaction: alone, streams: 1, slices: (first..next).collect(), plan };
         Ok(self.control(&frame.text())?)
     }
 
     /// The remote ignores what is sent on a link that has ended, so an answer would never come.
-    fn ensure_idle(&self) -> Result<()> {
+    fn ensure_idle(&self) -> Result<(), Error> {
         if let Some(failure) = &self.failure {
-            return Err(DataFusionError::Shared(Arc::clone(failure)));
+            return Err(failure.clone());
         }
         if self.over {
             return Err(RemoteError::unexpected("the end of a transaction that goes on").into());
         }
         if self.running {
-            return Err(DataFusionError::Internal("a statement on a link that still runs one".to_owned()));
+            return Err(Error::new(ErrorKind::Internal, "a statement on a link that still runs one"));
         }
         Ok(())
     }
 
-    async fn next_event(&mut self) -> Result<Said> {
-        if let Some(said) = self.stashed.pop_front() {
-            return Ok(said);
+    async fn next_event(&mut self) -> Result<Said, Error> {
+        match self.stashed.pop_front() {
+            Some(said) => Ok(said),
+            None => self.receive_event().await,
         }
-        self.receive_event().await
     }
 
-    async fn receive_event(&mut self) -> Result<Said> {
-        self.read_event().await.map_err(|error| {
-            let failure = Arc::new(error);
-            self.failure = Some(Arc::clone(&failure));
-            DataFusionError::Shared(failure)
-        })
+    async fn receive_event(&mut self) -> Result<Said, Error> {
+        let said = self.read_event().await;
+        self.failure = said.as_ref().err().cloned();
+        said
     }
 
-    async fn read_event(&mut self) -> Result<Said> {
+    async fn read_event(&mut self) -> Result<Said, Error> {
         loop {
             let Some(Frame { header, body }) = self.frames.recv().await else {
                 self.over = true;
@@ -168,7 +171,7 @@ impl Link {
         }
     }
 
-    fn parse_control(&mut self, payload: &[u8]) -> Result<Said> {
+    fn parse_control(&mut self, payload: &[u8]) -> Result<Said, Error> {
         let (said, _) = split_payload(payload).map_err(|e| RemoteError::unexpected(e.message))?;
         if said == CROSSING_DONE {
             return Ok(Said::Done);
@@ -182,20 +185,20 @@ impl Link {
         }
     }
 
-    fn rows(&mut self, stream: i64, payload: Vec<u8>) -> Result<Said> {
+    fn rows(&mut self, stream: i64, payload: Vec<u8>) -> Result<Said, Error> {
         let header = payload.len() - split_payload(&payload).map_err(|e| RemoteError::unexpected(e.message))?.1.len();
         let mut arrow = Buffer::from_vec(payload);
         arrow.advance(header);
         let decoder = self.arrow.entry(stream).or_default();
         let mut batches = Vec::new();
         while !arrow.is_empty() {
-            batches.extend(decoder.decode(&mut arrow)?);
+            batches.extend(decoder.decode(&mut arrow).map_err(RemoteError::unexpected)?);
         }
         Ok(Said::Rows(stream, batches))
     }
 
     /// The next rows of a slice; `None` at their end. Another frame of them is asked for with each.
-    pub async fn next(&mut self, slice: i64) -> Result<Option<Vec<RecordBatch>>> {
+    pub async fn next(&mut self, slice: i64) -> Result<Option<Vec<RecordBatch>>, Error> {
         let stream = slice_stream(self.first + slice, false, 0);
         if self.ended.contains(&stream) {
             return Ok(None);
@@ -223,7 +226,7 @@ impl Link {
     }
 
     /// Waits for the statement's end, and lets go of what else it sends.
-    pub async fn discard_rest(&mut self) -> Result<()> {
+    pub async fn discard_rest(&mut self) -> Result<(), Error> {
         while self.running {
             match self.next_event().await? {
                 Said::Rows(of, _) => self.lent.send(stream_credit(self.ns, self.id, of, 1))?,
@@ -239,13 +242,14 @@ impl Link {
     }
 
     /// Sends the rows a slice's seam waits for.
-    pub async fn send(&mut self, slice: i64, rows: &Rows) -> Result<()> {
+    pub async fn send(&mut self, slice: i64, rows: &[RecordBatch]) -> Result<(), Error> {
         let stream = slice_stream(self.first + slice, true, 0);
         self.credits.insert(stream, DEFAULT_BATCH_CREDITS);
+        let failed = |e: arrow::error::ArrowError| Error::invalid(e.to_string());
         let mut writer: Option<StreamWriter<Vec<u8>>> = None;
         let mut sequence = 0;
-        for batch in &rows.batches {
-            let batch = &n6k_fusion_crossing::types::on_wire_batch(batch).map_err(DataFusionError::Execution)?;
+        for batch in rows {
+            let batch = &wire::types::on_wire_batch(batch).map_err(Error::invalid)?;
             let most = frame_rows(batch);
             for offset in (0..batch.num_rows()).step_by(most) {
                 while self.credits[&stream] == 0 {
@@ -258,9 +262,9 @@ impl Link {
                 let part = batch.slice(offset, most.min(batch.num_rows() - offset));
                 let writer = match &mut writer {
                     Some(writer) => writer,
-                    None => writer.insert(StreamWriter::try_new(Vec::new(), &part.schema())?),
+                    None => writer.insert(StreamWriter::try_new(Vec::new(), &part.schema()).map_err(failed)?),
                 };
-                writer.write(&part)?;
+                writer.write(&part).map_err(failed)?;
                 let arrow = std::mem::take(writer.get_mut());
                 let payload = stream_payload(&format!("{sequence} {sequence} {sequence} {}", arrow.len()), &arrow);
                 for frame in stream_data_frames(self.ns, self.id, stream, &payload) {
@@ -273,18 +277,16 @@ impl Link {
         Ok(self.lent.send(stream_end(self.ns, self.id, stream))?)
     }
 
-    pub async fn commit(&mut self) -> Result<()> {
+    pub async fn commit(&mut self) -> Result<(), Error> {
         self.ensure_idle()?;
         (self.running, self.alone) = (true, false);
         self.control(CROSSING_COMMIT)?;
         self.discard_rest().await.map_err(|error| match self.lent.is_lost() {
-            true => DataFusionError::from(RemoteError::Said {
-                kind: "Transaction".to_owned(),
-                message:
-                    "the connection to the remote n6k server was lost during COMMIT: what was written there may or \
-                          may not be saved"
-                        .to_owned(),
-            }),
+            true => Error::new(
+                ErrorKind::Transaction,
+                "the connection to the remote n6k server was lost during COMMIT: what was written there may or may not \
+                 be saved",
+            ),
             false => error,
         })
     }

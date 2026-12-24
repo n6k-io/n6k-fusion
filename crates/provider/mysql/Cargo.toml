@@ -5,17 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arrow.workspace = true
 async-trait.workspace = true
-datafusion.workspace = true
 futures.workspace = true
 log.workspace = true
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "native-tls-tls"] }
-n6k-fusion-core.workspace = true
-n6k-fusion-executor-datafusion.workspace = true
+n6k-fusion-common.workspace = true
+n6k-fusion-protocol.workspace = true
 n6k-fusion-sql.workspace = true
+rmpv.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
 n6k-fusion-testing.workspace = true
+serde_json = "1.0.157"
 tokio = { workspace = true, features = ["macros"] }

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 from n6k_fusion import _core
 from n6k_fusion._backend import Backend, Checked, why_of
-from n6k_fusion.grants import Grants
+from n6k_fusion.grants import _VERBS, Grants, specs_of
 from n6k_fusion.provider import Provider
 
 _log = logging.getLogger(__name__)
@@ -36,6 +36,9 @@ class N6kRemote:
         """What the remote serves as ``catalog``. Connects once it is added to a server, on a thread. One with a granted table
         or RPC that cannot be served does not open: grant nothing of that by name to leave it out of ``"*"``.
 
+        Filters of ``insert``, ``update`` and ``delete`` are for the remote's own grants: one here does not open. An
+        UPDATE, DELETE or MERGE of a table a ``select`` filter here narrows is refused.
+
         Changes to it are taken up as the remote tells of them, and attached clients are told. A table that is gone is
         not served. One that can no longer be served, or that its grant no longer fits, is logged, and stays listed:
         what reads it fails with that. While the remote cannot be reached, or does not serve the catalog, its tables
@@ -45,7 +48,7 @@ class N6kRemote:
             self._backends.add(backend)
         return N6k(backend)
 
-    def _open(self, catalog: str) -> _core.Database:
+    def _open(self, catalog: str) -> _core.Provider:
         _log.debug("remote %d: opening %s", self._core.id, catalog)
         return self._core.open(catalog)
 
@@ -96,10 +99,14 @@ class _N6kBackend(Backend):
         # Why the last sync failed.
         self.said = ""
 
-    def open(self) -> _core.Database:
-        database = self.remote._open(self.catalog)
+    def open(self) -> _core.Provider:
+        remote = self.remote._open(self.catalog)
         self.remote._start_listener()
-        return database
+        # The remote takes no row filters: its grants are applied here.
+        if problems := remote.set_grants(specs_of({"*": dict.fromkeys(_VERBS, True)})):
+            raise ValueError("\n".join(f"{of}: {why}" for of, why in problems))
+        provider: _core.Provider = _core.Served(remote).provider()
+        return provider
 
     def check(self) -> Checked:
         checked: Checked = self.remote._core.check(self.catalog)

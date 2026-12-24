@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::{FT_LINK_END, FT_STREAM_END};
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_testing::client::{Client, Link, ROWS, ipc, payload};
@@ -23,7 +23,7 @@ fn new(id: i64) -> Row {
 
 async fn start(held: &[Row]) -> (InPostgres, Arc<Served>, Client) {
     let postgres = InPostgres::make(held).await;
-    let served = serving_until_idle(ServerMemory::default(), Some(TIMEOUT), [("pg", postgres.database())]);
+    let served = serving_until_idle(ServerMemory::default(), Some(TIMEOUT), [("pg", postgres.provider())]);
     let client = Client::new(&served, &["pg"]).await;
     (postgres, served, client)
 }
@@ -150,7 +150,7 @@ fn links_of_one_transaction_are_idle_together() {
 fn without_a_timeout_a_transaction_stays() {
     run(async {
         let postgres = InPostgres::make(&[new(1)]).await;
-        let served = serving_until_idle(ServerMemory::default(), None, [("pg", postgres.database())]);
+        let served = serving_until_idle(ServerMemory::default(), None, [("pg", postgres.provider())]);
         let mut client = Client::new(&served, &["pg"]).await;
         let link = client.link(1, None);
         client.run(link, &all_of(ITEMS)).await.unwrap();

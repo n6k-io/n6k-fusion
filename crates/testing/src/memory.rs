@@ -1,20 +1,19 @@
-//! Databases whose tables are held here. They have no transactions, as those of Python tables do not.
+//! Tables held here, and a provider of them.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, RecordBatch, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
-use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::logical_plan::table_scan;
-use datafusion::logical_expr::{Expr, LogicalPlan};
-use futures::StreamExt;
-use n6k_fusion_core::database::{Answer, Deleter, Grant, Inserter, Rpc, RpcFunction, TableInfo, Updater};
-use n6k_fusion_core::memory::RowReservation;
-use n6k_fusion_core::store::{ScannedRows, Store};
-use n6k_fusion_core::types::Columns;
-use n6k_fusion_core::write::{self, Action, Plan, Source, Write};
+use futures::{FutureExt, StreamExt};
+use n6k_fusion_common::grants::VERBS;
+use n6k_fusion_common::types::Columns;
+use n6k_fusion_protocol::provider::{Error, GrantSpec, Provider, RpcSignature};
+use n6k_fusion_scan::{
+    Answer, Deleter, Expr, Inserter, Rpc, RpcFunction, Scanned, ScannedRows, Source, SourceTable, Updater,
+    can_have_row_ids,
+};
 
 /// `(id, name, price, cat)`
 pub type Row = (i64, Option<String>, Option<f64>, Option<String>);
@@ -47,7 +46,7 @@ pub fn batch(rows: &[Row]) -> RecordBatch {
 /// The rows of batches whose columns are those of `main.items`, whatever their names.
 pub fn rows(batches: &[RecordBatch]) -> Vec<Row> {
     let text = |column: &ArrayRef, i: usize| {
-        let column = datafusion::arrow::compute::cast(column, &DataType::Utf8).unwrap();
+        let column = arrow::compute::cast(column, &DataType::Utf8).unwrap();
         column.is_valid(i).then(|| column.as_string::<i32>().value(i).to_owned())
     };
     batches
@@ -66,56 +65,30 @@ pub fn rows(batches: &[RecordBatch]) -> Vec<Row> {
         .collect()
 }
 
-/// What an `RpcFunction` gives, all at once.
-pub fn answer(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Answer), String> {
-    Ok((items(), futures::stream::iter([Ok(batches)]).boxed()))
-}
-
-pub fn scan_of_items() -> LogicalPlan {
-    table_scan(Some("main.items"), &items(), None).unwrap().build().unwrap()
-}
-
-pub fn insert_into_items(rows: &[Row]) -> Plan {
-    let columns = items().fields().iter().map(|f| f.name().clone()).collect();
-    Plan::Write(Box::new(Write {
-        schema: "main".to_owned(),
-        table: "items".to_owned(),
-        continues: false,
-        more: false,
-        action: Action::Insert(columns),
-        condition: None,
-        source: Some(Source::Rows(write::Rows::new(items(), vec![batch(rows)], RowReservation::default()))),
-        returning: false,
-        select: Grant::All,
-        update: Grant::All,
-        delete: Grant::All,
-        insert_check: Grant::All,
-        update_check: Grant::All,
-    }))
+/// `main.items`, which takes every write, and `main.hidden`, which holds `SECRET`. It has no transactions.
+pub struct Memory {
+    items: Rows,
+    rpcs: Vec<Rpc>,
 }
 
 type Rows = Arc<Mutex<BTreeMap<i64, Row>>>;
 
-/// `main.items`, which takes every write, and `main.hidden`, which holds `SECRET`.
-pub struct Memory {
-    items: Rows,
-    rpcs: Vec<(String, Arc<Rpc>)>,
-}
-
 impl Memory {
     pub fn new(rows: &[Row]) -> Self {
-        let items = rows.iter().map(|r| (r.0, r.clone())).collect();
+        let items = rows.iter().map(|row| (row.0, row.clone())).collect();
         Self { items: Arc::new(Mutex::new(items)), rpcs: Vec::new() }
+    }
+
+    /// By id.
+    pub fn stored(&self) -> Vec<Row> {
+        self.items.lock().unwrap().values().cloned().collect()
     }
 
     /// With `main.<name>()`, an RPC that returns rows of `main.items`.
     pub fn with_rpc(mut self, name: &str, function: Arc<dyn RpcFunction>) -> Self {
-        self.rpcs.push((name.to_owned(), Arc::new(Rpc { params: Vec::new(), function })));
+        let signature = RpcSignature { schema: "main".to_owned(), name: name.to_owned(), params: Vec::new() };
+        self.rpcs.push(Rpc { signature, function });
         self
-    }
-
-    pub fn stored(&self) -> Vec<Row> {
-        self.items.lock().unwrap().values().cloned().collect()
     }
 
     fn writer(&self, schema: &str, table: &str) -> Option<Arc<Writer>> {
@@ -123,36 +96,50 @@ impl Memory {
     }
 }
 
-pub fn info(table: &str, schema: &SchemaRef, verbs: &[&'static str]) -> TableInfo {
-    TableInfo {
+/// What an `RpcFunction` gives, all at once.
+pub fn answer(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Answer), String> {
+    Ok((items(), futures::stream::iter([Ok(batches)]).boxed()))
+}
+
+pub fn info(table: &str, schema: &SchemaRef, verbs: &[&str]) -> SourceTable {
+    let columns = Columns::of_table(schema);
+    SourceTable {
         schema: "main".to_owned(),
         name: table.to_owned(),
-        columns: Columns::of_table(schema),
+        row_ids: can_have_row_ids(&["id".to_owned()], &columns),
+        columns,
         primary_keys: vec!["id".to_owned()],
         unique_keys: Vec::new(),
-        row_ids: true,
-        verbs: verbs.to_vec(),
+        verbs: verbs.iter().map(|verb| (*verb).to_owned()).collect(),
+        reading_can_fail: false,
     }
 }
 
 #[async_trait]
-impl Store for Memory {
-    fn tables(&self) -> Vec<TableInfo> {
-        ["hidden", "items"].map(|table| info(table, &items(), &["select", "insert", "update", "delete"])).to_vec()
+impl Source for Memory {
+    fn tables(&self) -> Vec<SourceTable> {
+        ["hidden", "items"].map(|table| info(table, &items(), &VERBS)).to_vec()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
+    async fn scan(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: &[String],
+        _: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
         let held = match (schema, table) {
             ("main", "items") => batch(&self.stored()),
             ("main", "hidden") => batch(&[row(1, SECRET, 1.0, "x")]),
-            _ => return Err(DataFusionError::Plan(format!("no table {schema}.{table}"))),
+            _ => return Err(Error::invalid(format!("no table {schema}.{table}"))),
         };
         let wanted: Vec<usize> = columns.iter().map(|c| items().index_of(c).unwrap()).collect();
-        Ok(vec![held.project(&wanted)?].into())
+        Ok(vec![held.project(&wanted).unwrap()].into())
     }
 
-    fn rpcs(&self) -> Vec<(String, String, Arc<Rpc>)> {
-        self.rpcs.iter().map(|(name, rpc)| ("main".to_owned(), name.clone(), Arc::clone(rpc))).collect()
+    fn rpcs(&self) -> Vec<Rpc> {
+        self.rpcs.clone()
     }
 
     fn inserter(&self, schema: &str, table: &str) -> Option<Arc<dyn Inserter>> {
@@ -166,6 +153,27 @@ impl Store for Memory {
     fn deleter(&self, schema: &str, table: &str) -> Option<Arc<dyn Deleter>> {
         Some(self.writer(schema, table)?)
     }
+}
+
+/// `source`, every verb and RPC of which is granted.
+pub fn open_to_all(source: impl Source) -> Arc<dyn Provider> {
+    granted(source, everything())
+}
+
+pub fn everything() -> Vec<GrantSpec> {
+    VERBS.into_iter().chain(["call"]).map(|verb| GrantSpec::everything(verb, None)).collect()
+}
+
+pub fn granted(source: impl Source, grants: Vec<GrantSpec>) -> Arc<dyn Provider> {
+    let provider = Scanned::new(Arc::new(source));
+    let set = provider.set_grants(grants).now_or_never().expect("a source's are set at once");
+    assert_eq!(set.unwrap(), []);
+    Arc::new(provider)
+}
+
+/// `rows` in `main.items`.
+pub fn holding(rows: &[Row]) -> Arc<dyn Provider> {
+    open_to_all(Memory::new(rows))
 }
 
 struct Writer(Rows);
@@ -185,8 +193,7 @@ impl Updater for Writer {
             for (i, id) in ids.values().iter().enumerate() {
                 let row = held.get_mut(id).ok_or("no such row")?;
                 for column in &columns {
-                    let value =
-                        datafusion::arrow::compute::cast(batch.column_by_name(column).unwrap(), &DataType::Utf8);
+                    let value = arrow::compute::cast(batch.column_by_name(column).unwrap(), &DataType::Utf8);
                     let value = value.map_err(|e| e.to_string())?;
                     let text = value.is_valid(i).then(|| value.as_string::<i32>().value(i).to_owned());
                     match column.as_str() {

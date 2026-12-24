@@ -1,0 +1,17 @@
+[package]
+name = "n6k-fusion-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+base64 = "0.22"
+ipnet = "2.12"
+log.workspace = true
+n6k-fusion-protocol.workspace = true
+rmpv.workspace = true
+serde = "1"
+serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }

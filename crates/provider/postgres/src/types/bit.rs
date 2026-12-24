@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray, make_array};
-use datafusion::arrow::datatypes::DataType;
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use arrow::datatypes::DataType;
+use n6k_fusion_common::types::Type;
 use tokio_postgres::types::Type as PgType;
 
 use super::codec::{CodecResult, Items, each, fixed};
@@ -33,11 +33,6 @@ impl InPostgres for Bit {
 
     fn sendable(&self) -> Option<Type> {
         Some(Type::Bit)
-    }
-
-    /// DataFusion writes no cast to it in SQL.
-    fn constant_as_text(&self, value: &dyn Array) -> CodecResult<Option<String>> {
-        Ok(Type::Bit.write_constant(&make_array(value.to_data())))
     }
 
     fn encode<'a>(&self, values: &'a dyn Array) -> CodecResult<Items<'a>> {

@@ -149,11 +149,11 @@ def test_function_the_provider_has_runs_there(pg_attach: PgAttach, statements: C
     client = pg_attach(public__users={"select": True})
     assert sorted(run_within(client, "SELECT upper(name) FROM pg.public.users WHERE id > 1")) == [("BOB",), ("CY",)]
     [sent] = [s for s in statements() if '"users"' in s]
-    assert "upper(" in sent and "> 1" in sent, sent
+    assert "upper(" in sent and "> CAST('1' AS int8)" in sent, sent
 
 
 def test_function_only_the_client_has_runs_there(pg_attach: PgAttach, statements: Callable[[], list[str]]) -> None:
     client = pg_attach(public__users={"select": True})
     assert sorted(run_within(client, "SELECT reverse(name) FROM pg.public.users WHERE id > 1")) == [("bob",), ("yc",)]
     [sent] = [s for s in statements() if '"users"' in s]
-    assert "reverse" not in sent and "> 1" in sent, sent
+    assert "reverse" not in sent and "> CAST('1' AS int8)" in sent, sent

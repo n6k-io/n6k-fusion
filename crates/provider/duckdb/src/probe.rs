@@ -1,5 +1,5 @@
 use duckdb::params;
-use n6k_fusion_core::probe::{Failed, Failure, Found};
+use n6k_fusion_common::probe::{Failed, Failure, Found};
 
 use crate::DuckDb;
 

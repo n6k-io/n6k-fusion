@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::join_all;
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{Database, Problems};
-use n6k_fusion_core::grants::{Given, Governed, GrantSpec};
+use n6k_fusion_common::grants::{Given, Grants, VERBS};
+use n6k_fusion_common::types::Columns;
 use n6k_fusion_crossing::error::log_panic;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_protocol::provider::{Context, GrantSpec, Problems, Provider, Table};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -54,13 +54,34 @@ pub type Givens = BTreeMap<String, Result<Vec<Given>, String>>;
 
 pub async fn given(config: &Config) -> Givens {
     let opening = config.iter().map(async |(name, catalog)| {
-        let given = match open(name, &*catalog.connection, None).await {
-            Ok(opened) => Governed::new(opened.database, catalog.grants.clone()).map(|governed| governed.given()),
+        let given = match open_to_all(name, &*catalog.connection).await {
+            Ok(opened) => {
+                let (tables, rpcs) = (opened.database.tables(), opened.database.rpcs());
+                match Grants::of_specs(&tables, &rpcs, catalog.grants.clone()) {
+                    (_, problems) if !problems.is_empty() => Err(told(&problems)),
+                    (grants, _) => Ok(grants.given()),
+                }
+            }
             Err(why) => Err(why),
         };
         (name.clone(), given)
     });
     join_all(opening).await.into_iter().collect()
+}
+
+fn told(problems: &Problems) -> String {
+    problems.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("; ")
+}
+
+pub fn everything() -> Vec<GrantSpec> {
+    VERBS.into_iter().chain(["call"]).map(|verb| GrantSpec::everything(verb, None)).collect()
+}
+
+/// With all of it granted: what its source has.
+async fn open_to_all(name: &str, connection: &dyn Connection) -> Result<kinds::Opened, String> {
+    let opened = open(name, connection, None).await?;
+    opened.database.set_grants(everything()).await.map_err(|e| e.to_string())?;
+    Ok(opened)
 }
 
 /// What each catalog's source has, before grants, and what is wrong with each that does not open.
@@ -76,10 +97,10 @@ pub async fn perms_template(connections: &BTreeMap<String, Connected>) -> (Strin
 
 async fn each_opened(
     connections: &BTreeMap<String, Connected>,
-    write: fn(&mut String, &str, &dyn Database),
+    write: fn(&mut String, &str, &dyn Provider),
 ) -> (String, Vec<String>) {
     let opening =
-        connections.iter().map(async |(name, connected)| (name, open(name, &*connected.connection, None).await));
+        connections.iter().map(async |(name, connected)| (name, open_to_all(name, &*connected.connection).await));
     let (mut out, mut problems) = (String::new(), Vec::new());
     for (name, opened) in join_all(opening).await {
         match opened {
@@ -90,18 +111,19 @@ async fn each_opened(
     (out, problems)
 }
 
-fn ungranted(out: &mut String, name: &str, database: &dyn Database) {
+fn ungranted(out: &mut String, name: &str, database: &dyn Provider) {
     let _ = writeln!(out, "  {}:\n    tables:", yaml_key(name));
     let mut any = false;
     for table in database.tables() {
-        let columns: Vec<String> = table.columns.iter().map(|c| format!("{} {}", c.name, c.data_type)).collect();
+        let columns = Columns::of_table(&table.columns);
+        let columns: Vec<String> = columns.iter().map(|c| format!("{} {}", c.name, c.data_type)).collect();
         let _ = writeln!(out, "      # {}", columns.join(", "));
         let _ =
             writeln!(out, "      {}:\n        select: false", yaml_key(&format!("{}.{}", table.schema, table.name)));
         any = true;
     }
-    for (schema, rpc_name, _) in database.rpcs() {
-        let _ = writeln!(out, "      {}:\n        call: false", yaml_key(&format!("{schema}.{rpc_name}")));
+    for rpc in database.rpcs() {
+        let _ = writeln!(out, "      {}:\n        call: false", yaml_key(&format!("{}.{}", rpc.schema, rpc.name)));
         any = true;
     }
     if !any {
@@ -115,11 +137,11 @@ fn yaml_key(key: &str) -> String {
     if plain { key.to_owned() } else { serde_json::to_string(key).unwrap_or_default() }
 }
 
-pub fn describe(out: &mut String, name: &str, database: &dyn Database) {
+pub fn describe(out: &mut String, name: &str, database: &dyn Provider) {
     let _ = writeln!(out, "{name}");
     for table in database.tables() {
         let _ = writeln!(out, "  {}.{}", table.schema, table.name);
-        for column in table.columns.iter() {
+        for column in Columns::of_table(&table.columns).iter() {
             let _ = match &column.unsupported {
                 Some(why) => writeln!(out, "    {} unsupported: {why}", column.name),
                 None if column.nullable => writeln!(out, "    {} {}", column.name, column.data_type),
@@ -130,12 +152,12 @@ pub fn describe(out: &mut String, name: &str, database: &dyn Database) {
             let _ = writeln!(out, "    PRIMARY KEY ({})", table.primary_keys.join(", "));
         }
     }
-    for (schema, rpc_name, rpc) in database.rpcs() {
+    for rpc in database.rpcs() {
         let params = rpc.params.iter().map(|param| match &param.default {
             Some(default) => format!("{} {} = {default}", param.name, param.type_name),
             None => format!("{} {}", param.name, param.type_name),
         });
-        let _ = writeln!(out, "  {schema}.{rpc_name}({})", params.collect::<Vec<_>>().join(", "));
+        let _ = writeln!(out, "  {}.{}({})", rpc.schema, rpc.name, params.collect::<Vec<_>>().join(", "));
     }
     for unservable in database.unservable() {
         let _ = writeln!(out, "  {}.{} cannot be served: {}", unservable.schema, unservable.name, unservable.why);
@@ -143,7 +165,7 @@ pub fn describe(out: &mut String, name: &str, database: &dyn Database) {
 }
 
 /// Of what `name` served `before`, and what it does `now`.
-fn log_changes(name: &str, before: &dyn Database, now: &dyn Database, problems: &Problems) {
+fn log_changes(name: &str, before: &dyn Provider, now: &dyn Provider, problems: &Problems) {
     let of = |schema: &str, table: &str| format!("{schema}.{table}");
     let broken: Vec<String> = now.unservable().iter().map(|b| of(&b.schema, &b.name)).collect();
     for (of, why) in problems {
@@ -152,7 +174,8 @@ fn log_changes(name: &str, before: &dyn Database, now: &dyn Database, problems: 
             false => warn!("{name}: not serving {of}: {why}"),
         }
     }
-    for table in before.tables().iter().filter(|t| now.table(&t.schema, &t.name).is_none()) {
+    let tables = now.tables();
+    for table in before.tables().iter().filter(|t| table_of(&tables, &t.schema, &t.name).is_none()) {
         let of = of(&table.schema, &table.name);
         if !problems.iter().any(|(named, _)| *named == of) {
             warn!("{name}: not serving {of}: it is gone");
@@ -160,45 +183,52 @@ fn log_changes(name: &str, before: &dyn Database, now: &dyn Database, problems: 
     }
 }
 
-/// `knows_clients`: whether a client has a context for `$name` in a grant to read.
-fn governed(base: &Arc<dyn Database>, grants: &[GrantSpec], knows_clients: bool) -> Result<Arc<dyn Database>, String> {
-    let governed = Governed::new(Arc::clone(base), grants.to_vec())?;
+fn table_of<'a>(tables: &'a [Table], schema: &str, name: &str) -> Option<&'a Table> {
+    tables.iter().find(|table| table.schema == schema && table.name == name)
+}
+
+/// Gives `provider` its grants. `knows_clients`: whether a client has a context for `$name` in a grant to read.
+async fn govern(provider: &Arc<dyn Provider>, grants: &[GrantSpec], knows_clients: bool) -> Result<(), String> {
+    let problems = provider.set_grants(grants.to_vec()).await.map_err(|e| e.to_string())?;
+    if !problems.is_empty() {
+        return Err(told(&problems));
+    }
     if !knows_clients {
-        governed
+        provider
             .bind(&Context::default())
             .map_err(|e| format!("{}: only clients that sign in by OIDC have values", e.logged))?;
     }
-    if governed.tables().is_empty() && governed.rpcs().is_empty() {
+    if provider.tables().is_empty() && provider.rpcs().is_empty() {
         return Err("nothing of it is granted, or there is nothing in it".to_owned());
     }
-    Ok(Arc::new(governed))
+    Ok(())
 }
 
 /// The columns that `docs` has and its tables do not. A table that is not there is for its grant to tell of.
-fn misdocumented(database: &Arc<dyn Database>, docs: &Docs) -> Vec<String> {
+fn misdocumented(database: &Arc<dyn Provider>, docs: &Docs) -> Vec<String> {
     let mut wrong = Vec::new();
+    let tables = database.tables();
     for (of, docs) in docs.tables.iter().filter(|(_, docs)| !docs.columns.is_empty()) {
-        let table = split_name(of).ok().and_then(|(schema, table)| database.table(&schema, &table));
+        let table = split_name(of).ok().and_then(|(schema, table)| table_of(&tables, &schema, &table));
         let Some(table) = table else {
             continue;
         };
-        let unknown = docs.columns.keys().filter(|column| table.columns.get(column).is_none());
+        let unknown = docs.columns.keys().filter(|column| table.columns.field_with_name(column).is_err());
         wrong.extend(unknown.map(|column| format!("{of} has no column {column:?} to document")));
     }
     wrong
 }
 
-fn documented(base: &Arc<dyn Database>, docs: &Docs) -> Result<(), String> {
+fn documented(base: &Arc<dyn Provider>, docs: &Docs) -> Result<(), String> {
     let wrong = misdocumented(base, docs);
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
 }
 
 struct Opened {
-    /// What the source has, before its grants.
-    base: Arc<dyn Database>,
+    /// With its grants.
+    database: Arc<dyn Provider>,
     watch: Box<dyn Watch>,
     outage: Reached,
-    database: Arc<dyn Database>,
 }
 
 async fn open_governed(
@@ -207,10 +237,10 @@ async fn open_governed(
     shared: Option<Shared>,
     knows_clients: bool,
 ) -> Result<Opened, String> {
-    let kinds::Opened { database: base, watch, outage } = open(name, &*catalog.connection, shared).await?;
-    let database = governed(&base, &catalog.grants, knows_clients)?;
-    documented(&base, &catalog.docs)?;
-    Ok(Opened { base, watch, outage, database })
+    let kinds::Opened { database, watch, outage } = open(name, &*catalog.connection, shared).await?;
+    govern(&database, &catalog.grants, knows_clients).await?;
+    documented(&database, &catalog.docs)?;
+    Ok(Opened { database, watch, outage })
 }
 
 /// What a `Config` says to serve, open.
@@ -244,11 +274,8 @@ pub async fn open_all(config: Config, knows_clients: bool) -> Result<AllOpened, 
 }
 
 struct State {
-    grants: Vec<GrantSpec>,
     docs: Docs,
-    base: Arc<dyn Database>,
-    /// `base`, under its grants.
-    database: Arc<dyn Database>,
+    database: Arc<dyn Provider>,
 }
 
 struct One {
@@ -261,29 +288,26 @@ struct One {
 }
 
 impl One {
-    fn publish(&self, state: &mut State, base: Arc<dyn Database>, database: Arc<dyn Database>) {
-        (state.base, state.database) = (base, Arc::clone(&database));
+    fn publish(&self, state: &mut State, database: Arc<dyn Provider>) {
+        state.database = Arc::clone(&database);
         self.served.replace(&self.name, database).expect("a catalog is served until the server stops");
     }
 
     /// `failed`: it is not served now, and is served again even if its schema is as it was.
     async fn refresh(&self, failed: bool) -> Result<(), String> {
         let mut state = self.state.lock().await;
-        match state.base.reopened().await? {
-            Some((base, mut problems)) => {
-                let before = Arc::clone(&state.database);
-                let (governed, unfit) = Governed::of_those_that_fit(&base, state.grants.clone(), Some(&*before));
-                problems.extend(unfit);
-                log_changes(&self.name, &*before, &governed, &problems);
-                for wrong in misdocumented(&base, &state.docs) {
+        match state.database.reopened().await.map_err(|e| e.to_string())? {
+            Some((now, problems)) => {
+                log_changes(&self.name, &*state.database, &*now, &problems);
+                for wrong in misdocumented(&now, &state.docs) {
                     warn!("{}: {wrong}", self.name);
                 }
-                self.publish(&mut state, base, Arc::new(governed));
+                self.publish(&mut state, now);
                 info!("{}: its schema was read again", self.name);
             }
             None if failed => {
-                let (base, database) = (Arc::clone(&state.base), Arc::clone(&state.database));
-                self.publish(&mut state, base, database);
+                let database = Arc::clone(&state.database);
+                self.publish(&mut state, database);
             }
             None => {}
         }
@@ -417,10 +441,10 @@ fn serve(
     catalog: Catalog,
     opened: Opened,
 ) -> Result<Running, String> {
-    let Opened { base, watch, outage, database } = opened;
+    let Opened { database, watch, outage } = opened;
     let entry = served.add(name, Vec::new()).map_err(|e| e.to_string())?;
     served.finish_opening(name, &entry, Arc::clone(&database));
-    let state = State { grants: catalog.grants, docs: catalog.docs, base, database };
+    let state = State { docs: catalog.docs, database };
     let one = Arc::new(One {
         name: name.to_owned(),
         served: Arc::clone(served),
@@ -436,15 +460,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
-    use datafusion::error::DataFusionError;
-    use datafusion::logical_expr::LogicalPlan;
-    use n6k_fusion_core::database::{Commits, TableInfo};
-    use n6k_fusion_core::transaction::Transaction;
-    use n6k_fusion_core::write::{Output, Plan};
     use n6k_fusion_crossing::frame::OP_CATALOG_INVALIDATED;
-    use n6k_fusion_provider_n6k::{Dial, Listener, N6kDatabase, Remote, Wire};
+    use n6k_fusion_protocol::provider::{
+        Commits, Error, RpcSignature, Supported, Supports, Transaction, Unbound, Unservable,
+    };
+    use n6k_fusion_provider_n6k::{Dial, Listener, N6kProvider, Remote, Wire};
+    use n6k_fusion_scan::Scanned;
     use n6k_fusion_testing::client::Client;
-    use n6k_fusion_testing::memory::Memory;
+    use n6k_fusion_testing::memory::{Memory, holding};
     use n6k_fusion_testing::plans::all_of;
     use n6k_fusion_testing::{run, serving};
 
@@ -454,40 +477,52 @@ mod tests {
     use crate::kinds::files::Files;
     use crate::kinds::n6k::N6kWatch;
 
-    /// `Memory`, whose schema cannot be read again while `fails`.
+    /// A provider whose schema cannot be read again while `fails`.
     struct Flaky {
-        inner: Arc<dyn Database>,
+        inner: Arc<dyn Provider>,
         fails: Arc<AtomicBool>,
     }
 
     #[async_trait]
-    impl Database for Flaky {
-        fn tables(&self) -> Vec<TableInfo> {
+    impl Provider for Flaky {
+        fn tables(&self) -> Vec<Table> {
             self.inner.tables()
         }
 
-        fn can_run(&self, read: &LogicalPlan) -> bool {
-            self.inner.can_run(read)
+        fn unservable(&self) -> Vec<Unservable> {
+            self.inner.unservable()
+        }
+
+        async fn set_grants(&self, grants: Vec<GrantSpec>) -> Result<Problems, Error> {
+            self.inner.set_grants(grants).await
+        }
+
+        fn rpcs(&self) -> Vec<RpcSignature> {
+            self.inner.rpcs()
+        }
+
+        fn supports(&self, asked: &Supports) -> Supported {
+            self.inner.supports(asked)
         }
 
         fn commits(&self) -> Commits {
             self.inner.commits()
         }
 
-        async fn begin(&self, single_read: bool) -> Result<Arc<dyn Transaction>, DataFusionError> {
-            self.inner.begin(single_read).await
+        fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
+            self.inner.bind(context)
         }
 
-        async fn execute(&self, transaction: Arc<dyn Transaction>, plan: Plan) -> Result<Output, DataFusionError> {
-            self.inner.execute(transaction, plan).await
-        }
-
-        async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
+        async fn reopened(&self) -> Result<Option<(Arc<dyn Provider>, Problems)>, Error> {
             if self.fails.load(Ordering::SeqCst) {
-                Err("permission denied for pg_catalog".to_owned())
+                Err(Error::invalid("permission denied for pg_catalog"))
             } else {
                 Ok(None)
             }
+        }
+
+        async fn begin(&self, single_read: bool) -> Result<Box<dyn Transaction>, Error> {
+            self.inner.begin(single_read).await
         }
     }
 
@@ -507,12 +542,12 @@ mod tests {
     fn a_schema_that_cannot_be_read_again_is_not_served_until_it_can() {
         run(async {
             let fails = Arc::new(AtomicBool::new(false));
-            let flaky = Flaky { inner: Arc::new(Memory::new(&[])), fails: Arc::clone(&fails) };
-            let base: Arc<dyn Database> = Arc::new(flaky);
+            let inner = Arc::new(Scanned::new(Arc::new(Memory::new(&[]))));
+            let database: Arc<dyn Provider> = Arc::new(Flaky { inner, fails: Arc::clone(&fails) });
             let catalog = catalog();
-            let database = governed(&base, &catalog.grants, false).unwrap();
+            govern(&database, &catalog.grants, false).await.unwrap();
             let watch = Box::new(Polled(Duration::from_millis(10)));
-            let opened = Opened { base, watch, outage: None, database };
+            let opened = Opened { database, watch, outage: None };
             let served = serving([]);
             let (failures, _failed) = unbounded_channel();
             let _running = serve(&served, &failures, "shop", catalog, opened).unwrap();
@@ -547,7 +582,7 @@ mod tests {
             let (outbound, mut later) = unbounded_channel();
             let mut connection = n6k_fusion_crossing::connection::Connection::new(
                 Arc::clone(&self.0),
-                Context::default(),
+                Arc::default(),
                 tokio::runtime::Handle::current(),
                 outbound,
             );
@@ -573,18 +608,18 @@ mod tests {
     fn what_listens_for_changes_is_started_again() {
         run(async {
             let refuses = Arc::new(AtomicBool::new(false));
-            let upstream = serving([("lake", Arc::new(Memory::new(&[])) as Arc<dyn Database>)]);
+            let upstream = serving([("lake", holding(&[]))]);
             let remote = Remote::new(Here(upstream, Arc::clone(&refuses)), "");
             let listener = Arc::new(Listener::new(&remote));
             listener.add("lake").await.unwrap();
-            let database = N6kDatabase::open(&remote, "lake").await.unwrap();
+            let database = N6kProvider::open(&remote, "lake").await.unwrap();
             let outage = Some(database.outage());
-            let base: Arc<dyn Database> = Arc::new(database);
+            let database: Arc<dyn Provider> = Arc::new(database);
             let catalog = catalog();
-            let database = governed(&base, &catalog.grants, false).unwrap();
+            govern(&database, &catalog.grants, false).await.unwrap();
             let watch =
                 Box::new(N6kWatch { remote, catalog: "lake".to_owned(), listener: Some(Arc::clone(&listener)) });
-            let opened = Opened { base, watch, outage, database };
+            let opened = Opened { database, watch, outage };
             let served = serving([]);
             let (failures, _failed) = unbounded_channel();
             let _running = serve(&served, &failures, "shop", catalog, opened).unwrap();

@@ -1,7 +1,6 @@
 //! `OPEN`: the databases a connection has, and those it waits for.
 
-use n6k_fusion_core::database::Unbound;
-use n6k_fusion_core::grants::warn_aside;
+use n6k_fusion_protocol::provider::Unbound;
 
 use super::*;
 
@@ -117,7 +116,7 @@ fn open_err(ns: i64, exception_type: &str, message: &str) -> Vec<u8> {
     )
 }
 
-pub(super) fn bound(source: &Arc<dyn Database>, context: &Context) -> Result<Arc<dyn Database>, Unbound> {
+pub(super) fn bound(source: &Arc<dyn Provider>, context: &Context) -> Result<Arc<dyn Provider>, Unbound> {
     Ok(source.bind(context)?.unwrap_or_else(|| Arc::clone(source)))
 }
 

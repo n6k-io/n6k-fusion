@@ -2,16 +2,18 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
-use n6k_fusion_core::database::{Database, TableInfo};
-use n6k_fusion_core::store::{ScannedRows, Store};
-use n6k_fusion_core::write::Rows;
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
+use n6k_fusion_protocol::provider;
+use n6k_fusion_scan::hint::FilterHint;
+use n6k_fusion_scan::{Rows, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Memory, Row, SECRET, batch, row};
 
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction, select};
-use crate::scan::{FilterHint, ScanDatabase, ScanTable, Scanner, Writes};
+use crate::scan::{ScanDatabase, ScanTable, Scanner, Writes};
+
+const VERBS: &[&str] = &["select", "insert", "update", "delete"];
 
 fn hidden() -> RecordBatch {
     batch(&[row(1, SECRET, 1.0, "x")])
@@ -36,10 +38,12 @@ impl TableFunction for Hidden {
 struct Functions(Arc<Memory>, Arc<FunctionDatabase>);
 
 impl Provider for Functions {
+    const VERBS: &[&str] = VERBS;
+
     async fn make(rows: &[Row]) -> Self {
         let held = Arc::new(Memory::new(rows));
         let database = FunctionDatabase::default();
-        for TableInfo { name, columns, primary_keys, .. } in Store::tables(&*held) {
+        for SourceTable { name, columns, primary_keys, .. } in held.tables() {
             let function: Arc<dyn TableFunction> =
                 if name == "items" { Arc::new(Held(Arc::clone(&held))) } else { Arc::new(Hidden) };
             let table = FunctionTable {
@@ -56,8 +60,8 @@ impl Provider for Functions {
         Self(held, Arc::new(database))
     }
 
-    fn database(&self) -> Arc<dyn Database> {
-        Arc::clone(&self.1) as _
+    fn provider(&self) -> Arc<dyn provider::Provider> {
+        Arc::new(n6k_fusion_scan::Scanned::new(Arc::clone(&self.1) as _))
     }
 
     async fn stored(&self) -> Vec<Row> {
@@ -100,9 +104,11 @@ impl Scanner for Held {
 struct Scanned(Arc<Memory>, Arc<ScanDatabase>);
 
 impl Provider for Scanned {
+    const VERBS: &[&str] = VERBS;
+
     async fn make(rows: &[Row]) -> Self {
         let held = Arc::new(Memory::new(rows));
-        let tables = Store::tables(&*held).into_iter().map(|t| ScanTable {
+        let tables = held.tables().into_iter().map(|t| ScanTable {
             schema: t.schema,
             name: t.name,
             columns: t.columns,
@@ -113,8 +119,8 @@ impl Provider for Scanned {
         Self(held, Arc::new(database))
     }
 
-    fn database(&self) -> Arc<dyn Database> {
-        Arc::clone(&self.1) as _
+    fn provider(&self) -> Arc<dyn provider::Provider> {
+        Arc::new(n6k_fusion_scan::Scanned::new(Arc::clone(&self.1) as _))
     }
 
     async fn stored(&self) -> Vec<Row> {

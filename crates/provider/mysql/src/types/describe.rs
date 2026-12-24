@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use mysql_async::Conn;
 use mysql_async::prelude::Queryable;
-use n6k_fusion_core::types::{self, Columns, Type};
+use n6k_fusion_common::types::{self, Columns, Type};
 use n6k_fusion_sql::Served;
 
 use super::of_mysql;
@@ -28,16 +28,8 @@ impl Served for Column {
         &self.name
     }
 
-    fn data_type(&self) -> &Type {
-        &self.data_type
-    }
-
     fn is_supported(&self) -> bool {
         self.is_supported
-    }
-
-    fn is_cast(&self) -> bool {
-        false
     }
 }
 

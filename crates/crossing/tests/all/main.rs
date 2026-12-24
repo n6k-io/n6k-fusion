@@ -1,16 +1,12 @@
-//! One program: each links all of DataFusion.
-
 mod catalogs;
 mod contract;
 mod events;
-mod grants;
+mod fixtures;
 mod hostile;
 mod links;
 mod memory;
-mod nested;
+mod merge;
 mod opening;
-mod provided;
-mod scan_only_database;
 mod security;
 mod single;
 mod types;

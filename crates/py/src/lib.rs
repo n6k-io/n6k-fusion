@@ -1,35 +1,32 @@
-use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{Database, Problems};
-use n6k_fusion_core::datafusion_common::ScalarValue;
-use n6k_fusion_core::grants::{GrantSpec, Include, VerbSpec};
-use n6k_fusion_core::memory::ServerMemory;
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_core::probe::{Failed, Found};
-use n6k_fusion_core::types::Columns;
+use n6k_fusion_common::context::{Context, Include};
+use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::probe::{Failed, Found};
+use n6k_fusion_common::types::Columns;
 use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
-use n6k_fusion_crossing::provided::{ProblemsByServedName, Provided};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
-use n6k_fusion_host_sql::{Local, Ran};
-use n6k_fusion_provider_duckdb::{DuckDb, DuckDbDatabase, Settings as DuckDbSettings};
+use n6k_fusion_host_sql::{Local, Ran, Rows};
+use n6k_fusion_protocol::provider::{GrantSpec, Problems, Provider, VerbSpec};
+use n6k_fusion_provider_duckdb::{DuckDb, DuckDbProvider, Settings as DuckDbSettings};
 use n6k_fusion_provider_files::probe as files_probe;
-use n6k_fusion_provider_files::{DropboxSettings, FilesDatabase, S3Settings, Settings, TableSpec};
+use n6k_fusion_provider_files::{DropboxSettings, FilesProvider, S3Settings, Settings, TableSpec};
 use n6k_fusion_provider_n6k::probe as n6k_probe;
-use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
-use n6k_fusion_provider_postgres::PostgresDatabase;
+use n6k_fusion_provider_n6k::{Listener, N6kProvider, Remote, WebSocket};
+use n6k_fusion_provider_narrowed::Narrowed;
+use n6k_fusion_provider_postgres::PostgresProvider;
 use n6k_fusion_provider_postgres::probe as postgres_probe;
-use n6k_fusion_provider_python::{
-    PyFunctionDatabase, PyLoaded, PyRows, PySchema, Session, scalar_to_python, scan_database,
-};
+use n6k_fusion_provider_python::{PyFunctionDatabase, PyLoaded, PyRows, PySchema, Session, scan_database, to_python};
+use n6k_fusion_scan::Scanned;
+use n6k_fusion_scan::grants::Include as Condition;
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
@@ -37,19 +34,19 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
 
 /// A context value from the host: `str`, `int`, `float`, `bool` or `None`.
-fn scalar_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
+fn value_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<rmpv::Value> {
     if value.is_none() {
-        Ok(ScalarValue::Null)
+        Ok(rmpv::Value::Nil)
     } else if let Ok(v) = value.cast::<PyBool>() {
-        Ok(ScalarValue::Boolean(Some(v.is_true())))
+        Ok(rmpv::Value::Boolean(v.is_true()))
     } else if value.is_instance_of::<PyInt>() {
         let fits = value.extract::<i64>();
         let fits = fits.map_err(|_| PyValueError::new_err(format!("context value {name:?} does not fit in 64 bits")));
-        Ok(ScalarValue::Int64(Some(fits?)))
+        Ok(rmpv::Value::from(fits?))
     } else if value.is_instance_of::<PyFloat>() {
-        Ok(ScalarValue::Float64(Some(value.extract()?)))
+        Ok(rmpv::Value::F64(value.extract()?))
     } else if value.is_instance_of::<PyString>() {
-        Ok(ScalarValue::Utf8(Some(value.extract()?)))
+        Ok(rmpv::Value::from(value.extract::<String>()?))
     } else {
         Err(PyValueError::new_err(format!(
             "context value {name:?} must be str, int, float, bool or None, not {}",
@@ -61,7 +58,7 @@ fn scalar_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ScalarVa
 fn event_to_python<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, PyDict>> {
     let context = PyDict::new(py);
     for (name, value) in event.context.iter() {
-        context.set_item(name, scalar_to_python(py, value)?)?;
+        context.set_item(name, to_python(py, value)?)?;
     }
     let fields = PyDict::new(py);
     let kind = match event.kind {
@@ -93,17 +90,31 @@ fn event_to_python<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, P
 /// What each entry is of, `(schema, name)` or `None` for all, and its `(verb, filter or None, check or None)`s.
 type Grants = Vec<(Option<(String, String)>, Vec<(String, Option<String>, Option<String>)>)>;
 
-type DescribedTable = (String, String, bool, Vec<(String, String)>);
+type DescribedTable = (String, String, Vec<(String, String)>);
 type DescribedRpc = (String, String, Vec<String>);
 
-#[pyclass(name = "Database", frozen)]
-struct PyDatabase {
-    inner: Arc<dyn Database>,
+/// A provider, which holds its grants: nothing of it is granted until `set_grants`.
+#[pyclass(name = "Provider", frozen)]
+struct PyProvider {
+    inner: Arc<dyn Provider>,
+    /// Where it is files, which a table can be added to.
+    files: Option<Arc<FilesProvider>>,
+    /// Where it is of a `Source`, which can be granted in place of another.
+    scanned: Option<Scanned>,
 }
 
-impl PyDatabase {
-    fn of(database: impl Database) -> Self {
-        Self { inner: Arc::new(database) }
+impl PyProvider {
+    fn of(provider: impl Provider + 'static) -> Self {
+        Self { inner: Arc::new(provider), files: None, scanned: None }
+    }
+
+    fn of_files(files: FilesProvider) -> Self {
+        let files = Arc::new(files);
+        Self { inner: Arc::clone(&files) as _, files: Some(files), scanned: None }
+    }
+
+    fn of_scanned(scanned: Scanned) -> Self {
+        Self { inner: Arc::new(scanned.clone()), files: None, scanned: Some(scanned) }
     }
 }
 
@@ -128,36 +139,6 @@ fn block_on_open<T: Send>(py: Python<'_>, work: impl Future<Output = Result<T, S
     py.detach(|| runtime.block_on(work)).map_err(PyValueError::new_err)
 }
 
-#[pymethods]
-impl PyDatabase {
-    /// It as it is now, and what of it cannot be served: `(schema.name, why)`s.
-    fn reopened(&self, py: Python<'_>) -> PyResult<(Self, Problems)> {
-        let again = block_on_open(py, self.inner.reopened())?;
-        let (inner, problems) = again.unwrap_or_else(|| (Arc::clone(&self.inner), Problems::new()));
-        Ok((Self { inner }, problems))
-    }
-
-    /// One of `open_files`, with one table more.
-    fn with_file(&self, py: Python<'_>, table: FileTable) -> PyResult<Self> {
-        let files: Arc<dyn Any + Send + Sync> = Arc::clone(&self.inner) as _;
-        let files = files.downcast::<FilesDatabase>().map_err(|_| PyValueError::new_err("not a database of files"))?;
-        let table = table_spec(table)?;
-        block_on_open(py, files.with_table(table)).map(Self::of)
-    }
-
-    /// Its tables, `(schema, name, is a view, [(column, SQL type)])`s, and its RPCs, `(schema, name, parameters)`s.
-    fn described(&self) -> (Vec<DescribedTable>, Vec<DescribedRpc>) {
-        let tables = self.inner.tables().into_iter().map(|table| {
-            let columns = table.columns.iter().map(|c| (c.name.clone(), c.data_type.to_string()));
-            let is_view = self.inner.view(&table.schema, &table.name).is_some();
-            (table.schema, table.name, is_view, columns.collect())
-        });
-        let rpcs = self.inner.rpcs().into_iter();
-        let rpcs = rpcs.map(|(schema, name, rpc)| (schema, name, rpc.params.iter().map(|p| p.name.clone()).collect()));
-        (tables.collect(), rpcs.collect())
-    }
-}
-
 fn specs(grants: Grants) -> Vec<GrantSpec> {
     let spec = |(on, verbs): (_, Vec<_>)| {
         let verbs = verbs.into_iter().map(|(verb, filter, check)| VerbSpec { verb, filter, check });
@@ -166,119 +147,79 @@ fn specs(grants: Grants) -> Vec<GrantSpec> {
     grants.into_iter().map(spec).collect()
 }
 
-/// What servers serve of a provider. Each change is of all of them, or an error and of none.
-#[pyclass(name = "Provided", frozen)]
-struct PyProvided(Provided);
+#[pymethods]
+impl PyProvider {
+    /// It as it is now, with its grants, and what of them no longer fits: `(schema.name, why)`s.
+    fn reopened(&self, py: Python<'_>) -> PyResult<(Self, Problems)> {
+        if let Some(files) = self.files.clone() {
+            let (now, problems) = block_on_open(py, async move { files.refreshed().await.map_err(|e| e.message) })?;
+            return Ok((Self::of_files(now), problems));
+        }
+        let inner = Arc::clone(&self.inner);
+        let again = block_on_open(py, async move { inner.reopened().await.map_err(|e| e.message) })?;
+        let Some((inner, problems)) = again else {
+            let same = Self { inner: Arc::clone(&self.inner), files: None, scanned: self.scanned.clone() };
+            return Ok((same, Problems::new()));
+        };
+        Ok((Self { inner, files: None, scanned: None }, problems))
+    }
+
+    /// Of `open_files`: with one table more, and the grants of this.
+    fn with_file(&self, py: Python<'_>, table: FileTable) -> PyResult<Self> {
+        let files = self.files.as_ref().ok_or_else(|| PyValueError::new_err("not a provider of files"))?;
+        let table = table_spec(table)?;
+        block_on_open(py, files.with_table(table)).map(Self::of_files)
+    }
+
+    /// Replaces its grants; what of them does not fit, `(schema.name, why)`s. `before`: what this is served in place of,
+    /// whose tables clients know.
+    #[pyo3(signature = (grants, before = None))]
+    fn set_grants(&self, py: Python<'_>, grants: Grants, before: Option<&PyProvider>) -> PyResult<Problems> {
+        let grants = specs(grants);
+        if let (Some(scanned), Some(before)) = (&self.scanned, before) {
+            return Ok(scanned.set_grants_after(grants, &before.inner.tables()));
+        }
+        let inner = Arc::clone(&self.inner);
+        block_on_open(py, async move { inner.set_grants(grants).await.map_err(|e| e.message) })
+    }
+
+    /// What is granted of it that cannot be served, as `schema.name`.
+    fn unservable(&self) -> Vec<String> {
+        self.inner.unservable().into_iter().map(|of| format!("{}.{}", of.schema, of.name)).collect()
+    }
+
+    /// What is granted of it: its tables, `(schema, name, [(column, SQL type)])`s, and its RPCs, `(schema, name,
+    /// parameters)`s.
+    fn described(&self) -> (Vec<DescribedTable>, Vec<DescribedRpc>) {
+        let tables = self.inner.tables().into_iter().map(|table| {
+            let columns = Columns::of_table(&table.columns);
+            let columns = columns.iter().map(|c| (c.name.clone(), c.data_type.to_string()));
+            (table.schema, table.name, columns.collect())
+        });
+        let rpcs = self.inner.rpcs().into_iter();
+        let rpcs = rpcs.map(|rpc| (rpc.schema, rpc.name, rpc.params.iter().map(|p| p.name.clone()).collect()));
+        (tables.collect(), rpcs.collect())
+    }
+}
+
+/// What a provider serves, under grants of its own, for another server to serve.
+#[pyclass(name = "Served", frozen)]
+struct PyServedAgain(Arc<Narrowed>);
 
 #[pymethods]
-impl PyProvided {
+impl PyServedAgain {
     #[new]
-    fn new(grants: Grants, passes: bool) -> Self {
-        Self(Provided::new(specs(grants), passes))
+    fn new(source: &PyProvider) -> Self {
+        Self(Arc::new(Narrowed::new(Arc::clone(&source.inner))))
     }
 
-    /// What a server serves of this as `entry`, for other servers to serve.
-    fn served_from(&self, entry: &PyEntry) -> Self {
-        Self(self.0.served_from(&entry.0))
+    /// Over `source` from now on, under its grants; what of them no longer fits.
+    fn serve(&self, source: &PyProvider) -> Problems {
+        self.0.serve(Arc::clone(&source.inner))
     }
 
-    /// Its database, while a server serves it.
-    fn database(&self, py: Python<'_>) -> Option<PyDatabase> {
-        py.detach(|| self.0.database()).map(|inner| PyDatabase { inner })
-    }
-
-    /// Of one made by `served_from`: what that server serves; `None` once it does not.
-    fn source(&self, py: Python<'_>) -> Option<PyDatabase> {
-        py.detach(|| self.0.source()).map(|inner| PyDatabase { inner })
-    }
-
-    /// Why it can not be served.
-    fn failure(&self, py: Python<'_>) -> Option<String> {
-        py.detach(|| self.0.failure())
-    }
-
-    /// `database` with the views of this, and what of those does not fit it: `(schema.name, why)`s.
-    fn viewed(&self, py: Python<'_>, database: &PyDatabase) -> PyResult<(PyDatabase, Problems)> {
-        let viewed = py.detach(|| self.0.viewed(&database.inner));
-        viewed.map(|(inner, problems)| (PyDatabase { inner }, problems)).map_err(PyValueError::new_err)
-    }
-
-    /// Opens `entry`, which `server` lists as `name`, with `database`. `False` if it has been removed.
-    fn serve(
-        &self,
-        py: Python<'_>,
-        server: &PyServer,
-        name: &str,
-        entry: &PyEntry,
-        database: &PyDatabase,
-    ) -> PyResult<bool> {
-        let (served, entry, database) = (&server.served, &entry.0, Arc::clone(&database.inner));
-        py.detach(|| self.0.serve(served, name, entry, database)).map_err(PyValueError::new_err)
-    }
-
-    /// Stops `server` serving this as `name`, and whatever serves that again. The server's id and the name of each.
-    fn remove(&self, py: Python<'_>, server: &PyServer, name: &str) -> PyResult<Vec<(u64, String)>> {
-        let served = &server.served;
-        py.detach(|| self.0.remove(served, name)).map_err(|e| PyValueError::new_err(e.to_string()))
-    }
-
-    /// Refuses every client's statements on it with `why`, until it is replaced.
-    fn fail(&self, py: Python<'_>, why: String) {
-        py.detach(|| self.0.fail(why));
-    }
-
-    /// Serves `database` wherever this is served. What of it is then not served, by name.
-    fn replace(&self, py: Python<'_>, database: &PyDatabase) -> PyResult<ProblemsByServedName> {
-        py.detach(|| self.0.replace(&database.inner)).map_err(PyValueError::new_err)
-    }
-
-    #[pyo3(signature = (grants, database))]
-    fn set_grants(
-        &self,
-        py: Python<'_>,
-        grants: Grants,
-        database: Option<&PyDatabase>,
-    ) -> PyResult<ProblemsByServedName> {
-        let (grants, database) = (specs(grants), database.map(|d| &d.inner));
-        py.detach(|| self.0.set_grants(grants, database)).map_err(PyValueError::new_err)
-    }
-
-    /// With `grants` too, those of `added`, which `database` now has.
-    #[pyo3(signature = (grants, database, added))]
-    fn add_grants(&self, py: Python<'_>, grants: Grants, database: Option<&PyDatabase>, added: &str) -> PyResult<()> {
-        let (grants, database) = (specs(grants), database.map(|d| &d.inner));
-        py.detach(|| self.0.add_grants(grants, database, added)).map_err(PyValueError::new_err)
-    }
-
-    /// What is then not served, by name.
-    #[pyo3(signature = (schema, name, grants, is_rpc_too, database, replaced))]
-    #[allow(clippy::too_many_arguments)]
-    fn replace_table(
-        &self,
-        py: Python<'_>,
-        schema: &str,
-        name: &str,
-        grants: Option<Grants>,
-        is_rpc_too: bool,
-        database: Option<&PyDatabase>,
-        replaced: Option<&str>,
-    ) -> PyResult<ProblemsByServedName> {
-        let (grants, database) = (grants.map(specs), database.map(|d| &d.inner));
-        py.detach(|| self.0.replace_table((schema, name), grants, is_rpc_too, database, replaced))
-            .map_err(PyValueError::new_err)
-    }
-
-    /// `view`: `(schema, name, SQL)`.
-    #[pyo3(signature = (view, grants, database))]
-    fn add_view(
-        &self,
-        py: Python<'_>,
-        view: (String, String, String),
-        grants: Option<Grants>,
-        database: Option<&PyDatabase>,
-    ) -> PyResult<()> {
-        let (grants, database) = (grants.map(specs), database.map(|d| &d.inner));
-        py.detach(|| self.0.add_view(view, grants, database)).map_err(PyValueError::new_err)
+    fn provider(&self) -> PyProvider {
+        PyProvider { inner: Arc::clone(&self.0) as _, files: None, scanned: None }
     }
 }
 
@@ -290,9 +231,9 @@ fn open_postgres(
     params: HashMap<String, String>,
     tables: Option<Vec<(String, String)>>,
     block_networks: Vec<String>,
-) -> PyResult<PyDatabase> {
+) -> PyResult<PyProvider> {
     let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
-    block_on_open(py, async move { PostgresDatabase::connect(params, tables, &block).await }).map(PyDatabase::of)
+    block_on_open(py, async move { PostgresProvider::connect(params, tables, &block).await }).map(PyProvider::of)
 }
 
 /// `(kind, why)` where it cannot be connected to, as `open_postgres` would.
@@ -344,8 +285,8 @@ impl PyDuckDb {
 
     /// `catalog`: one attached to it; `None` for the database itself.
     #[pyo3(signature = (catalog))]
-    fn open(&self, py: Python<'_>, catalog: Option<String>) -> PyResult<PyDatabase> {
-        block_on_open(py, DuckDbDatabase::open(Arc::clone(&self.0), catalog)).map(PyDatabase::of)
+    fn open(&self, py: Python<'_>, catalog: Option<String>) -> PyResult<PyProvider> {
+        block_on_open(py, DuckDbProvider::open(Arc::clone(&self.0), catalog)).map(PyProvider::of)
     }
 
     #[pyo3(signature = (catalog))]
@@ -393,12 +334,12 @@ impl PyRemote {
     }
 
     /// From now on `next_change` tells of it.
-    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<PyDatabase> {
+    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<PyProvider> {
         let opened = block_on_open(py, async {
             self.listener.add(catalog).await.map_err(|e| e.to_string())?;
-            N6kDatabase::open(&self.remote, catalog).await.map_err(|e| e.to_string())
+            N6kProvider::open(&self.remote, catalog).await.map_err(|e| e.to_string())
         });
-        opened.map(PyDatabase::of)
+        opened.map(PyProvider::of)
     }
 
     fn check(&self, py: Python<'_>, catalog: String) -> Option<(String, String)> {
@@ -452,10 +393,10 @@ fn open_files(
     block_local_files: bool,
     block_networks: Vec<String>,
     env: Option<HashMap<String, String>>,
-) -> PyResult<PyDatabase> {
+) -> PyResult<PyProvider> {
     let tables = tables.into_iter().map(table_spec).collect::<PyResult<_>>()?;
     let settings = files_settings(s3, dropbox, block_local_files, block_networks, env)?;
-    block_on_open(py, FilesDatabase::open(settings, tables)).map(PyDatabase::of)
+    block_on_open(py, FilesProvider::open(settings, tables)).map(PyProvider::of_files)
 }
 
 /// `(kind, why)` where a file of one of `paths` cannot be reached, with `open_files`'s settings.
@@ -521,21 +462,21 @@ fn open_scanning(
     update: Option<Py<PyAny>>,
     delete: Option<Py<PyAny>>,
     merge: Option<Py<PyAny>>,
-) -> PyDatabase {
-    PyDatabase::of(scan_database(tables, scan, insert, update, delete, merge))
+) -> PyProvider {
+    PyProvider::of_scanned(Scanned::new(Arc::new(scan_database(tables, scan, insert, update, delete, merge))))
 }
 
 /// The tables and RPCs there are in it, and those added to it later.
 #[pyfunction]
-fn open_functions(functions: &PyFunctionDatabase) -> PyDatabase {
-    PyDatabase { inner: Arc::clone(&functions.inner) as _ }
+fn open_functions(functions: &PyFunctionDatabase) -> PyProvider {
+    PyProvider::of_scanned(Scanned::new(Arc::clone(&functions.inner) as _))
 }
 
 /// What a `Server` lists under a name.
 #[pyclass(name = "Entry", frozen)]
 struct PyEntry(Arc<ServedDatabase>);
 
-#[pyclass(name = "Server")]
+#[pyclass(name = "Server", weakref)]
 struct PyServer {
     served: Arc<Served>,
     events: Option<Arc<Mutex<Receiver<Event>>>>,
@@ -568,7 +509,8 @@ impl PyServer {
     /// Lists `name`, which is opening until a `Provided` is to `serve` what this gives, or `fail_opening` is called. `include`: conditions on a
     /// client's context, which must all hold for the database to be there.
     fn add(&self, name: &str, include: Vec<String>) -> PyResult<PyEntry> {
-        let include = include.iter().map(|sql| Include::new(sql)).collect::<Result<_, _>>();
+        let include = include.iter().map(|sql| Condition::new(sql).map(|of| Box::new(of) as Box<dyn Include>));
+        let include = include.collect::<Result<_, _>>();
         let include = include.map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
         self.served.add(name, include).map(PyEntry).map_err(|e| PyValueError::new_err(e.to_string()))
     }
@@ -576,6 +518,25 @@ impl PyServer {
     /// `why` is for clients to read. `False` if `entry` has been removed.
     fn fail_opening(&self, name: &str, entry: &PyEntry, why: String) -> bool {
         self.served.fail_opening(name, &entry.0, why)
+    }
+
+    /// Serves `provider` as `entry`, which this lists as `name`. `False` if it has been removed.
+    fn serve(&self, name: &str, entry: &PyEntry, provider: &PyProvider) -> bool {
+        self.served.finish_opening(name, &entry.0, Arc::clone(&provider.inner))
+    }
+
+    /// Serves `provider` as `name` in place of what it does, and tells attached clients.
+    fn replace(&self, name: &str, provider: &PyProvider) -> PyResult<()> {
+        self.served.replace(name, Arc::clone(&provider.inner)).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Refuses every client's statements on `name` with `why`, until it is replaced.
+    fn fail(&self, name: &str, why: String) -> PyResult<()> {
+        self.served.fail(name, why).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn remove(&self, name: &str) -> PyResult<()> {
+        self.served.remove(name).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn lists(&self, name: &str) -> bool {
@@ -655,13 +616,13 @@ fn context_from_python(context: &Bound<'_, PyDict>) -> PyResult<Context> {
     let mut values = BTreeMap::new();
     for (name, value) in context.iter() {
         let name: String = name.extract()?;
-        let value = scalar_from_python(&name, &value)?;
+        let value = value_from_python(&name, &value)?;
         values.insert(name, value);
     }
     Ok(Arc::new(values))
 }
 
-fn py_rows(py: Python<'_>, rows: n6k_fusion_core::write::Rows) -> PyResult<Py<PyRows>> {
+fn py_rows(py: Python<'_>, rows: Rows) -> PyResult<Py<PyRows>> {
     let columns = Columns::try_from(rows.schema.as_ref()).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Py::new(py, PyRows { columns, batches: rows.batches })
 }
@@ -769,8 +730,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_async_runtimes::tokio::init(runtime);
     m.add_class::<PyServer>()?;
     m.add_class::<PyEntry>()?;
-    m.add_class::<PyProvided>()?;
-    m.add_class::<PyDatabase>()?;
+    m.add_class::<PyProvider>()?;
+    m.add_class::<PyServedAgain>()?;
     m.add_class::<PyRemote>()?;
     m.add_class::<PyDuckDb>()?;
     m.add_class::<PyFunctionDatabase>()?;

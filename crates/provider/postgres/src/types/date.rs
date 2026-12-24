@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Date32Array};
-use datafusion::arrow::datatypes::{DataType, Date32Type};
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, ArrayRef, AsArray, Date32Array};
+use arrow::datatypes::{DataType, Date32Type};
+use n6k_fusion_common::types::Type;
 use tokio_postgres::types::Type as PgType;
 
 use super::codec::{CodecResult, Items, each, fixed};

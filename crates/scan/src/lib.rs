@@ -1,0 +1,30 @@
+//! Runs a Substrait plan over tables that are only scanned, under grants, with DataFusion. `Scanned` makes a provider
+//! of a `Source`.
+
+mod align;
+pub mod calls;
+mod changes;
+mod checked;
+mod error;
+mod fence;
+pub mod grants;
+pub mod hint;
+mod like;
+pub mod memory;
+mod reader;
+mod scanned;
+mod security;
+mod single;
+mod table;
+mod types;
+mod unsupported;
+mod windows;
+mod write;
+
+pub use datafusion::logical_expr::Expr;
+pub use memory::runtime;
+pub use scanned::{
+    Answer, Deleter, Inserter, Merger, Rpc, RpcFunction, Scanned, ScannedRows, Source, SourceTable, Updater,
+    can_have_row_ids, run, state, supports,
+};
+pub use write::Rows;

@@ -10,10 +10,29 @@ use tokio::sync::watch;
 use crate::event::Events;
 use crate::frame::{FT_PUSH, OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED, encode, strings};
 use crate::stream::Outbound;
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::{Database, DatabaseError};
-use n6k_fusion_core::grants::Include;
-use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_common::context::{Context, Include};
+use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_protocol::provider::Provider;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServedError {
+    #[error("a database named {0} is already added")]
+    AlreadyServed(String),
+    #[error("no database named {0} is served")]
+    NotServed(String),
+}
+
+/// Of its tables and RPCs, and `main` where it has none.
+pub fn schemas_of(provider: &dyn Provider) -> Vec<String> {
+    let mut schemas: Vec<String> = provider.tables().into_iter().map(|table| table.schema).collect();
+    schemas.extend(provider.rpcs().into_iter().map(|rpc| rpc.schema));
+    schemas.sort_unstable();
+    schemas.dedup();
+    if schemas.is_empty() {
+        schemas.push("main".to_owned());
+    }
+    schemas
+}
 
 /// The names of the databases a connection has open, by `ns`.
 pub type Attached = Arc<Mutex<BTreeMap<i64, String>>>;
@@ -26,7 +45,7 @@ struct Client {
 
 pub enum State {
     Opening,
-    Open(Arc<dyn Database>),
+    Open(Arc<dyn Provider>),
     /// And why.
     Failed(String),
 }
@@ -34,7 +53,7 @@ pub enum State {
 /// A database, there for the clients that every `include` allows.
 pub struct ServedDatabase {
     pub state: State,
-    include: Arc<[Include]>,
+    include: Arc<[Box<dyn Include>]>,
 }
 
 impl ServedDatabase {
@@ -82,12 +101,12 @@ impl Served {
     }
 
     /// Lists `name`, which is opening until what this gives is given to `finish_opening` or `fail_opening`.
-    pub fn add(&self, name: &str, include: Vec<Include>) -> Result<Arc<ServedDatabase>, DatabaseError> {
+    pub fn add(&self, name: &str, include: Vec<Box<dyn Include>>) -> Result<Arc<ServedDatabase>, ServedError> {
         let entry = Arc::new(ServedDatabase { state: State::Opening, include: include.into() });
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
             if databases.contains_key(name) {
-                return Err(DatabaseError::AlreadyServed(name.to_owned()));
+                return Err(ServedError::AlreadyServed(name.to_owned()));
             }
             databases.insert(name.to_owned(), Arc::clone(&entry));
         }
@@ -96,7 +115,7 @@ impl Served {
     }
 
     /// `false` if `entry` has been removed.
-    pub fn finish_opening(&self, name: &str, entry: &Arc<ServedDatabase>, database: Arc<dyn Database>) -> bool {
+    pub fn finish_opening(&self, name: &str, entry: &Arc<ServedDatabase>, database: Arc<dyn Provider>) -> bool {
         self.settle(name, entry, State::Open(database))
     }
 
@@ -122,9 +141,9 @@ impl Served {
     }
 
     /// What runs on it goes on, and a transaction that has used it may end.
-    pub fn remove(&self, name: &str) -> Result<(), DatabaseError> {
+    pub fn remove(&self, name: &str) -> Result<(), ServedError> {
         let removed = self.databases.write().expect("databases lock poisoned").remove(name);
-        let removed = removed.ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
+        let removed = removed.ok_or_else(|| ServedError::NotServed(name.to_owned()))?;
         self.tell_of_change(&removed);
         self.settled.send_replace(());
         Ok(())
@@ -154,13 +173,13 @@ impl Served {
 
     /// Serves `database` as `name`, to whom it was served before, from each client's next statement on, and tells
     /// those that have it open.
-    pub fn replace(&self, name: &str, database: Arc<dyn Database>) -> Result<(), DatabaseError> {
-        let mut schemas = database.schemas();
+    pub fn replace(&self, name: &str, database: Arc<dyn Provider>) -> Result<(), ServedError> {
+        let mut schemas = schemas_of(&*database);
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
-            let served = databases.get_mut(name).ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
+            let served = databases.get_mut(name).ok_or_else(|| ServedError::NotServed(name.to_owned()))?;
             if let State::Open(before) = &served.state {
-                schemas.extend(before.schemas());
+                schemas.extend(schemas_of(&**before));
             }
             *served = Arc::new(ServedDatabase { state: State::Open(database), include: Arc::clone(&served.include) });
         }
@@ -171,12 +190,12 @@ impl Served {
     }
 
     /// Refuses each client's next statement on `name` with `why`, until it is `replace`d.
-    pub fn fail(&self, name: &str, why: String) -> Result<(), DatabaseError> {
+    pub fn fail(&self, name: &str, why: String) -> Result<(), ServedError> {
         let schemas = {
             let mut databases = self.databases.write().expect("databases lock poisoned");
-            let served = databases.get_mut(name).ok_or_else(|| DatabaseError::NotServed(name.to_owned()))?;
+            let served = databases.get_mut(name).ok_or_else(|| ServedError::NotServed(name.to_owned()))?;
             let schemas = match &served.state {
-                State::Open(before) => before.schemas(),
+                State::Open(before) => schemas_of(&**before),
                 State::Opening | State::Failed(_) => Vec::new(),
             };
             *served = Arc::new(ServedDatabase { state: State::Failed(why), include: Arc::clone(&served.include) });

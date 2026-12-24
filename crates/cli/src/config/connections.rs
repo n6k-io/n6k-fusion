@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn sandbox_blocks_what_each_kind_reaches() {
-        use n6k_fusion_core::net::BlockNetworks;
+        use n6k_fusion_common::net::BlockNetworks;
 
         use crate::kinds::duckdb::DuckDb;
 

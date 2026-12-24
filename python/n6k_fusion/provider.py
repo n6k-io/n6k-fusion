@@ -1,12 +1,8 @@
 import re
-from collections.abc import Callable
 from typing import NamedTuple
 
 from n6k_fusion._backend import Backend, FailureKind, FoundKind, log_unserved
-from n6k_fusion._members import View
-from n6k_fusion.grants import Grants, Verbs, specs_of, split_name
-
-ViewFn = Callable[[], str]
+from n6k_fusion.grants import _VERBS, Grants, specs_of
 
 
 class Description(NamedTuple):
@@ -14,7 +10,6 @@ class Description(NamedTuple):
 
     tables: dict[str, dict[str, str]]
     """The SQL type of each column."""
-    views: dict[str, dict[str, str]]
     rpcs: dict[str, list[str]]
     """The names of the parameters."""
 
@@ -66,51 +61,13 @@ class Provider:
         """Refuses every client's statements on this with what went wrong, wherever it is served."""
         self._backend.fail(exc)
 
-    def view(self, name: str, *, grants: Verbs | None = None) -> Callable[[ViewFn], View]:
-        """A decorator of a function that gives the SQL of a view: one ``SELECT``, as DataFusion reads it, over the tables
-        of this and the views before it, as ``schema.name`` or, in ``main``, ``name``. It is called once, here. A view is
-        read only, and its columns are those of its ``SELECT``.
-
-        ``grants`` is ``{"select": True | "filter"}``, over the view's columns. Without, every client reads all of it.
-
-        A view reads its tables as the owner: what they are granted is not asked, and **their filters do not apply**. One
-        over a table that each client sees its own rows of shows all of them, unless it has a filter too. But what
-        another server serves (``Server.provider``) shows here only what that server grants.
-
-        Where it is served already, attached clients are told. SQL or a grant that does not fit fails here; where it is
-        not yet served, when a server opens it (``Server.wait_until_open``). Of a ``PythonDatabase`` here too, unless a
-        table's columns are not known yet."""
-
-        def add(fn: ViewFn) -> View:
-            self._add_view(name, fn(), {"select": True} if grants is None else grants)
-            return View(self, *split_name(name))
-
-        return add
-
-    def add_view(self, name: str, sql: str, *, grants: Verbs | None = None) -> None:
-        """As ``view``, but without ``grants`` a grant of ``"*"`` is for it, or it is not served until ``set_grants`` names
-        it."""
-        self._add_view(name, sql, grants)
-
-    def _add_view(self, name: str, sql: str, verbs: Verbs | None) -> None:
-        of = split_name(name)
-        added = ".".join(of)
-        if unfit := [verb for verb, rows in (verbs or {}).items() if verb != "select" and rows is not False]:
-            raise ValueError(f"{added}: a view is read only, and {unfit[0]} cannot be granted")
-        own = None if verbs is None else specs_of({added: verbs})
-        with self._backend.locked_after_opening():
-            self._backend.provided.add_view((*of, sql), own, self._backend.database())
-
     def describe(self) -> Description:
         """All it has, whatever its grants; of ``Server.provider``, what that server grants. One not yet served is opened
         to find out, so ``Postgres`` and ``N6kRemote`` connect. That blocks: from async code, use
         ``asyncio.to_thread``."""
         listed, rpcs = self._described()
-        tables: dict[str, dict[str, str]] = {}
-        views: dict[str, dict[str, str]] = {}
-        for schema, name, is_view, columns in listed:
-            (views if is_view else tables)[f"{schema}.{name}"] = dict(columns)
-        return Description(tables, views, {f"{schema}.{name}": names for schema, name, names in rpcs})
+        tables = {f"{schema}.{name}": dict(columns) for schema, name, columns in listed}
+        return Description(tables, {f"{schema}.{name}": names for schema, name, names in rpcs})
 
     def check(self) -> CheckFailed | None:
         """Connects to its source, or finds its files, as a server opening it would, but reads no schema. ``None`` once it
@@ -131,21 +88,20 @@ class Provider:
             listed, _ = self._described()
             like = _like(query)
             of = sorted(
-                (schema, name, is_view)
-                for schema, name, is_view, _ in listed
+                (schema, name)
+                for schema, name, _ in listed
                 if (root is None or schema == root) and like.fullmatch(name)
             )
-            return [Found("view" if is_view else "table", f"{schema}.{name}") for schema, name, is_view in of[:limit]]
+            return [Found("table", f"{schema}.{name}") for schema, name in of[:limit]]
         return [Found(*one) for one in found]
 
-    def _described(self) -> tuple[list[tuple[str, str, bool, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]:
+    def _described(self) -> tuple[list[tuple[str, str, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]:
         with self._backend.locked_after_opening():
-            served = self._backend.database()
-            database, unfit = self._backend.provided.viewed(served or self._backend.open())
-            if unfit and served is None:
-                raise ValueError("\n".join(f"{of}: {why}" for of, why in unfit))
-        described: tuple[list[tuple[str, str, bool, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]
-        described = database.described()
+            provider = self._backend.open()
+        if problems := provider.set_grants(specs_of({"*": dict.fromkeys(_VERBS, True)})):
+            raise ValueError("\n".join(f"{of}: {why}" for of, why in problems))
+        described: tuple[list[tuple[str, str, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]
+        described = provider.described()
         return described
 
     def set_grants(self, grants: Grants) -> None:

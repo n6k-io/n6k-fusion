@@ -37,17 +37,12 @@ def test_each_is_called_and_referred_to(database: PythonDatabase, db: duckdb.Duc
     def scaled(n: int, factor: float = 2.0, plus: float = 0) -> dict[str, list[float]]:
         return {"v": [n * factor + plus]}
 
-    @database.view("big")
-    def big() -> str:
-        return "SELECT id FROM items WHERE id > 1"
-
     assert items() == {"id": [1, 2]}
     assert scaled(2, factor=3) == {"v": [6]}
     with catalogs({"db": database}):
         assert items.ref() == 'SELECT * FROM "db"."main"."items"'
         assert scaled.ref(n=10) == 'SELECT * FROM "db"."other"."scaled"(10)'
         assert run_within(db, items.ref()) == [(1,), (2,)]
-        assert run_within(db, big.ref()) == [(2,)]
         assert run_within(db, scaled.ref(n=10)) == [(20.0,)]
         assert run_within(db, scaled.ref(plus=1, n=10)) == [(21.0,)]
         assert run_within(db, f"SELECT v + 1 FROM ({scaled.ref(n=10)})") == [(21.0,)]
@@ -72,7 +67,6 @@ def test_ref_where_no_catalog_is_named() -> None:
     database = PythonDatabase()
     items = database.table("items", lambda: {"id": [1]})
     scaled = database.rpc("scaled", lambda: {"v": [1]}, returns={"v": int})
-    big = database.view("big")(lambda: "SELECT id FROM items")
     with catalogs({"db": database}):
         pass
     for member in (items, scaled):
@@ -82,8 +76,6 @@ def test_ref_where_no_catalog_is_named() -> None:
             f"{member.name}.ref() only works inside a page or an action: the name of its database is not known until "
             f"then. Move the call into the function. To get the data here, call {member.name}() instead."
         )
-    with pytest.raises(RuntimeError, match=r"big\.ref\(\) only works .* Move the call into the function\.$"):
-        big.ref()
 
 
 def test_ref_to_a_provider_that_is_not_served() -> None:
@@ -133,7 +125,6 @@ def add_members(database: PythonDatabase) -> None:
     columns = {"id": int, "price": "DECIMAL(5,2)", "at": "TIMESTAMPTZ", "tags": list[str], "t": "TIME"}
     database.table("items", nothing, returns=columns)
     database.rpc("other.f", nothing, returns={"n": int})
-    database.add_view("ids", "SELECT id FROM items", grants={"select": True})
 
 
 def test_describe(database: PythonDatabase, server: Server) -> None:
@@ -144,7 +135,7 @@ def test_describe(database: PythonDatabase, server: Server) -> None:
         return {"n": [a]}
 
     for provider in (database, server.provider("db")):
-        tables, views, rpcs = provider.describe()
+        tables, rpcs = provider.describe()
         assert tables == {
             "main.items": {
                 "id": "BIGINT",
@@ -154,7 +145,6 @@ def test_describe(database: PythonDatabase, server: Server) -> None:
                 "t": "TIME",
             }
         }
-        assert views == {"main.ids": {"id": "BIGINT"}}
         assert rpcs == {"main.g": ["a", "b"], "other.f": []}
 
 
@@ -172,10 +162,3 @@ def test_describe_before_it_is_served(reset_postgres: None) -> None:
     assert Computed(grants=EVERYTHING).describe().tables == {"main.t": {"id": "BIGINT"}}
     postgres = Postgres(**PG, sslmode="disable", tables=["public.users"], grants=EVERYTHING)
     assert postgres.describe().tables["public.users"]["name"] == "VARCHAR"
-
-
-def test_describe_with_a_view_that_does_not_fit(database: PythonDatabase) -> None:
-    database.table("items", lambda: {"id": [1]})
-    database.add_view("v", "SELECT nope FROM items")
-    with pytest.raises(ValueError, match="main.v.*nope"):
-        database.describe()

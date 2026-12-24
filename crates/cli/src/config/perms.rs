@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use n6k_fusion_core::grants::{GrantSpec, VerbSpec};
+use n6k_fusion_protocol::provider::{GrantSpec, VerbSpec};
 use serde::Serialize;
 use serde_yaml_ng::Value;
 

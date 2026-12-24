@@ -10,20 +10,19 @@ mod remote;
 mod table;
 mod xlsx;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::error::{DataFusionError, Result};
+use datafusion::error::Result;
 use datafusion::execution::{SessionState, SessionStateBuilder};
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::Expr;
 use datafusion::prelude::SessionConfig;
-use n6k_fusion_core::database::{Commits, Database, DatabaseError, Problems, TableInfo, Unservable};
-use n6k_fusion_core::error::{ErrorKind, ProviderError};
-use n6k_fusion_core::memory;
-use n6k_fusion_core::store::scan_of;
-use n6k_fusion_core::transaction::Transaction;
-use n6k_fusion_core::types::Type;
-use n6k_fusion_core::write::{Output, Plan};
+use n6k_fusion_common::types::Type;
+use n6k_fusion_protocol::provider::{
+    self, Commits, Context, Error, GrantSpec, Problems, Provider, RpcSignature, Supported, Supports, Table as Served,
+    Unbound, Unservable,
+};
+use n6k_fusion_scan::{Scanned, ScannedRows, Source, SourceTable};
 
 use crate::origin::Origins;
 pub use crate::origin::{DropboxSettings, S3Settings, Settings};
@@ -47,7 +46,8 @@ impl TableSpec {
     }
 }
 
-pub struct FilesDatabase {
+/// The tables of files, as a source.
+pub struct Files {
     settings: Settings,
     asked: Vec<TableSpec>,
     origins: Origins,
@@ -55,12 +55,7 @@ pub struct FilesDatabase {
     unservable: Vec<Unservable>,
 }
 
-impl FilesDatabase {
-    pub async fn open(settings: Settings, asked: Vec<TableSpec>) -> Result<Self, String> {
-        let (opened, problems) = Self::open_reporting_problems(settings, asked).await?;
-        problems.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
-    }
-
+impl Files {
     async fn open_reporting_problems(settings: Settings, asked: Vec<TableSpec>) -> Result<(Self, Problems), String> {
         let (origins, unreached) = Origins::new(&settings, &asked);
         let state = session(&origins).map_err(|e| e.to_string())?;
@@ -77,31 +72,141 @@ impl FilesDatabase {
                 Err(why) => {
                     problems.push((format!("{}.{}", spec.schema, spec.name), why.clone()));
                     let (schema, name) = (spec.schema.clone(), spec.name.clone());
-                    unservable.push(Unservable { schema, name, is_rpc: false, why, told: "its files cannot be read" });
+                    let told = "its files cannot be read".to_owned();
+                    unservable.push(Unservable { schema, name, is_rpc: false, why, told });
                 }
             }
         }
         Ok((Self { settings, asked, origins, tables, unservable }, problems))
     }
+}
 
-    /// This database with one table more.
-    pub async fn with_table(&self, table: TableSpec) -> Result<Self, String> {
-        if self.asked.iter().any(|asked| (&asked.schema, &asked.name) == (&table.schema, &table.name)) {
-            return Err(DatabaseError::Duplicate { schema: table.schema, name: table.name }.to_string());
+#[async_trait]
+impl Source for Files {
+    fn tables(&self) -> Vec<SourceTable> {
+        self.tables.iter().map(|table| table.info.clone()).collect()
+    }
+
+    fn unservable(&self) -> Vec<Unservable> {
+        self.unservable.clone()
+    }
+
+    async fn scan(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: &[String],
+        filters: &[Expr],
+        visible: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
+        let found = self.tables.iter().find(|of| of.info.schema == schema && of.info.name == table);
+        let found = found.ok_or_else(|| Error::refused(format!("the table {:?}", [schema, table])))?;
+        let state = session(&self.origins).map_err(|e| Error::new(provider::ErrorKind::Internal, e.to_string()))?;
+        read::read(&state, found, columns, filters, visible).await
+    }
+}
+
+/// Tables whose rows are files, only read: nothing of them is granted until `set_grants`.
+pub struct FilesProvider {
+    files: Arc<Files>,
+    served: Scanned,
+    /// As they were given, for it once it is opened again.
+    specs: Arc<Mutex<Vec<GrantSpec>>>,
+}
+
+impl FilesProvider {
+    pub async fn open(settings: Settings, asked: Vec<TableSpec>) -> Result<Self, String> {
+        let (opened, problems) = Self::open_reporting_problems(settings, asked).await?;
+        problems.into_iter().next().map_or(Ok(opened), |(name, why)| Err(format!("{name}: {why}")))
+    }
+
+    async fn open_reporting_problems(settings: Settings, asked: Vec<TableSpec>) -> Result<(Self, Problems), String> {
+        let (files, problems) = Files::open_reporting_problems(settings, asked).await?;
+        let files = Arc::new(files);
+        let served = Scanned::new(Arc::clone(&files) as _);
+        Ok((Self { files, served, specs: Arc::default() }, problems))
+    }
+
+    /// It with one table more, under the grants it has.
+    /// Its files as they are now, with its grants, and what of them no longer fits.
+    pub async fn refreshed(&self) -> Result<(Self, Problems), Error> {
+        let (settings, asked) = (self.files.settings.clone(), self.files.asked.clone());
+        let opened = Self::open_reporting_problems(settings, asked).await;
+        let (now, mut problems) = opened.map_err(|why| Error::new(provider::ErrorKind::Other, why))?;
+        let specs = self.specs.lock().expect("specs lock poisoned").clone();
+        *now.specs.lock().expect("specs lock poisoned") = specs.clone();
+        for problem in now.served.set_grants_after(specs, &self.tables()) {
+            if !problems.iter().any(|(name, _)| *name == problem.0) {
+                problems.push(problem);
+            }
         }
-        let mut asked = self.asked.clone();
+        Ok((now, problems))
+    }
+
+    pub async fn with_table(&self, table: TableSpec) -> Result<Self, String> {
+        let asked = &self.files.asked;
+        if asked.iter().any(|asked| (&asked.schema, &asked.name) == (&table.schema, &table.name)) {
+            return Err(format!("{}.{} is already served", table.schema, table.name));
+        }
+        let mut asked = asked.clone();
         asked.push(table);
-        let (origins, unreached) = Origins::new(&self.settings, &asked);
+        let (origins, unreached) = Origins::new(&self.files.settings, &asked);
         let added = asked.last().expect("it was pushed");
         if let Some((_, why)) = unreached.iter().find(|(at, _)| *at == asked.len() - 1) {
             return Err(format!("{}.{}: {}: {why}", added.schema, added.name, added.path));
         }
         let table = Table::open(&session(&origins).map_err(|e| e.to_string())?, added).await;
         let table = table.map_err(|why| format!("{}.{}: {why}", added.schema, added.name))?;
-        let mut tables = self.tables.clone();
+        let mut tables = self.files.tables.clone();
         tables.push(Arc::new(table));
-        let (settings, unservable) = (self.settings.clone(), self.unservable.clone());
-        Ok(Self { settings, asked, origins, tables, unservable })
+        let (settings, unservable) = (self.files.settings.clone(), self.files.unservable.clone());
+        let files = Arc::new(Files { settings, asked, origins, tables, unservable });
+        let now = Self { served: Scanned::new(Arc::clone(&files) as _), files, specs: Arc::default() };
+        let specs = self.specs.lock().expect("specs lock poisoned").clone();
+        now.set_grants(specs).await.map_err(|e| e.to_string())?;
+        Ok(now)
+    }
+}
+
+#[async_trait]
+impl Provider for FilesProvider {
+    fn tables(&self) -> Vec<Served> {
+        self.served.tables()
+    }
+
+    fn unservable(&self) -> Vec<Unservable> {
+        self.served.unservable()
+    }
+
+    async fn set_grants(&self, grants: Vec<GrantSpec>) -> Result<Problems, Error> {
+        *self.specs.lock().expect("specs lock poisoned") = grants.clone();
+        self.served.set_grants(grants).await
+    }
+
+    fn rpcs(&self) -> Vec<RpcSignature> {
+        Vec::new()
+    }
+
+    fn supports(&self, asked: &Supports) -> Supported {
+        self.served.supports(asked)
+    }
+
+    fn commits(&self) -> Commits {
+        Commits::Alone
+    }
+
+    fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
+        self.served.bind(context)
+    }
+
+    /// Its files as they are now.
+    async fn reopened(&self) -> Result<Option<(Arc<dyn Provider>, Problems)>, Error> {
+        let (now, problems) = self.refreshed().await?;
+        Ok(Some((Arc::new(now), problems)))
+    }
+
+    async fn begin(&self, single_read: bool) -> Result<Box<dyn provider::Transaction>, Error> {
+        self.served.begin(single_read).await
     }
 }
 
@@ -109,69 +214,7 @@ impl FilesDatabase {
 /// Statistics would open every file, a hidden partition's too.
 pub(crate) fn session(origins: &Origins) -> Result<SessionState> {
     let config = SessionConfig::new().with_target_partitions(1).with_collect_statistics(false);
-    let runtime = memory::runtime()?;
+    let runtime = n6k_fusion_scan::runtime()?;
     origins.register(&runtime);
     Ok(SessionStateBuilder::new().with_config(config).with_runtime_env(runtime).build())
-}
-
-struct NoTransaction;
-
-#[async_trait]
-impl Transaction for NoTransaction {
-    async fn commit(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl Database for FilesDatabase {
-    fn tables(&self) -> Vec<TableInfo> {
-        self.tables.iter().map(|t| t.info.clone()).collect()
-    }
-
-    fn unservable(&self) -> Vec<Unservable> {
-        self.unservable.clone()
-    }
-
-    fn refuses(&self, _schema: &str, _table: &str, verb: &str) -> Option<String> {
-        (verb != "select").then(|| "it is read from files".to_owned())
-    }
-
-    fn reading_can_fail(&self, schema: &str, table: &str) -> bool {
-        self.tables.iter().any(|t| t.info.schema == schema && t.info.name == table && t.reading_can_fail())
-    }
-
-    fn can_run(&self, read: &LogicalPlan) -> bool {
-        scan_of(read).is_some()
-    }
-
-    fn commits(&self) -> Commits {
-        Commits::Alone
-    }
-
-    async fn begin(&self, _single_read: bool) -> Result<Arc<dyn Transaction>> {
-        Ok(Arc::new(NoTransaction))
-    }
-
-    async fn execute(&self, _: Arc<dyn Transaction>, plan: Plan) -> Result<Output> {
-        let plan = match plan {
-            Plan::Read(plan) => plan,
-            Plan::Write(write) => {
-                let refusal = format!("{} does not take writes: it is read from files", write.name());
-                return Err(ProviderError::of(ErrorKind::Permission, refusal));
-            }
-        };
-        let scanned =
-            scan_of(&plan).ok_or_else(|| DataFusionError::NotImplemented(format!("a {} node", plan.display())))?;
-        let of = &scanned.scan.table_name;
-        let (schema, name) = (of.schema().unwrap_or_default(), of.table());
-        let table = self.tables.iter().find(|t| t.info.schema == schema && t.info.name == name);
-        let table = table.ok_or_else(|| DataFusionError::Plan(format!("no table {schema}.{name}")))?;
-        read::read(&session(&self.origins)?, table, scanned).await.map(Output::Rows)
-    }
-
-    async fn reopened(&self) -> Result<Option<(Arc<dyn Database>, Problems)>, String> {
-        let (opened, problems) = Self::open_reporting_problems(self.settings.clone(), self.asked.clone()).await?;
-        Ok(Some((Arc::new(opened), problems)))
-    }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
-use n6k_fusion_core::types::Type;
+use arrow::array::{ArrayRef, AsArray, StringArray};
+use n6k_fusion_common::types::Type;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 

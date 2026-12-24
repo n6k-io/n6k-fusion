@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use n6k_fusion_core::probe::{self, Failed, Failure};
+use n6k_fusion_common::probe::{self, Failed, Failure};
 
 use crate::client::{Remote, RemoteError};
 

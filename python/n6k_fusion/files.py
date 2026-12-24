@@ -41,7 +41,7 @@ class _FilesBackend(Backend):
         self.block_networks = list(block_networks)
         self.env = None if env is None else dict(env)
 
-    def open(self) -> _core.Database:
+    def open(self) -> _core.Provider:
         tables = [(*of, *table) for of, table in self.paths.items()]
         return _core.open_files(tables, self.s3, self.dropbox, self.block_local_files, self.block_networks, self.env)
 

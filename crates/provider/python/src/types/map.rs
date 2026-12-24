@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, MapArray, StructArray};
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::datatypes::{DataType, Field};
-use n6k_fusion_core::types::{Map, Type};
+use arrow::array::{Array, ArrayRef, AsArray, MapArray, StructArray};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::datatypes::{DataType, Field};
+use n6k_fusion_common::types::{Map, Type};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -35,7 +35,7 @@ impl InPython for Map {
             Field::new("key", keys.data_type().clone(), false),
             Field::new("value", values.data_type().clone(), true),
         ];
-        let invalid = |e: datafusion::arrow::error::ArrowError| PyValueError::new_err(e.to_string());
+        let invalid = |e: arrow::error::ArrowError| PyValueError::new_err(e.to_string());
         let entries = StructArray::try_new(parts.clone().into(), vec![keys, values], None).map_err(invalid)?;
         let entries_field = Arc::new(Field::new("entries", DataType::Struct(parts.into()), false));
         let there = NullBuffer::from_iter(dicts.iter().map(Option::is_some));

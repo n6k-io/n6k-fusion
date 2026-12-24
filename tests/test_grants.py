@@ -69,7 +69,8 @@ def test_ungranted_verb_is_refused(serve: Callable[..., Recorder], client: duckd
 )
 def test_bad_grants_fail_at_opening(server: Server, grants: dict[str, dict[str, Any]], message: str) -> None:
     database = PythonDatabase()
-    database.table("main.items", lambda: ROWS)
+    # It takes updates, so that what is wrong is their filter.
+    database.table("main.items", lambda: ROWS, primary_keys=["id"], on_update=lambda rows, columns: None)
     with pytest.raises(ValueError, match=message):
         database.set_grants(grants)
         server.add("g", database)

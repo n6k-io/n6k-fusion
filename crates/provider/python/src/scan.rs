@@ -2,32 +2,16 @@
 
 use std::sync::Arc;
 
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::ScalarValue;
-use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
-
-use n6k_fusion_core::context::blocking;
-use n6k_fusion_core::database::{Deleter, Inserter, Merger, TableInfo, Updater};
-use n6k_fusion_core::store::{ScannedRows, Store, can_have_row_ids};
-use n6k_fusion_core::types::Columns;
-use n6k_fusion_core::write::Rows;
-
-/// A comparison a scan may use to read less; the rows it returns are filtered again regardless.
-pub struct FilterHint {
-    pub column: String,
-    pub op: &'static str,
-    pub value: HintValue,
-}
-
-pub enum HintValue {
-    Int(i64),
-    Float(f64),
-    Str(String),
-    Bool(bool),
-}
+use n6k_fusion_common::context::blocking;
+use n6k_fusion_common::types::Columns;
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
+use n6k_fusion_scan::hint::{FilterHint, hints};
+use n6k_fusion_scan::{
+    Deleter, Expr, Inserter, Merger, Rows, ScannedRows, Source, SourceTable, Updater, can_have_row_ids,
+};
 
 /// Blocking; `scan` is called for each scan of a table, so more than once by a query that joins it to
 /// itself, with the columns that scan needs.
@@ -108,11 +92,11 @@ impl ScanDatabase {
 }
 
 #[async_trait]
-impl Store for ScanDatabase {
-    fn tables(&self) -> Vec<TableInfo> {
+impl Source for ScanDatabase {
+    fn tables(&self) -> Vec<SourceTable> {
         self.tables
             .iter()
-            .map(|t| TableInfo {
+            .map(|t| SourceTable {
                 schema: t.schema.clone(),
                 name: t.name.clone(),
                 columns: t.columns.clone(),
@@ -126,20 +110,29 @@ impl Store for ScanDatabase {
                     ("delete", self.writes.delete),
                 ]
                 .into_iter()
-                .filter_map(|(verb, takes)| takes.then_some(verb))
+                .filter(|(_, takes)| *takes)
+                .map(|(verb, _)| verb.to_owned())
                 .collect(),
+                reading_can_fail: false,
             })
             .collect()
     }
 
-    async fn scan(&self, schema: &str, table: &str, columns: &[String], filters: &[Expr]) -> Result<ScannedRows> {
-        let hints: Vec<FilterHint> = filters.iter().filter_map(hint).collect();
+    async fn scan(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: &[String],
+        filters: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
+        let hints = hints(filters);
         let (scanner, schema, table, columns) =
             (Arc::clone(&self.scanner), schema.to_owned(), table.to_owned(), columns.to_vec());
         let batches = blocking(move || scanner.scan(&schema, &table, columns, hints))
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .map_err(DataFusionError::Execution)?;
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
+            .map_err(|e| Error::new(ErrorKind::Upstream, e))?;
         Ok(batches.into())
     }
 
@@ -188,38 +181,4 @@ impl Merger for ScanWriter {
     fn merge(&self, inserts: Rows, updates: Rows, columns: Vec<String>, deletes: Rows) -> Result<(), String> {
         self.scanner.merge(&self.schema, &self.table, inserts, updates, columns, deletes)
     }
-}
-
-pub(crate) fn hint(filter: &Expr) -> Option<FilterHint> {
-    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = filter else {
-        return None;
-    };
-    let (column, value, op) = match (left.as_ref(), right.as_ref()) {
-        (Expr::Column(c), Expr::Literal(v, _)) => (c, v, *op),
-        (Expr::Literal(v, _), Expr::Column(c)) => (c, v, op.swap()?),
-        _ => return None,
-    };
-    let op = match op {
-        Operator::Eq => "=",
-        Operator::NotEq => "!=",
-        Operator::Lt => "<",
-        Operator::LtEq => "<=",
-        Operator::Gt => ">",
-        Operator::GtEq => ">=",
-        _ => return None,
-    };
-    let value = match value {
-        ScalarValue::Int8(Some(v)) => HintValue::Int((*v).into()),
-        ScalarValue::Int16(Some(v)) => HintValue::Int((*v).into()),
-        ScalarValue::Int32(Some(v)) => HintValue::Int((*v).into()),
-        ScalarValue::Int64(Some(v)) => HintValue::Int(*v),
-        ScalarValue::Float32(Some(v)) => HintValue::Float((*v).into()),
-        ScalarValue::Float64(Some(v)) => HintValue::Float(*v),
-        ScalarValue::Utf8(Some(v)) | ScalarValue::Utf8View(Some(v)) | ScalarValue::LargeUtf8(Some(v)) => {
-            HintValue::Str(v.clone())
-        }
-        ScalarValue::Boolean(Some(v)) => HintValue::Bool(*v),
-        _ => return None,
-    };
-    Some(FilterHint { column: column.name.clone(), op, value })
 }

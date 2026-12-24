@@ -17,6 +17,7 @@ use self::link::Link;
 use self::open::{Answer, Opening, bound, not_served};
 use crate::error::LinkError;
 use crate::event::{self, Ending, Facts, Kind, Outcome};
+use crate::extension::{COMPAT_ESCAPE, COMPAT_SINGLE_ROWS};
 use crate::frame::*;
 use crate::idle::{Busy, ClientTransaction, IdleWatcher, OpenLink, Partial};
 use crate::rpc::{Call, bind_arguments};
@@ -28,13 +29,10 @@ use crate::stream::{
     Uncredited, carries_rows_to_far, control_error, link_end, parse_plan_frame, slice_stream, split_payload,
     stream_data_frames, stream_end, stream_payload,
 };
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use n6k_fusion_core::context::Scope;
-use n6k_fusion_core::context::{self, Context};
-use n6k_fusion_core::database::{Database, Rpc};
-use n6k_fusion_core::grants::warn_aside;
-use n6k_fusion_core::memory::ClientMemory;
-use std::sync::atomic::AtomicBool;
+use n6k_fusion_common::context::{self, Context, Scope};
+use n6k_fusion_common::memory::{ClientMemory, Reservation};
+use n6k_fusion_core::Core;
+use n6k_fusion_protocol::provider::Provider;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// The most one frame of a plan may hold, however many pieces it comes in. One of rows may hold half of what its
@@ -48,10 +46,6 @@ const MAX_KNOWN_LINKS: usize = 4096;
 const MAX_OPENING: usize = 64;
 
 const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
-/// The function option, and capability, of a LIKE's escape character.
-pub const COMPAT_ESCAPE: &str = "compat_escape";
-/// The `crossing.Compat` option of a single join, and capability.
-pub const COMPAT_SINGLE_ROWS: &str = "compat_single_rows";
 const SERVER_OPEN_CAPS: &[&str] =
     &["catalog_plans", "has_function", "rpc_signatures", CAP_SUPPORTS, COMPAT_ESCAPE, COMPAT_SINGLE_ROWS];
 
@@ -100,6 +94,8 @@ pub struct Connection {
     /// What the host answers text frames as, of `mcp` and `jsonrpc`; once greeted, those the client offered.
     text: Vec<String>,
     sessions: BTreeMap<i64, Session>,
+    /// Of the databases open on the socket.
+    core: Core,
     /// By the `ns` that waits for it.
     opening: BTreeMap<i64, Opening>,
     links: HashMap<link::Key, Link>,
@@ -121,7 +117,7 @@ struct Session {
     /// As served when `database` was bound from it.
     source: Arc<ServedDatabase>,
     /// For this connection's context.
-    database: Arc<dyn Database>,
+    database: Arc<dyn Provider>,
     /// Why it is not there any more.
     gone: Option<String>,
 }
@@ -139,6 +135,12 @@ impl Drop for Connection {
             opening.task.abort();
         }
     }
+}
+
+/// The host's logging may wait for a lock, and who has that may wait for one the caller has: it is done on a thread of
+/// its own.
+pub fn warn_aside(said: String) {
+    std::thread::spawn(move || log::warn!(target: "n6k_fusion", "{said}"));
 }
 
 /// Never past what a stream starts with, whatever the client says it took.
@@ -188,7 +190,7 @@ impl Connection {
     pub fn new(served: Arc<Served>, context: Context, runtime: Handle, outbound: UnboundedSender<QueuedFrame>) -> Self {
         let attached = Attached::default();
         let memory = Arc::new(ClientMemory::new(Arc::clone(&served.memory)));
-        let outbound = Outbound::new(outbound, Arc::clone(&memory) as _);
+        let outbound = Outbound::new(outbound, Arc::clone(&memory));
         let log = served.events.start(Kind::Connection, &context);
         let watched = IdleWatcher::new(served.idle_timeout, &runtime);
         Self {
@@ -202,6 +204,7 @@ impl Connection {
             greeted: false,
             text: Vec::new(),
             sessions: BTreeMap::new(),
+            core: Core::default(),
             opening: BTreeMap::new(),
             links: HashMap::new(),
             transactions: HashMap::new(),
@@ -229,7 +232,7 @@ impl Connection {
     }
 
     fn scope(&self) -> Scope {
-        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory) as _, kept: self.kept.clone() }
+        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory), kept: self.kept.clone() }
     }
 
     /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.
@@ -273,7 +276,7 @@ impl Connection {
         }
         self.take_up_opened();
         // Rows keep to the limit: only frames without any, which the client has left unread, go this far past it.
-        if self.memory.reserved() / 2 > self.memory.client_limit() {
+        if self.memory.used() / 2 > self.memory.client_limit() {
             return Err((Vec::new(), ProtocolError::NotReading));
         }
         Ok(match header.frame_type() {

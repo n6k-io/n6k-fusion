@@ -2,10 +2,20 @@
 //! type are there, `E` and `T`, is theirs to choose. A key of two words may be read spelled either way, as in protobuf's
 //! JSON.
 
+use pbjson_types::Any;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value as Json, json};
+use substrait::proto::{Expression, SortField};
+
+use crate::provider::Error;
 
 pub const CROSSING: &str = "type.googleapis.com/crossing.";
+
+/// The function option, and capability, of a LIKE's escape character.
+pub const COMPAT_ESCAPE: &str = "compat_escape";
+/// The `Compat` option of a single join, and capability.
+pub const COMPAT_SINGLE_ROWS: &str = "compat_single_rows";
 
 pub trait Relation: Serialize {
     const NAME: &str;
@@ -17,6 +27,12 @@ pub trait Relation: Serialize {
         detail
     }
 
+    /// Its `detail` in a plan in process: its JSON, as bytes.
+    fn any(&self) -> Any {
+        let json = serde_json::to_vec(self).expect("every key is text");
+        Any { type_url: format!("{CROSSING}{}", Self::NAME), value: json.into() }
+    }
+
     /// The relation it is over `input`.
     fn over(&self, input: Json) -> Json {
         json!({ "extensionSingle": { "input": input, "detail": self.detail() } })
@@ -25,6 +41,20 @@ pub trait Relation: Serialize {
     fn leaf(&self) -> Json {
         json!({ "extensionLeaf": { "detail": self.detail() } })
     }
+}
+
+/// The name of the relation `detail` is of, without `crossing.`.
+pub fn name_of(detail: &Any) -> Result<&str, Error> {
+    let named = detail.type_url.strip_prefix(CROSSING);
+    named.ok_or_else(|| Error::refused(format!("the extension relation {:?}", detail.type_url)))
+}
+
+/// `detail`, which `name_of` says is an `R`, in a plan in process.
+pub fn read<R: Relation + DeserializeOwned>(detail: &Any) -> Result<R, Error> {
+    // Its expressions may be as deep as a plan's.
+    let mut reading = serde_json::Deserializer::from_slice(&detail.value);
+    reading.disable_recursion_limit();
+    R::deserialize(&mut reading).map_err(|e| Error::invalid(format!("a {}: {e}", R::NAME)))
 }
 
 /// What the other side runs as one pipeline.
@@ -54,8 +84,59 @@ impl<T: Serialize> Relation for Seam<T> {
     const NAME: &str = "Seam";
 }
 
+/// A relation its body may read more than once, as `CteRef`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterializedCte {
+    pub cte: u64,
+}
+
+impl Relation for MaterializedCte {
+    const NAME: &str = "MaterializedCte";
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CteRef {
+    pub cte: u64,
+}
+
+impl Relation for CteRef {
+    const NAME: &str = "CteRef";
+}
+
+/// The first row, by `sorts`, of those alike in `targets`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DistinctOn {
+    pub targets: Vec<Expression>,
+    pub sorts: Vec<SortField>,
+}
+
+impl Relation for DistinctOn {
+    const NAME: &str = "DistinctOn";
+}
+
+/// Which reading a relation means, where engines read it differently (IMPLEMENTING.md, Function options).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Compat {
+    pub options: Vec<CompatOption>,
+}
+
+impl Relation for Compat {
+    const NAME: &str = "Compat";
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompatOption {
+    pub name: String,
+    pub preference: Vec<String>,
+}
+
 /// The rows of a `read` that a grant lets be seen. Nothing over it runs on a row it drops.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Granted<E> {
     /// Over the read's columns.
     pub condition: E,
@@ -66,7 +147,7 @@ impl<E: Serialize> Relation for Granted<E> {
 }
 
 /// Its expressions are over the columns of its table, then its source's.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Write<E, T> {
     /// `None` for the link's own.
@@ -105,11 +186,6 @@ impl<E: Serialize, T: Serialize> Relation for Write<E, T> {
 }
 
 impl<E, T> Write<E, T> {
-    /// Its table, as it names it.
-    pub fn named(&self) -> (Option<String>, String, String) {
-        (self.catalog.clone(), self.schema.clone(), self.table.clone())
-    }
-
     pub fn returning(&self) -> bool {
         !self.returning.is_empty()
     }
@@ -173,7 +249,7 @@ impl From<Verb> for i64 {
 }
 
 /// Of a MERGE.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Clause<E> {
     pub when: ClauseWhen,
     #[serde(rename = "type")]

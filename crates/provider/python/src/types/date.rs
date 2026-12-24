@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, Date32Array};
-use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::datatypes::Date32Type;
-use n6k_fusion_core::types::Type;
+use arrow::array::{ArrayRef, AsArray, Date32Array};
+use arrow::buffer::Buffer;
+use arrow::datatypes::Date32Type;
+use n6k_fusion_common::types::Type;
 use pyo3::prelude::*;
 
 use super::InPython;

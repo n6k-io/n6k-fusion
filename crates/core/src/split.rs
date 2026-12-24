@@ -1,351 +1,292 @@
-//! Cuts a plan into what each database runs. What none can run is left to DataFusion.
+//! Cuts a plan into what each provider runs, and what is left to run over their rows.
 
-use std::any::Any;
-use std::fmt;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::DFSchemaRef;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{
-    Expr, Extension, LogicalPlan, Subquery, TableScan, TableSource, TableType, UserDefinedLogicalNodeCore,
+use n6k_fusion_common::types::{Column, Columns, Type, of_substrait, to_substrait};
+use n6k_fusion_common::typing;
+use n6k_fusion_protocol::plan::{self, Uses, names};
+use n6k_fusion_protocol::provider::{Declared, Error, Provider, ROW_ID, Supported, Supports, Table};
+use n6k_fusion_protocol::substrait::proto::expression::RexType;
+use n6k_fusion_protocol::substrait::proto::expression::ScalarFunction;
+use n6k_fusion_protocol::substrait::proto::extensions::simple_extension_declaration::MappingType;
+use n6k_fusion_protocol::substrait::proto::function_argument::ArgType;
+use n6k_fusion_protocol::substrait::proto::read_rel::{NamedTable, ReadType};
+use n6k_fusion_protocol::substrait::proto::rel::RelType;
+use n6k_fusion_protocol::substrait::proto::{
+    Expression, FilterRel, FunctionArgument, NamedStruct, ReadRel, Rel, r#type,
 };
-use datafusion::optimizer::{Optimizer, OptimizerConfig, OptimizerRule};
-use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
-};
-use datafusion_federation::{
-    FederatedPlanNode, FederatedTableProviderAdaptor, FederatedTableSource, FederationPlanner, FederationProvider,
-    get_table_source,
-};
-use futures::TryStreamExt;
 
-use crate::context::{self, Scope};
-use crate::database::Database;
-use crate::error::of_database;
-use crate::transaction::Transactions;
-use crate::write::{Output, Plan};
+use crate::Core;
 
-/// A database as one statement reads it.
+/// The schema, in what is left of a plan, of what its parts give.
+pub const PARTS: &str = "n6k parts";
+
+/// What one provider runs.
 pub struct Part {
-    /// What it is served as: only its own tables may share a piece.
-    pub name: String,
-    pub database: Arc<dyn Database>,
-    /// The client transaction's; absent for a statement alone in its own.
-    pub transactions: Option<Arc<Transactions>>,
-    /// The client's. DataFusion may run a piece on a task of its own, where none is current.
-    pub scope: Scope,
+    pub provider: String,
+    /// Its tables are named in full.
+    pub relation: Rel,
+    pub columns: Columns,
+    /// As `schema.table`.
+    pub tables: Vec<String>,
 }
 
-impl fmt::Debug for Part {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.name)
+/// A table in full, as a plan names it.
+pub type Named = Vec<String>;
+
+pub struct Splitter<'a> {
+    pub of: &'a Core,
+    pub declared: &'a [Declared],
+    /// By provider.
+    pub tables: HashMap<String, Arc<[Table]>>,
+    /// One that was cut into others is gone.
+    pub parts: Vec<Option<Part>>,
+}
+
+/// Takes the catalog off the name `read` has of its table.
+pub fn unqualify(read: &mut ReadRel) {
+    let names = names(read);
+    if names.len() == 3 {
+        names.remove(0);
     }
 }
 
-impl Part {
-    async fn read(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
-        let tables = scanned(&plan);
-        let rows = self.rows(plan).await.map_err(|error| of_database(&self.name, &tables, error))?;
-        let (schema, name) = (rows.schema(), self.name.clone());
-        let rows = rows.map_err(move |error| of_database(&name, &tables, error));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
-    }
-
-    async fn rows(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream> {
-        let transaction = match &self.transactions {
-            Some(transactions) => transactions.get_or_begin(&self.name, &*self.database).await?,
-            None => self.database.begin(true).await?,
-        };
-        match self.database.execute(transaction, Plan::Read(plan)).await? {
-            Output::Rows(rows) => Ok(rows),
-            Output::Count(_) => Err(DataFusionError::Internal(format!("{} answered a read with a count", self.name))),
+pub fn said(tables: &[Named]) -> Vec<String> {
+    let mut said: Vec<String> = Vec::new();
+    for names in tables {
+        let table = names[1..].join(".");
+        if !said.contains(&table) {
+            said.push(table);
         }
     }
+    said
 }
 
-/// The tables `plan` reads, as `schema.table`.
-fn scanned(plan: &LogicalPlan) -> Vec<String> {
-    let mut tables = Vec::new();
-    let mut note = |scan: &TableScan| {
-        let name = &scan.table_name;
-        let name = name.schema().map_or_else(|| name.table().to_owned(), |schema| format!("{schema}.{}", name.table()));
-        if !tables.contains(&name) {
-            tables.push(name);
+/// The first of what `uses` tells of that is not in what `supports` says it runs, as `the function sqrt`.
+pub fn missing(uses: &Uses, supports: impl Fn(&Supports) -> Supported) -> Result<Option<String>, Error> {
+    let types = uses.types.iter().map(|of| of_substrait(of).map(|of| of.to_string()));
+    let types = types.collect::<Result<_, _>>().map_err(|e| Error::not_implemented(e.to_string()))?;
+    let asked = Supports { relations: uses.relations.clone(), functions: uses.functions.clone(), types };
+    let Supported { relations, functions, types } = supports(&asked);
+    for (what, asked, answers) in [
+        ("relation", &asked.relations, relations),
+        ("function", &asked.functions, functions),
+        ("type", &asked.types, types),
+    ] {
+        // One without an answer is not supported.
+        let mut answers = answers.into_iter();
+        if let Some(missing) = asked.iter().find(|_| answers.next() != Some(true)) {
+            return Ok(Some(format!("the {what} {missing}")));
         }
-    };
-    let _ = plan.apply_with_subqueries(|node| {
-        match node {
-            LogicalPlan::TableScan(scan) => note(scan),
-            LogicalPlan::Extension(extension) => {
-                if let Some(granted) = Granted::of(extension) {
-                    note(&granted.scan);
-                }
-            }
-            _ => {}
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    tables
+    }
+    Ok(None)
 }
 
-#[derive(Debug)]
-struct Table {
-    part: Arc<Part>,
-    schema: SchemaRef,
-    visible: Option<Expr>,
-}
-
-/// A table of `part`'s, holding only the rows that meet `visible`.
-pub fn table(part: &Arc<Part>, schema: SchemaRef, visible: Option<Expr>) -> Arc<dyn TableProvider> {
-    Arc::new(FederatedTableProviderAdaptor::new(Arc::new(Table { part: Arc::clone(part), schema, visible })))
-}
-
-/// A scan of a table a client sees only some rows of. A database that does not know this node cannot run it, so none
-/// can read the rest for want of asking. `rows` is to be applied before anything of the client's, the scan's own filters
-/// included, runs on a row: an error can tell of a hidden one.
-#[derive(Debug, PartialEq, Eq, Hash, PartialOrd)]
-pub struct Granted {
-    pub scan: TableScan,
-    /// Over the table's columns, unqualified.
-    pub rows: Expr,
-}
-
-impl Granted {
-    pub fn of(node: &Extension) -> Option<&Self> {
-        node.node.as_any().downcast_ref()
+/// An error for the first of what a plan `uses` that `provider` does not support.
+pub fn check(name: &str, provider: &dyn Provider, uses: &Uses) -> Result<(), Error> {
+    match missing(uses, |asked| provider.supports(asked))? {
+        Some(missing) => Err(Error::not_implemented(format!("{name} does not serve {missing}"))),
+        None => Ok(()),
     }
 }
 
-impl UserDefinedLogicalNodeCore for Granted {
-    fn name(&self) -> &str {
-        "Granted"
-    }
-
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        Vec::new()
-    }
-
-    fn schema(&self) -> &DFSchemaRef {
-        &self.scan.projected_schema
-    }
-
-    fn expressions(&self) -> Vec<Expr> {
-        self.scan.filters.clone()
-    }
-
-    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "Granted: {} where {}", self.scan.table_name, self.rows)
-    }
-
-    fn with_exprs_and_inputs(&self, filters: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
-        if !inputs.is_empty() {
-            return Err(DataFusionError::Internal("a granted scan is a leaf".to_owned()));
-        }
-        Ok(Self { scan: TableScan { filters, ..self.scan.clone() }, rows: self.rows.clone() })
-    }
-}
-
-/// A scan, and which of its table's rows the client may see; without, all.
-pub fn scan(plan: &LogicalPlan) -> Option<(&TableScan, Option<&Expr>)> {
-    match plan {
-        LogicalPlan::TableScan(scan) => Some((scan, None)),
-        LogicalPlan::Extension(node) => Granted::of(node).map(|granted| (&granted.scan, Some(&granted.rows))),
+/// The name of the table `rel` reads, if it is only that.
+pub fn read_of(rel: &Rel) -> Option<&Named> {
+    let Some(RelType::Read(read)) = &rel.rel_type else { return None };
+    match &read.read_type {
+        Some(ReadType::NamedTable(table)) => Some(&table.names),
         _ => None,
     }
 }
 
-fn table_of(scan: &TableScan) -> Result<Option<Arc<dyn FederatedTableSource>>> {
-    Ok(get_table_source(&scan.source)?.filter(|s| (s.as_ref() as &dyn Any).is::<Table>()))
+pub fn schema_of(columns: &Columns) -> NamedStruct {
+    // One that is not read as it is, is held as text.
+    let types = columns.iter().map(|column| to_substrait(&column.data_type));
+    let r#struct = r#type::Struct { types: types.collect(), ..Default::default() };
+    NamedStruct { names: columns.iter().map(|column| column.name.clone()).collect(), r#struct: Some(r#struct) }
 }
 
-/// `plan` with each scan whose table has rows to hide made a `Granted`.
-fn granted(plan: LogicalPlan) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|node| {
-        let LogicalPlan::TableScan(scan) = node else {
-            return Ok(Transformed::no(node));
+pub fn read(names: Named, columns: &Columns) -> Rel {
+    let table = NamedTable { names, advanced_extension: None };
+    let read = ReadRel {
+        base_schema: Some(schema_of(columns)),
+        read_type: Some(ReadType::NamedTable(table)),
+        ..ReadRel::default()
+    };
+    Rel { rel_type: Some(RelType::Read(Box::new(read))) }
+}
+
+/// What `table` has, its `ROW_ID` too.
+pub fn columns_of(table: &Table) -> Columns {
+    let mut columns: Vec<Column> = Columns::try_from(table.columns.as_ref())
+        .unwrap_or_else(|_| Columns::of_table(&table.columns))
+        .iter()
+        .cloned()
+        .collect();
+    if table.row_ids {
+        columns.push(Column::new(ROW_ID, Type::Int(n6k_fusion_common::types::Int::I64), true));
+    }
+    Columns::new(columns)
+}
+
+impl Splitter<'_> {
+    /// `rel` with the largest parts of it that a provider runs in place of them. What that uses is told.
+    pub fn split(&mut self, rel: &mut Rel, whole_too: bool) -> Result<Uses, Error> {
+        let declared = self.declared;
+        let mut first = !whole_too;
+        plan::cut(rel, declared, &mut |rel| {
+            if std::mem::take(&mut first) {
+                self.divide(rel)?;
+                return Ok(true);
+            }
+            self.hand_over(rel)
+        })
+    }
+
+    /// Cuts part `at`, which its provider turned out not to run, into smaller ones; `None` where it is as small as can
+    /// be.
+    pub fn split_part(&mut self, at: usize, rel: &mut Rel) -> Result<bool, Error> {
+        let Some(part) = self.parts[at].take_if(|part| read_of(&part.relation).is_none()) else {
+            return Ok(false);
         };
-        let source = table_of(&scan)?;
-        let table = source.as_ref().and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<Table>());
-        let table = table.ok_or_else(|| DataFusionError::Plan(format!("{} is not a served table", scan.table_name)))?;
-        Ok(match table.visible.clone() {
-            None => Transformed::no(LogicalPlan::TableScan(scan)),
-            Some(rows) => {
-                Transformed::yes(LogicalPlan::Extension(Extension { node: Arc::new(Granted { scan, rows }) }))
+        let mut relation = Some(part.relation);
+        self.split(relation.as_mut().expect("just put there"), false)?;
+        let id = at.to_string();
+        plan::cut(rel, self.declared, &mut |rel| match read_of(rel) {
+            Some(names) if matches!(&names[..], [schema, name] if schema == PARTS && *name == id) => {
+                if let Some(relation) = relation.take() {
+                    *rel = relation;
+                }
+                Ok(false)
             }
-        })
-    })
-    .map(|t| t.data)
-}
+            _ => Ok(true),
+        })?;
+        Ok(true)
+    }
 
-/// The one database all of `plan`'s tables are of; `None` if they are of several, or any is of none.
-fn sole(plan: &LogicalPlan) -> Result<Option<String>> {
-    let mut names: Vec<Option<String>> = Vec::new();
-    plan.apply_with_subqueries(|node| {
-        if let Some((scan, _)) = scan(node) {
-            let source = table_of(scan)?;
-            let table = source.as_ref().and_then(|s| (s.as_ref() as &dyn Any).downcast_ref::<Table>());
-            names.push(table.map(|t| t.part.name.clone()));
+    /// Whether to look below `rel`: it is not a provider's.
+    fn hand_over(&mut self, rel: &mut Rel) -> Result<bool, Error> {
+        let uses = plan::walk_relation(rel, self.declared, |_| {})?;
+        if uses.tables.is_empty() {
+            return Ok(true);
         }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    names.dedup();
-    Ok(if names.len() == 1 { names.remove(0) } else { None })
-}
-
-impl TableSource for Table {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-}
-
-impl FederatedTableSource for Table {
-    fn federation_provider(&self) -> Arc<dyn FederationProvider> {
-        Arc::new(Federation(Arc::clone(&self.part)))
-    }
-}
-
-struct Federation(Arc<Part>);
-
-impl FederationProvider for Federation {
-    fn name(&self) -> &str {
-        "n6k"
-    }
-
-    fn compute_context(&self) -> Option<String> {
-        Some(self.0.name.clone())
-    }
-
-    fn optimizer(&self) -> Option<Arc<Optimizer>> {
-        Some(Arc::new(Optimizer::with_rules(vec![Arc::new(Split(Arc::clone(&self.0)))])))
-    }
-}
-
-#[derive(Debug)]
-struct Split(Arc<Part>);
-
-impl OptimizerRule for Split {
-    fn name(&self) -> &str {
-        "split_by_database"
-    }
-
-    fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        self.split(granted(plan)?).map(Transformed::yes)
-    }
-}
-
-impl Split {
-    /// Gives the database the largest parts of `plan` it can run.
-    fn split(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        if matches!(&plan, LogicalPlan::Extension(Extension { node }) if node.name() == "Federated") {
-            return Ok(plan);
-        }
-        if self.0.database.can_run(&plan) {
-            let node = FederatedPlanNode::new(plan, Arc::new(Planner(Arc::clone(&self.0))));
-            return Ok(LogicalPlan::Extension(Extension { node: Arc::new(node) }));
-        }
-        if let Some((scan, _)) = scan(&plan) {
-            return Err(DataFusionError::NotImplemented(format!("{} cannot scan {}", self.0.name, scan.table_name)));
-        }
-        let inputs = plan.inputs().into_iter().cloned().map(|i| self.split(i)).collect::<Result<_>>()?;
-        let exprs = plan.expressions().into_iter().map(|e| self.split_scalar_subqueries(e)).collect::<Result<_>>()?;
-        plan.with_new_exprs(exprs, inputs)
-    }
-
-    fn split_scalar_subqueries(&self, expr: Expr) -> Result<Expr> {
-        expr.transform(|e| match e {
-            Expr::ScalarSubquery(subquery) => {
-                let plan = Arc::new(self.split(subquery.subquery.as_ref().clone())?);
-                Ok(Transformed::yes(Expr::ScalarSubquery(Subquery { subquery: plan, ..subquery })))
+        let read = read_of(rel).cloned();
+        match self.part(rel, uses) {
+            Ok(part) => {
+                *rel = self::read(vec![PARTS.to_owned(), self.parts.len().to_string()], &part.columns);
+                self.parts.push(Some(part));
+                Ok(false)
             }
-            other => Ok(Transformed::no(other)),
+            Err(why) if read.is_some() => Err(why),
+            Err(_) => {
+                self.divide(rel)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// The one provider of `tables`.
+    fn sole(&self, tables: &[Named]) -> Result<(String, Arc<dyn Provider>), Error> {
+        let several = || Error::not_implemented("it is of several databases");
+        let name = &tables.first().ok_or_else(several)?[0];
+        if tables.iter().any(|names| names[0] != *name) {
+            return Err(several());
+        }
+        let provider = self.of.named(name).ok_or_else(|| Error::refused(format!("the table {:?}", tables[0])))?;
+        Ok((name.clone(), provider))
+    }
+
+    fn part(&mut self, rel: &Rel, uses: Uses) -> Result<Part, Error> {
+        let (name, provider) = self.sole(&uses.tables)?;
+        if uses.open {
+            return Err(Error::not_implemented("it reads what is outside it"));
+        }
+        check(&name, &*provider, &uses)?;
+        let tables = self.tables.entry(name.clone()).or_insert_with(|| provider.tables().into());
+        let table = |schema: &str, name: &str| {
+            let table = tables.iter().find(|table| table.schema == schema && table.name == name);
+            let table = table.ok_or_else(|| Error::refused(format!("the table {:?}", [schema, name])))?;
+            Ok(columns_of(table).iter().map(typing::Column::served).collect())
+        };
+        let mut own = rel.clone();
+        plan::walk_relation(&mut own, self.declared, unqualify)?;
+        let given = typing::Reader::new(self.declared, &table).relation(&own)?.columns;
+        let columns = given.into_iter().enumerate().map(|(i, column)| Column {
+            unsupported: column.unread.map(|unread| unread.error),
+            ..Column::new(format!("c{i}"), column.of, true)
+        });
+        Ok(Part {
+            provider: name,
+            relation: rel.clone(),
+            columns: Columns::new(columns.collect()),
+            tables: said(&uses.tables),
         })
-        .map(|t| t.data)
+    }
+
+    /// Puts those parts of a filter that its input's provider runs below the others.
+    fn divide(&self, rel: &mut Rel) -> Result<(), Error> {
+        let Some(RelType::Filter(filter)) = &mut rel.rel_type else { return Ok(()) };
+        let (Some(input), Some(condition)) = (&mut filter.input, &filter.condition) else { return Ok(()) };
+        let of_input = plan::walk_relation(input, self.declared, |_| {})?;
+        let Ok((_, provider)) = self.sole(&of_input.tables) else { return Ok(()) };
+        let Some((and, mut parts)) = self.conjunction(condition) else { return Ok(()) };
+        let mut below = Vec::new();
+        let mut above = Vec::new();
+        for mut part in parts.drain(..) {
+            let uses = plan::walk_expression(&mut part, self.declared)?;
+            let runs = uses.tables.is_empty()
+                && !uses.open
+                && missing(&uses, |asked| provider.supports(asked)).is_ok_and(|missing| missing.is_none());
+            if runs { below.push(part) } else { above.push(part) }
+        }
+        if below.is_empty() || above.is_empty() {
+            return Ok(());
+        }
+        let below = FilterRel {
+            input: Some(input.clone()),
+            condition: Some(Box::new(conjoined(and, below))),
+            ..FilterRel::default()
+        };
+        **input = Rel { rel_type: Some(RelType::Filter(Box::new(below))) };
+        filter.condition = Some(Box::new(conjoined(and, above)));
+        Ok(())
+    }
+
+    /// The parts of `a AND b`, and what its plan declares `AND` as.
+    fn conjunction(&self, condition: &Expression) -> Option<(u32, Vec<Expression>)> {
+        let Some(RexType::ScalarFunction(call)) = &condition.rex_type else { return None };
+        let is_and = self.declared.iter().any(|declared| match &declared.mapping_type {
+            Some(MappingType::ExtensionFunction(function)) => {
+                function.function_anchor == call.function_reference && typing::options::bare(&function.name) == "and"
+            }
+            _ => false,
+        });
+        if !is_and {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for argument in &call.arguments {
+            let Some(ArgType::Value(value)) = &argument.arg_type else { return None };
+            match self.conjunction(value) {
+                Some((_, more)) => parts.extend(more),
+                None => parts.push(value.clone()),
+            }
+        }
+        Some((call.function_reference, parts))
     }
 }
 
-struct Planner(Arc<Part>);
-
-#[async_trait]
-impl FederationPlanner for Planner {
-    async fn plan_federation(&self, node: &FederatedPlanNode, _: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = Arc::new(node.plan().schema().as_arrow().clone());
-        Ok(Arc::new(Piece {
-            plan: node.plan().clone(),
-            part: Arc::clone(&self.0),
-            properties: Arc::new(PlanProperties::new(
-                EquivalenceProperties::new(schema),
-                Partitioning::UnknownPartitioning(1),
-                EmissionType::Incremental,
-                Boundedness::Bounded,
-            )),
-        }))
+fn conjoined(and: u32, mut parts: Vec<Expression>) -> Expression {
+    if parts.len() == 1 {
+        return parts.remove(0);
     }
-}
-
-#[derive(Debug)]
-struct Piece {
-    part: Arc<Part>,
-    plan: LogicalPlan,
-    properties: Arc<PlanProperties>,
-}
-
-impl DisplayAs for Piece {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Piece of {}: {}", self.part.name, self.plan.display())
-    }
-}
-
-impl ExecutionPlan for Piece {
-    fn name(&self) -> &str {
-        "Piece"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-
-    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        if children.is_empty() { Ok(self) } else { Err(DataFusionError::Internal("a piece is a leaf".to_owned())) }
-    }
-
-    fn execute(&self, _partition: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let (part, plan) = (Arc::clone(&self.part), self.plan.clone());
-        let scope = part.scope.clone();
-        let rows = futures::stream::once(context::scope(scope, async move { part.read(plan).await })).try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), rows)))
-    }
-
-    fn apply_expressions(
-        &self,
-        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-}
-
-/// The piece an optimised plan is, whole, and what it is of; `None` if it was cut, or is not one database's.
-pub fn piece(plan: &LogicalPlan) -> Result<Option<(String, LogicalPlan)>> {
-    let LogicalPlan::Extension(Extension { node }) = plan else {
-        return Ok(None);
+    let argument = |value| FunctionArgument { arg_type: Some(ArgType::Value(value)) };
+    let call = ScalarFunction {
+        function_reference: and,
+        arguments: parts.into_iter().map(argument).collect(),
+        output_type: Some(to_substrait(&Type::Boolean)),
+        ..ScalarFunction::default()
     };
-    let Some(node) = node.as_any().downcast_ref::<FederatedPlanNode>() else {
-        return Ok(None);
-    };
-    Ok(sole(node.plan())?.map(|name| (name, node.plan().clone())))
+    Expression { rex_type: Some(RexType::ScalarFunction(call)) }
 }

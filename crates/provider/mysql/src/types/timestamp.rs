@@ -1,5 +1,5 @@
-use datafusion::arrow::datatypes::TimeUnit;
-use n6k_fusion_core::types::Type;
+use arrow::datatypes::TimeUnit;
+use n6k_fusion_common::types::Type;
 
 use super::{Declared, InMySql};
 

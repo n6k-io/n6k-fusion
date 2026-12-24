@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
-use n6k_fusion_core::database::Database;
+use futures::FutureExt;
+use n6k_fusion_protocol::provider::Provider;
+use n6k_fusion_scan::Scanned;
 use n6k_fusion_testing::client::{Client, Link};
-use n6k_fusion_testing::contract::Provider;
-use n6k_fusion_testing::memory::{Memory, Row, batch, row};
+use n6k_fusion_testing::contract::Provider as _;
+use n6k_fusion_testing::memory::{Memory, Row, batch, everything, row};
 use n6k_fusion_testing::plans::{self, captured};
 use n6k_fusion_testing::{run, serving};
 
@@ -27,8 +29,8 @@ impl Three {
     async fn start() -> Self {
         let postgres = InPostgres::make(&held()).await;
         let [db, other] = [(); 2].map(|()| Arc::new(Memory::new(&held())));
-        let all: [(&str, Arc<dyn Database>); 3] =
-            [("db", db.clone()), ("other", other.clone()), ("pg", postgres.database())];
+        let all: [(&str, Arc<dyn Provider>); 3] =
+            [("db", held_in(&db)), ("other", held_in(&other)), ("pg", postgres.provider())];
         let client = Client::new(&serving(all), &["db", "other", "pg"]).await;
         Self { postgres, db, other, client }
     }
@@ -46,6 +48,13 @@ impl Three {
         assert_eq!((self.db.stored(), self.other.stored()), (held(), held()));
         assert_eq!(self.postgres.stored().await, held());
     }
+}
+
+/// `memory`, all of it granted.
+fn held_in(memory: &Arc<Memory>) -> Arc<dyn Provider> {
+    let provider = Scanned::new(Arc::clone(memory) as _);
+    assert_eq!(provider.set_grants(everything()).now_or_never().unwrap().unwrap(), []);
+    Arc::new(provider)
 }
 
 type Step = (&'static str, &'static str);

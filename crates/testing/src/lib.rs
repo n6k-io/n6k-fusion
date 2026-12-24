@@ -1,17 +1,19 @@
-//! For tests only: a client of a `Connection`, plans no real client sends, and a database to aim them at.
+//! For tests only: a client of a `Connection`, plans no real client sends, and a provider to aim them at.
 
 pub mod client;
 pub mod contract;
 pub mod memory;
 pub mod plans;
+pub mod suite;
+pub mod wrapped;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::memory::ServerMemory;
+use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::event::Events;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_protocol::provider::Provider;
 
 /// `crates/py` gives its workers as much.
 const WORKER_STACK: usize = 64 * 1024 * 1024;
@@ -28,24 +30,24 @@ pub fn run<T: Send>(test: impl Future<Output = T> + Send) -> T {
     })
 }
 
-pub fn serving<const N: usize>(databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
+pub fn serving<const N: usize>(databases: [(&str, Arc<dyn Provider>); N]) -> Arc<Served> {
     serving_within(ServerMemory::default(), databases)
 }
 
-pub fn serving_within<const N: usize>(memory: ServerMemory, databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
+pub fn serving_within<const N: usize>(memory: ServerMemory, databases: [(&str, Arc<dyn Provider>); N]) -> Arc<Served> {
     serving_until_idle(memory, None, databases)
 }
 
 pub fn serving_until_idle<const N: usize>(
     memory: ServerMemory,
     idle_timeout: Option<Duration>,
-    databases: [(&str, Arc<dyn Database>); N],
+    databases: [(&str, Arc<dyn Provider>); N],
 ) -> Arc<Served> {
     serving_by(Served::within(memory, idle_timeout, Events::default()), databases)
 }
 
 /// `databases`, served by `served`, which has none.
-pub fn serving_by<const N: usize>(served: Served, databases: [(&str, Arc<dyn Database>); N]) -> Arc<Served> {
+pub fn serving_by<const N: usize>(served: Served, databases: [(&str, Arc<dyn Provider>); N]) -> Arc<Served> {
     for (name, database) in databases {
         let entry = served.add(name, Vec::new()).unwrap();
         served.finish_opening(name, &entry, database);

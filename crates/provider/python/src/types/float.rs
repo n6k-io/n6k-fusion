@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, Float64Array};
-use datafusion::arrow::datatypes::Float64Type;
-use n6k_fusion_core::types::{Float, Type};
+use arrow::array::{ArrayRef, AsArray, Float64Array};
+use arrow::datatypes::Float64Type;
+use n6k_fusion_common::types::{Float, Type};
 use pyo3::prelude::*;
 use pyo3::types::PyFloat;
 

@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, IntervalMonthDayNanoArray};
-use datafusion::arrow::datatypes::IntervalMonthDayNano;
-use datafusion::arrow::record_batch::RecordBatch;
+use arrow::array::{ArrayRef, IntervalMonthDayNanoArray};
+use arrow::datatypes::IntervalMonthDayNano;
+use arrow::record_batch::RecordBatch;
 use n6k_fusion_testing::client::{Client, ipc};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::plans::{self, captured, field, literal};

@@ -2,12 +2,10 @@
 
 use std::sync::Arc;
 
-use datafusion::common::ScalarValue;
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::grants::{Governed, GrantSpec};
+use n6k_fusion_common::context::Context;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_protocol::provider::{self, GrantSpec};
 use serde_json::{Value as Json, json};
 
 use crate::client::{Client, Link};
@@ -16,21 +14,28 @@ use crate::plans::{self, Functions, WIDTH, captured, cast, field, filter, litera
 use crate::serving;
 
 pub trait Provider: Sized + Send + Sync + 'static {
-    /// Holds `rows` in `main.items`, which takes every write, and `SECRET` in `main.hidden`.
+    /// What `main.items` takes.
+    const VERBS: &[&str];
+    /// Holds `rows` in `main.items`, and `SECRET` in `main.hidden`.
     fn make(rows: &[Row]) -> impl Future<Output = Self> + Send;
-    fn database(&self) -> Arc<dyn Database>;
+    fn provider(&self) -> Arc<dyn provider::Provider>;
     /// What `main.items` holds, by id.
     fn stored(&self) -> impl Future<Output = Vec<Row>> + Send;
-    /// `database` under `grants`.
-    fn governed(&self, grants: Vec<GrantSpec>) -> Arc<dyn Database> {
-        let database = self.database();
-        let mut grants = grants;
-        for GrantSpec { on, verbs } in &mut grants {
-            if let Some((schema, name)) = on {
-                verbs.retain(|spec| database.refuses(schema, name, &spec.verb).is_none());
+    /// Under those of `grants` that it can have.
+    fn governed(&self, mut grants: Vec<GrantSpec>) -> impl Future<Output = Arc<dyn provider::Provider>> + Send {
+        async move {
+            for grant in &mut grants {
+                grant.verbs.retain(|spec| Self::VERBS.contains(&spec.verb.as_str()));
             }
+            grants.retain(|grant| !grant.verbs.is_empty());
+            let provider = self.provider();
+            assert_eq!(provider.set_grants(grants).await.unwrap(), []);
+            self.served(provider)
         }
-        Arc::new(Governed::new(database, grants).unwrap())
+    }
+    /// What a server is given, of a `provider` that has its grants.
+    fn served(&self, provider: Arc<dyn provider::Provider>) -> Arc<dyn provider::Provider> {
+        provider
     }
 }
 
@@ -67,21 +72,21 @@ fn four() -> Vec<Row> {
 }
 
 /// Serves `main.items` as `d`, under grants given as `(verb, filter)`; `""` is no filter.
-fn granting(provider: &impl Provider, grants: &[(&str, &str)]) -> Arc<Served> {
+async fn granting(provider: &impl Provider, grants: &[(&str, &str)]) -> Arc<Served> {
     let spec =
         |(verb, filter): &(&str, &str)| GrantSpec::new("main", "items", verb, (!filter.is_empty()).then_some(*filter));
-    governing(provider, grants.iter().map(spec).collect())
+    governing(provider, grants.iter().map(spec).collect()).await
 }
 
-fn governing(provider: &impl Provider, grants: Vec<GrantSpec>) -> Arc<Served> {
-    serving([("d", provider.governed(grants))])
+async fn governing(provider: &impl Provider, grants: Vec<GrantSpec>) -> Arc<Served> {
+    serving([("d", provider.governed(grants).await)])
 }
 
 /// `select` of every row, and `update` of those that meet `using`, to what meets `check`; `""` is every row.
-fn updating(provider: &impl Provider, using: &str, check: &str) -> Arc<Served> {
+async fn updating(provider: &impl Provider, using: &str, check: &str) -> Arc<Served> {
     let mut update = GrantSpec::new("main", "items", "update", (!using.is_empty()).then_some(using));
     update.verbs[0].check = Some(check.to_owned());
-    governing(provider, vec![GrantSpec::new("main", "items", "select", None), update])
+    governing(provider, vec![GrantSpec::new("main", "items", "select", None), update]).await
 }
 
 /// `column` of every row set to `value`: by an UPDATE, by one from the same table, and by a MERGE.
@@ -104,7 +109,7 @@ fn set_everywhere(column: &str, value: &Json) -> [(&'static str, Json); 3] {
 
 async fn made<P: Provider>(held: &[Row], grants: &[(&str, &str)]) -> (P, Client) {
     let provider = P::make(held).await;
-    let client = Client::new(&granting(&provider, grants), &["d"]).await;
+    let client = Client::new(&granting(&provider, grants).await, &["d"]).await;
     (provider, client)
 }
 
@@ -120,7 +125,7 @@ async fn ids(client: &mut Client) -> Vec<i64> {
 
 /// How many rows an UPDATE or DELETE says it changed.
 async fn change(client: &mut Client, link: Link, plan: &Json) -> Result<i64, String> {
-    use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
+    use arrow::{array::AsArray, datatypes::Int64Type};
     Ok(client.run(link, plan).await?[0].column(0).as_primitive::<Int64Type>().value(0))
 }
 
@@ -267,7 +272,7 @@ pub async fn rolled_back_writes_are_not_saved<P: Provider>() {
 
 pub async fn writes_of_a_lost_client_are_not_saved<P: Provider>() {
     let provider = P::make(&four()).await;
-    let served = granting(&provider, ALL);
+    let served = granting(&provider, ALL).await;
     for verb in ["insert", "update", "delete"] {
         let mut client = Client::new(&served, &["d"]).await;
         written(&mut client, verb).await;
@@ -288,7 +293,7 @@ pub async fn select_filter_hides_rows<P: Provider>() {
     let mut functions = Functions::default();
     let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "fp64", field(2));
     let found = client.alone(1, &functions.declared_in(plans::query(total, 1))).await.unwrap();
-    use datafusion::arrow::{array::AsArray, datatypes::Float64Type};
+    use arrow::{array::AsArray, datatypes::Float64Type};
     assert_eq!(found[0].column(0).as_primitive::<Float64Type>().value(0), 4.0);
 }
 
@@ -328,7 +333,7 @@ pub async fn update_policy<P: Provider>() {
 pub async fn update_reaches_by_one_filter_and_checks_by_another<P: Provider>() {
     for (how, plan) in set_everywhere("cat", &literal("string", "closed")) {
         let provider = P::make(&four()).await;
-        let mut client = Client::new(&updating(&provider, "cat = 'x'", "price > 0"), &["d"]).await;
+        let mut client = Client::new(&updating(&provider, "cat = 'x'", "price > 0").await, &["d"]).await;
         assert_eq!(committed(&mut client, &plan).await, Ok(2), "{how}");
         let closed = [row(1, "ann", 1.0, "closed"), four()[1].clone(), row(3, "cy", 3.0, "closed"), four()[3].clone()];
         assert_eq!(provider.stored().await, closed, "{how}");
@@ -337,7 +342,7 @@ pub async fn update_reaches_by_one_filter_and_checks_by_another<P: Provider>() {
     }
     for (how, plan) in set_everywhere("price", &literal("fp64", -1.0)) {
         let provider = P::make(&four()).await;
-        let mut client = Client::new(&updating(&provider, "cat = 'x'", "price > 0"), &["d"]).await;
+        let mut client = Client::new(&updating(&provider, "cat = 'x'", "price > 0").await, &["d"]).await;
         let error = committed(&mut client, &plan).await.unwrap_err();
         assert!(error.contains("update policy"), "{how}: {error}");
         assert_eq!(provider.stored().await, four(), "{how}");
@@ -346,7 +351,7 @@ pub async fn update_reaches_by_one_filter_and_checks_by_another<P: Provider>() {
 
 pub async fn update_with_only_a_check_reaches_every_row<P: Provider>() {
     let provider = P::make(&four()).await;
-    let mut client = Client::new(&updating(&provider, "", "price > 0"), &["d"]).await;
+    let mut client = Client::new(&updating(&provider, "", "price > 0").await, &["d"]).await;
     let free = setting("price", literal("fp64", -1.0), &Functions::captured(), Json::Null);
     let error = committed(&mut client, &free).await.unwrap_err();
     assert!(error.contains("update policy"), "{error}");
@@ -361,7 +366,7 @@ pub async fn update_with_only_a_check_reaches_every_row<P: Provider>() {
 pub async fn update_filter_and_check_read_the_context<P: Provider>() {
     for (how, plan) in set_everywhere("cat", &literal("string", "ann")) {
         let provider = P::make(&four()).await;
-        let served = updating(&provider, "name = $sub", "cat = $sub");
+        let served = updating(&provider, "name = $sub", "cat = $sub").await;
         let mut ann = Client::with_context(&served, being("ann"), &["d"]).await;
         assert_eq!(committed(&mut ann, &plan).await, Ok(1), "{how}");
         let mut bob = Client::with_context(&served, being("bob"), &["d"]).await;
@@ -375,7 +380,7 @@ pub async fn ungranted_verbs_are_refused<P: Provider>() {
     let provider = P::make(&four()).await;
     for verb in ["insert", "update", "delete"] {
         let others: Vec<_> = ALL.iter().copied().filter(|(v, _)| *v != verb).collect();
-        let mut client = Client::new(&granting(&provider, &others), &["d"]).await;
+        let mut client = Client::new(&granting(&provider, &others).await, &["d"]).await;
         let error = match verb {
             "insert" => insert(&mut client, &[row(5, "no", 1.0, "x")]).await,
             _ => committed(&mut client, &captured(verb, &[])).await.map(drop),
@@ -419,14 +424,14 @@ pub async fn ungranted_table_is_unreachable<P: Provider>() {
 // Context
 
 fn being(who: &str) -> Context {
-    Arc::new([("sub".to_owned(), ScalarValue::from(who))].into())
+    Arc::new([("sub".to_owned(), who.into())].into())
 }
 
 pub async fn each_client_reaches_its_own_rows<P: Provider>() {
     const HOSTILE: &str = "x' OR '1'='1";
     let held = [row(1, "ann", 1.0, "x"), row(2, "bob", 1.0, "x"), row(3, HOSTILE, 1.0, "x")];
     let provider = P::make(&held).await;
-    let served = granting(&provider, &ALL.iter().map(|(verb, _)| (*verb, "name = $sub")).collect::<Vec<_>>());
+    let served = granting(&provider, &ALL.iter().map(|(verb, _)| (*verb, "name = $sub")).collect::<Vec<_>>()).await;
     for (who, id) in [("ann", 1), ("bob", 2), (HOSTILE, 3)] {
         assert_eq!(ids(&mut Client::with_context(&served, being(who), &["d"]).await).await, [id]);
     }
@@ -443,7 +448,7 @@ pub async fn each_client_reaches_its_own_rows<P: Provider>() {
 
 pub async fn missing_context_refuses_the_open<P: Provider>() {
     let provider = P::make(&four()).await;
-    let mut client = Client::new(&granting(&provider, &[("select", "name = $sub")]), &[]).await;
+    let mut client = Client::new(&granting(&provider, &[("select", "name = $sub")]).await, &[]).await;
     let answer = client.open(1, "d").await;
     assert_eq!(answer.frame_type(), FT_OPEN_ERR);
     assert!(answer.str("exception_message").unwrap().contains("sub"));
@@ -452,7 +457,7 @@ pub async fn missing_context_refuses_the_open<P: Provider>() {
 pub async fn clients_at_the_same_time_stay_apart<P: Provider>() {
     let held: Vec<Row> = (1..=4).map(|id| row(id, &format!("p{id}"), 1.0, "x")).collect();
     let provider = P::make(&held).await;
-    let served = granting(&provider, &[("select", "name = $sub")]);
+    let served = granting(&provider, &[("select", "name = $sub")]).await;
     let readers = (1..=4).map(|id| {
         let served = Arc::clone(&served);
         tokio::spawn(async move {
@@ -511,7 +516,8 @@ fn undeclared(functions: &mut Functions) -> [(&'static str, Json); 2] {
 
 fn assert_refused(outcome: Result<(), String>, name: &str) {
     let error = outcome.expect_err(name);
-    assert!(error.contains(REFUSED) && error.contains(name), "{name}: {error}");
+    let refused = error.contains(REFUSED) || error.contains("does not serve the function");
+    assert!(refused && error.contains(name), "{name}: {error}");
 }
 
 pub async fn undeclared_function_in_a_read_is_refused<P: Provider>() {
@@ -519,7 +525,8 @@ pub async fn undeclared_function_in_a_read_is_refused<P: Provider>() {
     let mut functions = Functions::default();
     for (name, called) in undeclared(&mut functions) {
         let plan = plans::query(select(plans::table(ITEMS), WIDTH, &[called]), 1);
-        assert_refused(client.alone(1, &functions.declared_in(plan)).await.map(drop), name);
+        let error = client.alone(1, &functions.declared_in(plan)).await.expect_err(name);
+        assert!(error.contains(&format!("d does not serve the function {name}")), "{error}");
     }
 }
 
@@ -546,7 +553,7 @@ pub async fn undeclared_function_in_a_new_value_is_refused<P: Provider>() {
 
 /// `sum` over BIGINT, summed as DuckDB's HUGEINT would be.
 pub async fn integers_are_summed<P: Provider>() {
-    use datafusion::arrow::array::AsArray;
+    use arrow::array::AsArray;
     let (_provider, mut client) = made::<P>(&four(), ALL).await;
     let mut functions = Functions::default();
     let total = plans::aggregate(plans::table(ITEMS), functions.declare("sum"), "i64", field(0));

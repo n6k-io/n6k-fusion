@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use n6k_fusion_core::grants::{Given, bound_sql, named};
+use n6k_fusion_common::grants::Given;
+use n6k_fusion_sql::Filter;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -594,13 +595,11 @@ fn told(
 }
 
 /// Each verb of each table and RPC granted, its filter and check with the user's claims in them.
-fn granted_told(
-    out: &mut String,
-    given: &[Given],
-    usable: &BTreeMap<String, n6k_fusion_core::datafusion_common::ScalarValue>,
-) -> std::fmt::Result {
-    let context = std::sync::Arc::new(usable.clone());
-    let bound = |sql: &str| bound_sql(sql, &context).unwrap_or_else(|_| sql.to_owned());
+fn granted_told(out: &mut String, given: &[Given], usable: &BTreeMap<String, rmpv::Value>) -> std::fmt::Result {
+    let bound = |sql: &str| match Filter::read_generic(sql) {
+        Ok(filter) => filter.shown(|name| usable.get(name).and_then(literal)),
+        Err(_) => sql.to_owned(),
+    };
     let names: Vec<String> = given.iter().map(|of| format!("{}.{}", of.schema, of.name)).collect();
     let widest = names.iter().map(String::len).max().unwrap_or(0);
     if given.is_empty() {
@@ -623,6 +622,17 @@ fn granted_told(
     Ok(())
 }
 
+/// `value` as SQL text, where it is text, a number or a boolean.
+fn literal(value: &rmpv::Value) -> Option<String> {
+    Some(match value {
+        rmpv::Value::String(text) => format!("'{}'", text.as_str()?.replace('\'', "''")),
+        rmpv::Value::Boolean(is) => is.to_string(),
+        rmpv::Value::Integer(number) => number.to_string(),
+        rmpv::Value::F64(number) => number.to_string(),
+        _ => return None,
+    })
+}
+
 fn shown(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -634,7 +644,7 @@ fn shown(value: &Value) -> String {
 fn perms_told(
     out: &mut String,
     claims: &Map<String, Value>,
-    usable: &BTreeMap<String, n6k_fusion_core::datafusion_common::ScalarValue>,
+    usable: &BTreeMap<String, rmpv::Value>,
     config: &Config,
     given: &Givens,
 ) -> Vec<String> {
@@ -642,7 +652,8 @@ fn perms_told(
     for (catalog, granted) in config {
         let filters = granted.grants.iter().flat_map(|grant| &grant.verbs).flat_map(|verb| [&verb.filter, &verb.check]);
         let names = filters.flatten().try_fold(BTreeSet::new(), |mut names, sql| {
-            names.extend(named(sql)?);
+            let filter = Filter::read_generic(sql).map_err(|e| format!("filter {sql:?}: {e}"))?;
+            names.extend(filter.names().map(str::to_owned));
             Ok::<_, String>(names)
         });
         read.insert(catalog, names);

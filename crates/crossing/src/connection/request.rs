@@ -1,16 +1,19 @@
-//! Requests: what the catalog holds, and RPCs.
+//! Requests: what the catalog holds and can run, and RPCs.
+
+use n6k_fusion_common::functions;
+use n6k_fusion_common::types::{Columns, UNSUPPORTED_NAME};
+use n6k_fusion_common::wire::types;
+use n6k_fusion_protocol::provider::{RpcSignature, Supported, Supports};
 
 use super::*;
-use n6k_fusion_core::functions;
-use n6k_fusion_core::types::{Type, UNSUPPORTED_NAME};
-
-use crate::reader::RELATIONS;
+use crate::extension::{Relation, Slice};
+use crate::served::schemas_of;
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
-fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
+fn function_row(rpc: &RpcSignature) -> Value {
     map(vec![
-        ("schema", schema.into()),
-        ("name", name.into()),
+        ("schema", rpc.schema.as_str().into()),
+        ("name", rpc.name.as_str().into()),
         ("type", "table".into()),
         ("description", Value::Nil),
         ("comment", Value::Nil),
@@ -22,7 +25,7 @@ fn function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
 }
 
 /// A `TABLES_LIST` `table_functions` row: one overload, every parameter positional-or-named.
-fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
+fn table_function_row(rpc: &RpcSignature) -> Value {
     let params = rpc
         .params
         .iter()
@@ -36,8 +39,8 @@ fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
         })
         .collect();
     map(vec![
-        ("schema", schema.into()),
-        ("name", name.into()),
+        ("schema", rpc.schema.as_str().into()),
+        ("name", rpc.name.as_str().into()),
         ("type", "table".into()),
         ("comment", Value::Nil),
         ("description", Value::Nil),
@@ -47,11 +50,6 @@ fn table_function_row(schema: &str, name: &str, rpc: &Rpc) -> Value {
             Value::Array(vec![map(vec![("params", Value::Array(params)), ("options", Value::Array(Vec::new()))])]),
         ),
     ])
-}
-
-/// As a type a client names: such a column is held as its text, and what it may be given to is checked where it is.
-fn type_of(name: &str) -> Result<Type, <Type as std::str::FromStr>::Err> {
-    if name == UNSUPPORTED_NAME { Ok(Type::Text) } else { name.parse() }
 }
 
 fn verb_of(op: i64) -> Option<&'static str> {
@@ -76,6 +74,29 @@ fn asked_of(header: &Header, catalog: Option<&str>) -> Vec<String> {
     };
     let schema = header.str("schema").unwrap_or("main");
     named.map(|name| format!("{}.{schema}.{name}", catalog.unwrap_or_default())).into_iter().collect()
+}
+
+/// What a plan of `provider`'s may hold: a `Slice` is taken off before it is given that.
+fn supported(provider: &dyn Provider, asked: &Supports) -> Supported {
+    let mut supported = provider.supports(asked);
+    let slice = format!("crossing.{}", Slice::NAME);
+    for (name, answer) in asked.relations.iter().zip(&mut supported.relations) {
+        *answer |= *name == slice;
+    }
+    supported
+}
+
+/// Whether `provider` runs what DuckDB calls `name`, of arguments of `types`.
+fn has_function(provider: &dyn Provider, name: &str, types: &[String]) -> bool {
+    // Of a column whose values are not read: a function takes it as it takes text.
+    let parsed = types.iter().map(|of| if of == UNSUPPORTED_NAME { "VARCHAR".parse() } else { of.parse() });
+    let Ok(parsed) = parsed.collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    let called = functions::substrait_of_duckdb(name).unwrap_or(name).to_owned();
+    let asked = Supports { functions: vec![called], types: types.to_vec(), ..Supports::default() };
+    let Supported { functions, types, .. } = provider.supports(&asked);
+    functions::has_function(name, &parsed) && functions.into_iter().chain(types).all(|yes| yes)
 }
 
 fn resp_end(id: i64, ns: i64) -> Vec<u8> {
@@ -137,10 +158,13 @@ impl Connection {
         let call = {
             let session = &self.sessions[&ns];
             let broken = session.database.unservable();
-            if let Some(broken) = broken.iter().find(|of| of.is_rpc && of.is(schema, function_name)) {
-                return vec![err(id, ns, "InvalidInputException", &broken.message(&session.name))];
+            if let Some(broken) = broken.iter().find(|of| of.is_rpc && of.schema == schema && of.name == function_name)
+            {
+                let message = format!("\"{schema}.{function_name}\" cannot be served: {}", broken.told);
+                return vec![err(id, ns, "InvalidInputException", &message)];
             }
-            let Some(rpc) = session.database.rpc(schema, function_name) else {
+            let rpcs = session.database.rpcs();
+            let Some(rpc) = rpcs.iter().find(|rpc| rpc.schema == schema && rpc.name == function_name) else {
                 return vec![err(
                     id,
                     ns,
@@ -148,12 +172,13 @@ impl Connection {
                     &format!("Table Function with name {schema}.{function_name} does not exist!"),
                 )];
             };
-            match bind_arguments(function_name, &rpc, args, named) {
+            match bind_arguments(function_name, rpc, args, named) {
                 Ok(bound) => Call {
                     ns,
                     id,
                     function_name: function_name.to_owned(),
-                    function: Arc::clone(&rpc.function),
+                    schema: schema.to_owned(),
+                    provider: Arc::clone(&session.database),
                     args: bound,
                     credits: Arc::new(Semaphore::new(DEFAULT_BATCH_CREDITS as usize)),
                     outbound: self.outbound.clone(),
@@ -232,7 +257,7 @@ impl Connection {
                         ("t", FT_RESP_CHUNK.into()),
                         ("id", id.into()),
                         ("ns", ns.into()),
-                        ("schemas", strings(&catalog.schemas())),
+                        ("schemas", strings(&schemas_of(&*catalog))),
                     ],
                     &[],
                 ),
@@ -252,33 +277,32 @@ impl Connection {
                             ("primary_keys", strings(&table.primary_keys)),
                             ("not_null", Value::Array(Vec::new())),
                             ("row_ids", table.row_ids.into()),
+                            ("reading_can_fail", table.reading_can_fail.into()),
                             ("unique_keys", Value::Array(table.unique_keys.iter().map(|k| strings(k)).collect())),
                             ("comment", Value::Nil),
                             ("column_comments", Value::Map(Vec::new())),
                         ])
                     })
                     .collect();
-                let schemas: Vec<Value> = catalog
-                    .schemas()
+                let schemas: Vec<Value> = schemas_of(&*catalog)
                     .into_iter()
                     .filter(|schema| only.is_none_or(|o| o == schema))
                     .map(|schema| {
                         map(vec![("name", schema.into()), ("verbs", Value::Array(Vec::new())), ("comment", Value::Nil)])
                     })
                     .collect();
-                let rpcs: Vec<(String, String, Arc<Rpc>)> =
-                    catalog.rpcs().into_iter().filter(|(schema, _, _)| only.is_none_or(|o| o == schema)).collect();
+                let mut rpcs = catalog.rpcs();
+                rpcs.retain(|rpc| only.is_none_or(|o| o == rpc.schema));
                 let mut chunk = vec![
                     ("t", FT_RESP_CHUNK.into()),
                     ("id", id.into()),
                     ("ns", ns.into()),
                     ("tables", Value::Array(tables)),
                     ("schemas", Value::Array(schemas)),
-                    ("functions", Value::Array(rpcs.iter().map(|(s, n, r)| function_row(s, n, r)).collect())),
+                    ("functions", Value::Array(rpcs.iter().map(function_row).collect())),
                 ];
                 if header.bool("table_functions") == Some(true) {
-                    let rows = rpcs.iter().map(|(s, n, r)| table_function_row(s, n, r)).collect();
-                    chunk.push(("table_functions", Value::Array(rows)));
+                    chunk.push(("table_functions", Value::Array(rpcs.iter().map(table_function_row).collect())));
                 }
                 vec![encode(chunk, &[]), resp_end(id, ns)]
             }
@@ -286,20 +310,20 @@ impl Connection {
                 let (Some(schema), Some(name)) = (header.str("schema"), header.str("table")) else {
                     return vec![err(id, ns, "InvalidInputException", "TABLE_SCHEMA needs schema and table")];
                 };
-                match catalog.table(schema, name) {
-                    Some(table) => vec![
+                let table = catalog.tables().into_iter().find(|table| table.schema == schema && table.name == name);
+                let Some(table) = table else {
+                    let missing = format!("Table with name {schema}.{name} does not exist!");
+                    return vec![err(id, ns, "CatalogException", &missing)];
+                };
+                match Columns::try_from(table.columns.as_ref()) {
+                    Ok(columns) => vec![
                         encode(
                             vec![("t", FT_RESP_SCHEMA.into()), ("id", id.into()), ("ns", ns.into())],
-                            &crate::types::ipc(&table.columns),
+                            &types::ipc(&columns),
                         ),
                         resp_end(id, ns),
                     ],
-                    None => vec![err(
-                        id,
-                        ns,
-                        "CatalogException",
-                        &format!("Table with name {schema}.{name} does not exist!"),
-                    )],
+                    Err(error) => vec![err(id, ns, "NotImplementedException", &error.to_string())],
                 }
             }
             Some(OP_HAS_FUNCTION) => match header.str("name") {
@@ -313,8 +337,7 @@ impl Connection {
                             "the args of HAS_FUNCTION are not all types",
                         )];
                     }
-                    let types = args.iter().map(|a| type_of(a)).collect::<Result<Vec<Type>, _>>();
-                    let exists = types.is_ok_and(|types| functions::has_function(name, &types));
+                    let exists = has_function(&*catalog, name, &args);
                     vec![encode(
                         vec![
                             ("t", FT_RESP_END.into()),
@@ -332,17 +355,21 @@ impl Connection {
                 let Some(functions) = functions.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
                     return vec![err(id, ns, "InvalidInputException", "the functions of SUPPORTS are not all names")];
                 };
-                let relations = header.strings("relations");
-                let types = header.strings("types");
+                let asked = Supports {
+                    relations: header.strings("relations"),
+                    functions: functions.into_iter().map(str::to_owned).collect(),
+                    types: header.strings("types"),
+                };
+                let Supported { relations, functions, types } = supported(&*catalog, &asked);
                 let answers = |each: Vec<bool>| Value::Array(each.into_iter().map(Value::from).collect());
                 vec![encode(
                     vec![
                         ("t", FT_RESP_END.into()),
                         ("id", id.into()),
                         ("ns", ns.into()),
-                        ("relations", answers(relations.iter().map(|r| RELATIONS.contains(&r.as_str())).collect())),
-                        ("functions", answers(functions.into_iter().map(functions::has_substrait).collect())),
-                        ("types", answers(types.iter().map(|t| type_of(t).is_ok()).collect())),
+                        ("relations", answers(relations)),
+                        ("functions", answers(functions)),
+                        ("types", answers(types)),
                     ],
                     &[],
                 )]

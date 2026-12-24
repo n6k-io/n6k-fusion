@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use n6k_fusion_core::grants::GrantSpec;
+use n6k_fusion_protocol::provider::GrantSpec;
 
 use crate::config::connections::Connected;
 use crate::config::perms::Docs;

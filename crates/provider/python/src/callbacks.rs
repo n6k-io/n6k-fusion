@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::record_batch::RecordBatch;
-use n6k_fusion_core::database::{Deleter, Inserter, Merger, Param, Rpc, Updater};
-use n6k_fusion_core::store::ScannedRows;
-use n6k_fusion_core::types::Columns;
-use n6k_fusion_core::write::Rows;
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
+use n6k_fusion_common::types::Columns;
+use n6k_fusion_protocol::provider::{Param, RpcSignature};
+use n6k_fusion_scan::hint::{FilterHint, HintValue};
+use n6k_fusion_scan::{Deleter, Inserter, Merger, Rows, Rpc, ScannedRows, Updater};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
@@ -15,7 +15,7 @@ use crate::convert::{Expected, call, call_for_batches, call_for_scan, logged};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction, select};
 use crate::rows::PyRows;
 use crate::rpc::PyRpc;
-use crate::scan::{FilterHint, HintValue, ScanDatabase, ScanTable, Scanner, Writes};
+use crate::scan::{ScanDatabase, ScanTable, Scanner, Writes};
 use crate::schema::PySchema;
 
 /// `function()`, or with `scans` `function(columns, filters)`.
@@ -28,9 +28,9 @@ struct PyTableFunction {
 impl TableFunction for PyTableFunction {
     fn batches(&self, columns: &[String], filters: Vec<FilterHint>) -> Result<ScannedRows, String> {
         if !self.scans {
-            let ScannedRows { batches, shared } =
+            let (batches, shared) =
                 Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| logged(&e))?;
-            return Ok(ScannedRows { batches: select(batches, columns)?, shared });
+            return Ok(ScannedRows::Held { batches: select(batches, columns)?, shared });
         }
         let expected = self.returns.of(columns)?;
         Python::attach(|py| {
@@ -261,7 +261,7 @@ impl PyFunctionDatabase {
             deleter: on_delete.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Deleter>),
             merger: on_merge.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Merger>),
         };
-        self.inner.add_table(schema, name, table).map_err(|e| PyValueError::new_err(e.to_string()))
+        self.inner.add_table(schema, name, table).map_err(PyValueError::new_err)
     }
 
     fn remove_table(&self, schema: &str, name: &str) {
@@ -289,10 +289,11 @@ impl PyFunctionDatabase {
         let supported = returns.columns.clone().supported();
         let columns = supported.map_err(|e| PyValueError::new_err(format!("{}: {}", e.column, e.error)))?;
         let returns = Expected { what: format!("rpc {schema}.{name}"), columns };
+        let params = params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect();
         let rpc = Rpc {
-            params: params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect(),
+            signature: RpcSignature { schema: schema.to_owned(), name: name.to_owned(), params },
             function: Arc::new(PyRpc { function: Arc::new(function), returns: Arc::new(returns) }),
         };
-        self.inner.add_rpc(schema, name, rpc).map_err(|e| PyValueError::new_err(e.to_string()))
+        self.inner.add_rpc(rpc).map_err(PyValueError::new_err)
     }
 }

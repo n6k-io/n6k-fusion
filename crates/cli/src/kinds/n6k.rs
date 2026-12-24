@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_provider_n6k::{Listener, N6kDatabase, Remote, WebSocket};
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_protocol::provider::Provider as _;
+use n6k_fusion_provider_n6k::{Listener, N6kProvider, Remote, WebSocket};
+use n6k_fusion_provider_narrowed::Narrowed;
 use serde_yaml_ng::Value;
 use tokio::time::sleep;
 use tracing::debug;
 
 use super::{Connection, Kind, Opened, Reading, Shared, Watch};
+use crate::catalogs;
 use crate::config::fields::Fields;
 
 pub const KIND: Kind = Kind { key: "n6k", known: "n6k, max_downtime", parse };
@@ -49,10 +52,13 @@ impl Connection for N6k {
         };
         let listener = Listener::new(&remote);
         listener.add(&self.catalog).await.map_err(|e| e.to_string())?;
-        let database = N6kDatabase::open(&remote, &self.catalog).await.map_err(|e| e.to_string())?;
-        let outage = Some(database.outage());
+        let open = N6kProvider::open(&remote, &self.catalog).await.map_err(|e| e.to_string())?;
+        let outage = Some(open.outage());
+        // The remote takes no row filters: its grants are applied here.
+        open.set_grants(catalogs::everything()).await.map_err(|e| e.to_string())?;
+        let database = Arc::new(Narrowed::new(Arc::new(open)));
         let watch = N6kWatch { remote, catalog: self.catalog.clone(), listener: Some(Arc::new(listener)) };
-        Ok(Opened { database: Arc::new(database), watch: Box::new(watch), outage })
+        Ok(Opened { database, watch: Box::new(watch), outage })
     }
 
     async fn share(&self) -> Result<Option<Shared>, String> {

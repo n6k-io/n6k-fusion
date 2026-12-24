@@ -5,10 +5,10 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datafusion::arrow::ipc::reader::StreamReader;
-use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::arrow::record_batch::RecordBatch;
-use n6k_fusion_core::context::Context;
+use arrow::ipc::reader::StreamReader;
+use arrow::ipc::writer::StreamWriter;
+use arrow::record_batch::RecordBatch;
+use n6k_fusion_common::context::Context;
 use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{Connection, ProtocolError};
 use n6k_fusion_crossing::frame::*;

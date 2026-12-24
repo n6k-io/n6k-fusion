@@ -281,7 +281,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     more.unlink()
     files.sync()
     assert "main.more cannot be served" in caplog.text and "no files" in caplog.text
-    with pytest.raises(duckdb.Error, match='"d.main.more" cannot be served: its files cannot be read'):
+    with pytest.raises(duckdb.Error, match='"main.more" cannot be served: its files cannot be read'):
         run_within(client, "SELECT * FROM d.main.more")
 
     write(more, id=[3])
@@ -289,7 +289,7 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     files.sync()
     assert "main.items" in caplog.text
     assert_eventually_equals(lambda: run_within(client, "SELECT * FROM d.main.more"), [(3,)])
-    with pytest.raises(duckdb.Error, match='"d.main.items" cannot be served'):
+    with pytest.raises(duckdb.Error, match='"main.items" cannot be served'):
         ids(client)
     files.add_table("main.third", more)
 
@@ -318,9 +318,7 @@ def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture
     changing.sync()
     assert "main.items" in caplog.text
     assert_eventually_equals(lambda: tables(client), ["b", "items"])
-    with pytest.raises(
-        duckdb.Error, match='"d.main.items" cannot be served: it no longer exists in its source database'
-    ):
+    with pytest.raises(duckdb.Error, match='"main.items" cannot be served: it no longer exists in its source database'):
         ids(client)
     assert ids(client, "d.main.b") == [6]
 

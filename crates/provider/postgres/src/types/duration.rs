@@ -1,4 +1,4 @@
-use n6k_fusion_core::types::{Duration, Type};
+use n6k_fusion_common::types::{Duration, Type};
 
 use super::InPostgres;
 

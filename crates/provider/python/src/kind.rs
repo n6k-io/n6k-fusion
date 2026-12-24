@@ -1,6 +1,6 @@
 //! What a Python value is, before there is a `Type` to ask.
 
-use n6k_fusion_core::types::Type;
+use n6k_fusion_common::types::Type;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyType;

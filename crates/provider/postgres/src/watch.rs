@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use datafusion::error::DataFusionError;
 use futures::future::poll_fn;
+use n6k_fusion_protocol::provider::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::{AsyncMessage, Client};
@@ -24,7 +24,7 @@ impl Listening {
     }
 }
 
-/// Makes what `PostgresDatabase::changes` needs.
+/// Makes what `PostgresProvider::changes` needs.
 pub const TRIGGER: &str = "\
 CREATE FUNCTION n6k_notify() RETURNS event_trigger LANGUAGE plpgsql
   AS $$ BEGIN PERFORM pg_notify('n6k_schema', ''); END $$;
@@ -55,8 +55,8 @@ pub enum WatchError {
     Lost(String),
 }
 
-impl From<DataFusionError> for WatchError {
-    fn from(error: DataFusionError) -> Self {
+impl From<Error> for WatchError {
+    fn from(error: Error) -> Self {
         Self::Lost(error.to_string())
     }
 }
@@ -110,7 +110,7 @@ impl Changes {
         let test = format!("{TEST}{now}");
         // From another connection: behind a pooler, this one may hear itself and no other.
         let other = connector.connect_pooled().await?;
-        other.conn.execute("SELECT pg_catalog.pg_notify($1, $2)", &[&CHANNEL, &test]).await.map_err(lost)?;
+        other.execute("SELECT pg_catalog.pg_notify($1, $2)", &[&CHANNEL, &test]).await.map_err(lost)?;
         let arrives = async {
             while let Some(Ok(payload)) = listening.payloads.recv().await {
                 if payload == test {

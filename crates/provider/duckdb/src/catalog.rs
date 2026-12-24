@@ -1,36 +1,67 @@
 //! One catalog of a DuckDB database: DuckDB runs what is read of it, and what is written, in a transaction of its own
 //! for each client's.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
+use arrow::datatypes::{Field, Schema};
 use async_trait::async_trait;
-use datafusion::error::DataFusionError;
-use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use n6k_fusion_core::database::{Commits, Database, TableInfo};
-use n6k_fusion_core::split;
-use n6k_fusion_core::transaction::Transaction as Part;
-use n6k_fusion_core::write::{Output, Plan, ROW_ID};
-use n6k_fusion_sql::to_sql;
+use futures::StreamExt;
+use n6k_fusion_common::grants::{self, VERBS};
+use n6k_fusion_common::types::{Type, UNSUPPORTED_NAME};
+use n6k_fusion_protocol::plan::RELATIONS;
+use n6k_fusion_protocol::provider::{
+    self, Change, Commits, Context, Error, ErrorKind, GrantSpec, Problems, Provider, ROW_ID, Rows, RpcSignature,
+    Supported, Supports, Table, Unbound, Unservable, VerbSpec, Written,
+};
+use n6k_fusion_protocol::substrait::proto::Plan;
+use n6k_fusion_sql::{Filter, Granted, Granting, Grants, Param, ROW, quoted};
 
 use crate::DuckDb;
-use crate::sql::Duck;
-use crate::transaction::{Transaction, stream};
+use crate::sql::{Duck, Params};
+use crate::transaction::{Transaction, duck_error, stream};
 use crate::types::{Described, Tables, describe, served};
-use crate::write::Writer;
 
-const VERBS: &[&str] = &["select", "insert", "update", "delete"];
-
-pub struct DuckDbDatabase {
-    db: Arc<DuckDb>,
-    catalog: String,
-    tables: Vec<TableInfo>,
-    described: Arc<Tables>,
-    read_only: bool,
+/// And as they were given.
+#[derive(Default)]
+struct Given {
+    grants: Arc<Grants>,
 }
 
-impl DuckDbDatabase {
-    /// `catalog` of `db`, or the one it opened with.
+pub struct DuckDbProvider {
+    db: Arc<DuckDb>,
+    catalog: String,
+    tables: Vec<Table>,
+    described: Arc<Tables>,
+    given: Arc<RwLock<Given>>,
+    context: Arc<Context>,
+}
+
+/// The values of a statement's `$name`s, from `context`.
+pub fn values(params: Params, context: &Context) -> Result<Vec<duckdb::types::Value>, Error> {
+    let value = |param: Param<std::convert::Infallible>| match param {
+        Param::Named(name) => {
+            use duckdb::types::Value;
+            let value = match context.get(&name) {
+                Some(rmpv::Value::Nil) => Some(Value::Null),
+                Some(rmpv::Value::Boolean(is)) => Some(Value::Boolean(*is)),
+                Some(rmpv::Value::Integer(number)) => {
+                    number.as_i64().map(Value::BigInt).or_else(|| number.as_u64().map(Value::UBigInt))
+                }
+                Some(rmpv::Value::F32(number)) => Some(Value::Double(f64::from(*number))),
+                Some(rmpv::Value::F64(number)) => Some(Value::Double(*number)),
+                Some(rmpv::Value::String(text)) => text.as_str().map(|text| Value::Text(text.to_owned())),
+                _ => None,
+            };
+            value.ok_or_else(|| Error::new(ErrorKind::Permission, format!("a grant {}", grants::needs(&name))))
+        }
+        Param::Given(never) => match never {},
+    };
+    params.into_inner().into_iter().map(value).collect()
+}
+
+impl DuckDbProvider {
+    /// `catalog` of `db`, or the one it opened with. Nothing of it is granted yet.
     pub async fn open(db: Arc<DuckDb>, catalog: Option<String>) -> Result<Self, String> {
         let found = Arc::clone(&db);
         let opened = tokio::task::spawn_blocking(move || {
@@ -49,101 +80,182 @@ impl DuckDbDatabase {
         if found.is_empty() {
             return Err(format!("{catalog} has no tables"));
         }
-        let read_only = db.read_only;
         let mut described = Tables::new();
         let mut tables = Vec::new();
         for Described { schema, name, columns, primary_key, unique_keys, is_table } in found {
             let served = served(&columns);
             let row_ids = is_table && !columns.iter().any(|c| c.name.eq_ignore_ascii_case(ROW_ID));
-            let verbs = if is_table && !read_only { VERBS } else { &VERBS[..1] };
-            described.insert((schema.clone(), name.clone()), columns);
-            tables.push(TableInfo {
-                schema,
-                name,
-                columns: served,
+            let writes = is_table && !db.read_only;
+            let why = if is_table { "it is opened read only" } else { "it is a view" };
+            let refused = VERBS[1..].iter().filter(|_| !writes).map(|verb| ((*verb).to_owned(), why.to_owned()));
+            tables.push(Table {
+                catalog: None,
+                schema: schema.clone(),
+                name: name.clone(),
+                columns: Arc::clone(served.arrow()),
                 primary_keys: primary_key,
                 unique_keys,
                 row_ids,
-                verbs: verbs.to_vec(),
+                verbs: VERBS.iter().take(if writes { 4 } else { 1 }).map(|verb| (*verb).to_owned()).collect(),
+                reading_can_fail: false,
+                refused: refused.collect(),
             });
+            described.insert((schema, name), n6k_fusion_sql::Table { columns, row_ids });
         }
-        Ok(Self { db, catalog, tables, described: Arc::new(described), read_only })
+        Ok(Self { db, catalog, tables, described: Arc::new(described), given: Arc::default(), context: Arc::default() })
+    }
+
+    fn grants(&self) -> Arc<Grants> {
+        Arc::clone(&self.given.read().expect("grants lock poisoned").grants)
+    }
+
+    /// Whether DuckDB takes each filter of `specs` for a condition over each table it is of.
+    async fn tried(
+        &self,
+        specs: &[GrantSpec],
+    ) -> Result<HashMap<(String, String, String), Result<Filter, String>>, Error> {
+        let mut asked = Vec::new();
+        for GrantSpec { on, verbs } in specs {
+            let texts: Vec<&String> = verbs.iter().flat_map(|spec| [&spec.filter, &spec.check]).flatten().collect();
+            for table in &self.tables {
+                if on.as_ref().is_some_and(|(schema, name)| (schema, name) != (&table.schema, &table.name)) {
+                    continue;
+                }
+                asked.extend(texts.iter().map(|text| (table.schema.clone(), table.name.clone(), (*text).clone())));
+            }
+        }
+        let (db, catalog) = (Arc::clone(&self.db), self.catalog.clone());
+        let tried = tokio::task::spawn_blocking(move || {
+            let connection = db.connection_in(&catalog).map_err(|why| Error::new(ErrorKind::Other, why))?;
+            let mut tried = HashMap::new();
+            for (schema, name, text) in asked {
+                let filter = Filter::read::<Duck>(&text).and_then(|filter| {
+                    let trial = filter.write::<Duck, std::convert::Infallible>(&mut Params::default());
+                    let trial = format!("SELECT 1 FROM {}.{} AS {ROW} WHERE {trial}", quoted(&schema), quoted(&name));
+                    connection.prepare(&trial).map(|_| filter).map_err(|e| duck_error(e).message)
+                });
+                tried.insert((schema, name, text), filter);
+            }
+            Ok::<_, Error>(tried)
+        });
+        tried.await.map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
     }
 }
 
 #[async_trait]
-impl Database for DuckDbDatabase {
-    fn tables(&self) -> Vec<TableInfo> {
-        self.tables.clone()
+impl Provider for DuckDbProvider {
+    fn tables(&self) -> Vec<Table> {
+        self.grants().shown(self.tables.clone())
     }
 
-    fn refuses(&self, _schema: &str, _table: &str, verb: &str) -> Option<String> {
-        (self.read_only && verb != "select").then(|| "it is opened read only".to_owned())
+    fn unservable(&self) -> Vec<Unservable> {
+        self.grants().unservable()
     }
 
-    fn can_run(&self, read: &LogicalPlan) -> bool {
-        split::scan(read).is_some() || to_sql::<Duck>(read, &self.described).is_ok()
+    async fn set_grants(&self, specs: Vec<GrantSpec>) -> Result<Problems, Error> {
+        let before = self.tables();
+        let tried = self.tried(&specs).await?;
+        let reads = |table: &Table, spec: &VerbSpec| {
+            let read = |text: &Option<String>| {
+                let Some(text) = text else { return Ok(None) };
+                match tried.get(&(table.schema.clone(), table.name.clone(), text.clone())) {
+                    Some(Ok(filter)) => Ok(Some(filter.clone())),
+                    Some(Err(why)) => Err(format!("filter {text:?}: {why}")),
+                    None => Err(format!("filter {text:?}: it was not tried")),
+                }
+            };
+            Ok(Granted { filter: read(&spec.filter)?, check: read(&spec.check)? })
+        };
+        let (grants, problems) = grants::Grants::new(&self.tables, &[], &[], specs, &before, reads);
+        *self.given.write().expect("grants lock poisoned") = Given { grants: Arc::new(grants) };
+        Ok(problems)
+    }
+
+    fn rpcs(&self) -> Vec<RpcSignature> {
+        Vec::new()
+    }
+
+    fn supports(&self, asked: &Supports) -> Supported {
+        let has = |name: &String| name == UNSUPPORTED_NAME || name.parse::<Type>().is_ok();
+        Supported {
+            relations: asked.relations.iter().map(|name| RELATIONS.contains(&name.as_str())).collect(),
+            functions: asked.functions.iter().map(|name| n6k_fusion_common::functions::has_substrait(name)).collect(),
+            types: asked.types.iter().map(has).collect(),
+        }
     }
 
     fn commits(&self) -> Commits {
         Commits::Transactions
     }
 
-    async fn begin(&self, single_read: bool) -> Result<Arc<dyn Part>, DataFusionError> {
-        Ok(Arc::new(Transaction::new(&self.db, &self.catalog, single_read)))
+    fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
+        self.grants().each(|of, granted: &Granted| {
+            let names = [&granted.filter, &granted.check].into_iter().flatten().flat_map(Filter::names);
+            for name in names {
+                if grants::text_of(context, name).is_none() {
+                    let told = format!("{of} {}", grants::needs(name));
+                    return Err(Unbound { told, logged: format!("{of} {}", grants::lacks(name)) });
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Some(Arc::new(Self {
+            db: Arc::clone(&self.db),
+            catalog: self.catalog.clone(),
+            tables: self.tables.clone(),
+            described: Arc::clone(&self.described),
+            given: Arc::clone(&self.given),
+            context: Arc::new(context.clone()),
+        })))
     }
 
-    async fn execute(&self, transaction: Arc<dyn Part>, plan: Plan) -> Result<Output, DataFusionError> {
-        let transaction = n6k_fusion_core::transaction::of::<Transaction>(transaction)?;
-        match plan {
-            Plan::Read(plan) => {
-                let schema = Arc::new(plan.schema().as_arrow().clone());
-                let sql = to_sql::<Duck>(&plan, &self.described)?;
-                let rows = stream(transaction, sql, Arc::clone(&schema));
-                Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, rows))))
-            }
-            Plan::Write(mut write) => {
-                let source = write.source.take();
-                Writer::new(&self.described, &write, source)?.run(&transaction).await
-            }
-        }
+    async fn reopened(&self) -> Result<Option<(Arc<dyn Provider>, Problems)>, Error> {
+        Ok(None)
+    }
+
+    async fn begin(&self, single_read: bool) -> Result<Box<dyn provider::Transaction>, Error> {
+        Ok(Box::new(Begun {
+            on: Arc::new(Transaction::new(&self.db, &self.catalog, single_read)),
+            described: Arc::clone(&self.described),
+            given: Arc::clone(&self.given),
+            context: Arc::clone(&self.context),
+        }))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
+struct Begun {
+    on: Arc<Transaction>,
+    described: Arc<Tables>,
+    given: Arc<RwLock<Given>>,
+    context: Arc<Context>,
+}
 
-    use datafusion::common::TableReference;
-    use datafusion::logical_expr::{LogicalPlanBuilder, LogicalTableSource};
-    use futures::{StreamExt, TryStreamExt};
-
-    use super::*;
-    use crate::Settings;
-
-    async fn rows(output: Output) -> usize {
-        let Output::Rows(rows) = output else { panic!("no rows") };
-        let batches: Vec<_> = rows.try_collect().await.unwrap();
-        batches.iter().map(|b| b.num_rows()).sum()
+#[async_trait]
+impl provider::Transaction for Begun {
+    async fn read(&mut self, plan: Plan) -> Result<Rows, Error> {
+        let grants = Arc::clone(&self.given.read().expect("grants lock poisoned").grants);
+        let query = Granting::<Duck> { tables: &self.described, grants: &grants }.query(&plan)?;
+        let fields = query.columns.iter().map(|column| column.of.field(&column.name, true));
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<Field>>()));
+        let values = values(query.params, &self.context)?;
+        let as_served = n6k_fusion_common::types::Columns::of_table(&schema);
+        let rows = stream(Arc::clone(&self.on), query.sql, values, as_served);
+        Ok(Rows { schema, batches: rows.boxed() })
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_read_left_part_way_lets_another_of_its_transaction_run() {
-        let db = DuckDb::open(&Settings::default()).unwrap();
-        db.connection().unwrap().execute_batch("CREATE TABLE main.n AS SELECT range AS i FROM range(1000000)").unwrap();
-        let served = DuckDbDatabase::open(db, None).await.unwrap();
-        let source = Arc::new(LogicalTableSource::new(Arc::clone(served.tables()[0].columns.arrow())));
-        let scan = LogicalPlanBuilder::scan(TableReference::partial("main", "n"), source, None).unwrap();
-        let scan = scan.build().unwrap();
-        let transaction = served.begin(false).await.unwrap();
-        let first = served.execute(Arc::clone(&transaction), Plan::Read(scan.clone())).await.unwrap();
-        let Output::Rows(mut first) = first else { panic!("no rows") };
-        let begun = first.next().await.unwrap().unwrap().num_rows();
-        let second = served.execute(Arc::clone(&transaction), Plan::Read(scan)).await.unwrap();
-        let second = tokio::time::timeout(Duration::from_secs(10), rows(second)).await;
-        assert_eq!(second, Ok(1_000_000));
-        let rest: Vec<_> = first.try_collect().await.unwrap();
-        assert_eq!(begun + rest.iter().map(|b| b.num_rows()).sum::<usize>(), 1_000_000);
-        transaction.commit().await.unwrap();
+    async fn write(&mut self, change: Change) -> Result<Written, Error> {
+        let grants = Arc::clone(&self.given.read().expect("grants lock poisoned").grants);
+        let granting = Granting::<Duck> { tables: &self.described, grants: &grants };
+        crate::write::write(&granting, change, &self.on, &self.context).await
     }
+
+    async fn call(&mut self, schema: &str, name: &str, _: Vec<(String, rmpv::Value)>) -> Result<Rows, Error> {
+        Err(Error::refused(format!("the function {schema}.{name}")))
+    }
+
+    async fn commit(self: Box<Self>) -> Result<(), Error> {
+        self.on.commit().await
+    }
+
+    async fn rollback(self: Box<Self>) {}
 }

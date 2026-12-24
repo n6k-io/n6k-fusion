@@ -76,7 +76,8 @@ def test_postgres_grant_reads_the_context(
     add_postgres(server, "d", public__users={"select": "tenant = $tenant"})
     rows = run_within(connect(host, "ann/2"), "SELECT name FROM d.public.users")
     assert rows == [("bob",)]
-    assert any('"tenant"' in s and "= 2)" in s for s in statements()), statements()
+    # The value is a parameter of the statement, never its text.
+    assert any("tenant = $1" in s and "= 2" not in s for s in statements()), statements()
 
 
 @pytest.mark.parametrize("sub", ["a'b", "a''b", "a\\'b", "zz\\' OR 1=1) --"])

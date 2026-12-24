@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, RecordBatch, RecordBatchOptions, new_empty_array};
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
-use datafusion::error::{DataFusionError, Result};
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, RecordBatch, RecordBatchOptions, new_empty_array};
+use arrow::datatypes::{DataType, SchemaRef};
+use n6k_fusion_common::types::Type;
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use tokio_postgres::Row;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type as PgType};
@@ -24,21 +24,24 @@ impl<'a> FromSql<'a> for Raw<'a> {
     }
 }
 
+fn wrong(error: arrow::error::ArrowError) -> Error {
+    Error::new(ErrorKind::Internal, error.to_string())
+}
+
 /// The first columns of `rows` as `schema`, by position. A value Arrow cannot hold is an error naming its column.
-pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<RecordBatch> {
+pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<RecordBatch, Error> {
     let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
     // Rows can have no columns: only their count matters.
     if rows.is_empty() || schema.fields().is_empty() {
         let empty = schema.fields().iter().map(|f| new_empty_array(f.data_type())).collect();
-        return Ok(RecordBatch::try_new_with_options(Arc::clone(schema), empty, &options)?);
+        return RecordBatch::try_new_with_options(Arc::clone(schema), empty, &options).map_err(wrong);
     }
     let sent = rows[0].columns();
     if sent.len() < schema.fields().len() {
-        return Err(DataFusionError::Execution(format!(
-            "postgres sent {} columns for {}",
-            sent.len(),
-            schema.fields().len()
-        )));
+        return Err(Error::new(
+            ErrorKind::Other,
+            format!("postgres sent {} columns for {}", sent.len(), schema.fields().len()),
+        ));
     }
     let columns = schema
         .fields()
@@ -47,8 +50,8 @@ pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<
         .map(|(i, field)| {
             let in_column = |e: String| {
                 let origin = sent[i].table_oid().zip(sent[i].column_id());
-                let served = tables.values().flatten().find(|c| Some(c.origin) == origin);
-                DataFusionError::Execution(format!("column {:?}: {e}", served.map_or(field.name(), |c| &c.name)))
+                let served = tables.values().flat_map(|table| &table.columns).find(|c| Some(c.origin) == origin);
+                Error::new(ErrorKind::Other, format!("column {:?}: {e}", served.map_or(field.name(), |c| &c.name)))
             };
             let values = rows
                 .iter()
@@ -59,8 +62,8 @@ pub fn decode_rows(rows: &[Row], schema: &SchemaRef, tables: &Tables) -> Result<
             let wanted = Type::try_from(field.as_ref());
             wanted.and_then(|wanted| wanted.fit(&array)).map_err(|e| in_column(e.to_string()))
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RecordBatch::try_new_with_options(Arc::clone(schema), columns, &options)?)
+        .collect::<Result<Vec<_>, Error>>()?;
+    RecordBatch::try_new_with_options(Arc::clone(schema), columns, &options).map_err(wrong)
 }
 
 pub type CodecResult<T> = Result<T, String>;
@@ -122,7 +125,7 @@ pub fn not_written<T>(held: &DataType) -> CodecResult<T> {
 
 /// `values`, of a type their Arrow type alone tells, as one Postgres array of it.
 pub fn encode_plain(values: &dyn Array) -> CodecResult<Encoded> {
-    let of = type_of(values.data_type()).map_err(|e| e.to_string())?;
+    let of = type_of(values.data_type())?;
     encode(values, &of)
 }
 

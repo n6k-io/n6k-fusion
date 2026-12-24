@@ -605,7 +605,7 @@ def watched(hosts: Callable[[Server], str], server: Server) -> Callable[..., tup
     [
         ("INSERT INTO d.items VALUES (6, 'ok', 1, 'x'), (7, 'no', 1, 'y')", "insert policy"),
         ("UPDATE d.items SET cat = 'y' WHERE id = 1", "update policy"),
-        ("INSERT INTO d.items (id) VALUES (6)", "must give cat"),
+        ("INSERT INTO d.items (id) VALUES (6)", "insert policy"),
         ("INSERT INTO d.items VALUES (6, 'no', -1, 'x') RETURNING id", "RETURNING"),
     ],
 )
@@ -950,12 +950,14 @@ def test_through_a_server(url: str, server: Server, host: str) -> None:
 
 
 def test_connections_end_with_it(server: Server, hosts: Callable[[Server], str]) -> None:
+    # Those of remotes of other tests end with them.
+    before = set(threading.enumerate())
     remote = Server()
     remote.add("src", functions())
     n6k = N6kRemote(hosts(remote))
     server.add("d", n6k.provider("src", grants=EVERYTHING))
     wait_until_open(server)
-    listening = [t for t in threading.enumerate() if getattr(t, "_target", None) is _listen]
+    listening = [t for t in set(threading.enumerate()) - before if getattr(t, "_target", None) is _listen]
     assert listening
     server.remove("d")
     del n6k

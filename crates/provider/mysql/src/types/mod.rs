@@ -1,4 +1,4 @@
-//! What each type is in MySQL. Each has a file of its own, as in `n6k_fusion_core::types`.
+//! What each type is in MySQL. Each has a file of its own, as in `n6k_fusion_common::types`.
 
 mod binary;
 mod boolean;
@@ -12,8 +12,8 @@ mod text;
 mod timestamp;
 mod timestamp_tz;
 
-use datafusion::arrow::datatypes::TimeUnit;
-use n6k_fusion_core::types::{Decimal, Float, Int, Type};
+use arrow::datatypes::TimeUnit;
+use n6k_fusion_common::types::{Decimal, Float, Int, Type};
 
 pub use describe::{Column, Described, Tables, describe, served};
 
@@ -43,11 +43,6 @@ trait InMySql {
     /// Whether MySQL holds its values as they are.
     fn held(&self) -> bool {
         self.cast_as().is_some()
-    }
-
-    /// Whether a constant of it is written as DataFusion writes it; one that is not is its text, cast.
-    fn literal_as_is(&self) -> bool {
-        false
     }
 }
 
@@ -95,8 +90,4 @@ pub fn cast_as(of: &Type) -> Option<String> {
 
 pub fn has(of: &Type) -> bool {
     in_mysql(of).held()
-}
-
-pub fn literal_as_is(of: &Type) -> bool {
-    in_mysql(of).literal_as_is()
 }

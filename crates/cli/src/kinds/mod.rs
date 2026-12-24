@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use n6k_fusion_core::database::Database;
-use n6k_fusion_core::net::BlockNetworks;
-use n6k_fusion_core::outage::Outage;
+use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::outage::Outage;
+use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_provider_files::Settings;
 use serde_yaml_ng::Value;
 
@@ -53,7 +53,7 @@ impl Watch for Polled {
 }
 
 pub struct Opened {
-    pub database: Arc<dyn Database>,
+    pub database: Arc<dyn Provider>,
     pub watch: Box<dyn Watch>,
     pub outage: Reached,
 }

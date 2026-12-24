@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, IntervalMonthDayNanoArray};
-use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalMonthDayNanoType};
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, ArrayRef, AsArray, IntervalMonthDayNanoArray};
+use arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalMonthDayNanoType};
+use n6k_fusion_common::types::Type;
 use tokio_postgres::types::Type as PgType;
 
 use super::codec::{CodecResult, Items, each, fixed};
@@ -24,9 +24,8 @@ impl InPostgres for Interval {
         Some(Type::Interval)
     }
 
-    /// DataFusion writes nanoseconds, which Postgres rounds.
-    fn constant(&self, value: &dyn Array) -> CodecResult<Option<String>> {
-        let text = Type::Interval.write_constant(&datafusion::arrow::array::make_array(value.to_data()));
+    fn constant(&self, value: &ArrayRef) -> CodecResult<Option<String>> {
+        let text = Type::Interval.write_constant(value);
         text.map(Some).ok_or_else(|| "an interval finer than a microsecond".to_owned())
     }
 

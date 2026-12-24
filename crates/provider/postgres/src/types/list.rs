@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, ListArray};
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::datatypes::{DataType, Field};
-use n6k_fusion_core::types::Type;
+use arrow::array::{Array, ArrayRef, ListArray};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::datatypes::{DataType, Field};
+use n6k_fusion_common::types::Type;
 use tokio_postgres::types::{Kind, Type as PgType};
 
 use super::codec::{CodecResult, Items, fixed, not_written};

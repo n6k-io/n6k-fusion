@@ -1,5 +1,5 @@
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use n6k_fusion_core::types::{Members, Type};
+use arrow::array::{Array, ArrayRef, AsArray};
+use n6k_fusion_common::types::{Members, Type};
 use pyo3::prelude::*;
 
 use super::{InPython, in_python};

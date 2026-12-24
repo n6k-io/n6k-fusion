@@ -1,15 +1,13 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
+use arrow::array::{ArrayRef, StringArray};
+use arrow::datatypes::{Field, Schema};
 use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
-use datafusion::arrow::array::{ArrayRef, StringArray};
-use datafusion::arrow::datatypes::{Field, Schema};
-use datafusion::arrow::record_batch::{RecordBatch, RecordBatchReader};
-use datafusion::common::ScalarValue;
-use n6k_fusion_core::context::{self, outside_limits};
-use n6k_fusion_core::memory::RowReservation;
-use n6k_fusion_core::store::ScannedRows;
-use n6k_fusion_core::types::{ColumnError, Columns};
+use arrow::record_batch::{RecordBatch, RecordBatchReader};
+use n6k_fusion_common::context::{self, outside_limits};
+use n6k_fusion_common::memory::RowReservation;
+use n6k_fusion_common::types::{ColumnError, Columns};
 use pyo3::BoundObject;
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -31,7 +29,7 @@ fn in_context<T>(py: Python<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult
             session = kept.0.bind(py).clone();
         }
         for (name, value) in scope.context.iter() {
-            values.set_item(name, scalar_to_python(py, value)?)?;
+            values.set_item(name, to_python(py, value)?)?;
         }
     }
     let host = py.import("n6k_fusion._context")?;
@@ -80,18 +78,6 @@ pub fn call_for_batches<'py, A: IntoPyObject<'py, Target = PyTuple>>(
     in_context(py, || expected.batches_of(&function.bind(py).call1(args)?))
 }
 
-/// A context's value.
-pub fn scalar_to_python<'py>(py: Python<'py>, value: &ScalarValue) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match value {
-        ScalarValue::Null => py.None().into_bound(py),
-        ScalarValue::Boolean(Some(v)) => PyBool::new(py, *v).to_owned().into_any(),
-        ScalarValue::Int64(Some(v)) => v.into_pyobject(py)?.into_any(),
-        ScalarValue::Float64(Some(v)) => v.into_pyobject(py)?.into_any(),
-        ScalarValue::Utf8(Some(v)) => PyString::new(py, v).into_any(),
-        other => return Err(PyValueError::new_err(format!("context value {other:?} has no Python form"))),
-    })
-}
-
 /// Rows converted once, for every scan of a table that keeps them. Those of no client.
 #[pyclass(name = "Loaded", frozen)]
 pub struct PyLoaded {
@@ -107,14 +93,14 @@ impl PyLoaded {
     }
 }
 
-/// The rows `function()` returns, which may be `Loaded`.
-pub fn call_for_scan(py: Python<'_>, function: &Py<PyAny>, expected: &Expected) -> PyResult<ScannedRows> {
+/// The rows `function()` returns, which may be `Loaded`, and whether they are shared.
+pub fn call_for_scan(py: Python<'_>, function: &Py<PyAny>, expected: &Expected) -> PyResult<(Vec<RecordBatch>, bool)> {
     in_context(py, || {
         let rows = function.bind(py).call0()?;
         if let Ok(loaded) = rows.cast::<PyLoaded>() {
-            return Ok(ScannedRows { batches: loaded.get().batches.clone(), shared: true });
+            return Ok((loaded.get().batches.clone(), true));
         }
-        expected.batches_of(&rows).map(ScannedRows::from)
+        Ok((expected.batches_of(&rows)?, false))
     })
 }
 

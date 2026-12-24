@@ -1,22 +1,19 @@
 //! SECURITY.md: no unbounded memory.
 
-use std::sync::Arc;
+use futures::FutureExt;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arrow::array::RecordBatch;
+use arrow::ipc::writer::StreamWriter;
 use async_trait::async_trait;
-use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures::StreamExt;
-use n6k_fusion_core::database::{Commits, Database, TableInfo};
-use n6k_fusion_core::memory::ServerMemory;
-use n6k_fusion_core::transaction::Transaction;
-use n6k_fusion_core::write::{Output, Plan};
+use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::FT_LINK_CLOSE;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_protocol::provider::{Error, Provider};
+use n6k_fusion_scan::{Expr, Scanned, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::client::{self, Client};
-use n6k_fusion_testing::memory::{Memory, Row, batch, info, items, row};
+use n6k_fusion_testing::memory::{Memory, Row, batch, everything, info, items, open_to_all, row};
 use n6k_fusion_testing::plans::{self, Functions, WIDTH, captured, field, nullable_type};
 use n6k_fusion_testing::{assert_memory_released, run, serving_within};
 use serde_json::{Value as Json, json};
@@ -25,15 +22,31 @@ const MB: usize = 1 << 20;
 const BATCHES: i64 = 64;
 const ROWS: i64 = 1024;
 
-/// `main.items`, 64 MB of it, made as it is read.
-struct Large;
-
-struct Nothing;
+/// `main.items`, 64 MB of it, which the host holds for all clients.
+#[derive(Default)]
+struct Large(OnceLock<Vec<RecordBatch>>);
 
 #[async_trait]
-impl Transaction for Nothing {
-    async fn commit(&self) -> Result<()> {
-        Ok(())
+impl Source for Large {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![info("items", &items(), &["select"])]
+    }
+
+    async fn scan(
+        &self,
+        _: &str,
+        _: &str,
+        columns: &[String],
+        _: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
+        let made = |n: i64| batch(&(n * ROWS..(n + 1) * ROWS).map(wide).collect::<Vec<_>>());
+        let all = self.0.get_or_init(|| (0..BATCHES).map(made).collect());
+        let wanted: Vec<usize> = columns.iter().map(|c| items().index_of(c).unwrap()).collect();
+        Ok(ScannedRows::Held {
+            batches: all.iter().map(|batch| batch.project(&wanted).unwrap()).collect(),
+            shared: true,
+        })
     }
 }
 
@@ -41,43 +54,11 @@ fn wide(id: i64) -> Row {
     row(id, &format!("{id:01024}"), 1.0, "x")
 }
 
-#[async_trait]
-impl Database for Large {
-    fn tables(&self) -> Vec<TableInfo> {
-        vec![info("items", &items(), &["select"])]
-    }
-
-    fn can_run(&self, read: &LogicalPlan) -> bool {
-        matches!(read, LogicalPlan::TableScan(_))
-    }
-
-    fn commits(&self) -> Commits {
-        Commits::Transactions
-    }
-
-    async fn begin(&self, _: bool) -> Result<Arc<dyn Transaction>> {
-        Ok(Arc::new(Nothing))
-    }
-
-    async fn execute(&self, _: Arc<dyn Transaction>, plan: Plan) -> Result<Output> {
-        let Plan::Read(LogicalPlan::TableScan(scan)) = plan else {
-            return Err(DataFusionError::Internal("more than a scan".to_owned()));
-        };
-        let schema = Arc::new(scan.projected_schema.as_arrow().clone());
-        let names: Vec<usize> = schema.fields().iter().map(|f| items().index_of(f.name()).unwrap()).collect();
-        let batches = futures::stream::iter(0..BATCHES).map(move |n| {
-            let rows: Vec<Row> = (n * ROWS..(n + 1) * ROWS).map(wide).collect();
-            Ok(batch(&rows).project(&names)?)
-        });
-        Ok(Output::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, batches))))
-    }
-}
-
 const ITEMS: &[&str] = &["db", "main", "items"];
 
 /// Each client may use 16 MB.
 fn large() -> Arc<Served> {
-    serving_within(ServerMemory::new(1024 * MB, 16 * MB), [("db", Arc::new(Large) as _)])
+    serving_within(ServerMemory::new(1024 * MB, 16 * MB), [("db", open_to_all(Large::default()))])
 }
 
 async fn is_refused(plan: &Json) {
@@ -164,6 +145,19 @@ fn plan_that_takes_too_much_to_read_is_refused() {
     });
 }
 
+/// Rows a source makes for one client are its to count: 32 MB of them do not fit in 16.
+#[test]
+fn rows_made_for_a_client_are_counted() {
+    run(async {
+        let held: Vec<Row> = (0..32 * ROWS).map(wide).collect();
+        let served = serving_within(ServerMemory::new(1024 * MB, 16 * MB), [("db", open_to_all(Memory::new(&held)))]);
+        let mut client = Client::new(&served, &["db"]).await;
+        let error = client.with_patience(60).alone(1, &plans::all_of(ITEMS)).await.unwrap_err();
+        assert!(error.contains("16 MB"), "{error}");
+        assert_memory_released(&served).await;
+    });
+}
+
 // Into a database that holds what it is given until COMMIT
 
 /// `mb` of rows.
@@ -173,7 +167,9 @@ fn rows(mb: i64, from: i64) -> Vec<Row> {
 
 fn holding(server: usize, client: usize) -> (Arc<Memory>, Arc<Served>) {
     let memory = Arc::new(Memory::new(&[]));
-    (Arc::clone(&memory), serving_within(ServerMemory::new(server * MB, client * MB), [("db", memory as _)]))
+    let provider = Arc::new(Scanned::new(Arc::clone(&memory) as _));
+    assert_eq!(provider.set_grants(everything()).now_or_never().unwrap().unwrap(), []);
+    (memory, serving_within(ServerMemory::new(server * MB, client * MB), [("db", provider as _)]))
 }
 
 #[test]
@@ -249,5 +245,99 @@ fn clients_do_not_use_each_others_memory_but_share_the_servers() {
         let again = bob.link(1, None);
         bob.insert(again, "", &batch(&rows(5, 20_000))).await.unwrap();
         bob.end(of_bob, "COMMIT").await.unwrap();
+    });
+}
+
+/// Takes a write's rows without holding them, and writes none.
+struct Uncounted(Box<dyn n6k_fusion_protocol::provider::Transaction>);
+
+#[async_trait]
+impl n6k_fusion_protocol::provider::Transaction for Uncounted {
+    async fn read(
+        &mut self,
+        plan: n6k_fusion_protocol::substrait::proto::Plan,
+    ) -> Result<n6k_fusion_protocol::provider::Rows, Error> {
+        self.0.read(plan).await
+    }
+
+    async fn write(
+        &mut self,
+        change: n6k_fusion_protocol::provider::Change,
+    ) -> Result<n6k_fusion_protocol::provider::Written, Error> {
+        use futures::TryStreamExt;
+        let mut count = 0;
+        if let Some(n6k_fusion_protocol::provider::Source::Rows(rows)) = change.source {
+            let mut batches = rows.batches;
+            while let Some(batch) = batches.try_next().await? {
+                count += batch.num_rows() as u64;
+            }
+        }
+        Ok(n6k_fusion_protocol::provider::Written::Count(count))
+    }
+
+    async fn call(
+        &mut self,
+        schema: &str,
+        name: &str,
+        args: Vec<(String, rmpv::Value)>,
+    ) -> Result<n6k_fusion_protocol::provider::Rows, Error> {
+        self.0.call(schema, name, args).await
+    }
+
+    async fn commit(self: Box<Self>) -> Result<(), Error> {
+        self.0.commit().await
+    }
+
+    async fn rollback(self: Box<Self>) {
+        self.0.rollback().await
+    }
+}
+
+/// `main.items`, 32 MB of it, a batch at a time: it holds none.
+struct Streams;
+
+#[async_trait]
+impl Source for Streams {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![info("items", &items(), &["select", "insert"])]
+    }
+
+    async fn scan(
+        &self,
+        _: &str,
+        _: &str,
+        columns: &[String],
+        _: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
+        use futures::StreamExt;
+        let wanted: Vec<usize> = columns.iter().map(|c| items().index_of(c).unwrap()).collect();
+        let made = move |n: i64| Ok(batch(&rows(1, n * ROWS)).project(&wanted).unwrap());
+        Ok(ScannedRows::Stream(futures::stream::iter((0..32).map(made)).boxed()))
+    }
+}
+
+/// Of a write whose rows are read of the provider it writes to, beside another: 32 MB of them do not fit in 16 while
+/// the provider waits for them.
+#[test]
+fn rows_held_for_a_write_to_their_own_provider_are_counted() {
+    run(async {
+        let held = Scanned::new(Arc::new(Streams));
+        assert_eq!(held.set_grants(everything()).await.unwrap(), []);
+        let uncounted = n6k_fusion_testing::wrapped::Wrapped::lacking(
+            Arc::new(held),
+            n6k_fusion_protocol::provider::Commits::Transactions,
+            &[],
+            |begun| Box::new(Uncounted(begun)),
+        );
+        let other = open_to_all(Memory::new(&[]));
+        let served = serving_within(ServerMemory::new(1024 * MB, 16 * MB), [("db", uncounted), ("other", other)]);
+        let mut client = Client::new(&served, &["db", "other"]).await;
+        let link = client.link(1, None);
+        let both = [plans::table(&["db", "main", "items"]), plans::table(&["other", "main", "items"])];
+        let plan = plans::inserting(json!({ "set": { "inputs": both, "op": "SET_OP_UNION_ALL" } }));
+        let error = client.with_patience(60).run(link, &plan).await.unwrap_err();
+        assert!(error.contains("16 MB"), "{error}");
+        assert_memory_released(&served).await;
     });
 }

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
+use arrow::array::{
     ArrayRef, AsArray, DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray,
 };
-use datafusion::arrow::datatypes::{DurationMicrosecondType, TimeUnit};
-use n6k_fusion_core::types::{Duration, Type};
+use arrow::datatypes::{DurationMicrosecondType, TimeUnit};
+use n6k_fusion_common::types::{Duration, Type};
 use pyo3::prelude::*;
 
 use super::InPython;

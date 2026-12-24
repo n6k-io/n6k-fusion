@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, UInt64Array};
-use datafusion::arrow::datatypes::{Int64Type, UInt64Type};
-use n6k_fusion_core::types::{Int, Type};
+use arrow::array::{ArrayRef, AsArray, Int64Array, UInt64Array};
+use arrow::datatypes::{Int64Type, UInt64Type};
+use n6k_fusion_common::types::{Int, Type};
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
 

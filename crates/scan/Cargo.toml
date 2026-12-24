@@ -1,0 +1,21 @@
+[package]
+name = "n6k-fusion-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+datafusion.workspace = true
+datafusion-substrait = "56"
+futures.workspace = true
+log.workspace = true
+n6k-fusion-common.workspace = true
+n6k-fusion-protocol.workspace = true
+rmpv.workspace = true
+serde = "1"
+
+[dev-dependencies]
+duckdb = { version = ">=1.20000.1, <1.20100.0", features = ["bundled"] }
+n6k-fusion-testing.workspace = true
+tokio.workspace = true

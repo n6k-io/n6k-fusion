@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, Decimal128Array};
-use datafusion::arrow::datatypes::Decimal128Type;
-use n6k_fusion_core::types::{Decimal, Type};
+use arrow::array::{ArrayRef, AsArray, Decimal128Array};
+use arrow::datatypes::Decimal128Type;
+use n6k_fusion_common::types::{Decimal, Type};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;

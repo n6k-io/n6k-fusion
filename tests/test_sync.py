@@ -110,7 +110,7 @@ def test_filter_whose_column_is_gone(
     with caplog.at_level(logging.WARNING, "n6k_fusion"):
         upstream.sync()
     assert "public.orders" in caplog.text and "user_id" in caplog.text
-    told = '"pg.public.orders" cannot be served: its schema changed and no longer fits its grant'
+    told = '"public.orders" cannot be served: its schema changed and no longer fits its grant'
     with pytest.raises(duckdb.Error, match=told) as refused:
         run_within(pg, "SELECT oid FROM pg.public.orders")
     assert "user_id" not in str(refused.value)
@@ -131,7 +131,7 @@ def test_dropped_table(
     upstream.sync()
     assert "public.orders" in caplog.text
     with pytest.raises(
-        duckdb.Error, match='"pg.public.orders" cannot be served: it no longer exists in its source database'
+        duckdb.Error, match='"public.orders" cannot be served: it no longer exists in its source database'
     ):
         run_within(pg, "SELECT oid FROM pg.public.orders")
     wait_for_tables(pg, [("orders",), ("users",)])

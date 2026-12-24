@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use datafusion::execution::memory_pool::MemoryReservation;
-use n6k_fusion_core::transaction::Transactions;
+use n6k_fusion_common::memory::Reservation;
+use n6k_fusion_core::Core;
+use n6k_fusion_protocol::provider::{Change, Error, Provider, Rows, Transaction, Written};
+use n6k_fusion_protocol::substrait::proto;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
@@ -15,7 +18,7 @@ use crate::event::{Ending, Outcome, TransactionLog};
 use crate::stream::{LinkOut, link_end};
 
 /// Frames a client has sent part of, by stream.
-pub type Partial = Arc<Mutex<HashMap<i64, (Vec<u8>, MemoryReservation)>>>;
+pub type Partial = Arc<Mutex<HashMap<i64, (Vec<u8>, Reservation)>>>;
 
 /// What ending a link takes.
 pub struct OpenLink {
@@ -32,9 +35,94 @@ struct Activity {
     over: bool,
 }
 
+/// What a client transaction has open; it begins with its first read.
+pub struct Open {
+    /// Held while it starts to read, and while it writes.
+    begun: Arc<tokio::sync::Mutex<Option<Box<dyn Transaction>>>>,
+    is_begun: AtomicBool,
+    rolled_back: AtomicBool,
+    runtime: Handle,
+}
+
+impl Open {
+    fn new(runtime: Handle) -> Self {
+        Self { begun: Arc::default(), is_begun: AtomicBool::new(false), rolled_back: AtomicBool::new(false), runtime }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.is_begun.load(Ordering::SeqCst)
+    }
+
+    /// An error if a link has rolled back: what others did is gone, so none may go on or commit.
+    pub fn ensure_not_rolled_back(&self) -> Result<(), Error> {
+        match self.rolled_back.load(Ordering::SeqCst) {
+            true => Err(Error::invalid("the transaction was rolled back")),
+            false => Ok(()),
+        }
+    }
+
+    /// The transaction, begun if it is not yet.
+    async fn on<'a>(
+        &self,
+        begun: &'a mut Option<Box<dyn Transaction>>,
+        core: &Core,
+    ) -> Result<&'a mut Box<dyn Transaction>, Error> {
+        self.ensure_not_rolled_back()?;
+        if begun.is_none() {
+            *begun = Some(core.begin(false).await?);
+            self.is_begun.store(true, Ordering::SeqCst);
+        }
+        Ok(begun.as_mut().expect("just begun"))
+    }
+
+    pub async fn read(&self, core: &Core, plan: proto::Plan) -> Result<Rows, Error> {
+        let mut begun = self.begun.lock().await;
+        self.on(&mut begun, core).await?.read(plan).await
+    }
+
+    /// Its rows are not to wait for the client: another of its links may have to read first.
+    pub async fn write(&self, core: &Core, change: Change) -> Result<Written, Error> {
+        let mut begun = self.begun.lock().await;
+        self.on(&mut begun, core).await?.write(change).await
+    }
+
+    pub async fn commit(&self) -> Result<(), Error> {
+        let begun = {
+            let mut begun = self.begun.lock().await;
+            self.ensure_not_rolled_back()?;
+            self.is_begun.store(false, Ordering::SeqCst);
+            begun.take()
+        };
+        // Its other links may read meanwhile.
+        match begun {
+            Some(transaction) => transaction.commit().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Soon: once nothing of it starts to read.
+    pub fn roll_back(&self) {
+        self.rolled_back.store(true, Ordering::SeqCst);
+        if self.is_begun.swap(false, Ordering::SeqCst) {
+            let begun = Arc::clone(&self.begun);
+            self.runtime.spawn(async move {
+                if let Some(transaction) = begun.lock().await.take() {
+                    transaction.rollback().await;
+                }
+            });
+        }
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.roll_back();
+    }
+}
+
 /// One client transaction: links the client gives the same `txn` share it.
 pub struct ClientTransaction {
-    pub transactions: Arc<Transactions>,
+    pub open: Open,
     pub log: TransactionLog,
     activity: Mutex<Activity>,
     /// How many of its links commit.
@@ -42,10 +130,10 @@ pub struct ClientTransaction {
     links: Mutex<HashMap<(i64, i64), OpenLink>>,
 }
 
-impl Default for ClientTransaction {
-    fn default() -> Self {
+impl ClientTransaction {
+    pub fn new(runtime: Handle) -> Self {
         Self {
-            transactions: Arc::default(),
+            open: Open::new(runtime),
             log: TransactionLog::default(),
             activity: Mutex::new(Activity { busy: 0, since: Instant::now(), over: false }),
             commits: Mutex::default(),
@@ -102,7 +190,7 @@ impl ClientTransaction {
         let commits = self.commits();
         if *commits == 0 {
             self.log.end(ending);
-            self.transactions.roll_back();
+            self.open.roll_back();
         }
     }
 
@@ -137,7 +225,7 @@ impl ClientTransaction {
             }
             activity.over = true;
         }
-        self.transactions.roll_back();
+        self.open.roll_back();
         let error = LinkError::idle(timeout);
         self.log.end(Ending::rolled_back(Outcome::Idle, Some(error.message.clone())));
         for ((ns, link), open) in self.links().iter() {

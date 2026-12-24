@@ -12,7 +12,7 @@ class _DuckDBBackend(Backend):
         self.db = db
         self.catalog = catalog
 
-    def open(self) -> _core.Database:
+    def open(self) -> _core.Provider:
         return self.db.open(self.catalog)
 
     def check(self) -> Checked:

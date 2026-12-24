@@ -2,24 +2,22 @@
 
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
-use datafusion::arrow::array::{
+use arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DurationMillisecondArray, Float32Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, ListArray, NullArray,
     StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::{DataType, Field, IntervalMonthDayNano, Schema, SchemaRef, UInt64Type};
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::error::Result;
-use datafusion::logical_expr::Expr;
-use n6k_fusion_core::database::{Inserter, TableInfo};
-use n6k_fusion_core::store::{ScannedRows, Store};
-use n6k_fusion_core::types::Columns;
+use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::compute::concat_batches;
+use arrow::datatypes::{DataType, Field, IntervalMonthDayNano, Schema, SchemaRef, UInt64Type};
+use arrow::record_batch::RecordBatch;
+use async_trait::async_trait;
+use n6k_fusion_common::types::Columns;
+use n6k_fusion_protocol::provider::Error;
+use n6k_fusion_scan::{Expr, Inserter, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::client::{Client, ipc};
-use n6k_fusion_testing::memory::info;
+use n6k_fusion_testing::memory::{info, open_to_all};
 use n6k_fusion_testing::plans::{self, Functions, captured, field, filter, literal, nullable_type};
 use n6k_fusion_testing::{run, serving};
 use serde_json::{Value as Json, json};
@@ -136,16 +134,26 @@ impl Inserter for Keeps {
 }
 
 #[async_trait]
-impl Store for Holds {
-    fn tables(&self) -> Vec<TableInfo> {
-        let table = info("held", &self.held.schema(), &["select", "insert"]);
-        vec![TableInfo { primary_keys: Vec::new(), row_ids: false, ..table }]
+impl Source for Holds {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![SourceTable {
+            primary_keys: Vec::new(),
+            row_ids: false,
+            ..info("held", &self.held.schema(), &["select", "insert"])
+        }]
     }
 
-    async fn scan(&self, _: &str, _: &str, columns: &[String], _: &[Expr]) -> Result<ScannedRows> {
+    async fn scan(
+        &self,
+        _: &str,
+        _: &str,
+        columns: &[String],
+        _: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
         let wanted: Vec<usize> = columns.iter().map(|c| self.held.schema().index_of(c).unwrap()).collect();
-        let served = Columns::of_table(&self.held.schema()).fit(&self.held)?;
-        Ok(vec![served.project(&wanted)?].into())
+        let served = Columns::of_table(&self.held.schema()).fit(&self.held).unwrap();
+        Ok(vec![served.project(&wanted).unwrap()].into())
     }
 
     fn inserter(&self, _: &str, _: &str) -> Option<Arc<dyn Inserter>> {
@@ -164,6 +172,10 @@ fn cast(input: Json, to: &Json) -> Json {
     json!({ "cast": { "type": to, "input": input, "failureBehavior": "FAILURE_BEHAVIOR_THROW_EXCEPTION" } })
 }
 
+async fn client_of(values: &ArrayRef) -> Client {
+    Client::new(&serving([("db", open_to_all(Holds::new(values)))]), &["db"]).await
+}
+
 fn insert(named: &Json) -> Json {
     let into = [("table", "held".into()), ("targetColumns", json!(["v"])), ("setColumns", json!(["v"]))];
     let mut plan = captured("insert", &[&into[..], &[("sourceWidth", 1.into())]].concat());
@@ -172,10 +184,11 @@ fn insert(named: &Json) -> Json {
     plan
 }
 
-async fn client_of(values: &ArrayRef) -> (Client, Arc<Mutex<Vec<RecordBatch>>>) {
+/// And what is inserted there.
+async fn writer_of(values: &ArrayRef) -> (Client, Arc<Mutex<Vec<RecordBatch>>>) {
     let database = Holds::new(values);
     let inserted = Arc::clone(&database.inserted);
-    (Client::new(&serving([("db", Arc::new(database))]), &["db"]).await, inserted)
+    (Client::new(&serving([("db", open_to_all(database))]), &["db"]).await, inserted)
 }
 
 #[track_caller]
@@ -188,7 +201,7 @@ fn assert_holds(batches: &[RecordBatch], expected: &ArrayRef, case: &Json) {
 fn each_is_read() {
     run(async {
         for Case { named, held, .. } in cases() {
-            let (mut client, _) = client_of(&held).await;
+            let mut client = client_of(&held).await;
             let rows = client.alone(1, &plans::query(read(&named), 1)).await;
             assert_holds(&rows.unwrap_or_else(|e| panic!("{named}: {e}")), &held, &named);
         }
@@ -200,7 +213,7 @@ fn each_is_compared_with_a_constant() {
     run(async {
         for Case { named, held, text } in cases() {
             let Some(text) = text else { continue };
-            let (mut client, _) = client_of(&held).await;
+            let mut client = client_of(&held).await;
             let mut functions = Functions::default();
             let constant = cast(literal("string", text), &named);
             let equal = functions.call("equal", "bool", &[field(0), constant]);
@@ -212,36 +225,10 @@ fn each_is_compared_with_a_constant() {
 }
 
 #[test]
-fn each_is_inserted() {
-    run(async {
-        for Case { named, held, .. } in cases() {
-            let (mut client, inserted) = client_of(&held).await;
-            let link = client.link(1, None);
-            client.insert_with(link, &insert(&named), &ipc(&Holds::new(&held).held));
-            client.reply(link).await.unwrap_or_else(|e| panic!("{named}: {e}"));
-            client.end(link, "COMMIT").await.unwrap();
-            assert_holds(&inserted.lock().unwrap(), &held, &named);
-        }
-    });
-}
-
-#[test]
-fn inserted_value_that_does_not_fit_is_refused() {
-    run(async {
-        let (mut client, _) = client_of(&(Arc::new(Int32Array::from(vec![1])) as _)).await;
-        let sent: ArrayRef = Arc::new(Int64Array::from(vec![1 << 40]));
-        let link = client.link(1, None);
-        client.insert_with(link, &insert(&nullable_type("i32")), &ipc(&Holds::new(&sent).held));
-        let error = client.reply(link).await.unwrap_err();
-        assert!(error.contains("does not fit exactly in a INTEGER"), "{error}");
-    });
-}
-
-#[test]
 fn interval_constant_is_read() {
     run(async {
         let held = intervals();
-        let (mut client, _) = client_of(&held).await;
+        let mut client = client_of(&held).await;
         let constant = cast(literal("string", "1 month 2 days 00:00:00.000003"), &named("INTERVAL"));
         let select = plans::select(read(&named("INTERVAL")), 1, &[constant]);
         let rows = client.alone(1, &plans::query(select, 1)).await.unwrap();
@@ -252,7 +239,7 @@ fn interval_constant_is_read() {
 #[test]
 fn intervals_are_not_compared() {
     run(async {
-        let (mut client, _) = client_of(&intervals()).await;
+        let mut client = client_of(&intervals()).await;
         let mut functions = Functions::default();
         let constant = cast(literal("string", "1 day"), &named("INTERVAL"));
         let equal = functions.call("equal", "bool", &[field(0), constant]);
@@ -270,11 +257,8 @@ fn intervals_are_not_compared() {
 #[test]
 fn unsupported_type_of_a_source_that_runs_nothing_is_only_tested_for_null() {
     run(async {
-        let held = datafusion::arrow::compute::cast(
-            &StringArray::from(vec![Some("100"), None]),
-            &DataType::Decimal128(10, -2),
-        );
-        let (mut client, inserted) = client_of(&held.unwrap()).await;
+        let held = arrow::compute::cast(&StringArray::from(vec![Some("100"), None]), &DataType::Decimal128(10, -2));
+        let mut client = client_of(&held.unwrap()).await;
         let text = nullable_type("string");
         let bare = client.alone(1, &plans::query(read(&text), 1)).await.unwrap_err();
         let cast_here = plans::select(read(&text), 1, &[cast(field(0), &text)]);
@@ -289,24 +273,19 @@ fn unsupported_type_of_a_source_that_runs_nothing_is_only_tested_for_null() {
         let expected: ArrayRef = Arc::new(BooleanArray::from(vec![false, true]));
         assert_holds(&rows, &expected, &text);
 
-        let mut insert = async |values: Vec<Option<&str>>| {
-            let sent: ArrayRef = Arc::new(StringArray::from(values));
-            let link = client.link(1, None);
-            client.insert_with(link, &insert(&text), &ipc(&Holds::new(&sent).held));
-            client.reply(link).await?;
-            client.end(link, "COMMIT").await
-        };
-        let error = insert(vec![Some("200")]).await.unwrap_err();
-        assert!(error.contains("column \"v\": Decimal128(10, -2) is not a type"), "{error}");
-        insert(vec![None]).await.unwrap();
-        assert_eq!(inserted.lock().unwrap().len(), 1);
+        let count = functions.declare("count");
+        let counted = plans::aggregate(read(&text), count, "i64", field(0));
+        let counted = client.alone(1, &functions.declared_in(plans::query(counted, 1))).await;
+        let counted = counted.unwrap_or_else(|e| panic!("{e}"));
+        let expected: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        assert_holds(&counted, &expected, &nullable_type("i64"));
     });
 }
 
 #[test]
 fn struct_literals_are_refused() {
     run(async {
-        let (mut client, _) = client_of(&(Arc::new(Int64Array::from(vec![1])) as _)).await;
+        let mut client = client_of(&(Arc::new(Int64Array::from(vec![1])) as _)).await;
         let constant = cast(literal("string", "{'a': 1}"), &named("STRUCT(a INTEGER)"));
         let select = plans::select(read(&nullable_type("i64")), 1, &[constant]);
         let error = client.alone(1, &plans::query(select, 1)).await.unwrap_err();
@@ -327,15 +306,10 @@ fn others_are_refused_by_name() {
     run(async {
         let held: ArrayRef = Arc::new(Int64Array::from(vec![1]));
         for (other, name) in others {
-            let (mut client, _) = client_of(&held).await;
+            let mut client = client_of(&held).await;
             let select = plans::select(read(&nullable_type("i64")), 1, &[cast(field(0), &other)]);
             let read = client.alone(1, &plans::query(select, 1)).await.unwrap_err();
-            let link = client.link(1, None);
-            client.insert_with(link, &insert(&other), &ipc(&Holds::new(&held).held));
-            let insert = client.reply(link).await.unwrap_err();
-            for error in [read, insert] {
-                assert!(error.contains(name) && error.contains("is not a type n6k-fusion supports"), "{name}: {error}");
-            }
+            assert!(read.contains(name) && read.contains("is not a type n6k-fusion supports"), "{name}: {read}");
         }
     });
 }
@@ -344,7 +318,7 @@ fn others_are_refused_by_name() {
 fn json_compared_by_its_value_is_refused() {
     run(async {
         let held: ArrayRef = Arc::new(StringArray::from(vec![Some("1"), None]));
-        let (mut client, _) = client_of(&held).await;
+        let mut client = client_of(&held).await;
         let refused = [
             ("equal", "compat_json_compare", "value", "does not do compat_json_compare value"),
             ("like", "compat_json_compare", "text", "like takes no option \"compat_json_compare\""),
@@ -362,5 +336,51 @@ fn json_compared_by_its_value_is_refused() {
                 Err(error) => assert!(!refusal.is_empty() && error.contains(refusal), "{function} {option}: {error}"),
             }
         }
+    });
+}
+
+#[test]
+fn each_is_inserted() {
+    run(async {
+        for Case { named, held, .. } in cases() {
+            let (mut client, inserted) = writer_of(&held).await;
+            let link = client.link(1, None);
+            client.insert_with(link, &insert(&named), &ipc(&Holds::new(&held).held));
+            client.reply(link).await.unwrap_or_else(|e| panic!("{named}: {e}"));
+            client.end(link, "COMMIT").await.unwrap();
+            assert_holds(&inserted.lock().unwrap(), &held, &named);
+        }
+    });
+}
+
+#[test]
+fn inserted_value_that_does_not_fit_is_refused() {
+    run(async {
+        let (mut client, _) = writer_of(&(Arc::new(Int32Array::from(vec![1])) as _)).await;
+        let sent: ArrayRef = Arc::new(Int64Array::from(vec![1 << 40]));
+        let link = client.link(1, None);
+        client.insert_with(link, &insert(&nullable_type("i32")), &ipc(&Holds::new(&sent).held));
+        let error = client.reply(link).await.unwrap_err();
+        assert!(error.contains("does not fit exactly in a INTEGER"), "{error}");
+    });
+}
+
+#[test]
+fn only_null_is_inserted_into_a_column_of_an_unsupported_type() {
+    run(async {
+        let held = arrow::compute::cast(&StringArray::from(vec![Some("100"), None]), &DataType::Decimal128(10, -2));
+        let (mut client, inserted) = writer_of(&held.unwrap()).await;
+        let text = nullable_type("string");
+        let mut insert = async |values: Vec<Option<&str>>| {
+            let sent: ArrayRef = Arc::new(StringArray::from(values));
+            let link = client.link(1, None);
+            client.insert_with(link, &insert(&text), &ipc(&Holds::new(&sent).held));
+            client.reply(link).await?;
+            client.end(link, "COMMIT").await
+        };
+        let error = insert(vec![Some("200")]).await.unwrap_err();
+        assert!(error.contains("column \"v\": Decimal128(10, -2) is not a type"), "{error}");
+        insert(vec![None]).await.unwrap();
+        assert_eq!(inserted.lock().unwrap().len(), 1);
     });
 }

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use jsonwebtoken::jwk::{JwkSet, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use n6k_fusion_core::context::Context;
-use n6k_fusion_core::datafusion_common::ScalarValue;
+use n6k_fusion_common::context::Context;
+use rmpv::Value as Scalar;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -218,14 +218,14 @@ pub enum Rejected {
 }
 
 /// The claims that a grant can read.
-pub fn scalars(claims: Map<String, Value>) -> BTreeMap<String, ScalarValue> {
+pub fn scalars(claims: Map<String, Value>) -> BTreeMap<String, Scalar> {
     let scalars = claims.into_iter().filter_map(|(name, value)| {
         let value = match value {
-            Value::String(text) => ScalarValue::Utf8(Some(text)),
-            Value::Bool(is) => ScalarValue::Boolean(Some(is)),
+            Value::String(text) => Scalar::from(text),
+            Value::Bool(is) => Scalar::from(is),
             Value::Number(number) => match number.as_i64() {
-                Some(number) => ScalarValue::Int64(Some(number)),
-                None => ScalarValue::Float64(Some(number.as_f64()?)),
+                Some(number) => Scalar::from(number),
+                None => Scalar::from(number.as_f64()?),
             },
             _ => return None,
         };
@@ -243,10 +243,10 @@ mod tests {
         let claims = serde_json::json!({ "sub": "ann", "n": 7, "x": 1.5, "ok": true, "none": null, "roles": ["a"] });
         let Value::Object(claims) = claims else { unreachable!() };
         let expected = [
-            ("n", ScalarValue::Int64(Some(7))),
-            ("ok", ScalarValue::Boolean(Some(true))),
-            ("sub", ScalarValue::Utf8(Some("ann".to_owned()))),
-            ("x", ScalarValue::Float64(Some(1.5))),
+            ("n", Scalar::from(7)),
+            ("ok", Scalar::from(true)),
+            ("sub", Scalar::from("ann")),
+            ("x", Scalar::from(1.5)),
         ];
         assert_eq!(scalars(claims), expected.map(|(name, value)| (name.to_owned(), value)).into());
     }

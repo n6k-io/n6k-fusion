@@ -1,317 +1,215 @@
 //! MySQL's SQL: what of it `n6k_fusion_sql` leaves to its `Dialect`. Each session has `ANSI_QUOTES`, so names are
-//! quoted as elsewhere, and `NO_BACKSLASH_ESCAPES`.
+//! quoted as elsewhere, and `NO_BACKSLASH_ESCAPES`. Text is read in a collation that tells every letter apart, as fusion
+//! does, and not in its column's.
 
-use std::ops::ControlFlow;
-use std::sync::Arc;
-
-use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
-use datafusion::common::metadata::FieldMetadata;
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{Column, ScalarValue};
-use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
-};
-use datafusion::sql::sqlparser::ast::{
-    self, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Value, ValueWithSpan,
-};
-use datafusion::sql::sqlparser::dialect::MySqlDialect as ParsedAs;
-use datafusion::sql::sqlparser::parser::Parser;
-use datafusion::sql::unparser::Unparser;
-use datafusion::sql::unparser::dialect::{
-    CharacterLengthStyle, DateFieldExtractStyle, Dialect as Unparsing, DistinctFromStyle, IntervalStyle, MySqlDialect,
-};
-use n6k_fusion_core::types::{Columns, Type};
-use n6k_fusion_sql::{Dialect, quoted, unsupported};
+use arrow::array::{ArrayRef, AsArray};
+use n6k_fusion_common::types::{Columns, Float, Int, Type};
+use n6k_fusion_common::typing::Compare;
+use n6k_fusion_protocol::provider::Error;
+use n6k_fusion_sql::sqlparser::dialect::{Dialect as Words, DuckDbDialect};
+use n6k_fusion_sql::{Called, Dialect, quoted, unsupported};
 
 use crate::types::{self, Column as MyColumn};
 
 pub struct My;
 
-/// No column is named so: MySQL rows have no ids.
-const NO_ROW_ID: &str = "n6k_no_row_id";
+/// Grants' values, each a variable of the session, set before the statement: they are never its text.
+pub type Params = n6k_fusion_sql::Params<std::convert::Infallible>;
 
 /// What `LIMIT` takes for all rows.
 const ALL_ROWS: &str = "18446744073709551615";
-const ALL: &str = " LIMIT 18446744073709551615";
 
-/// Functions MySQL has under the name the unparser writes, which do there what they do in DataFusion.
-const FUNCTIONS: &[&str] = &[
-    "count",
-    "sum",
-    "avg",
-    "min",
-    "max",
-    "abs",
-    "lower",
-    "upper",
-    "coalesce",
-    "nullif",
-    "character_length",
-    "row_number",
-    "rank",
-    "dense_rank",
-];
+const EXACT: &str = "utf8mb4_0900_bin";
 
-/// MySQL's, but quoting names as `ANSI_QUOTES` has them.
-struct Unparsed(MySqlDialect);
-
-impl Unparsing for Unparsed {
-    fn identifier_quote_style(&self, _: &str) -> Option<char> {
-        Some('"')
-    }
-
-    fn supports_qualify(&self) -> bool {
-        self.0.supports_qualify()
-    }
-
-    fn supports_nulls_first_in_sort(&self) -> bool {
-        self.0.supports_nulls_first_in_sort()
-    }
-
-    fn interval_style(&self) -> IntervalStyle {
-        self.0.interval_style()
-    }
-
-    fn utf8_cast_dtype(&self) -> ast::DataType {
-        self.0.utf8_cast_dtype()
-    }
-
-    fn large_utf8_cast_dtype(&self) -> ast::DataType {
-        self.0.large_utf8_cast_dtype()
-    }
-
-    fn date_field_extract_style(&self) -> DateFieldExtractStyle {
-        self.0.date_field_extract_style()
-    }
-
-    fn distinct_from_style(&self) -> DistinctFromStyle {
-        self.0.distinct_from_style()
-    }
-
-    fn character_length_style(&self) -> CharacterLengthStyle {
-        self.0.character_length_style()
-    }
-
-    fn int64_cast_dtype(&self) -> ast::DataType {
-        self.0.int64_cast_dtype()
-    }
-
-    fn int32_cast_dtype(&self) -> ast::DataType {
-        self.0.int32_cast_dtype()
-    }
-
-    fn int8_cast_dtype(&self) -> ast::DataType {
-        self.0.int8_cast_dtype()
-    }
-
-    fn timestamp_cast_dtype(&self, unit: &TimeUnit, tz: &Option<Arc<str>>) -> ast::DataType {
-        self.0.timestamp_cast_dtype(unit, tz)
-    }
-
-    fn requires_derived_table_alias(&self) -> bool {
-        self.0.requires_derived_table_alias()
-    }
-
-    fn scalar_function_to_sql_overrides(
-        &self,
-        unparser: &Unparser,
-        name: &str,
-        args: &[Expr],
-    ) -> Result<Option<SqlExpr>> {
-        self.0.scalar_function_to_sql_overrides(unparser, name, args)
-    }
+pub fn variable(n: usize) -> String {
+    format!("@n6k_p{n}")
 }
 
-static UNPARSER: Unparsed = Unparsed(MySqlDialect {});
+fn cast_as(value: &str, name: &str) -> String {
+    format!("CAST({value} AS {name})")
+}
+
+/// Text, in the collation of what is read.
+fn text(text: &str) -> String {
+    let hex: String = text.bytes().map(|byte| format!("{byte:02X}")).collect();
+    format!("(_utf8mb4 X'{hex}' COLLATE {EXACT})")
+}
+
+const FLOATS: [Type; 2] = [Type::Float(Float::F64), Type::Float(Float::F32)];
+const INTEGERS: [Type; 4] = [Type::Int(Int::I64), Type::Int(Int::I32), Type::Int(Int::I16), Type::Int(Int::I8)];
 
 impl Dialect for My {
     type Column = MyColumn;
     const NAME: &'static str = "mysql";
-    const ROW_ID_STAND_IN: &'static str = NO_ROW_ID;
     const FULL_JOIN: bool = false;
 
-    fn unparser() -> &'static dyn Unparsing {
-        &UNPARSER
-    }
-
-    fn parser() -> &'static dyn datafusion::sql::sqlparser::dialect::Dialect {
-        &ParsedAs {}
+    /// As the session reads them.
+    fn words() -> &'static dyn Words {
+        &DuckDbDialect {}
     }
 
     fn served(columns: &[MyColumn]) -> Columns {
         types::served(columns)
     }
 
-    fn has(of: &Type) -> bool {
-        types::has(of)
+    fn parameter(n: usize) -> String {
+        variable(n)
     }
 
-    fn has_function(_: &str, _: &[Type]) -> bool {
-        false
+    fn constant(value: &ArrayRef, of: &Type) -> Result<String, Error> {
+        let none = || Error::not_implemented(format!("n6k-fusion does not hand mysql {of} constants"));
+        if *of == Type::Text {
+            return Ok(text(value.as_string::<i32>().value(0)));
+        }
+        if *of == Type::Binary {
+            let hex: String = value.as_binary::<i32>().value(0).iter().map(|byte| format!("{byte:02X}")).collect();
+            return Ok(format!("X'{hex}'"));
+        }
+        let said = of.write_constant(value).ok_or_else(none)?;
+        match of {
+            Type::Boolean => Ok(said.to_uppercase()),
+            Type::Int(_) | Type::Decimal(_) => Ok(said),
+            _ => {
+                let name = types::cast_as(of).ok_or_else(none)?;
+                // The session's time zone is UTC.
+                Ok(cast_as(&format!("'{}'", said.trim_end_matches('Z').replace('\'', "''")), &name))
+            }
+        }
+    }
+
+    fn null(_: &Type) -> String {
+        "NULL".to_owned()
+    }
+
+    /// Those that change no value, as fusion's do not.
+    fn cast(value: &str, from: &Type, to: &Type) -> Result<String, Error> {
+        let to_text = *to == Type::Text && matches!(from, Type::Int(_) | Type::Text | Type::Date);
+        let nearest = matches!(from, Type::Int(_)) && *to == Type::Float(Float::F64);
+        match types::cast_as(to) {
+            Some(_) if to_text => Ok(format!("(CAST({value} AS CHAR) COLLATE {EXACT})")),
+            Some(name) if nearest || from.widens_to(to) => Ok(cast_as(value, &name)),
+            _ => unsupported::<Self, _>(format!("a cast of a {from} to a {to}")),
+        }
+    }
+
+    fn cast_at_source(column: &str, to: &Type) -> Result<String, Error> {
+        match to {
+            Type::Text => Ok(format!("(CAST({column} AS CHAR) COLLATE {EXACT})")),
+            _ => unsupported::<Self, _>(format!("a cast to {to}")),
+        }
+    }
+
+    /// Of a number too large for it, MySQL's arithmetic fails too.
+    fn call(name: &str, types: &[Type], args: &[String]) -> Option<String> {
+        let same = |of: &[Type]| matches!(types, [x, y] if x == y && of.contains(x));
+        match (name, args) {
+            ("+" | "-" | "*", [left, right]) if same(&FLOATS) || same(&INTEGERS) => {
+                Some(format!("({left} {name} {right})"))
+            }
+            ("/", [left, right]) if same(&FLOATS) => Some(format!("({left} / {right})")),
+            _ => None,
+        }
+    }
+
+    fn over_rows(name: &str, types: &[Type], args: &[String]) -> Option<Called> {
+        let one = |of: &[Type]| matches!(types, [x] if of.contains(x));
+        match name {
+            "count" if args.len() < 2 => Called::plain(args),
+            "sum" | "avg" if one(&[Type::Float(Float::F64)]) => Called::plain(args),
+            // As a DECIMAL, which holds it.
+            "sum" if one(&INTEGERS) => Called::plain(args),
+            "min" | "max" if one(&FLOATS) || one(&INTEGERS) || one(&[Type::Text, Type::Date]) => Called::plain(args),
+            "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" if args.is_empty() => {
+                Called::plain(args)
+            }
+            "ntile" | "first_value" | "last_value" | "nth_value" | "lead" | "lag" => Called::plain(args),
+            _ => None,
+        }
+    }
+
+    fn like(value: &str, pattern: &str, plain: bool) -> Option<String> {
+        (!plain).then(|| format!("({value} LIKE {pattern} ESCAPE '\\')"))
+    }
+
+    /// MySQL has no way to fail as asked.
+    fn fails(_: &str, _: &str) -> Option<String> {
+        None
     }
 
     fn null_or_empty(column: &str) -> String {
         format!("(CASE WHEN {column} IS NULL THEN NULL ELSE '' END)")
     }
 
-    fn served_column(table: &str, column: &MyColumn) -> String {
-        let read = format!("\"{table}\".{}", quoted(&column.name));
-        if column.is_supported { read } else { Self::null_or_empty(&read) }
+    fn served_column(row: &str, column: &MyColumn) -> String {
+        let read = format!("{row}.{}", quoted(&column.name));
+        match (column.is_supported, &column.data_type) {
+            (false, _) => Self::null_or_empty(&read),
+            (true, Type::Text) => format!("(CONVERT({read} USING utf8mb4) COLLATE {EXACT})"),
+            (true, _) => read,
+        }
+    }
+
+    fn row_id(_: &str) -> String {
+        "NULL".to_owned()
     }
 
     fn assigned(value: &str, column: &MyColumn) -> String {
         match types::cast_as(&column.data_type) {
-            Some(name) => format!("CAST({value} AS {name})"),
+            Some(name) => cast_as(value, &name),
             None => value.to_owned(),
         }
     }
 
-    fn narrowed(table: &str, column: &str) -> String {
-        format!("\"{table}\".{}", quoted(column))
-    }
-
-    fn row_id(_name: &str) -> String {
-        "NULL".to_owned()
-    }
-
-    fn cast(input: &Expr, to: &Type, _raw: Option<&Column>) -> Result<Transformed<Expr>> {
-        let Some(name) = types::cast_as(to) else {
-            return unsupported::<Self, _>(format!("a cast to {to}"));
-        };
-        let call = ScalarUDF::new_from_impl(MyCast::new()).call(vec![input.clone(), lit(name)]);
-        Ok(Transformed::new(call, true, TreeNodeRecursion::Jump))
-    }
-
-    /// A number or a text as it is; another, the text a client says it by, cast.
-    fn literal(value: ScalarValue, metadata: Option<FieldMetadata>) -> Result<Transformed<Expr>> {
-        let field = Field::new("", value.data_type(), true);
-        let field = match &metadata {
-            Some(metadata) => field.with_metadata(metadata.to_hashmap()),
-            None => field,
-        };
-        let of = Type::try_from(&field).ok();
-        if of.as_ref().is_some_and(types::literal_as_is) {
-            return Ok(Transformed::no(Expr::Literal(value, metadata)));
-        }
-        let cast = of.and_then(|of| Some((of.write_constant(&value.to_array().ok()?)?, types::cast_as(&of)?)));
-        match cast {
-            Some((text, name)) => {
-                // The session's time zone is UTC.
-                let text = text.trim_end_matches('Z').to_owned();
-                let call = ScalarUDF::new_from_impl(MyCast::new()).call(vec![lit(text), lit(name)]);
-                Ok(Transformed::new(call, true, TreeNodeRecursion::Jump))
-            }
-            None => unsupported::<Self, _>(format!("the value {value}")),
+    fn compare(how: Compare, left: &str, right: &str) -> String {
+        match how {
+            Compare::NotDistinct => format!("({left} <=> {right})"),
+            Compare::Distinct => format!("(NOT ({left} <=> {right}))"),
+            Compare::Equal => format!("({left} = {right})"),
+            Compare::NotEqual => format!("({left} <> {right})"),
+            Compare::Less => format!("({left} < {right})"),
+            Compare::LessOrEqual => format!("({left} <= {right})"),
+            Compare::Greater => format!("({left} > {right})"),
+            Compare::GreaterOrEqual => format!("({left} >= {right})"),
         }
     }
 
-    fn quote_value(value: &mut ValueWithSpan) -> ControlFlow<String> {
-        match &value.value {
-            Value::SingleQuotedString(_) | Value::Number(..) | Value::Boolean(_) | Value::Null => {
-                ControlFlow::Continue(())
-            }
-            other => ControlFlow::Break(format!("n6k-fusion does not send the literal {other:?} to mysql")),
-        }
-    }
-
-    fn rewritten(expr: &SqlExpr) -> Option<Result<SqlExpr, String>> {
-        match expr {
-            SqlExpr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), .. }) => hexed(text).map(Ok),
-            SqlExpr::Function(function) if function.name.to_string() == MY_CAST => Some(my_cast(expr)),
-            SqlExpr::Function(function) => {
-                let name = function.name.to_string().to_lowercase();
-                (!FUNCTIONS.contains(&name.as_str())).then(|| Err(format!("mysql may not have the function {name}")))
-            }
-            _ => None,
-        }
-    }
-
-    fn limit(fetch: Option<usize>, skip: usize) -> String {
-        match (fetch, skip) {
+    fn limit(count: Option<u64>, skip: u64) -> String {
+        match (count, skip) {
             (None, 0) => String::new(),
-            (Some(fetch), 0) => format!(" LIMIT {fetch}"),
-            (Some(fetch), skip) => format!(" LIMIT {fetch} OFFSET {skip}"),
+            (Some(count), 0) => format!(" LIMIT {count}"),
+            (Some(count), skip) => format!(" LIMIT {count} OFFSET {skip}"),
             (None, skip) => format!(" LIMIT {ALL_ROWS} OFFSET {skip}"),
         }
     }
 
     /// MySQL merges a derived table into what reads it unless it has a `LIMIT`.
     fn fence() -> &'static str {
-        ALL
+        " LIMIT 18446744073709551615"
     }
 
-    fn sort_key(expr: &str, asc: bool, nulls_first: bool) -> String {
-        let (nulls, direction) = (if nulls_first { "DESC" } else { "ASC" }, if asc { "ASC" } else { "DESC" });
+    fn once() -> &'static str {
+        ""
+    }
+
+    fn sort_key(expr: &str, descending: bool, nulls_first: bool) -> String {
+        let nulls = if nulls_first { "DESC" } else { "ASC" };
+        let direction = if descending { "DESC" } else { "ASC" };
         format!("({expr} IS NULL) {nulls}, {expr} {direction}")
     }
-}
 
-/// A text holding a quote or a backslash, which sqlparser may not escape, as its UTF-8 in hex.
-fn hexed(text: &str) -> Option<SqlExpr> {
-    if !text.contains(['\'', '\\']) {
-        return None;
-    }
-    let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
-    let value = SqlExpr::Value(Value::HexStringLiteral(hex).into());
-    Some(SqlExpr::Prefixed { prefix: ast::Ident::new("_utf8mb4"), value: Box::new(value) })
-}
-
-/// `CAST(value AS name)`, by MySQL's name for the type: the call is rewritten by `Dialect::rewritten`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct MyCast {
-    signature: Signature,
-}
-
-const MY_CAST: &str = "n6k_my_cast";
-
-impl MyCast {
-    fn new() -> Self {
-        Self { signature: Signature::any(2, Volatility::Immutable) }
+    fn values(rows: &[Vec<String>], names: &[String], alias: &str) -> String {
+        let rows: Vec<String> = rows.iter().map(|row| format!("ROW({})", row.join(", "))).collect();
+        format!("(VALUES {}) AS {alias}({})", rows.join(", "), names.join(", "))
     }
 }
 
-impl ScalarUDFImpl for MyCast {
-    fn name(&self) -> &str {
-        MY_CAST
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Null)
-    }
-
-    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        Err(DataFusionError::NotImplemented("running a mysql cast".to_owned()))
-    }
-}
-
-fn my_cast(call: &SqlExpr) -> Result<SqlExpr, String> {
-    let SqlExpr::Function(function) = call else {
-        return Err(format!("{call} is not a cast"));
-    };
-    let FunctionArguments::List(list) = &function.args else {
-        return Err(format!("{call} has no arguments"));
-    };
-    let args: Vec<&SqlExpr> = (list.args.iter())
-        .filter_map(|arg| match arg {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
-            _ => None,
-        })
-        .collect();
-    let [value, SqlExpr::Value(ValueWithSpan { value: Value::SingleQuotedString(name), .. })] = &args[..] else {
-        return Err(format!("{call} is not a cast"));
-    };
-    let parsed =
-        Parser::new(&ParsedAs {}).try_with_sql(&format!("CAST(NULL AS {name})")).and_then(|mut p| p.parse_expr());
-    match parsed {
-        Ok(SqlExpr::Cast { kind, data_type, format, .. }) => {
-            Ok(SqlExpr::Cast { kind, expr: Box::new((*value).clone()), data_type, format })
-        }
-        Ok(other) => Err(format!("{other} is not a cast")),
-        Err(e) => Err(e.to_string()),
+    #[test]
+    fn names_in_a_filter_are_found_as_the_session_reads_it() {
+        let filter = n6k_fusion_sql::Filter::read::<My>("name = $sub AND \"a)\" = 'x\\' AND `b)` = 1").unwrap();
+        assert_eq!(filter.names().collect::<Vec<_>>(), ["sub"]);
     }
 }

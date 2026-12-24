@@ -180,7 +180,8 @@ def test_policy_sees_defaults(pg_attach: PgAttach, admin: psycopg.Connection) ->
 @pytest.mark.parametrize(
     ("policy", "good", "bad"),
     [
-        ("enum_ > 'low'", "enum_) VALUES ('medium')", "enum_) VALUES ('high')"),
+        # In the enum's order, as Postgres compares it.
+        ("enum_ > 'low'", "enum_) VALUES ('high')", "enum_) VALUES ('low')"),
         (
             "uuid_ = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
             "uuid_) VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
