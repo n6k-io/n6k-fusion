@@ -61,6 +61,8 @@ fn verb_of(op: i64) -> Option<&'static str> {
         OP_HAS_FUNCTION => "has function",
         OP_SUPPORTS => "supports",
         OP_RPC_SCALAR => "call",
+        OP_QUERY => "query",
+        OP_EXEC => "execute",
         _ => return None,
     })
 }
@@ -118,13 +120,14 @@ fn err(id: i64, ns: i64, exception_type: &str, message: &str) -> Vec<u8> {
 
 impl Connection {
     pub(super) fn cancel_request(&mut self, key: (i64, i64)) {
-        let Some(request) = self.requests.remove(&key) else {
+        let Some(request) = self.requests.get(&key) else {
             return;
         };
-        if request.task.is_finished() {
+        if request.is_over() || request.decided.set(Decided::Cancelled).is_err() {
             return;
         }
         request.task.abort();
+        self.requests.remove(&key);
         let (ns, id) = key;
         let _ = self.outbound.send(encode(
             vec![("t", FT_RESP_END.into()), ("id", id.into()), ("ns", ns.into()), ("cancelled", true.into())],
@@ -132,14 +135,54 @@ impl Connection {
         ));
     }
 
-    fn call_rpc(&mut self, header: &Header, id: i64, ns: i64) -> Vec<Vec<u8>> {
-        self.requests.retain(|_, request| !request.task.is_finished());
+    /// Why no other request may run now, or not as `id`.
+    fn may_not_run(&mut self, id: i64, ns: i64) -> Option<Vec<u8>> {
+        self.requests.retain(|_, request| !request.is_over());
         if self.requests.contains_key(&(ns, id)) {
-            return vec![err(id, ns, "InvalidInputException", &format!("request {id} is still running"))];
+            return Some(err(id, ns, "InvalidInputException", &format!("request {id} is still running")));
         }
         if self.requests.len() >= MAX_CONCURRENT_REQS as usize {
             let refusal = format!("too many concurrent requests on this connection (limit {MAX_CONCURRENT_REQS})");
-            return vec![err(id, ns, "IOException", &refusal)];
+            return Some(err(id, ns, "IOException", &refusal));
+        }
+        None
+    }
+
+    fn answering(&self, id: i64, ns: i64) -> Answering {
+        let credits = Arc::new(Semaphore::new(DEFAULT_BATCH_CREDITS as usize));
+        Answering { ns, id, credits, outbound: self.outbound.clone(), ended: Arc::default() }
+    }
+
+    fn run_sql(&mut self, header: &Header, id: i64, ns: i64, planner: Arc<dyn Sql>) -> Vec<Vec<u8>> {
+        if let Some(refusal) = self.may_not_run(id, ns) {
+            return vec![refusal];
+        }
+        let gives_rows = header.int("op") == Some(OP_QUERY);
+        let Some(sql) = header.str("sql") else {
+            let op = if gives_rows { "QUERY" } else { "EXEC" };
+            return vec![err(id, ns, "InvalidInputException", &format!("{op} needs sql"))];
+        };
+        let answering = self.answering(id, ns);
+        let (credits, ended) = (Arc::clone(&answering.credits), Arc::clone(&answering.ended));
+        let decided = Arc::default();
+        let asked = Asked {
+            sql: sql.to_owned(),
+            catalog: self.sessions[&ns].name.clone(),
+            gives_rows,
+            served: Arc::clone(&self.served),
+            scope: self.scope(),
+            planner,
+            answering,
+            decided: Arc::clone(&decided),
+        };
+        let task = self.runtime.spawn(context::scope(self.scope(), asked.run()));
+        self.requests.insert((ns, id), InFlight { credits, decided, ended, task });
+        Vec::new()
+    }
+
+    fn call_rpc(&mut self, header: &Header, id: i64, ns: i64) -> Vec<Vec<u8>> {
+        if let Some(refusal) = self.may_not_run(id, ns) {
+            return vec![refusal];
         }
         let Some(function_name) = header.str("function") else {
             return vec![err(id, ns, "InvalidInputException", "RPC_SCALAR needs a function")];
@@ -174,19 +217,16 @@ impl Connection {
             };
             match bind_arguments(function_name, rpc, args, named) {
                 Ok(bound) => Call {
-                    ns,
-                    id,
                     function_name: function_name.to_owned(),
                     schema: schema.to_owned(),
                     provider: Arc::clone(&session.database),
                     args: bound,
-                    credits: Arc::new(Semaphore::new(DEFAULT_BATCH_CREDITS as usize)),
-                    outbound: self.outbound.clone(),
+                    answering: self.answering(id, ns),
                 },
                 Err(error) => return vec![err(id, ns, error.exception_type, &error.message)],
             }
         };
-        let credits = Arc::clone(&call.credits);
+        let (credits, ended) = (Arc::clone(&call.answering.credits), Arc::clone(&call.answering.ended));
         let mut entry = self.served.events.start(Kind::Request, &self.context);
         entry.note(|event| {
             event.verb = verb_of(OP_RPC_SCALAR);
@@ -194,11 +234,11 @@ impl Connection {
             event.tables = asked_of(header, event.catalog.as_deref());
         });
         let task = self.runtime.spawn(context::scope(self.scope(), call.run(entry)));
-        self.requests.insert((ns, id), InFlight { credits, task });
+        self.requests.insert((ns, id), InFlight { credits, decided: Arc::default(), ended, task });
         Vec::new()
     }
 
-    /// An RPC that runs is logged when it ends (`Call`), and the rest here.
+    /// An RPC or SQL that runs is logged when it ends (`Call`, `Asked`), and the rest here.
     pub(super) fn logged_request(&mut self, header: &Header) -> Vec<Vec<u8>> {
         if !self.served.events.wanted() {
             return self.request(header);
@@ -208,7 +248,7 @@ impl Connection {
         let catalog = session.map(|session| session.name.clone());
         let replies = self.request(header);
         let op = header.int("op");
-        if op == Some(OP_RPC_SCALAR) && replies.is_empty() {
+        if matches!(op, Some(OP_RPC_SCALAR | OP_QUERY | OP_EXEC)) && replies.is_empty() {
             entry.forget();
             return replies;
         }
@@ -248,6 +288,10 @@ impl Connection {
         }
         if header.int("op") == Some(OP_RPC_SCALAR) {
             return self.call_rpc(header, id, ns);
+        }
+        if let (Some(OP_QUERY | OP_EXEC), Some(planner)) = (header.int("op"), &self.sql) {
+            let planner = Arc::clone(planner);
+            return self.run_sql(header, id, ns, planner);
         }
         let catalog = Arc::clone(&self.sessions[&ns].database);
         match header.int("op") {

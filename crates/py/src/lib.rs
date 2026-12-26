@@ -14,7 +14,7 @@ use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
-use n6k_fusion_host_sql::{Local, Ran, Rows};
+use n6k_fusion_host_sql::{Local, Planner, Ran, Rows};
 use n6k_fusion_protocol::provider::{GrantSpec, Problems, Provider, VerbSpec};
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbProvider, Settings as DuckDbSettings};
 use n6k_fusion_provider_files::probe as files_probe;
@@ -575,8 +575,9 @@ impl PyConnection {
         let (sender, receiver) = unbounded_channel();
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         let connection = Connection::new(Arc::clone(&server.served), context_from_python(context)?, runtime, sender);
+        let connection = connection.with_text_capabilities(text).with_sql(Arc::new(Planner));
         Ok(Self {
-            inner: Some(connection.with_text_capabilities(text).with_kept(Arc::new(Session(session)))),
+            inner: Some(connection.with_kept(Arc::new(Session(session)))),
             outbound: Arc::new(Mutex::new(receiver)),
         })
     }

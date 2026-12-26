@@ -3492,6 +3492,7 @@ dependencies = [
  "n6k-fusion-protocol",
  "n6k-fusion-scan",
  "n6k-fusion-testing",
+ "rmpv",
  "tokio",
 ]
 

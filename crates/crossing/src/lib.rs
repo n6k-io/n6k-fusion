@@ -7,6 +7,7 @@ pub mod idle;
 mod rpc;
 pub mod run;
 pub mod served;
+pub mod sql;
 mod statement;
 pub mod stream;
 

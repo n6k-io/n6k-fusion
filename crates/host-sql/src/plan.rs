@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, TableProvider};
@@ -17,11 +18,13 @@ use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, Projection, Writ
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
+use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use datafusion_substrait::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_plan, to_substrait_rex,
 };
 use n6k_fusion_common::types::{Columns, to_substrait};
 use n6k_fusion_crossing::error::LinkError;
+use n6k_fusion_crossing::sql::{Planned, Sql};
 use n6k_fusion_protocol::extension::{Verb, Write};
 use n6k_fusion_protocol::plan;
 use n6k_fusion_protocol::provider::{Change, Declared, ROW_ID, Source, Table};
@@ -31,9 +34,101 @@ use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, pla
 /// The schema a name without one is of.
 const SCHEMA: &str = "main";
 
-pub enum Planned {
-    Read(Box<proto::Plan>),
-    Write(Box<Change>),
+/// Plans the SQL clients send.
+pub struct Planner;
+
+#[async_trait]
+impl Sql for Planner {
+    async fn plan(
+        &self,
+        sql: &str,
+        tables: &[Table],
+        gone: &[(String, String)],
+        default: &str,
+    ) -> Result<(Planned, Vec<String>), LinkError> {
+        let mut statements = statements(sql)?;
+        match (statements.pop(), statements.is_empty()) {
+            (Some(statement), true) => plan(tables, gone, Some(default), statement).await,
+            (None, _) => Err(LinkError::invalid_input("there is no statement")),
+            _ => Err(LinkError::invalid_input("this is more than one statement: send one statement at a time")),
+        }
+    }
+}
+
+/// The words of `tokens` before anything else, but for `skipped`.
+fn is_said(tokens: &[Token], words: &[&str], skipped: &[&str]) -> bool {
+    let mut words = words.iter();
+    let mut wanted = words.next();
+    for token in tokens {
+        let (Token::Word(word), Some(next)) = (token, wanted) else { break };
+        let is = |of: &&str| word.quote_style.is_none() && word.value.eq_ignore_ascii_case(of);
+        if is(next) {
+            wanted = words.next();
+        } else if !skipped.iter().any(is) {
+            break;
+        }
+    }
+    wanted.is_none()
+}
+
+/// How many tokens may follow each other with no comma between them, those around a parenthesis included. A plan is as
+/// deep as such a chain is long (`1 + 1 + 1`, which the parser does not limit): what walks it recurses, and takes far longer the deeper it is.
+const MAX_CHAIN: usize = 1_000;
+
+/// An error for SQL whose plan could be too deep to walk.
+fn refuse_deep(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
+    // Of each parenthesis that is open: how long the chain is, and how much of it a comma does not end.
+    let mut open = vec![(0, 0)];
+    for token in tokens.iter().map(|of| &of.token) {
+        let is_nested = open.len() > 1;
+        let (chain, kept) = open.last_mut().expect("the outermost is never closed");
+        match token {
+            Token::Whitespace(_) => {}
+            Token::Comma => *chain = *kept,
+            Token::SemiColon => open = vec![(0, 0)],
+            Token::LParen | Token::LBracket | Token::LBrace => {
+                *chain += 1;
+                let chain = *chain;
+                open.push((chain, chain));
+            }
+            Token::RParen | Token::RBracket | Token::RBrace if is_nested => drop(open.pop()),
+            token => {
+                *chain += 1;
+                let deepens = ["UNION", "INTERSECT", "EXCEPT", "MINUS", "JOIN"];
+                *kept += usize::from(deepens.iter().any(|word| is_said(std::slice::from_ref(token), &[word], &[])));
+            }
+        }
+        if open.last().is_some_and(|(chain, _)| *chain > MAX_CHAIN) {
+            let message = format!("this SQL nests too deeply: at most {MAX_CHAIN} words and signs without a comma");
+            return Err(LinkError::invalid_input(message));
+        }
+    }
+    Ok(())
+}
+
+/// An error for what the parser would take for something else, or whose error would quote a secret.
+fn refuse_unread(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
+    let read = tokens.iter().map(|of| &of.token).filter(|token| !matches!(token, Token::Whitespace(_)));
+    let read: Vec<Token> = read.cloned().collect();
+    let refused = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
+    for statement in read.split(|token| *token == Token::SemiColon) {
+        for (said, words) in
+            [("ATTACH", &["ATTACH"][..]), ("DETACH", &["DETACH"]), ("CREATE SECRET", &["CREATE", "SECRET"])]
+        {
+            if is_said(statement, words, &["OR", "REPLACE", "PERSISTENT", "TEMPORARY", "TEMP"]) {
+                return refused(said);
+            }
+        }
+        // It would be read as an alias, and the join as one of every row with every other.
+        let positional = |at: usize| {
+            is_said(&statement[at..], &["POSITIONAL", "JOIN"], &[])
+                && !(at > 0 && is_said(&statement[at - 1..at], &["AS"], &[]))
+        };
+        if (0..statement.len()).any(positional) {
+            return refused("POSITIONAL JOIN");
+        }
+    }
+    Ok(())
 }
 
 /// The statements of `sql`, in the dialect they are planned in.
@@ -42,7 +137,11 @@ pub fn statements(sql: &str) -> Result<Vec<Statement>, LinkError> {
     let named = options.sql_parser.dialect;
     let dialect = dialect_from_str(named)
         .ok_or_else(|| LinkError::invalid_input(format!("the SQL dialect {named} is not known")))?;
-    let mut parser = DFParserBuilder::new(sql)
+    let tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize_with_location();
+    let tokens = tokens.map_err(|e| LinkError::invalid_input(e.to_string()))?;
+    refuse_deep(&tokens)?;
+    refuse_unread(&tokens)?;
+    let mut parser = DFParserBuilder::new(tokens)
         .with_dialect(dialect.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit.get())
         .build()
@@ -145,11 +244,8 @@ fn served_as(read: &mut ReadRel, tables: &[Table], default: &str) {
 }
 
 fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatement) -> Result<Change, LinkError> {
-    let names: Vec<&str> = match &dml.table_name {
-        TableReference::Full { catalog, schema, table } => vec![catalog, schema, table],
-        other => return Err(LinkError::refused(format!("the table {other}"))),
-    };
-    let [catalog, schema, name] = names[..] else { unreachable!("three names") };
+    let whole = dml.table_name.clone().resolve(default, SCHEMA);
+    let (catalog, schema, name) = (&*whole.catalog, &*whole.schema, &*whole.table);
     let found = tables
         .iter()
         .find(|table| table.catalog.as_deref() == Some(catalog) && table.schema == schema && table.name == name);

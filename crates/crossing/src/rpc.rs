@@ -1,16 +1,21 @@
 use std::panic::AssertUnwindSafe;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use arrow::datatypes::Schema;
+use arrow::error::ArrowError;
 use arrow::ipc::writer::StreamWriter;
-use futures::{FutureExt, StreamExt};
+use arrow::record_batch::RecordBatch;
+use futures::{FutureExt, Stream, StreamExt};
 use rmpv::Value;
 use tokio::sync::Semaphore;
 
-use crate::error::log_panic;
+use crate::error::{LinkError, log_panic};
 use crate::event::{Outcome, PendingEvent};
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
-use n6k_fusion_common::memory::{Exhausted, RowReservation};
+use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_protocol::provider::{Error, Provider, RpcSignature};
 
 pub struct RpcError {
@@ -73,24 +78,82 @@ pub fn err_frame(id: i64, ns: i64, exception_type: &str, message: &str) -> Vec<u
     )
 }
 
-fn out_of_memory(e: Exhausted) -> RpcError {
-    RpcError::invalid_input(crate::error::LinkError::from(e).message)
+/// What a request that gives rows is answered with.
+#[derive(Clone)]
+pub struct Answering {
+    pub ns: i64,
+    pub id: i64,
+    pub credits: Arc<Semaphore>,
+    pub outbound: Outbound,
+    /// Set before the client can read the last frame: it may use the id again at once.
+    pub ended: Arc<AtomicBool>,
+}
+
+fn unsent(e: ArrowError) -> LinkError {
+    LinkError::invalid_input(e.to_string())
+}
+
+impl Answering {
+    fn frame(&self, frame_type: i64, rest: Vec<(&'static str, Value)>, body: &[u8]) -> Vec<u8> {
+        let mut fields = vec![("t", frame_type.into()), ("id", self.id.into()), ("ns", self.ns.into())];
+        fields.extend(rest);
+        encode(fields, body)
+    }
+
+    fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {
+        self.outbound.send(frame).map_err(|_| LinkError::invalid_input("socket closed"))
+    }
+
+    /// All but `RESP_END`. A chunk takes a credit, but the last, which has no rows. `sent` is told how many rows each
+    /// has.
+    pub async fn rows(
+        &self,
+        schema: &Schema,
+        batches: impl Stream<Item = Result<RecordBatch, LinkError>>,
+        mut sent: impl FnMut(u64),
+    ) -> Result<(), LinkError> {
+        let mut batches = pin!(batches);
+        let mut writer = StreamWriter::try_new(Vec::new(), schema).map_err(unsent)?;
+        self.send(self.frame(FT_RESP_SCHEMA, Vec::new(), &std::mem::take(writer.get_mut())))?;
+        let chunk = |body: &[u8]| self.frame(FT_RESP_CHUNK, vec![("arrow", true.into())], body);
+        while let Some(batch) = batches.next().await {
+            let batch = batch?;
+            let _kept = RowReservation::of([&batch])?;
+            let most = frame_rows(&batch);
+            for offset in (0..batch.num_rows()).step_by(most) {
+                self.credits.acquire().await.map_err(|_| LinkError::invalid_input("request ended"))?.forget();
+                let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
+                writer.write(&rows).map_err(unsent)?;
+                self.outbound.send_rows(vec![chunk(&std::mem::take(writer.get_mut()))]).await?;
+                sent(rows.num_rows() as u64);
+            }
+        }
+        writer.finish().map_err(unsent)?;
+        self.send(chunk(&std::mem::take(writer.get_mut())))
+    }
+
+    pub fn end(&self, rest: Vec<(&'static str, Value)>) -> Result<(), LinkError> {
+        self.ended.store(true, Ordering::SeqCst);
+        self.send(self.frame(FT_RESP_END, rest, &[]))
+    }
+
+    pub fn fail(&self, error: &RpcError) {
+        self.ended.store(true, Ordering::SeqCst);
+        let _ = self.outbound.send(err_frame(self.id, self.ns, error.exception_type, &error.message));
+    }
 }
 
 pub struct Call {
-    pub ns: i64,
-    pub id: i64,
     pub function_name: String,
     pub schema: String,
     pub provider: Arc<dyn Provider>,
     pub args: Vec<(String, Value)>,
-    pub credits: Arc<Semaphore>,
-    pub outbound: Outbound,
+    pub answering: Answering,
 }
 
 impl Call {
     pub async fn run(self, mut entry: PendingEvent) {
-        let (ns, id, outbound) = (self.ns, self.id, self.outbound.clone());
+        let answering = self.answering.clone();
         let done = AssertUnwindSafe(self.respond(&mut entry)).catch_unwind().await;
         let done = done.unwrap_or_else(|panic| {
             log_panic("an RPC", &*panic);
@@ -101,53 +164,27 @@ impl Call {
             Err(error) => entry.end(Outcome::Error, Some(error.message.clone())),
         }
         if let Err(error) = done {
-            let _ = outbound.send(err_frame(id, ns, error.exception_type, &error.message));
+            answering.fail(&error);
         }
     }
 
     /// Notes the rows as it sends them.
     async fn respond(self, entry: &mut PendingEvent) -> Result<(), RpcError> {
         let raised = |e: Error| RpcError::invalid_input(format!("{}: {e}", self.function_name));
+        // Every error of a call is of one kind.
+        let failed = |e: LinkError| RpcError::invalid_input(e.message);
         // Not a client transaction's: it is one of its own.
         let mut transaction = self.provider.begin(true).await.map_err(raised)?;
-        let mut answer = transaction.call(&self.schema, &self.function_name, self.args).await.map_err(raised)?;
+        let answer = transaction.call(&self.schema, &self.function_name, self.args).await.map_err(raised)?;
+        let batches = answer.batches.map(|batch| batch.map_err(|e| LinkError::invalid_input(raised(e).message)));
         let mut sent = 0;
-        let encode_error = |e: arrow::error::ArrowError| RpcError::invalid_input(e.to_string());
-        let mut writer = StreamWriter::try_new(Vec::new(), &answer.schema).map_err(encode_error)?;
-        let header = |extra: Vec<(&'static str, Value)>| {
-            let mut fields = vec![("id", Value::from(self.id)), ("ns", Value::from(self.ns))];
-            fields.extend(extra);
-            fields
+        let note = |rows| {
+            sent += rows;
+            entry.note(|event| event.rows = Some(sent));
         };
-        let send = |frame: Vec<u8>| self.outbound.send(frame).map_err(|_| RpcError::invalid_input("socket closed"));
-        let mut resp_schema = vec![("t", Value::from(FT_RESP_SCHEMA))];
-        resp_schema.extend(header(Vec::new()));
-        send(encode(resp_schema, &std::mem::take(writer.get_mut())))?;
-        let chunk = |body: &[u8]| {
-            let mut fields = vec![("t", Value::from(FT_RESP_CHUNK))];
-            fields.extend(header(vec![("arrow", Value::from(true))]));
-            encode(fields, body)
-        };
-        while let Some(batch) = answer.batches.next().await {
-            let batch = batch.map_err(raised)?;
-            let _kept = RowReservation::of([&batch]).map_err(out_of_memory)?;
-            let most = frame_rows(&batch);
-            for offset in (0..batch.num_rows()).step_by(most) {
-                self.credits.acquire().await.map_err(|_| RpcError::invalid_input("request ended"))?.forget();
-                let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
-                writer.write(&rows).map_err(encode_error)?;
-                let frame = chunk(&std::mem::take(writer.get_mut()));
-                self.outbound.send_rows(vec![frame]).await.map_err(|e| RpcError::invalid_input(e.message))?;
-                sent += rows.num_rows() as u64;
-                entry.note(|event| event.rows = Some(sent));
-            }
-        }
-        writer.finish().map_err(encode_error)?;
-        send(chunk(&std::mem::take(writer.get_mut())))?;
-        let mut end = vec![("t", Value::from(FT_RESP_END))];
-        end.extend(header(vec![("rowcount", Value::Nil)]));
+        self.answering.rows(&answer.schema, batches, note).await.map_err(failed)?;
         entry.note(|event| event.rows = Some(sent));
-        send(encode(end, &[]))?;
+        self.answering.end(vec![("rowcount", Value::Nil)]).map_err(failed)?;
         transaction.rollback().await;
         Ok(())
     }

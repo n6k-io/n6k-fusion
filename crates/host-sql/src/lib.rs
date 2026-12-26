@@ -5,3 +5,4 @@ mod local;
 mod plan;
 
 pub use local::{Local, Ran, Rows, Script};
+pub use plan::Planner;

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use n6k_fusion_common::context::Context;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
@@ -185,5 +186,58 @@ fn table_of_another_database_that_failed_says_why() {
         let link = client.link(1, None);
         let error = client.insert(link, "other", &batch(&[row(3, "c", 3.0, "x")])).await.unwrap_err();
         assert!(error.contains("the disk is gone"), "{error}");
+    });
+}
+
+/// Has `catalogs` open, and was granted `capabilities`.
+async fn offering(served: &Arc<Served>, capabilities: &[&str], catalogs: &[&str]) -> Client {
+    let mut client = Client::silent(served, Context::default());
+    let hello = vec![("t", FT_HELLO.into()), ("protocol_version", PROTOCOL_VERSION.into())];
+    client.send([hello, vec![("capabilities", strings(capabilities))]].concat(), &[]);
+    assert_eq!(client.recv().await.0.strings("capabilities"), capabilities);
+    for (catalog, ns) in catalogs.iter().zip([4, 7]) {
+        assert_eq!(client.open(ns, catalog).await.frame_type(), FT_OPEN_ACK);
+    }
+    client
+}
+
+fn pushed(client: &mut Client) -> Vec<(Option<i64>, Option<String>, Vec<String>)> {
+    std::iter::from_fn(|| client.answered())
+        .filter(|(header, _)| header.int("op") == Some(OP_CATALOG_INVALIDATED))
+        .map(|(header, _)| (header.int("ns"), header.str("catalog").map(str::to_owned), header.strings("schemas")))
+        .collect()
+}
+
+#[test]
+fn attached_invalidations_name_the_catalog_once_for_a_socket() {
+    run(async {
+        let served = serving([("db", database()), ("other", database())]);
+        let main = || vec!["main".to_owned()];
+        let tagged = |name: &str| (Some(4), Some(name.to_owned()), main());
+        let mut both = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["db", "other"]).await;
+        let mut one = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["db"]).await;
+        let mut none_open = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &[]).await;
+        let mut without = offering(&served, &[], &["db", "other"]).await;
+
+        served.replace("other", database()).unwrap();
+        assert_eq!(pushed(&mut both), [(Some(7), None, main()), tagged("other")]);
+        assert_eq!(pushed(&mut one), [tagged("other")]);
+        assert_eq!(pushed(&mut none_open), []);
+        assert_eq!(pushed(&mut without), [(Some(7), None, main())]);
+
+        served.fail("other", "gone".to_owned()).unwrap();
+        assert_eq!(pushed(&mut one), [tagged("other")]);
+    });
+}
+
+#[test]
+fn attached_invalidations_tell_nothing_of_a_catalog_that_is_not_for_the_client() {
+    run(async {
+        let served = serving([("db", database())]);
+        let secret = served.add("secret", vec![Box::new(Include::new("$sub = 'hr'").unwrap())]).unwrap();
+        served.finish_opening("secret", &secret, database());
+        let mut client = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["db"]).await;
+        served.replace("secret", database()).unwrap();
+        assert_eq!(pushed(&mut client), []);
     });
 }
