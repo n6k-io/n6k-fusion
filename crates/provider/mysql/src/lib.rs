@@ -185,6 +185,9 @@ fn computes(name: &str) -> bool {
     let bare = name.split_once(':').map_or(name, |(bare, _)| bare);
     let called = |function: &&functions::Function| functions::substrait_name(function).eq_ignore_ascii_case(bare);
     let mut listed = functions::functions().iter().filter(called).peekable();
+    if sql::has_own(bare) {
+        return true;
+    }
     if listed.peek().is_none() {
         return functions::has_substrait(name) && bare != "like";
     }
@@ -235,7 +238,7 @@ impl Provider for MySqlProvider {
         Vec::new()
     }
 
-    fn supports(&self, asked: &Supports) -> Supported {
+    async fn supports(&self, asked: &Supports) -> Supported {
         let has = |name: &String| {
             name == UNSUPPORTED_NAME
                 || name.parse::<Type>().is_ok_and(|of| types::cast_as(&of).is_some() || types::has(&of))

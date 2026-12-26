@@ -41,6 +41,8 @@ struct Recording {
     ended: Arc<Mutex<Vec<&'static str>>>,
     /// Says that it supports more than it does.
     reads_tables_alone: bool,
+    /// A function it says that it has, and does not run.
+    refuses: Option<&'static str>,
 }
 
 impl Recording {
@@ -73,6 +75,10 @@ impl Transaction for Recorded {
         self.of.sent.lock().unwrap().push(plan.clone());
         if self.of.reads_tables_alone && !matches!(relation(&plan).rel_type, Some(RelType::Read(_))) {
             return Err(Error::not_implemented("only reads"));
+        }
+        let uses = n6k_fusion_protocol::plan::walk(&mut plan.clone(), |_| {})?;
+        if self.of.refuses.is_some_and(|name| uses.functions.iter().any(|used| used == name)) {
+            return Err(Error::not_implemented("it does not run that"));
         }
         self.inner.read(plan).await
     }
@@ -230,6 +236,27 @@ fn what_a_provider_lacks_runs_here() {
     });
 }
 
+/// It says that it has `upper`, and refuses it once it is sent.
+#[test]
+fn condition_a_provider_refuses_runs_here_and_the_rest_there() {
+    run(async {
+        let mut functions = Functions::default();
+        let is_x = functions.call("equal", "bool", &[field(3), literal("string", "x")]);
+        let upper = functions.call("upper", "string", &[field(1)]);
+        let is_ann = functions.call("equal", "bool", &[upper, literal("string", "ANN")]);
+        let is_first = functions.call("lt", "bool", &[field(0), literal("i64", "2")]);
+        let all_three = functions.call("and", "bool", &[is_x.clone(), is_ann, is_first.clone()]);
+        let rest = functions.call("and", "bool", &[is_x, is_first]);
+        for relation in [filter(table(A), all_three.clone()), select(filter(table(A), all_three), WIDTH, &[field(0)])] {
+            let width = if relation.get("project").is_some() { 1 } else { WIDTH };
+            let of = Recording { refuses: Some("upper"), ..Recording::default() };
+            let core = Core::new(vec![("a".to_owned(), of.provider(Commits::Transactions))]);
+            assert_eq!(ids(&all(&core, plan(relation, width, &functions)).await.unwrap()), ["1"]);
+            assert_eq!(relations(&of).last(), Some(&rel(filter(table(ITEMS), rest.clone()))));
+        }
+    });
+}
+
 /// By names, it supports all of it.
 #[test]
 fn what_a_provider_turns_out_not_to_run_is_split() {
@@ -357,11 +384,11 @@ fn what_its_provider_does_not_support_is_not_sent() {
     run(async {
         let (core, a, _) = two();
         let mut functions = Functions::default();
-        let sqrt = functions.call("sqrt", "fp64", &[field(2)]);
-        let error = read(&core, plan(filter(table(A), sqrt), WIDTH, &functions)).await.unwrap_err();
+        let getenv = functions.call("getenv", "bool", &[field(1)]);
+        let error = read(&core, plan(filter(table(A), getenv), WIDTH, &functions)).await.unwrap_err();
         assert_eq!(
             (error.kind, error.message.as_str()),
-            (ErrorKind::NotImplemented, "a does not serve the function sqrt")
+            (ErrorKind::NotImplemented, "a does not serve the function getenv")
         );
         assert_eq!(*a.begun.lock().unwrap(), 0);
     });

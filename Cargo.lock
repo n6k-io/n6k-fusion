@@ -3490,6 +3490,7 @@ dependencies = [
  "n6k-fusion-core",
  "n6k-fusion-crossing",
  "n6k-fusion-protocol",
+ "n6k-fusion-provider-duckdb",
  "n6k-fusion-scan",
  "n6k-fusion-testing",
  "tokio",

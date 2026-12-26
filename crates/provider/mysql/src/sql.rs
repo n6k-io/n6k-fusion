@@ -3,6 +3,7 @@
 //! does, and not in its column's.
 
 use arrow::array::{ArrayRef, AsArray};
+use n6k_fusion_common::functions;
 use n6k_fusion_common::types::{Columns, Float, Int, Type};
 use n6k_fusion_common::typing::Compare;
 use n6k_fusion_protocol::provider::Error;
@@ -37,6 +38,154 @@ fn text(text: &str) -> String {
 
 const FLOATS: [Type; 2] = [Type::Float(Float::F64), Type::Float(Float::F32)];
 const INTEGERS: [Type; 4] = [Type::Int(Int::I64), Type::Int(Int::I32), Type::Int(Int::I16), Type::Int(Int::I8)];
+
+/// By their names in `functions` or Substrait's, those `own_call` writes. MySQL does not say what its functions take.
+const OWN: [&str; 53] = [
+    "abs",
+    "acos",
+    "ascii",
+    "asin",
+    "atan",
+    "atan2",
+    "bit_length",
+    "btrim",
+    "ceil",
+    "character_length",
+    "cos",
+    "cot",
+    "crc32",
+    "date_part",
+    "date_trunc",
+    "degrees",
+    "ends_with",
+    "exp",
+    "floor",
+    "left",
+    "ln",
+    "log10",
+    "log2",
+    "lower",
+    "ltrim",
+    "md5",
+    "modulus",
+    "negate",
+    "negative",
+    "now",
+    "octet_length",
+    "pi",
+    "power",
+    "radians",
+    "random",
+    "regex_match",
+    "regex_not_match",
+    "repeat",
+    "replace",
+    "reverse",
+    "right",
+    "round",
+    "rtrim",
+    "sha1",
+    "signum",
+    "sin",
+    "sqrt",
+    "starts_with",
+    "str_concat",
+    "strpos",
+    "tan",
+    "to_hex",
+    "upper",
+];
+
+/// By Substrait's name, bare: whether MySQL runs it, of some arguments.
+pub fn has_own(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    OWN.contains(&functions::of_substrait(&name).unwrap_or(&name))
+}
+
+/// The text that `text` wrote as `sql`.
+fn constant_text(sql: &str) -> Option<String> {
+    let hex = sql.strip_prefix("(_utf8mb4 X'")?.split_once('\'')?.0;
+    let bytes = (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok());
+    String::from_utf8(bytes.collect::<Option<_>>()?).ok()
+}
+
+/// MySQL has none of its own. `None` for a unit that is not a constant, or not one of these.
+fn truncated(unit: &str, of: &str) -> Option<String> {
+    let at = |format: &str| format!("DATE_FORMAT({of}, '{format}')");
+    Some(match &*constant_text(unit)?.to_ascii_lowercase() {
+        "second" => at("%Y-%m-%d %H:%i:%s"),
+        "minute" => at("%Y-%m-%d %H:%i:00"),
+        "hour" => at("%Y-%m-%d %H:00:00"),
+        "day" => at("%Y-%m-%d"),
+        "week" => format!("DATE_SUB(DATE({of}), INTERVAL WEEKDAY({of}) DAY)"),
+        "month" => at("%Y-%m-01"),
+        "quarter" => format!("CONCAT(DATE_FORMAT({of}, '%Y-'), LPAD(QUARTER({of}) * 3 - 2, 2, '0'), '-01')"),
+        "year" => at("%Y-01-01"),
+        _ => return None,
+    })
+}
+
+/// As `truncated`.
+fn part(unit: &str, of: &str) -> Option<String> {
+    Some(match &*constant_text(unit)?.to_ascii_lowercase() {
+        "minute" => format!("MINUTE({of})"),
+        "hour" => format!("HOUR({of})"),
+        "day" => format!("DAYOFMONTH({of})"),
+        "dow" => format!("(DAYOFWEEK({of}) - 1)"),
+        "doy" => format!("DAYOFYEAR({of})"),
+        "week" => format!("WEEK({of}, 3)"),
+        "month" => format!("MONTH({of})"),
+        "quarter" => format!("QUARTER({of})"),
+        "year" => format!("YEAR({of})"),
+        _ => return None,
+    })
+}
+
+fn own_call(name: &str, types: &[Type], args: &[String]) -> Option<String> {
+    let whole = |at: usize| types.get(at).is_some_and(|of| INTEGERS.contains(of));
+    let float = |at: usize| types.get(at).is_some_and(|of| FLOATS.contains(of));
+    let text = |at: usize| types.get(at) == Some(&Type::Text);
+    let texts = (0..types.len()).all(text);
+    let moment = |at: usize| matches!(types.get(at), Some(Type::Date | Type::Timestamp(_) | Type::TimestampTz));
+    let written = |called: &str| Some(format!("{called}({})", args.join(", ")));
+    match (name, args) {
+        ("date_trunc", [unit, of]) if text(0) && moment(1) => truncated(unit, of),
+        ("date_part", [unit, of]) if text(0) && moment(1) => part(unit, of),
+        ("modulus", [left, right]) if types[0] == types[1] && (whole(0) || float(0)) => {
+            Some(format!("({left} % {right})"))
+        }
+        ("negate" | "negative", [of]) if whole(0) || float(0) => Some(format!("(- {of})")),
+        ("abs", [_]) if whole(0) || float(0) => written(name),
+        (
+            "acos" | "asin" | "atan" | "ceil" | "cos" | "cot" | "degrees" | "exp" | "floor" | "ln" | "log10" | "log2"
+            | "radians" | "round" | "sin" | "sqrt" | "tan",
+            [_],
+        ) if float(0) => written(name),
+        ("signum", [_]) if float(0) => written("SIGN"),
+        ("atan2" | "power", [_, _]) if float(0) && float(1) => written(name),
+        ("round", [_, _]) if float(0) && whole(1) => written(name),
+        ("pi", []) => written(name),
+        ("random", []) => written("RAND"),
+        ("now", []) => Some("NOW(6)".to_owned()),
+        ("str_concat", [_, _]) if texts => written("CONCAT"),
+        ("character_length", [_]) if texts => written("CHAR_LENGTH"),
+        ("btrim", [_]) if texts => written("TRIM"),
+        (
+            "ascii" | "bit_length" | "crc32" | "lower" | "ltrim" | "md5" | "octet_length" | "reverse" | "rtrim"
+            | "sha1" | "upper",
+            [_],
+        ) if texts => written(name),
+        ("to_hex", [_]) if whole(0) => Some(format!("LOWER(HEX({}))", args[0])),
+        ("strpos", [_, _]) if texts => written("INSTR"),
+        ("starts_with", [of, start]) if texts => Some(format!("(LEFT({of}, CHAR_LENGTH({start})) = {start})")),
+        ("ends_with", [of, end]) if texts => Some(format!("(RIGHT({of}, CHAR_LENGTH({end})) = {end})")),
+        ("regex_match", [of, regex]) if texts => Some(format!("REGEXP_LIKE({of}, {regex}, 'c')")),
+        ("regex_not_match", [of, regex]) if texts => Some(format!("(NOT REGEXP_LIKE({of}, {regex}, 'c'))")),
+        ("replace", [_, _, _]) if texts => written(name),
+        ("left" | "repeat" | "right", [_, _]) if text(0) && whole(1) => written(name),
+        _ => None,
+    }
+}
 
 impl Dialect for My {
     type Column = MyColumn;
@@ -107,7 +256,7 @@ impl Dialect for My {
                 Some(format!("({left} {name} {right})"))
             }
             ("/", [left, right]) if same(&FLOATS) => Some(format!("({left} / {right})")),
-            _ => None,
+            _ => own_call(name, types, args),
         }
     }
 
@@ -206,6 +355,15 @@ impl Dialect for My {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_are_truncated_to_constant_units() {
+        let types: Vec<Type> = ["VARCHAR", "TIMESTAMP"].map(|of| of.parse().unwrap()).to_vec();
+        let truncated = |unit: String| My::call("date_trunc", &types, &[unit, "a".to_owned()]);
+        assert_eq!(truncated(text("Month")).as_deref(), Some("DATE_FORMAT(a, '%Y-%m-01')"));
+        assert_eq!(truncated(text("fortnight")), None);
+        assert_eq!(truncated("a_column".to_owned()), None);
+    }
 
     #[test]
     fn names_in_a_filter_are_found_as_the_session_reads_it() {

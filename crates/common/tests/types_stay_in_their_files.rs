@@ -26,6 +26,8 @@ const NAMED: &[(&str, &[&str])] = &[
     ("provider/narrowed/src/condition.rs", &["Int"]),
     // What a call answers may be of any type.
     ("sql/src/relation.rs", &["Null"]),
+    // Which calls a database runs, by the types of their arguments.
+    ("sql/src/signatures.rs", &["Decimal", "Null"]),
     // A column its database reads the type of itself is written as its text.
     ("sql/src/write.rs", &["Text"]),
     // A Postgres client is sent each labelled value as text.
@@ -39,9 +41,12 @@ const NAMED: &[(&str, &[&str])] = &[
     // Any value read from a file is held exactly as text or bytes.
     ("provider/files/src/table.rs", &["Binary", "Text"]),
     // A cast to text is Postgres's own; and which calls it computes as fusion does, by the types of their arguments.
-    ("provider/postgres/src/sql.rs", &["Date", "Float", "Int", "Text"]),
+    ("provider/postgres/src/sql.rs", &["Date", "Float", "Int", "Text", "TimestampTz"]),
     // How MySQL is to read a constant of each type, and which casts and calls it makes as fusion does.
-    ("provider/mysql/src/sql.rs", &["Binary", "Boolean", "Date", "Decimal", "Float", "Int", "Text"]),
+    (
+        "provider/mysql/src/sql.rs",
+        &["Binary", "Boolean", "Date", "Decimal", "Float", "Int", "Text", "Timestamp", "TimestampTz"],
+    ),
     // A write answers whether each row keeps to its grants; a value DuckDB's appender misreads is sent as text.
     ("provider/duckdb/src/write.rs", &["Boolean", "Text"]),
     // Which calls DuckDB computes as fusion does, by the types of their arguments.

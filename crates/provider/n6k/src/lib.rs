@@ -11,7 +11,7 @@ mod write;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow::datatypes::Schema;
 use arrow::ipc::reader::StreamReader;
@@ -64,12 +64,67 @@ struct Listed {
     rpcs: Vec<RpcSignature>,
     unservable: Vec<Unservable>,
     relations: HashSet<&'static str>,
-    /// By Substrait's names.
-    functions: HashSet<&'static str>,
-    /// What the remote knows a function as, where it does not go by Substrait's name.
-    renamed: HashMap<&'static str, &'static str>,
+    asks: Asks,
+    known: Mutex<Known>,
     /// Whether it reads a LIKE's `compat_escape`.
     escapes: bool,
+}
+
+/// How the remote is asked of functions.
+#[derive(Clone, Copy, PartialEq)]
+enum Asks {
+    Supports,
+    HasFunction,
+    Nothing,
+}
+
+/// What the remote has said of functions.
+#[derive(Default)]
+struct Known {
+    /// Whether it has each, by Substrait's bare names.
+    functions: HashMap<String, bool>,
+    /// What it knows a function as, where it does not go by Substrait's name.
+    renamed: HashMap<&'static str, &'static str>,
+}
+
+fn bare(name: &str) -> String {
+    typing::options::bare(name).to_ascii_lowercase()
+}
+
+impl Listed {
+    /// Asks the remote of those of `functions` it was not asked of yet.
+    async fn ask(&self, remote: &Arc<Remote>, catalog: &str, functions: &[String]) -> Result<(), Error> {
+        let mut unknown: Vec<String> = {
+            let known = self.known.lock().expect("known lock poisoned");
+            functions.iter().map(|name| bare(name)).filter(|name| !known.functions.contains_key(name)).collect()
+        };
+        unknown.sort_unstable();
+        unknown.dedup();
+        if unknown.is_empty() || self.asks == Asks::Nothing {
+            return Ok(());
+        }
+        let (lent, opened) = remote.lend_to_client(catalog).await?;
+        let (mut has, mut renamed) = (Vec::new(), Vec::new());
+        if self.asks == Asks::Supports {
+            let names: Vec<&str> = unknown.iter().map(String::as_str).collect();
+            has = supported(&lent, opened.ns, "functions", &names).await?;
+        } else {
+            for name in &unknown {
+                let (is_there, called) = called(&lent, opened.ns, name).await?;
+                has.push(is_there);
+                renamed.extend(called);
+            }
+        }
+        let mut known = self.known.lock().expect("known lock poisoned");
+        known.functions.extend(unknown.into_iter().zip(has));
+        known.renamed.extend(renamed);
+        Ok(())
+    }
+
+    /// `None` where the remote was not asked.
+    fn has(&self, name: &str) -> Option<bool> {
+        self.known.lock().expect("known lock poisoned").functions.get(&bare(name)).copied()
+    }
 }
 
 impl N6kProvider {
@@ -184,15 +239,13 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error
         }
     }
     let has = |capability: &str| opened.capabilities.iter().any(|c| c == capability);
-    let (mut relations, functions, renamed) = if has(CAP_SUPPORTS) {
-        let (relations, functions) = supported(socket, opened.ns).await?;
-        (relations, functions, HashMap::new())
+    let (mut relations, asks): (HashSet<_>, _) = if has(CAP_SUPPORTS) {
+        let has = supported(socket, opened.ns, "relations", RELATIONS).await?;
+        (RELATIONS.iter().copied().zip(has).filter(|(_, yes)| *yes).map(|(name, _)| name).collect(), Asks::Supports)
     } else {
         // It does not say which: one that lacks a relation refuses it when it is sent.
         let relations = RELATIONS.iter().copied().filter(|name| *name != "crossing.Granted").collect();
-        let (functions, renamed) =
-            if has("has_function") { called(socket, opened.ns).await? } else { Default::default() };
-        (relations, functions, renamed)
+        (relations, if has("has_function") { Asks::HasFunction } else { Asks::Nothing })
     };
     if !has(COMPAT_SINGLE_ROWS) {
         relations.remove("crossing.Compat");
@@ -200,48 +253,50 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error
     if !has("rpc_signatures") {
         rpcs.clear();
     }
-    Ok(Listed { tables, columns, rpcs, unservable, relations, functions, renamed, escapes: has(COMPAT_ESCAPE) })
+    Ok(Listed {
+        tables,
+        columns,
+        rpcs,
+        unservable,
+        relations,
+        asks,
+        known: Mutex::default(),
+        escapes: has(COMPAT_ESCAPE),
+    })
 }
 
-type Names = HashSet<&'static str>;
-
-/// The relations and functions the remote says it supports.
-async fn supported(socket: &Socket, ns: i64) -> Result<(Names, Names), Error> {
-    let functions = functions::substrait_names();
-    let ask = vec![("relations", strings(RELATIONS)), ("functions", strings(&functions))];
-    let answers = asked(socket, ns, OP_SUPPORTS, ask).await?;
-    let of = |key: &str, names: &[&'static str]| -> Result<Names, Error> {
-        let each = answers.iter().find_map(|header| header.get(key)?.as_array()).map_or(&[][..], Vec::as_slice);
-        let each = each.iter().map(Value::as_bool).collect::<Option<Vec<_>>>();
-        let each = each.filter(|each| each.len() == names.len());
-        let each = each.ok_or_else(|| RemoteError::unexpected(format!("{key} that are not an answer to each")))?;
-        Ok(names.iter().zip(each).filter(|(_, yes)| *yes).map(|(name, _)| *name).collect())
-    };
-    Ok((of("relations", RELATIONS)?, of("functions", &functions)?))
+/// Whether the remote supports each of `names`, which are of `SUPPORTS`'s `key`.
+async fn supported(socket: &Socket, ns: i64, key: &str, names: &[&str]) -> Result<Vec<bool>, Error> {
+    let answers = asked(socket, ns, OP_SUPPORTS, vec![(key, strings(names))]).await?;
+    let each = answers.iter().find_map(|header| header.get(key)?.as_array()).map_or(&[][..], Vec::as_slice);
+    let each = each.iter().map(Value::as_bool).collect::<Option<Vec<_>>>();
+    let each = each.filter(|each| each.len() == names.len());
+    each.ok_or_else(|| RemoteError::unexpected(format!("{key} that are not an answer to each")).into())
 }
 
-/// The functions a remote that does not know `SUPPORTS` has, and what it knows them as. It goes by DuckDB's names, but
-/// for those a client sends without asking.
-async fn called(socket: &Socket, ns: i64) -> Result<(Names, HashMap<&'static str, &'static str>), Error> {
-    let calls = functions::calls();
-    let mut found: Names = functions::substrait_names().into_iter().collect();
-    found.retain(|name| calls.iter().all(|(_, substrait, _)| substrait != name));
-    let mut renamed = HashMap::new();
-    for (name, substrait, args) in calls {
+/// Whether a remote that does not know `SUPPORTS` has the function `name`, and what it knows it as. It goes by DuckDB's
+/// names, but for those a client sends without asking, and has no more than `functions` lists.
+async fn called(socket: &Socket, ns: i64, name: &str) -> Result<(bool, Option<(&'static str, &'static str)>), Error> {
+    let mut calls = functions::calls();
+    calls.retain(|(_, substrait, _)| *substrait == name);
+    if calls.is_empty() {
+        return Ok((functions::has_substrait(name), None));
+    }
+    let mut has = (false, None);
+    for (own, substrait, args) in calls {
         let args: Vec<String> = args.iter().map(Type::to_string).collect();
-        let ask = vec![("name", name.into()), ("args", strings(&args))];
+        let ask = vec![("name", own.into()), ("args", strings(&args))];
         let answers = asked(socket, ns, OP_HAS_FUNCTION, ask).await?;
-        if !answers.iter().any(|header| header.bool("exists") == Some(true)) {
-            continue;
-        }
-        found.insert(substrait);
-        // An operator goes by Substrait's name there too.
-        let is_word = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if is_word && name != substrait && name != "count_star" {
-            renamed.insert(substrait, name);
+        if answers.iter().any(|header| header.bool("exists") == Some(true)) {
+            has.0 = true;
+            // An operator goes by Substrait's name there too.
+            let is_word = own.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if is_word && own != substrait && own != "count_star" {
+                has.1 = Some((substrait, own));
+            }
         }
     }
-    Ok((found, renamed))
+    Ok(has)
 }
 
 #[async_trait]
@@ -277,13 +332,15 @@ impl Provider for N6kProvider {
         Ok(Some((Arc::new(opened), problems)))
     }
 
-    /// A type the remote lacks is refused when it is sent: `SUPPORTS` is asked as this opens, before any is known.
-    fn supports(&self, asked: &Supports) -> Supported {
-        let bare = |name: &str| name.split_once(':').map_or(name, |(bare, _)| bare).to_lowercase();
+    /// A type the remote lacks is refused when it is sent. One that cannot be asked is taken to have what it has not
+    /// spoken of: the read that is then sent says why it cannot be reached.
+    async fn supports(&self, asked: &Supports) -> Supported {
+        let is_told = self.listed.ask(&self.remote, &self.catalog, &asked.functions).await.is_ok();
+        let has = |name: &String| self.listed.has(name).unwrap_or(!is_told);
         let known = |name: &String| name == UNSUPPORTED_NAME || name.parse::<Type>().is_ok();
         Supported {
             relations: asked.relations.iter().map(|name| self.listed.relations.contains(name.as_str())).collect(),
-            functions: asked.functions.iter().map(|name| self.listed.functions.contains(bare(name).as_str())).collect(),
+            functions: asked.functions.iter().map(has).collect(),
             types: asked.types.iter().map(known).collect(),
         }
     }
@@ -352,9 +409,10 @@ impl Begun {
 
     /// Gives each function the name the remote has for it.
     fn rename(&self, declared: &mut [Declared]) {
+        let known = self.listed.known.lock().expect("known lock poisoned");
         for declared in declared {
             let Some(MappingType::ExtensionFunction(function)) = &mut declared.mapping_type else { continue };
-            if let Some(name) = self.listed.renamed.get(function.name.as_str()) {
+            if let Some(name) = known.renamed.get(function.name.as_str()) {
                 function.name = (*name).to_owned();
             }
         }

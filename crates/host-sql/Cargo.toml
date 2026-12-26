@@ -17,5 +17,6 @@ tokio.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+n6k-fusion-provider-duckdb.workspace = true
 n6k-fusion-testing.workspace = true
 n6k-fusion-scan.workspace = true

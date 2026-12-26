@@ -68,7 +68,7 @@ impl Provider for Core {
     }
 
     /// What runs here, over the rows of its providers.
-    fn supports(&self, asked: &Supports) -> Supported {
+    async fn supports(&self, asked: &Supports) -> Supported {
         n6k_fusion_scan::supports(asked)
     }
 

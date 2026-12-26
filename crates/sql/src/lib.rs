@@ -4,6 +4,7 @@
 
 mod grants;
 mod relation;
+pub mod signatures;
 pub mod write;
 
 use std::collections::HashMap;

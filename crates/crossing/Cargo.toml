@@ -12,6 +12,7 @@ log.workspace = true
 n6k-fusion-common.workspace = true
 n6k-fusion-core.workspace = true
 n6k-fusion-protocol.workspace = true
+n6k-fusion-scan.workspace = true
 rmpv.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
@@ -20,5 +21,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-n6k-fusion-scan.workspace = true
 n6k-fusion-testing.workspace = true

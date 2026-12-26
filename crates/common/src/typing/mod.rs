@@ -201,9 +201,9 @@ pub enum Is {
         whens: Vec<(Expr, Expr)>,
         otherwise: Option<Box<Expr>>,
     },
-    /// One of `functions`, by its name there.
+    /// By its name in `functions`, or Substrait's where that has none.
     Call {
-        name: &'static str,
+        name: String,
         args: Vec<Expr>,
     },
     Aggregate(Box<Aggregate>),
@@ -219,7 +219,7 @@ pub enum Is {
 
 #[derive(Clone, Debug)]
 pub struct Aggregate {
-    pub name: &'static str,
+    pub name: String,
     pub args: Vec<Expr>,
     pub distinct: bool,
     pub filter: Option<Expr>,
@@ -228,8 +228,8 @@ pub struct Aggregate {
 
 #[derive(Clone, Debug)]
 pub struct Window {
-    /// One of `functions` or `functions::WINDOWS`.
-    pub name: &'static str,
+    /// One of `functions::WINDOWS`, or as an `Aggregate`'s.
+    pub name: String,
     pub args: Vec<Expr>,
     pub distinct: bool,
     pub partitions: Vec<Expr>,

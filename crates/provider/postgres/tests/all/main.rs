@@ -5,6 +5,7 @@ mod alike;
 mod changes;
 mod contract;
 mod filters;
+mod functions;
 mod idle;
 mod intervals;
 mod kinds;
