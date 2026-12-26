@@ -1,5 +1,6 @@
 //! Relations and expressions, as SQL.
 
+use n6k_fusion_common::functions;
 use n6k_fusion_common::types::{Type, TypeError};
 use n6k_fusion_common::typing::{
     Aggregate, Bound, Column, Compare, Expr, Is, Join, Key, MANY_ROWS, Node, Relation, Set, Side, Window,
@@ -368,7 +369,9 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
                 let types: Vec<Type> = args.iter().map(|arg| arg.of.clone()).collect();
                 let args = self.exprs(args, columns)?;
                 match D::call(name, &types, &args) {
-                    Some(called) => called,
+                    Some(called) if functions::listed(name, &types).is_some() => called,
+                    // As its plan says it is: the database's own may answer another type.
+                    Some(called) => D::cast(&called, &Type::Null, &expr.of)?,
                     None => return unlisted::<D, _>(name, &types),
                 }
             }
@@ -404,7 +407,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
     }
 
     fn aggregate(&mut self, call: &Aggregate, of: &Type, columns: &[String]) -> Result<String, Error> {
-        let (mut sql, is_cast) = self.over_rows((call.name, &call.args), call.distinct, &call.sorts, columns)?;
+        let (mut sql, is_cast) = self.over_rows((&call.name, &call.args), call.distinct, &call.sorts, columns)?;
         if let Some(filter) = &call.filter {
             sql += &format!(" FILTER (WHERE {})", self.expr(filter, columns)?);
         }
@@ -415,7 +418,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
         if call.distinct {
             return unsupported::<D, _>("a DISTINCT over a window");
         }
-        let (called, is_cast) = self.over_rows((call.name, &call.args), false, &[], columns)?;
+        let (called, is_cast) = self.over_rows((&call.name, &call.args), false, &[], columns)?;
         let mut over = Vec::new();
         let partitions = self.exprs(&call.partitions, columns)?;
         if !partitions.is_empty() {

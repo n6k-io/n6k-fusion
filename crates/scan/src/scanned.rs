@@ -13,7 +13,6 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::context;
-use n6k_fusion_common::functions;
 use n6k_fusion_common::types::{Columns, Type, UNSUPPORTED_NAME};
 use n6k_fusion_protocol::plan::RELATIONS;
 use n6k_fusion_protocol::provider::{
@@ -22,6 +21,7 @@ use n6k_fusion_protocol::provider::{
 };
 use n6k_fusion_protocol::substrait::proto;
 
+use crate::calls;
 use crate::checked::Checked;
 use crate::error::said;
 use crate::fence;
@@ -245,7 +245,7 @@ impl Provider for Scanned {
         self.grants().callable(self.signatures())
     }
 
-    fn supports(&self, asked: &Supports) -> Supported {
+    async fn supports(&self, asked: &Supports) -> Supported {
         supports(asked)
     }
 
@@ -326,7 +326,7 @@ pub fn supports(asked: &Supports) -> Supported {
     let known = |name: &String| name == UNSUPPORTED_NAME || name.parse::<Type>().is_ok();
     Supported {
         relations: asked.relations.iter().map(|name| RELATIONS.contains(&name.as_str())).collect(),
-        functions: asked.functions.iter().map(|name| functions::has_substrait(name)).collect(),
+        functions: asked.functions.iter().map(|name| calls::has(name)).collect(),
         types: asked.types.iter().map(known).collect(),
     }
 }

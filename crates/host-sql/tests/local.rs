@@ -422,3 +422,117 @@ fn columns_are_read_as_the_types_they_are_served_as() {
         assert_eq!(rows.count(), 1);
     });
 }
+
+#[test]
+fn dates_are_truncated() {
+    run(async {
+        let served =
+            serving([("a", open(&Arc::new(Memory::new(&three())))), ("b", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        let day = "to_timestamp(1706572800 + 86400 * i.id)";
+        for (sql, expected) in [
+            (format!("SELECT date_trunc('month', {day}) FROM a.main.items i WHERE i.id = 3"), "2024-02-01T00:00:00"),
+            (
+                format!(
+                    "SELECT count(*) FROM a.main.items i WHERE date_trunc('month', {day}) = TIMESTAMP '2024-02-01'"
+                ),
+                "2",
+            ),
+            (format!("SELECT count(*) FROM a.main.items i GROUP BY date_trunc('month', {day}) ORDER BY 1 DESC"), "2,1"),
+            (
+                format!(
+                    "SELECT date_trunc('month', {day}) FROM a.main.items i JOIN b.main.items j ON i.id = j.id \
+                     WHERE j.id = 1"
+                ),
+                "2024-01-01T00:00:00",
+            ),
+        ] {
+            assert_eq!(one(&local, &sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn operators_and_functions_run() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, expected) in [
+            ("SELECT id % 2 FROM db.main.items WHERE id = 3", "1"),
+            ("SELECT -id FROM db.main.items WHERE id = 3", "-3"),
+            ("SELECT name || cat FROM db.main.items WHERE id = 1", "ax"),
+            ("SELECT count(*) FROM db.main.items WHERE name ILIKE 'A%'", "1"),
+            ("SELECT count(*) FROM db.main.items WHERE name ~ '[ab]'", "2"),
+            ("SELECT log(2, price) FROM db.main.items WHERE id = 1", "0.0"),
+            ("SELECT sqrt(price + 1) FROM db.main.items WHERE id = 3", "2.0"),
+            ("SELECT median(price) FROM db.main.items", "2.0"),
+        ] {
+            assert_eq!(one(&local, sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn functions_that_tell_of_the_server_are_refused() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        for call in ["version()", "input_file_name()", "file_row_index()"] {
+            let refused = refusal(&local(&served), &format!("SELECT {call} FROM db.main.items")).await;
+            assert!(refused.contains("the function"), "{call}: {refused}");
+            let refused =
+                write_refusal(&local(&served), &format!("DELETE FROM db.main.items WHERE {call} IS NOT NULL")).await;
+            assert!(refused.contains("the function"), "{call}: {refused}");
+        }
+    });
+}
+
+/// `duck.main.t(ts TIMESTAMP, n BIGINT, name VARCHAR)`, of three rows.
+async fn in_duckdb() -> Arc<dyn Provider> {
+    use n6k_fusion_provider_duckdb::{DuckDb, DuckDbProvider, Settings};
+    let db = DuckDb::open(&Settings::default()).unwrap();
+    let made = "CREATE TABLE t (ts TIMESTAMP, n BIGINT, name VARCHAR);
+                INSERT INTO t VALUES ('2024-01-05 10:20:30', 1, 'a'), ('2024-01-20', 2, 'b'), ('2024-03-01', 3, 'c')";
+    db.connection().unwrap().execute_batch(made).unwrap();
+    let provider = DuckDbProvider::open(db, None).await.unwrap();
+    assert_eq!(provider.set_grants(everything()).await.unwrap(), []);
+    Arc::new(provider)
+}
+
+#[test]
+fn functions_of_duckdbs_alone_run_in_it() {
+    run(async {
+        let served = serving([("duck", in_duckdb().await), ("db", open(&Arc::new(Memory::new(&three()))))]);
+        for (sql, expected) in [
+            ("SELECT date_trunc('month', ts) FROM duck.main.t WHERE n = 1", "2024-01-01T00:00:00"),
+            ("SELECT strftime(ts, '%Y/%m') FROM duck.main.t WHERE n = 3", "2024/03"),
+            ("SELECT count(*) FROM duck.main.t WHERE strftime(ts, '%Y/%m') = '2024/01'", "2"),
+            ("SELECT date_diff('day', TIMESTAMP '2024-01-01', ts) FROM duck.main.t WHERE n = 2", "19"),
+            ("SELECT date_diff('month', DATE '2023-12-01', ts) FROM duck.main.t WHERE n = 3", "3"),
+            ("SELECT year(ts) + n FROM duck.main.t WHERE n = 2", "2026"),
+            ("SELECT arg_max(name, ts) FROM duck.main.t", "c"),
+            // What is left of it runs over DuckDB's rows.
+            (
+                "SELECT i.name FROM (SELECT n, strftime(ts, '%m') AS m FROM duck.main.t) t \
+                 JOIN db.main.items i ON i.id = t.n WHERE t.m = '03'",
+                "c",
+            ),
+        ] {
+            assert_eq!(one(&local(&served), sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn functions_of_duckdbs_alone_run_nowhere_else() {
+    run(async {
+        let served = serving([("duck", in_duckdb().await), ("db", open(&Arc::new(Memory::new(&three()))))]);
+        let sql = "SELECT strftime(t.ts, i.name) FROM duck.main.t JOIN db.main.items i ON i.id = t.n";
+        let refused = refusal(&local(&served), sql).await;
+        assert!(refused.contains("strftime runs only in duck"), "{refused}");
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let refused = refusal(&local(&served), "SELECT regexp_matches(name, 'a') FROM db.main.items").await;
+        assert!(refused.contains("db does not serve the function regexp_matches"), "{refused}");
+        let refused = refusal(&local(&served), "SELECT year(name) FROM db.main.items").await;
+        assert!(refused.contains("there is no function year(VARCHAR)"), "{refused}");
+    });
+}

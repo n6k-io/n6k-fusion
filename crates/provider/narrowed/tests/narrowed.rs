@@ -204,8 +204,8 @@ fn table_whose_reading_can_fail_is_not_read_here() {
         fn rpcs(&self) -> Vec<RpcSignature> {
             Vec::new()
         }
-        fn supports(&self, asked: &Supports) -> Supported {
-            self.0.supports(asked)
+        async fn supports(&self, asked: &Supports) -> Supported {
+            self.0.supports(asked).await
         }
         fn commits(&self) -> Commits {
             Commits::Alone

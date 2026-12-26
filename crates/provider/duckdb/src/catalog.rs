@@ -175,11 +175,11 @@ impl Provider for DuckDbProvider {
         Vec::new()
     }
 
-    fn supports(&self, asked: &Supports) -> Supported {
+    async fn supports(&self, asked: &Supports) -> Supported {
         let has = |name: &String| name == UNSUPPORTED_NAME || name.parse::<Type>().is_ok();
         Supported {
             relations: asked.relations.iter().map(|name| RELATIONS.contains(&name.as_str())).collect(),
-            functions: asked.functions.iter().map(|name| n6k_fusion_common::functions::has_substrait(name)).collect(),
+            functions: asked.functions.iter().map(|name| crate::sql::runs(name)).collect(),
             types: asked.types.iter().map(has).collect(),
         }
     }

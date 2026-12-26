@@ -5,7 +5,7 @@ use n6k_fusion_protocol::provider::{self, ErrorKind, GrantSpec, Provider as _};
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbProvider, Settings};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, row};
-use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, table};
+use n6k_fusion_testing::plans::{Functions, WIDTH, cast, field, filter, literal, select, table};
 use n6k_fusion_testing::suite::{Makes, plan, read};
 
 struct InDuckDb {
@@ -133,5 +133,69 @@ fn arithmetic_does_not_fail_on_a_hidden_row() {
         let read_plan = plan(filter(table(&["main", "items"]), positive), WIDTH, &functions);
         let ids: Vec<i64> = read(&*made.served, read_plan).await.unwrap().iter().map(|row| row.0).collect();
         assert_eq!(ids, [1, 2]);
+    });
+}
+
+/// Asked of the provider alone: what it does not run is run by no one.
+#[test]
+fn its_own_functions_run_in_it() {
+    n6k_fusion_testing::run(async {
+        let held = [row(1, "2024-01-30", 4.0, "x"), row(2, "2024-02-10", 9.0, "y"), row(3, "2024-02-20", 16.0, "y")];
+        let made = <InDuckDb as Provider>::make(&held).await;
+        assert_eq!(made.served.set_grants(vec![GrantSpec::everything("select", None)]).await.unwrap(), []);
+        let mut functions = Functions::default();
+        let month = functions.call("date_trunc", "date", &[literal("string", "month"), cast(field(1), "date")]);
+        let month = cast(month, "string");
+        let is_february = functions.call("equal", "bool", &[month.clone(), literal("string", "2024-02-01")]);
+        let odd = functions.call("modulus", "i64", &[field(0), literal("i64", "2")]);
+        let root = functions.call("sqrt", "fp64", &[field(2)]);
+        let joined = functions.call("str_concat", "string", &[field(3), field(3)]);
+        let of = select(filter(table(&["main", "items"]), is_february), WIDTH, &[odd, month, root, joined]);
+        let found = read(&*made.served, plan(of, WIDTH, &functions)).await.unwrap();
+        assert_eq!(found, [row(0, "2024-02-01", 3.0, "yy"), row(1, "2024-02-01", 4.0, "yy")]);
+    });
+}
+
+#[test]
+fn unsafe_functions_do_not_run_in_it() {
+    n6k_fusion_testing::run(async {
+        let made = <InDuckDb as Provider>::make(&[row(1, "HOME", 1.0, "x")]).await;
+        let grants = VERBS.map(|verb| GrantSpec::everything(verb, None)).to_vec();
+        assert_eq!(made.served.set_grants(grants).await.unwrap(), []);
+        for name in [
+            "getenv",
+            "getvariable",
+            "current_setting",
+            "nextval",
+            "setval",
+            "write_log",
+            "sleep_ms",
+            "json_serialize_sql",
+            "json_serialize_plan",
+        ] {
+            let mut functions = Functions::default();
+            let called = functions.call(name, "string", &[field(1)]);
+            let refused = plan(select(table(&["main", "items"]), WIDTH, &[called]), 1, &functions);
+            let error = read(&*made.served, refused).await.unwrap_err();
+            assert!(error.message.contains(name), "{name}: {error}");
+            assert_eq!(error.kind, ErrorKind::NotImplemented, "{name}: {error}");
+        }
+    });
+}
+
+/// `chr` fails on a number below 0, which the grant hides.
+#[test]
+fn a_function_of_its_own_does_not_fail_on_a_hidden_row() {
+    n6k_fusion_testing::run(async {
+        let made = <InDuckDb as Provider>::make(&[row(1, "a", 4.0, "x"), row(-1, "hidden", 1.0, "y")]).await;
+        let mut functions = Functions::default();
+        let letter = functions.call("chr", "string", &[cast(field(0), "i32")]);
+        let is_other = functions.call("not_equal", "bool", &[letter, literal("string", "a")]);
+        let others = plan(filter(table(&["main", "items"]), is_other), WIDTH, &functions);
+        for (visible, fails) in [(None, true), (Some("cat = 'x'"), false)] {
+            let grants = vec![GrantSpec::new("main", "items", "select", visible)];
+            assert_eq!(made.served.set_grants(grants).await.unwrap(), []);
+            assert_eq!(read(&*made.served, others.clone()).await.is_err(), fails, "{visible:?}");
+        }
     });
 }

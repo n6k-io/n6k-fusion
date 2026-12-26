@@ -96,7 +96,7 @@ fn offers_only_the_capabilities_it_has() {
 
 #[test]
 fn has_function_answers() {
-    let cases: [(&str, &[&str], bool); 18] = [
+    let cases: [(&str, &[&str], bool); 29] = [
         ("*", &["DOUBLE", "DOUBLE"], true),
         // DuckDB's gives inf where fusion's raises an error.
         ("**", &["DOUBLE", "DOUBLE"], false),
@@ -120,6 +120,20 @@ fn has_function_answers() {
         ("count", &["STRUCT(a VARIANT)"], false),
         // Of a column whose values are not read: its nulls are counted.
         ("count", &["n6k_unsupported"], true),
+        ("date_trunc", &["VARCHAR", "TIMESTAMP"], true),
+        ("Date_Trunc", &["VARCHAR", "DATE"], true),
+        // DataFusion's answers a type that hangs on the part, which is not told here.
+        ("date_part", &["VARCHAR", "DATE"], false),
+        ("sqrt", &["DOUBLE"], true),
+        ("median", &["DOUBLE"], true),
+        ("sqrt", &["DATE", "DATE"], false),
+        ("power", &["DOUBLE", "DOUBLE"], false),
+        // DataFusion's gives bytes, and DuckDB's their digits.
+        ("sha256", &["VARCHAR"], false),
+        // DuckDB's alone, which its client works out itself.
+        ("strftime", &["TIMESTAMP", "VARCHAR"], false),
+        ("getenv", &["VARCHAR"], false),
+        ("version", &[], false),
     ];
     run(async {
         let mut client = client().await;

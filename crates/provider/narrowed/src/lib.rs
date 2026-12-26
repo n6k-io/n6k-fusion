@@ -92,7 +92,7 @@ impl Provider for Narrowed {
     }
 
     /// What it cannot send on, it runs over the rows of the tables beneath.
-    fn supports(&self, asked: &Supports) -> Supported {
+    async fn supports(&self, asked: &Supports) -> Supported {
         n6k_fusion_scan::supports(asked)
     }
 
@@ -128,7 +128,18 @@ impl Provider for Narrowed {
         let specs = self.given.read().expect("grants lock poisoned").specs.clone();
         let context = Arc::clone(&self.context);
         let on = Arc::new(Mutex::new(on));
-        Ok(Box::new(Begun { on, beneath, grants, specs, context, row_ids: Arc::default(), working: None }))
+        let asked = Supports { relations: vec![format!("crossing.{}", Granted::<()>::NAME)], ..Supports::default() };
+        let takes_granted = beneath.supports(&asked).await.relations == [true];
+        Ok(Box::new(Begun {
+            on,
+            beneath,
+            takes_granted,
+            grants,
+            specs,
+            context,
+            row_ids: Arc::default(),
+            working: None,
+        }))
     }
 }
 
@@ -136,6 +147,8 @@ impl Provider for Narrowed {
 struct Begun {
     on: Shared,
     beneath: Arc<dyn Provider>,
+    /// The provider beneath applies a `Granted`.
+    takes_granted: bool,
     /// Bound to the connection's context.
     grants: Grants,
     specs: Vec<GrantSpec>,
@@ -188,18 +201,12 @@ impl Begun {
         table.ok_or_else(|| Error::refused(format!("the table {names:?}")))
     }
 
-    /// It applies a `Granted`.
-    fn takes_granted(&self) -> bool {
-        let asked = Supports { relations: vec![format!("crossing.{}", Granted::<()>::NAME)], ..Supports::default() };
-        self.beneath.supports(&asked).relations.first().copied().unwrap_or(false)
-    }
-
     /// The first of what `uses` tells of that the provider beneath does not run.
-    fn runs(&self, uses: &Uses) -> bool {
+    async fn runs(&mut self, uses: &Uses) -> bool {
         let types = uses.types.iter().map(|of| of_substrait(of).map(|of| of.to_string()));
         let Ok(types) = types.collect::<Result<Vec<_>, _>>() else { return false };
         let asked = Supports { relations: uses.relations.clone(), functions: uses.functions.clone(), types };
-        let Supported { relations, functions, types } = self.beneath.supports(&asked);
+        let Supported { relations, functions, types } = self.beneath.supports(&asked).await;
         [(&asked.relations, relations), (&asked.functions, functions), (&asked.types, types)]
             .into_iter()
             .all(|(asked, answers)| answers.len() == asked.len() && answers.into_iter().all(|yes| yes))
@@ -217,7 +224,7 @@ impl Begun {
             if conditions.contains_key(&names) {
                 continue;
             }
-            match Condition::new(filter, &table, declared).filter(|_| self.takes_granted()) {
+            match Condition::new(filter, &table, declared).filter(|_| self.takes_granted) {
                 Some(condition) => drop(conditions.insert(names, condition)),
                 None => return Ok(false),
             }
@@ -250,7 +257,7 @@ impl Begun {
         Arc::new(Beneath {
             on: Arc::clone(&self.on),
             tables: self.beneath.tables(),
-            granted: self.takes_granted(),
+            granted: self.takes_granted,
             runtime: Handle::current(),
         })
     }
@@ -306,7 +313,7 @@ impl Begun {
     /// `change`, whose source alone a grant here narrows, as the provider beneath is to be sent it: its source's reads
     /// under `Granted`. `None` where it is not to be: one of the write's expressions can fail on a row its source holds,
     /// which the provider beneath could try before it hides that row, or it cannot run it.
-    fn sent_whole(&self, mut change: Change) -> Result<Result<Change, Change>, Error> {
+    async fn sent_whole(&mut self, mut change: Change) -> Result<Result<Change, Change>, Error> {
         let Some(Source::Plan(relation)) = &change.source else { return Ok(Err(change)) };
         if !self.fails_on_none(&change, relation) {
             return Ok(Err(change));
@@ -318,7 +325,7 @@ impl Begun {
         let mut uses = plan::walk_relation(&mut relation.clone(), &declared, |_| {})?;
         let of_write = plan::walk_write(&mut change.write.clone(), &declared)?;
         uses.functions.extend(of_write.functions);
-        if !self.runs(&uses) {
+        if !self.runs(&uses).await {
             return Ok(Err(change));
         }
         change.source = Some(Source::Plan(Box::new(relation)));
@@ -381,7 +388,7 @@ impl Transaction for Begun {
         let (mut rel, names, mut declared) = root(plan.clone())?;
         if !names_row_id(&rel, &declared)? && self.granted(&mut rel, &mut declared)? {
             let uses = plan::walk_relation(&mut rel.clone(), &declared, |_| {})?;
-            if self.runs(&uses) {
+            if self.runs(&uses).await {
                 return self.on.lock().await.read(planned(rel, names, declared)).await;
             }
         }
@@ -395,7 +402,7 @@ impl Transaction for Begun {
             Some(_) => change,
             None => match self.narrows(&change)? {
                 Narrows::Nothing => return self.on.lock().await.write(change).await,
-                Narrows::Source => match self.sent_whole(change)? {
+                Narrows::Source => match self.sent_whole(change).await? {
                     Ok(whole) => return self.on.lock().await.write(whole).await,
                     Err(change) => change,
                 },

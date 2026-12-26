@@ -1,9 +1,11 @@
 //! Requests: what the catalog holds and can run, and RPCs.
 
+use futures::FutureExt;
 use n6k_fusion_common::functions;
 use n6k_fusion_common::types::{Columns, UNSUPPORTED_NAME};
 use n6k_fusion_common::wire::types;
 use n6k_fusion_protocol::provider::{RpcSignature, Supported, Supports};
+use n6k_fusion_scan::calls::runs_for_duckdb;
 
 use super::*;
 use crate::extension::{Relation, Slice};
@@ -77,8 +79,8 @@ fn asked_of(header: &Header, catalog: Option<&str>) -> Vec<String> {
 }
 
 /// What a plan of `provider`'s may hold: a `Slice` is taken off before it is given that.
-fn supported(provider: &dyn Provider, asked: &Supports) -> Supported {
-    let mut supported = provider.supports(asked);
+async fn supported(provider: &dyn Provider, asked: &Supports) -> Supported {
+    let mut supported = provider.supports(asked).await;
     let slice = format!("crossing.{}", Slice::NAME);
     for (name, answer) in asked.relations.iter().zip(&mut supported.relations) {
         *answer |= *name == slice;
@@ -87,7 +89,7 @@ fn supported(provider: &dyn Provider, asked: &Supports) -> Supported {
 }
 
 /// Whether `provider` runs what DuckDB calls `name`, of arguments of `types`.
-fn has_function(provider: &dyn Provider, name: &str, types: &[String]) -> bool {
+async fn has_function(provider: &dyn Provider, name: &str, types: &[String]) -> bool {
     // Of a column whose values are not read: a function takes it as it takes text.
     let parsed = types.iter().map(|of| if of == UNSUPPORTED_NAME { "VARCHAR".parse() } else { of.parse() });
     let Ok(parsed) = parsed.collect::<Result<Vec<_>, _>>() else {
@@ -95,8 +97,17 @@ fn has_function(provider: &dyn Provider, name: &str, types: &[String]) -> bool {
     };
     let called = functions::substrait_of_duckdb(name).unwrap_or(name).to_owned();
     let asked = Supports { functions: vec![called], types: types.to_vec(), ..Supports::default() };
-    let Supported { functions, types, .. } = provider.supports(&asked);
-    functions::has_function(name, &parsed) && functions.into_iter().chain(types).all(|yes| yes)
+    let Supported { functions, types, .. } = provider.supports(&asked).await;
+    let is_listed = functions::functions().iter().any(|of| {
+        let own = [of.datafusion, functions::substrait_name(of)];
+        of.duckdb.iter().chain(&own).any(|own| own.eq_ignore_ascii_case(name))
+    });
+    // One that the provider then does not run of these types is to run here.
+    let runs = match is_listed {
+        true => functions::has_function(name, &parsed),
+        false => runs_for_duckdb(&name.to_ascii_lowercase(), &parsed),
+    };
+    runs && functions.into_iter().chain(types).all(|yes| yes)
 }
 
 fn resp_end(id: i64, ns: i64) -> Vec<u8> {
@@ -227,6 +238,21 @@ impl Connection {
         replies
     }
 
+    /// The frames of `answer`, or where it has to wait for a remote, none: they are sent once they are there.
+    fn answered(&self, answer: impl Future<Output = Vec<Vec<u8>>> + Send + 'static) -> Vec<Vec<u8>> {
+        let mut answer = answer.boxed();
+        if let Some(frames) = (&mut answer).now_or_never() {
+            return frames;
+        }
+        let outbound = self.outbound.clone();
+        self.runtime.spawn(context::scope(self.scope(), async move {
+            for frame in answer.await {
+                let _ = outbound.send(frame);
+            }
+        }));
+        Vec::new()
+    }
+
     fn request(&mut self, header: &Header) -> Vec<Vec<u8>> {
         let id = header.int("id").unwrap_or(0);
         if header.int("op") == Some(OP_CATALOG_LIST) {
@@ -337,16 +363,19 @@ impl Connection {
                             "the args of HAS_FUNCTION are not all types",
                         )];
                     }
-                    let exists = has_function(&*catalog, name, &args);
-                    vec![encode(
-                        vec![
-                            ("t", FT_RESP_END.into()),
-                            ("id", id.into()),
-                            ("ns", ns.into()),
-                            ("exists", exists.into()),
-                        ],
-                        &[],
-                    )]
+                    let name = name.to_owned();
+                    self.answered(async move {
+                        let exists = has_function(&*catalog, &name, &args).await;
+                        vec![encode(
+                            vec![
+                                ("t", FT_RESP_END.into()),
+                                ("id", id.into()),
+                                ("ns", ns.into()),
+                                ("exists", exists.into()),
+                            ],
+                            &[],
+                        )]
+                    })
                 }
                 _ => vec![err(id, ns, "InvalidInputException", "HAS_FUNCTION needs a function name")],
             },
@@ -360,19 +389,21 @@ impl Connection {
                     functions: functions.into_iter().map(str::to_owned).collect(),
                     types: header.strings("types"),
                 };
-                let Supported { relations, functions, types } = supported(&*catalog, &asked);
-                let answers = |each: Vec<bool>| Value::Array(each.into_iter().map(Value::from).collect());
-                vec![encode(
-                    vec![
-                        ("t", FT_RESP_END.into()),
-                        ("id", id.into()),
-                        ("ns", ns.into()),
-                        ("relations", answers(relations)),
-                        ("functions", answers(functions)),
-                        ("types", answers(types)),
-                    ],
-                    &[],
-                )]
+                self.answered(async move {
+                    let Supported { relations, functions, types } = supported(&*catalog, &asked).await;
+                    let answers = |each: Vec<bool>| Value::Array(each.into_iter().map(Value::from).collect());
+                    vec![encode(
+                        vec![
+                            ("t", FT_RESP_END.into()),
+                            ("id", id.into()),
+                            ("ns", ns.into()),
+                            ("relations", answers(relations)),
+                            ("functions", answers(functions)),
+                            ("types", answers(types)),
+                        ],
+                        &[],
+                    )]
+                })
             }
             op => vec![err(
                 id,

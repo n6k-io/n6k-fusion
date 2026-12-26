@@ -6,6 +6,7 @@ import contextlib
 import threading
 import time
 from collections.abc import Awaitable
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,21 @@ async def test_reads_and_writes(provider: Provider) -> None:
         assert await s.execute("DELETE FROM d.main.items WHERE id = 2") == 1
         await s.commit()
     assert provider.stored() == [(1, "ann", 11.0, "x"), (3, "cy", 13.0, "x"), (4, "dee", 4.0, "y")]
+
+
+async def test_functions(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS), READ)
+    month = "date_trunc('month', CAST('2024-01-30' AS TIMESTAMP))"
+    async with server.session() as s:
+        for sql, expected in [
+            (f"SELECT DISTINCT CAST({month} AS DATE) AS m FROM d.main.items WHERE id < 3", [(date(2024, 1, 1),)]),
+            (f"SELECT count(*) AS n FROM d.main.items WHERE {month} < CAST('2024-01-02' AS TIMESTAMP)", [(3,)]),
+            (
+                "SELECT sqrt(price + 1) AS r, name || cat AS s, id % 2 AS odd FROM d.main.items WHERE id = 3",
+                [(2.0, "cyx", 1)],
+            ),
+        ]:
+            assert rows_of(await s.query(sql)) == expected, sql
 
 
 async def test_rows_read_as_arrow(provider: Provider) -> None:
