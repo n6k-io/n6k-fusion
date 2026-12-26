@@ -219,7 +219,7 @@ pub async fn answers_each_item_it_is_asked<M: Makes>() {
         functions: each(&["equal", "no_such_function"]),
         types: each(&["BIGINT", "NO_SUCH_TYPE"]),
     };
-    let supported = provider.supports(&asked);
+    let supported = provider.supports(&asked).await;
     assert_eq!(supported.relations, [false, true]);
     assert_eq!(supported.functions, [true, false]);
     assert_eq!(supported.types, [true, false]);

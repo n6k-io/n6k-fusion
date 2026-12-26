@@ -17,6 +17,7 @@ n6k-fusion-protocol.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+n6k-fusion-provider-duckdb.workspace = true
 rmpv.workspace = true
 n6k-fusion-testing.workspace = true
 n6k-fusion-scan.workspace = true

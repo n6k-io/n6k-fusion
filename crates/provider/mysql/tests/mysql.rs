@@ -16,7 +16,7 @@ use n6k_fusion_protocol::substrait::proto::Plan;
 use n6k_fusion_provider_mysql::MySqlProvider;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, everything, row};
-use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, table};
+use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, select, table};
 use n6k_fusion_testing::run;
 use n6k_fusion_testing::suite::{Makes, plan, read};
 use serde_json::json;
@@ -262,5 +262,61 @@ fn arithmetic_does_not_fail_on_a_hidden_row() {
         let read_plan = plan(filter(table(&["main", "items"]), positive), WIDTH, &functions);
         let ids: Vec<i64> = read(&*made.served, read_plan).await.unwrap().iter().map(|row| row.0).collect();
         assert_eq!(ids, [1, 2]);
+    });
+}
+
+/// Asked of the provider alone: what it does not run is run by no one.
+#[test]
+fn its_own_functions_run_in_it() {
+    run(async {
+        let made = <InMySql as Provider>::make(&[row(1, "ab", 4.0, "x"), row(2, "cd", 9.0, "y")]).await;
+        let mut functions = Functions::default();
+        let odd = functions.call("modulus", "i64", &[field(0), literal("i64", "2")]);
+        let joined = functions.call("str_concat", "string", &[field(1), field(3)]);
+        let turned = functions.call("reverse", "string", &[joined]);
+        let root = functions.call("sqrt", "fp64", &[field(2)]);
+        let is_three = functions.call("equal", "bool", &[root.clone(), literal("fp64", 3.0)]);
+        let of = select(filter(table(&["main", "items"]), is_three), WIDTH, &[odd, turned, root, field(3)]);
+        let found = read(&*made.served, plan(of, WIDTH, &functions)).await.unwrap();
+        assert_eq!(found, [row(0, "ydc", 3.0, "y")]);
+    });
+}
+
+#[test]
+fn dates_are_truncated_in_it() {
+    run(async {
+        let sql = "CREATE TABLE main.t (ts DATETIME(6)); INSERT INTO main.t VALUES ('2024-05-16 17:18:19.123456')";
+        let (_admin, provider, _alone) = made(sql, &["t"]).await;
+        for (unit, expected) in [
+            ("second", "2024-05-16T17:18:19"),
+            ("minute", "2024-05-16T17:18:00"),
+            ("hour", "2024-05-16T17:00:00"),
+            ("day", "2024-05-16T00:00:00"),
+            ("week", "2024-05-13T00:00:00"),
+            ("month", "2024-05-01T00:00:00"),
+            ("quarter", "2024-04-01T00:00:00"),
+            ("year", "2024-01-01T00:00:00"),
+        ] {
+            let mut functions = Functions::default();
+            let mut called = functions.call("date_trunc", "string", &[literal("string", unit), field(0)]);
+            let timestamp = serde_json::to_value(to_substrait(&"TIMESTAMP".parse::<Type>().unwrap())).unwrap();
+            called["scalarFunction"]["outputType"] = timestamp;
+            let of = plan(select(of_t(&provider, &["ts"]), 1, &[called]), 1, &functions);
+            assert_eq!(texts(&all(&provider, of).await.unwrap()), [[expected]], "{unit}");
+        }
+    });
+}
+
+#[test]
+fn unsafe_functions_do_not_run_in_it() {
+    run(async {
+        let made = <InMySql as Provider>::make(&[row(1, "/etc/hosts", 1.0, "x")]).await;
+        for name in ["load_file", "sleep", "benchmark", "get_lock", "current_user", "version", "extractvalue"] {
+            let mut functions = Functions::default();
+            let called = functions.call(name, "string", &[field(1)]);
+            let refused = plan(select(table(&["main", "items"]), WIDTH, &[called]), 1, &functions);
+            let error = read(&*made.served, refused).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::NotImplemented, "{name}: {error}");
+        }
     });
 }

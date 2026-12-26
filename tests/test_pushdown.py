@@ -37,6 +37,11 @@ QUERIES = {
     ),
     "window": "SELECT id, row_number() OVER (PARTITION BY cat ORDER BY price) FROM db.main.items",
     "union": "SELECT id FROM db.main.items UNION ALL SELECT oid FROM db.main.orders",
+    "functions": (
+        "SELECT date_trunc('month', make_date(2024, id, 5)), "
+        "sqrt(price), median(price) "
+        "FROM db.main.items WHERE sqrt(price) > 1 GROUP BY ALL"
+    ),
     "near_join": "SELECT i.name, v.x FROM db.main.items i JOIN (VALUES (1,'one'),(2,'two')) v(id,x) USING (id)",
 }
 

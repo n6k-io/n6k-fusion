@@ -50,8 +50,8 @@ impl<F: Fn(Box<dyn Transaction>) -> Box<dyn Transaction> + Send + Sync + 'static
         self.inner.rpcs()
     }
 
-    fn supports(&self, asked: &Supports) -> Supported {
-        let mut supported = self.inner.supports(asked);
+    async fn supports(&self, asked: &Supports) -> Supported {
+        let mut supported = self.inner.supports(asked).await;
         let Supported { relations, functions, types } = &mut supported;
         for (asked, answers) in [(&asked.relations, relations), (&asked.functions, functions), (&asked.types, types)] {
             for (name, answer) in asked.iter().zip(answers) {

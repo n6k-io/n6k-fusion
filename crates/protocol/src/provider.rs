@@ -245,7 +245,7 @@ pub trait Provider: Send + Sync {
     /// Those granted.
     fn rpcs(&self) -> Vec<RpcSignature>;
 
-    fn supports(&self, asked: &Supports) -> Supported;
+    async fn supports(&self, asked: &Supports) -> Supported;
 
     fn commits(&self) -> Commits;
 

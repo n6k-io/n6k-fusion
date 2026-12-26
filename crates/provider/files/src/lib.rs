@@ -187,8 +187,8 @@ impl Provider for FilesProvider {
         Vec::new()
     }
 
-    fn supports(&self, asked: &Supports) -> Supported {
-        self.served.supports(asked)
+    async fn supports(&self, asked: &Supports) -> Supported {
+        self.served.supports(asked).await
     }
 
     fn commits(&self) -> Commits {

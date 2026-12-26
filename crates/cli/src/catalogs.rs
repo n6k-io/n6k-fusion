@@ -501,8 +501,8 @@ mod tests {
             self.inner.rpcs()
         }
 
-        fn supports(&self, asked: &Supports) -> Supported {
-            self.inner.supports(asked)
+        async fn supports(&self, asked: &Supports) -> Supported {
+            self.inner.supports(asked).await
         }
 
         fn commits(&self) -> Commits {

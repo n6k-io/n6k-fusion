@@ -8,14 +8,14 @@ use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_protocol::plan::{self, Uses};
 use n6k_fusion_protocol::provider::{
-    Change, Commits, Declared, Error, ErrorKind, Provider, Rows, Source, Transaction, Write, Written,
+    Change, Commits, Declared, Error, ErrorKind, Provider, Rows, Source, Supports, Transaction, Write, Written,
 };
 use n6k_fusion_protocol::substrait::proto::{self, Rel, plan_rel};
 use n6k_fusion_scan::grants::Grants;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::parts::{self, Reading, Readings, Shared, over};
-use crate::split::{self, PARTS, Splitter, check, read_of, unqualify};
+use crate::split::{self, Answers, PARTS, Splitter, check, read_of, unqualify};
 use crate::{Core, of_provider};
 
 /// Of one provider.
@@ -134,7 +134,7 @@ impl Begun {
         let mut tried = false;
         if let [catalog] = &catalogs[..] {
             let provider = self.of.named(catalog).ok_or_else(|| Error::refused(format!("the catalog {catalog:?}")))?;
-            match check(catalog, &*provider, &uses) {
+            match check(catalog, &*provider, &uses).await {
                 Ok(()) => {
                     let on = self.transaction(catalog, provider, self.single_read).await?;
                     let tables = split::said(&uses.tables);
@@ -169,11 +169,8 @@ impl Begun {
     ) -> Result<Rows, Error> {
         let mut grants = Grants::default();
         // What is said of a plan whose one provider runs no part of it is said of that provider.
-        let mut catalogs: Vec<String> = plan::walk_relation(&mut relation, declared, |_| {})?
-            .tables
-            .into_iter()
-            .map(|names| names[0].clone())
-            .collect();
+        let uses = plan::walk_relation(&mut relation, declared, |_| {})?;
+        let mut catalogs: Vec<String> = uses.tables.iter().map(|names| names[0].clone()).collect();
         catalogs.dedup();
         let who = match &catalogs[..] {
             [catalog] => catalog.clone(),
@@ -181,20 +178,28 @@ impl Begun {
         };
         let who = who.as_str();
         let of = self.of.clone();
-        let mut splitter = Splitter { of: &of, declared, tables: HashMap::new(), parts: Vec::new() };
+        let mut answers = HashMap::new();
+        for name in &catalogs {
+            if let Some(provider) = of.named(name).filter(|_| !answers.contains_key(name)) {
+                answers.insert(name.clone(), Answers::of(&*provider, &uses).await?);
+            }
+        }
+        let mut splitter = Splitter { of: &of, declared, answers, tables: HashMap::new(), parts: Vec::new() };
         if whole && read_of(&relation).is_some() {
             return Err(Error::not_implemented("n6k-fusion cannot split a read of one table"));
         }
+        // A filter of several conditions is tried again as a part, whose conditions are then tried one by one.
+        let whole = whole && splitter.trials(&relation).is_empty();
         splitter.split(&mut relation, !whole)?;
-        self.check_left(&mut relation, declared, who)?;
+        self.check_left(&mut relation, declared, who).await?;
         let mut readings = Vec::new();
         let mut at = 0;
         while at < splitter.parts.len() {
             let part = splitter.parts[at].as_ref().expect("cut only once it has been tried");
             let provider = of.named(&part.provider).ok_or_else(over)?;
             let on = self.transaction(&part.provider, provider, false).await?;
-            let columns = part.columns.iter().map(|column| column.name.clone()).collect();
-            let plan = parts::plan(part.relation.clone(), columns, declared, &self.template)?;
+            let columns: Vec<String> = part.columns.iter().map(|column| column.name.clone()).collect();
+            let plan = parts::plan(part.relation.clone(), columns.clone(), declared, &self.template)?;
             let read = on.lock().await.as_mut().ok_or_else(over)?.read(plan.clone()).await;
             match read {
                 Ok(rows) => {
@@ -212,10 +217,19 @@ impl Begun {
                 }
                 Err(error) => {
                     let error = of_provider(&part.provider, &part.tables, error);
-                    if error.kind != ErrorKind::NotImplemented || !splitter.split_part(at, &mut relation)? {
+                    if error.kind != ErrorKind::NotImplemented {
                         return Err(error);
                     }
-                    self.check_left(&mut relation, declared, who)?;
+                    let mut runs = Vec::new();
+                    for trial in splitter.trials(&part.relation) {
+                        let trial = parts::plan(trial, columns.clone(), declared, &self.template)?;
+                        runs.push(on.lock().await.as_mut().ok_or_else(over)?.read(trial).await.is_ok());
+                    }
+                    let runs = (!runs.is_empty()).then_some(&runs[..]);
+                    if !splitter.split_part(at, &mut relation, runs)? {
+                        return Err(error);
+                    }
+                    self.check_left(&mut relation, declared, who).await?;
                 }
             }
             at += 1;
@@ -225,10 +239,24 @@ impl Begun {
     }
 
     /// An error if what is left of a plan does not run here.
-    fn check_left(&self, relation: &mut Rel, declared: &[Declared], who: &str) -> Result<(), Error> {
+    async fn check_left(&self, relation: &mut Rel, declared: &[Declared], who: &str) -> Result<(), Error> {
         let uses = plan::walk_relation(relation, declared, |_| {})?;
-        match split::missing(&uses, n6k_fusion_scan::supports)? {
-            Some(missing) => Err(Error::not_implemented(format!("{who} does not serve {missing}"))),
+        match Answers::here(&uses)?.missing(&uses)? {
+            Some(missing) => {
+                let name = missing.strip_prefix("the function ");
+                let asked =
+                    Supports { functions: name.map(str::to_owned).into_iter().collect(), ..Supports::default() };
+                let mut only = None;
+                for (of, provider) in self.of.providers().iter() {
+                    if only.is_none() && provider.supports(&asked).await.functions == [true] {
+                        only = Some(of.clone());
+                    }
+                }
+                Err(Error::not_implemented(match (name, only) {
+                    (Some(name), Some(only)) => format!("{name} runs only in {only}, and this query needs it outside"),
+                    _ => format!("{who} does not serve {missing}"),
+                }))
+            }
             None => Ok(()),
         }
     }
@@ -243,7 +271,7 @@ impl Begun {
     ) -> Result<Source, Error> {
         let admitted = self.admit(&mut relation, declared)?;
         let here = admitted.uses.tables.iter().all(|names| names[0] == name);
-        if here && check(name, &**provider, &admitted.uses).is_ok() {
+        if here && check(name, &**provider, &admitted.uses).await.is_ok() {
             plan::walk_relation(&mut relation, declared, unqualify)?;
             return Ok(Source::Plan(relation));
         }
@@ -323,7 +351,7 @@ impl Transaction for Begun {
             .clone()
             .zip(provider)
             .ok_or_else(|| Error::refused(format!("a write to the catalog {:?}", catalog.unwrap_or_default())))?;
-        check(&name, &*provider, &uses)?;
+        check(&name, &*provider, &uses).await?;
         if let Some(Source::Plan(relation)) = change.source.take_if(|source| matches!(source, Source::Plan(_))) {
             let relation = (relation, change.write.source_width);
             change.source = Some(self.source(&name, &provider, relation, &change.declared).await?);

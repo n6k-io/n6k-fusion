@@ -508,10 +508,9 @@ pub async fn errors_of_a_delete_do_not_tell_of_hidden_rows<P: Provider>() {
 
 // Functions the server does not say it has
 
-fn undeclared(functions: &mut Functions) -> [(&'static str, Json); 2] {
-    let padded = functions.call("lpad", "string", &[field(1), literal("i32", 3), literal("string", "x")]);
-    let length = functions.call("character_length", "i64", &[padded]);
-    [("sqrt", functions.call("sqrt", "fp64", &[field(2)])), ("lpad", cast(length, "fp64"))]
+fn undeclared(functions: &mut Functions) -> [(&'static str, Json); 3] {
+    ["getenv", "pg_read_file", "input_file_name"]
+        .map(|name| (name, cast(functions.call(name, "string", &[field(1)]), "fp64")))
 }
 
 fn assert_refused(outcome: Result<(), String>, name: &str) {
@@ -563,11 +562,11 @@ pub async fn integers_are_summed<P: Provider>() {
     assert_eq!(i128::from_le_bytes(bytes.try_into().unwrap()), 10);
 }
 
-/// `+` is declared over two of one type.
+/// `/` of integers is of fractions in DuckDB, and of whole numbers elsewhere.
 pub async fn undeclared_types_of_a_declared_function_are_refused<P: Provider>() {
     let (_provider, mut client) = made::<P>(&four(), ALL).await;
     let mut functions = Functions::default();
-    let mixed = functions.call("add", "fp64", &[field(2), field(0)]);
-    let plan = plans::query(select(plans::table(ITEMS), WIDTH, &[mixed]), 1);
-    assert_refused(client.alone(1, &functions.declared_in(plan)).await.map(drop), "+(DOUBLE, BIGINT)");
+    let of_integers = functions.call("divide", "fp64", &[field(0), field(0)]);
+    let plan = plans::query(select(plans::table(ITEMS), WIDTH, &[of_integers]), 1);
+    assert_refused(client.alone(1, &functions.declared_in(plan)).await.map(drop), "/(BIGINT, BIGINT)");
 }

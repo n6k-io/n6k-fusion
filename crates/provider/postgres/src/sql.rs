@@ -1,12 +1,54 @@
 //! Postgres's SQL: what of it `n6k_fusion_sql` leaves to its `Dialect`.
 
+use std::sync::LazyLock;
+
 use arrow::array::ArrayRef;
+use n6k_fusion_common::functions;
 use n6k_fusion_common::types::{Columns, Float, Int, Type};
 use n6k_fusion_protocol::provider::Error;
+use n6k_fusion_sql::signatures::Signatures;
 use n6k_fusion_sql::sqlparser::dialect::{Dialect as Words, PostgreSqlDialect};
 use n6k_fusion_sql::{Called, Dialect, ROW, Served, quoted, unsupported};
 
 use crate::types::{self, Column as PgColumn, Encoded};
+
+/// Those Postgres has itself.
+static OWN: LazyLock<Signatures> = LazyLock::new(|| Signatures::read(include_str!("functions.txt")));
+
+/// By Substrait's names, those written as operators.
+const OPERATORS: [&str; 8] = [
+    "modulus",
+    "negate",
+    "negative",
+    "str_concat",
+    "regex_match",
+    "regex_imatch",
+    "regex_not_match",
+    "regex_not_imatch",
+];
+
+/// By Substrait's name, bare: whether Postgres runs it, of some arguments, though fusion does not list it so.
+pub fn has_own(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    OWN.has(functions::of_substrait(&name).unwrap_or(&name)) || OPERATORS.contains(&&*name)
+}
+
+/// Each moment is of UTC, whatever the session's time zone is.
+fn own_call(name: &str, types: &[Type], args: &[String]) -> Option<String> {
+    let zoned = types.get(1) == Some(&Type::TimestampTz);
+    let written = match (name, args) {
+        _ if !OWN.takes(name, types, false) => return None,
+        ("date_trunc", [unit, of]) if zoned => format!("pg_catalog.date_trunc({unit}, {of}, 'UTC')"),
+        ("date_part", [unit, of]) if zoned => {
+            format!("pg_catalog.date_part({unit}, pg_catalog.timezone('UTC', {of}))")
+        }
+        _ => format!("pg_catalog.{}({})", quoted(name), args.join(", ")),
+    };
+    match functions::answers(name, types) {
+        Some(of) => Postgres::cast(&written, &of, &of).ok(),
+        None => Some(written),
+    }
+}
 
 pub struct Postgres;
 
@@ -103,7 +145,14 @@ impl Dialect for Postgres {
             ("/", [left, right]) if same(&FLOATS) => Some(format!("({left} / {right})")),
             ("upper" | "lower", [of]) if types == [Type::Text] => Some(format!("{name}({of})")),
             ("character_length", [of]) if types == [Type::Text] => Some(cast_as(&format!("length({of})"), "bigint")),
-            _ => None,
+            ("modulus", [left, right]) if OWN.takes("mod", types, false) => Some(format!("({left} % {right})")),
+            ("negate" | "negative", [of]) if OWN.takes("abs", types, false) => Some(format!("(- {of})")),
+            ("str_concat", [left, right]) if same(&[Type::Text]) => Some(format!("({left} || {right})")),
+            ("regex_match", [of, regex]) if same(&[Type::Text]) => Some(format!("({of} ~ {regex})")),
+            ("regex_imatch", [of, regex]) if same(&[Type::Text]) => Some(format!("({of} ~* {regex})")),
+            ("regex_not_match", [of, regex]) if same(&[Type::Text]) => Some(format!("({of} !~ {regex})")),
+            ("regex_not_imatch", [of, regex]) if same(&[Type::Text]) => Some(format!("({of} !~* {regex})")),
+            _ => own_call(name, types, args),
         }
     }
 
@@ -129,7 +178,7 @@ impl Dialect for Postgres {
             "ntile" => Some(Called { args: counted(0), is_cast: true }),
             "first_value" | "last_value" if args.len() == 1 => Called::plain(args),
             "nth_value" | "lead" | "lag" => Some(Called { args: counted(1), is_cast: false }),
-            _ => None,
+            _ => OWN.takes(name, types, true).then(|| Called { args: args.to_vec(), is_cast: true }),
         }
     }
 

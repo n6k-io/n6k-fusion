@@ -31,6 +31,8 @@ use n6k_fusion_protocol::provider::{Change, Declared, ROW_ID, Source, Table};
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 
+use crate::functions;
+
 /// The schema a name without one is of.
 const SCHEMA: &str = "main";
 
@@ -166,6 +168,7 @@ pub async fn plan(
 ) -> Result<(Planned, Vec<String>), LinkError> {
     let context = SessionContext::new();
     let mut state = context.state();
+    functions::register(&mut state).map_err(failed)?;
     let options = state.config_mut().options_mut();
     options.catalog.default_catalog = default.unwrap_or_default().to_owned();
     options.catalog.default_schema = SCHEMA.to_owned();

@@ -154,6 +154,9 @@ def test_function_the_provider_has_runs_there(pg_attach: PgAttach, statements: C
 
 def test_function_only_the_client_has_runs_there(pg_attach: PgAttach, statements: Callable[[], list[str]]) -> None:
     client = pg_attach(public__users={"select": True})
-    assert sorted(run_within(client, "SELECT reverse(name) FROM pg.public.users WHERE id > 1")) == [("bob",), ("yc",)]
+    assert sorted(run_within(client, "SELECT strip_accents(name) FROM pg.public.users WHERE id > 1")) == [
+        ("bob",),
+        ("cy",),
+    ]
     [sent] = [s for s in statements() if '"users"' in s]
-    assert "reverse" not in sent and "> CAST('1' AS int8)" in sent, sent
+    assert "strip_accents" not in sent and "> CAST('1' AS int8)" in sent, sent

@@ -1,6 +1,7 @@
 //! SQL from the host, planned by DataFusion into the Substrait a client sends, and run as a client of a given context
 //! would run it.
 
+mod functions;
 mod local;
 mod plan;
 

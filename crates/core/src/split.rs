@@ -10,11 +10,12 @@ use n6k_fusion_protocol::provider::{Declared, Error, Provider, ROW_ID, Supported
 use n6k_fusion_protocol::substrait::proto::expression::RexType;
 use n6k_fusion_protocol::substrait::proto::expression::ScalarFunction;
 use n6k_fusion_protocol::substrait::proto::extensions::simple_extension_declaration::MappingType;
+use n6k_fusion_protocol::substrait::proto::fetch_rel::CountMode;
 use n6k_fusion_protocol::substrait::proto::function_argument::ArgType;
 use n6k_fusion_protocol::substrait::proto::read_rel::{NamedTable, ReadType};
 use n6k_fusion_protocol::substrait::proto::rel::RelType;
 use n6k_fusion_protocol::substrait::proto::{
-    Expression, FilterRel, FunctionArgument, NamedStruct, ReadRel, Rel, r#type,
+    Expression, FetchRel, FilterRel, FunctionArgument, NamedStruct, ReadRel, Rel, r#type,
 };
 
 use crate::Core;
@@ -38,6 +39,8 @@ pub type Named = Vec<String>;
 pub struct Splitter<'a> {
     pub of: &'a Core,
     pub declared: &'a [Declared],
+    /// What each provider of the plan said of all it uses, by its name.
+    pub answers: HashMap<String, Answers>,
     /// By provider.
     pub tables: HashMap<String, Arc<[Table]>>,
     /// One that was cut into others is gone.
@@ -63,29 +66,57 @@ pub fn said(tables: &[Named]) -> Vec<String> {
     said
 }
 
-/// The first of what `uses` tells of that is not in what `supports` says it runs, as `the function sqrt`.
-pub fn missing(uses: &Uses, supports: impl Fn(&Supports) -> Supported) -> Result<Option<String>, Error> {
+fn asked(uses: &Uses) -> Result<Supports, Error> {
     let types = uses.types.iter().map(|of| of_substrait(of).map(|of| of.to_string()));
     let types = types.collect::<Result<_, _>>().map_err(|e| Error::not_implemented(e.to_string()))?;
-    let asked = Supports { relations: uses.relations.clone(), functions: uses.functions.clone(), types };
-    let Supported { relations, functions, types } = supports(&asked);
-    for (what, asked, answers) in [
-        ("relation", &asked.relations, relations),
-        ("function", &asked.functions, functions),
-        ("type", &asked.types, types),
-    ] {
-        // One without an answer is not supported.
-        let mut answers = answers.into_iter();
-        if let Some(missing) = asked.iter().find(|_| answers.next() != Some(true)) {
-            return Ok(Some(format!("the {what} {missing}")));
-        }
+    Ok(Supports { relations: uses.relations.clone(), functions: uses.functions.clone(), types })
+}
+
+/// What a provider said of all that a plan uses.
+pub struct Answers {
+    asked: Supports,
+    said: Supported,
+}
+
+impl Answers {
+    pub async fn of(provider: &dyn Provider, uses: &Uses) -> Result<Self, Error> {
+        let asked = asked(uses)?;
+        let said = provider.supports(&asked).await;
+        Ok(Self { asked, said })
     }
-    Ok(None)
+
+    /// Of what runs here.
+    pub fn here(uses: &Uses) -> Result<Self, Error> {
+        let asked = asked(uses)?;
+        let said = n6k_fusion_scan::supports(&asked);
+        Ok(Self { asked, said })
+    }
+
+    /// The first of what `uses`, a part of that plan, tells of that is not supported, as `the function sqrt`.
+    pub fn missing(&self, uses: &Uses) -> Result<Option<String>, Error> {
+        let of = asked(uses)?;
+        for (what, wanted, asked, said) in [
+            ("relation", &of.relations, &self.asked.relations, &self.said.relations),
+            ("function", &of.functions, &self.asked.functions, &self.said.functions),
+            ("type", &of.types, &self.asked.types, &self.said.types),
+        ] {
+            // One without an answer is not supported.
+            let has = |name: &String| asked.iter().zip(said).any(|(asked, yes)| asked == name && *yes);
+            if let Some(missing) = wanted.iter().find(|name| !has(name)) {
+                return Ok(Some(format!("the {what} {missing}")));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// An error for the first of what a plan `uses` that `provider` does not support.
-pub fn check(name: &str, provider: &dyn Provider, uses: &Uses) -> Result<(), Error> {
-    match missing(uses, |asked| provider.supports(asked))? {
+pub async fn check(name: &str, provider: &dyn Provider, uses: &Uses) -> Result<(), Error> {
+    not_missing(name, Answers::of(provider, uses).await?.missing(uses)?)
+}
+
+fn not_missing(name: &str, missing: Option<String>) -> Result<(), Error> {
+    match missing {
         Some(missing) => Err(Error::not_implemented(format!("{name} does not serve {missing}"))),
         None => Ok(()),
     }
@@ -133,11 +164,16 @@ pub fn columns_of(table: &Table) -> Columns {
 impl Splitter<'_> {
     /// `rel` with the largest parts of it that a provider runs in place of them. What that uses is told.
     pub fn split(&mut self, rel: &mut Rel, whole_too: bool) -> Result<Uses, Error> {
+        self.split_knowing(rel, whole_too, None)
+    }
+
+    /// `runs`: where `rel` is a filter that is not to be tried whole, which of its conditions its provider runs.
+    fn split_knowing(&mut self, rel: &mut Rel, whole_too: bool, runs: Option<&[bool]>) -> Result<Uses, Error> {
         let declared = self.declared;
         let mut first = !whole_too;
         plan::cut(rel, declared, &mut |rel| {
             if std::mem::take(&mut first) {
-                self.divide(rel)?;
+                self.divide(rel, runs)?;
                 return Ok(true);
             }
             self.hand_over(rel)
@@ -145,13 +181,13 @@ impl Splitter<'_> {
     }
 
     /// Cuts part `at`, which its provider turned out not to run, into smaller ones; `None` where it is as small as can
-    /// be.
-    pub fn split_part(&mut self, at: usize, rel: &mut Rel) -> Result<bool, Error> {
+    /// be. `runs`: which of its `trials` its provider ran.
+    pub fn split_part(&mut self, at: usize, rel: &mut Rel, runs: Option<&[bool]>) -> Result<bool, Error> {
         let Some(part) = self.parts[at].take_if(|part| read_of(&part.relation).is_none()) else {
             return Ok(false);
         };
         let mut relation = Some(part.relation);
-        self.split(relation.as_mut().expect("just put there"), false)?;
+        self.split_knowing(relation.as_mut().expect("just put there"), false, runs)?;
         let id = at.to_string();
         plan::cut(rel, self.declared, &mut |rel| match read_of(rel) {
             Some(names) if matches!(&names[..], [schema, name] if schema == PARTS && *name == id) => {
@@ -180,10 +216,30 @@ impl Splitter<'_> {
             }
             Err(why) if read.is_some() => Err(why),
             Err(_) => {
-                self.divide(rel)?;
+                self.divide(rel, None)?;
                 Ok(true)
             }
         }
+    }
+
+    /// The conditions of `rel`, each over its input alone and giving no rows, if it is a filter of several.
+    pub fn trials(&self, rel: &Rel) -> Vec<Rel> {
+        let Some(RelType::Filter(filter)) = &rel.rel_type else { return Vec::new() };
+        let conditions = filter.condition.as_deref().and_then(|condition| self.conjunction(condition));
+        let trial = |condition| {
+            let filter = FilterRel { condition: Some(Box::new(condition)), ..(**filter).clone() };
+            let filter = Rel { rel_type: Some(RelType::Filter(Box::new(filter))) };
+            #[expect(deprecated)]
+            let none = Some(CountMode::Count(0));
+            let fetch = FetchRel { input: Some(Box::new(filter)), count_mode: none, ..FetchRel::default() };
+            Rel { rel_type: Some(RelType::Fetch(Box::new(fetch))) }
+        };
+        conditions.map(|(_, all)| all.into_iter().map(trial).collect()).unwrap_or_default()
+    }
+
+    fn missing(&self, name: &str, uses: &Uses) -> Result<Option<String>, Error> {
+        let answers = self.answers.get(name);
+        answers.ok_or_else(|| Error::not_implemented(format!("{name} was not asked")))?.missing(uses)
     }
 
     /// The one provider of `tables`.
@@ -202,7 +258,7 @@ impl Splitter<'_> {
         if uses.open {
             return Err(Error::not_implemented("it reads what is outside it"));
         }
-        check(&name, &*provider, &uses)?;
+        not_missing(&name, self.missing(&name, &uses)?)?;
         let tables = self.tables.entry(name.clone()).or_insert_with(|| provider.tables().into());
         let table = |schema: &str, name: &str| {
             let table = tables.iter().find(|table| table.schema == schema && table.name == name);
@@ -224,21 +280,23 @@ impl Splitter<'_> {
         })
     }
 
-    /// Puts those parts of a filter that its input's provider runs below the others.
-    fn divide(&self, rel: &mut Rel) -> Result<(), Error> {
+    /// Puts those parts of a filter that its input's provider runs below the others: of those it supports, the ones that
+    /// `runs` says it does.
+    fn divide(&self, rel: &mut Rel, runs: Option<&[bool]>) -> Result<(), Error> {
         let Some(RelType::Filter(filter)) = &mut rel.rel_type else { return Ok(()) };
         let (Some(input), Some(condition)) = (&mut filter.input, &filter.condition) else { return Ok(()) };
         let of_input = plan::walk_relation(input, self.declared, |_| {})?;
-        let Ok((_, provider)) = self.sole(&of_input.tables) else { return Ok(()) };
+        let Ok((name, _)) = self.sole(&of_input.tables) else { return Ok(()) };
         let Some((and, mut parts)) = self.conjunction(condition) else { return Ok(()) };
         let mut below = Vec::new();
         let mut above = Vec::new();
-        for mut part in parts.drain(..) {
+        for (at, mut part) in parts.drain(..).enumerate() {
             let uses = plan::walk_expression(&mut part, self.declared)?;
-            let runs = uses.tables.is_empty()
+            let is_run = runs.is_none_or(|runs| runs.get(at) == Some(&true))
+                && uses.tables.is_empty()
                 && !uses.open
-                && missing(&uses, |asked| provider.supports(asked)).is_ok_and(|missing| missing.is_none());
-            if runs { below.push(part) } else { above.push(part) }
+                && self.missing(&name, &uses).is_ok_and(|missing| missing.is_none());
+            if is_run { below.push(part) } else { above.push(part) }
         }
         if below.is_empty() || above.is_empty() {
             return Ok(());

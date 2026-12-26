@@ -16,13 +16,13 @@ use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion::logical_expr::requalify_sides_if_needed;
 use datafusion::logical_expr::{
-    Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowFunctionDefinition, col, lit,
+    Expr, ExprSchemable, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowFunctionDefinition, col, lit,
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_join_rel, from_read_rel, from_scalar_function,
-    from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_aggregate_rel, from_join_rel, from_read_rel,
+    from_scalar_function, from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
 use n6k_fusion_protocol::substrait::proto::expression::ScalarFunction;
 use n6k_fusion_protocol::substrait::proto::expression::literal::LiteralType;
@@ -31,10 +31,11 @@ use n6k_fusion_protocol::substrait::proto::read_rel::ReadType;
 use n6k_fusion_protocol::substrait::proto::rel::RelType;
 use n6k_fusion_protocol::substrait::proto::r#type::{Kind, UserDefined};
 use n6k_fusion_protocol::substrait::proto::{
-    Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, ReadRel, Rel, RelRoot, Type,
+    AggregateRel, Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, ReadRel, Rel, RelRoot, Type,
 };
 use n6k_fusion_protocol::substrait::proto::{JoinRel, join_rel};
 
+use n6k_fusion_common::functions;
 use n6k_fusion_common::typing::options;
 use n6k_fusion_protocol::extension::{
     self, COMPAT_SINGLE_ROWS as SINGLE_ROWS, Compat, CteRef, DistinctOn, Granted, MaterializedCte, Relation,
@@ -104,6 +105,17 @@ pub fn extensions(declared: &Vec<Declared>) -> Result<Extensions> {
         return Err(error::of(ErrorKind::NotImplemented, "n6k-fusion does not serve variations of types"));
     }
     Ok(extensions)
+}
+
+fn is_listed(name: &str) -> bool {
+    functions::of_substrait(options::bare(name)).is_some()
+}
+
+/// `expr`, cast to the type its plan says it is, where it is another.
+fn as_planned(expr: Expr, planned: Option<&Type>, schema: &DFSchema) -> Result<Expr> {
+    let Some(planned) = planned.and_then(|of| of_substrait(of).ok()) else { return Ok(expr) };
+    let of = types::Type::try_from(expr.to_field(schema)?.1.as_ref()).map_err(external)?;
+    Ok(if of == planned { expr } else { planned.cast(&of, expr) })
 }
 
 /// The one relation of `plan`.
@@ -386,8 +398,33 @@ impl SubstraitConsumer for Reader<'_> {
                 like.escape_char = escape;
                 Expr::Like(like)
             }
+            Expr::ScalarFunction(of) => {
+                let planned = call.output_type.as_ref().filter(|_| !is_listed(&name));
+                as_planned(Expr::ScalarFunction(of), planned, schema)?
+            }
             expr => expr,
         })
+    }
+
+    async fn consume_aggregate(&self, aggregate: &AggregateRel) -> Result<LogicalPlan> {
+        let plan = from_aggregate_rel(self, aggregate).await?;
+        let columns = plan.schema().columns();
+        let Some(keys) = columns.len().checked_sub(aggregate.measures.len()) else { return Ok(plan) };
+        let planned = |at: usize| {
+            let call = aggregate.measures.get(at.checked_sub(keys)?)?.measure.as_ref()?;
+            let name = self.get_extensions().functions.get(&call.function_reference)?;
+            call.output_type.as_ref().filter(|_| !is_listed(name))
+        };
+        let mut is_cast = false;
+        let mut exprs = Vec::new();
+        for (at, column) in columns.into_iter().enumerate() {
+            let own = Expr::Column(column.clone());
+            let cast = as_planned(own.clone(), planned(at), plan.schema())?;
+            let same = cast == own;
+            is_cast |= !same;
+            exprs.push(if same { own } else { cast.alias_qualified(column.relation, column.name) });
+        }
+        if is_cast { LogicalPlanBuilder::from(plan).project(exprs)?.build() } else { Ok(plan) }
     }
 
     async fn consume_expression(&self, expression: &Expression, schema: &DFSchema) -> Result<Expr> {

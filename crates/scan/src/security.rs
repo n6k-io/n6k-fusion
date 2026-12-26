@@ -7,9 +7,8 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
 
 use datafusion::error::Result;
-use n6k_fusion_common::functions;
 
-use crate::calls::undeclared;
+use crate::calls::{allows, undeclared};
 use crate::error::{Error, external};
 use crate::fence::Fence;
 use crate::single::AtMostOne;
@@ -53,7 +52,7 @@ pub fn check_logical(plan: &LogicalPlan, named: &[(String, String)]) -> Result<(
 /// Every call in `expr` is one the server runs, and every type one of fusion's.
 pub fn check_calls(expr: &Expr, schema: &DFSchema) -> Result<()> {
     check_types(expr)?;
-    match undeclared(expr, schema, functions::allows)? {
+    match undeclared(expr, schema, allows)? {
         Some(call) => Err(external(Error::refused(format!("the function {call}")))),
         None => Ok(()),
     }

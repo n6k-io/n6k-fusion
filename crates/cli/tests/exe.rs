@@ -596,6 +596,11 @@ fn pg_wire_runs_simple_queries() {
         let client = pg(&at, "").await.unwrap();
         let sql = "SELECT id, name FROM a.main.items ORDER BY id; INSERT INTO a.main.items VALUES (3, 'c', 3, 'x')";
         assert_eq!(said(&client.simple_query(sql).await.unwrap()), ["1,a", "2,b", "#2", "#1"]);
+        let month = "date_trunc('month', CAST('2024-01-30' AS TIMESTAMP))";
+        let sql = format!(
+            "SELECT CAST({month} AS DATE), sqrt(price + 3), strftime({month}, '%Y/%m') FROM a.main.items WHERE id = 1"
+        );
+        assert_eq!(said(&client.simple_query(&sql).await.unwrap()), ["2024-01-01,2.0,2024/01", "#1"]);
         // Outside BEGIN, each query is a transaction of its own.
         assert_eq!(ids(&pg(&at, "").await.unwrap()).await, ["1", "2", "3", "#3"]);
 

@@ -192,6 +192,99 @@ pub fn listed(name: &str, args: &[Type]) -> Option<&'static Function> {
     FUNCTIONS.iter().find(|f| f.datafusion.eq_ignore_ascii_case(name) && f.args.take(args))
 }
 
+/// Those of DuckDB's that DataFusion lacks: its name, what it takes, and what it answers. `MOMENT` is a day or a timestamp
+/// of any kind, `ANY` is every type, and `#n` is the type of the argument `n`, from 0.
+const DUCKDB_ONLY: &[(&str, &[&str], &str)] = &[
+    ("strftime", &["MOMENT", "VARCHAR"], "VARCHAR"),
+    ("strptime", &["VARCHAR", "VARCHAR"], "TIMESTAMP"),
+    ("try_strptime", &["VARCHAR", "VARCHAR"], "TIMESTAMP"),
+    ("century", &["MOMENT"], "BIGINT"),
+    ("date_diff", &["VARCHAR", "MOMENT", "MOMENT"], "BIGINT"),
+    ("date_sub", &["VARCHAR", "MOMENT", "MOMENT"], "BIGINT"),
+    ("datediff", &["VARCHAR", "MOMENT", "MOMENT"], "BIGINT"),
+    ("datesub", &["VARCHAR", "MOMENT", "MOMENT"], "BIGINT"),
+    ("day", &["MOMENT"], "BIGINT"),
+    ("dayname", &["MOMENT"], "VARCHAR"),
+    ("dayofmonth", &["MOMENT"], "BIGINT"),
+    ("dayofweek", &["MOMENT"], "BIGINT"),
+    ("dayofyear", &["MOMENT"], "BIGINT"),
+    ("decade", &["MOMENT"], "BIGINT"),
+    ("epoch", &["MOMENT"], "DOUBLE"),
+    ("epoch_ms", &["MOMENT"], "BIGINT"),
+    ("epoch_us", &["MOMENT"], "BIGINT"),
+    ("hour", &["MOMENT"], "BIGINT"),
+    ("isodow", &["MOMENT"], "BIGINT"),
+    ("isoyear", &["MOMENT"], "BIGINT"),
+    ("last_day", &["MOMENT"], "DATE"),
+    ("minute", &["MOMENT"], "BIGINT"),
+    ("month", &["MOMENT"], "BIGINT"),
+    ("monthname", &["MOMENT"], "VARCHAR"),
+    ("quarter", &["MOMENT"], "BIGINT"),
+    ("second", &["MOMENT"], "BIGINT"),
+    ("time_bucket", &["INTERVAL", "MOMENT"], "#1"),
+    ("week", &["MOMENT"], "BIGINT"),
+    ("weekday", &["MOMENT"], "BIGINT"),
+    ("weekofyear", &["MOMENT"], "BIGINT"),
+    ("year", &["MOMENT"], "BIGINT"),
+    ("yearweek", &["MOMENT"], "BIGINT"),
+    ("damerau_levenshtein", &["VARCHAR", "VARCHAR"], "BIGINT"),
+    ("format_bytes", &["BIGINT"], "VARCHAR"),
+    ("hamming", &["VARCHAR", "VARCHAR"], "BIGINT"),
+    ("jaccard", &["VARCHAR", "VARCHAR"], "DOUBLE"),
+    ("jaro_similarity", &["VARCHAR", "VARCHAR"], "DOUBLE"),
+    ("jaro_winkler_similarity", &["VARCHAR", "VARCHAR"], "DOUBLE"),
+    ("prefix", &["VARCHAR", "VARCHAR"], "BOOLEAN"),
+    ("regexp_extract", &["VARCHAR", "VARCHAR"], "VARCHAR"),
+    ("regexp_extract", &["VARCHAR", "VARCHAR", "BIGINT"], "VARCHAR"),
+    ("regexp_full_match", &["VARCHAR", "VARCHAR"], "BOOLEAN"),
+    ("regexp_matches", &["VARCHAR", "VARCHAR"], "BOOLEAN"),
+    ("str_split", &["VARCHAR", "VARCHAR"], "VARCHAR[]"),
+    ("string_split", &["VARCHAR", "VARCHAR"], "VARCHAR[]"),
+    ("strip_accents", &["VARCHAR"], "VARCHAR"),
+    ("suffix", &["VARCHAR", "VARCHAR"], "BOOLEAN"),
+    ("url_decode", &["VARCHAR"], "VARCHAR"),
+    ("url_encode", &["VARCHAR"], "VARCHAR"),
+    ("even", &["DOUBLE"], "DOUBLE"),
+    ("gamma", &["DOUBLE"], "DOUBLE"),
+    ("isfinite", &["DOUBLE"], "BOOLEAN"),
+    ("isinf", &["DOUBLE"], "BOOLEAN"),
+    ("lgamma", &["DOUBLE"], "DOUBLE"),
+    ("aggregate arg_max", &["ANY", "ANY"], "#0"),
+    ("aggregate arg_min", &["ANY", "ANY"], "#0"),
+    ("aggregate count_if", &["BOOLEAN"], "HUGEINT"),
+    ("aggregate entropy", &["ANY"], "DOUBLE"),
+    ("aggregate kurtosis", &["DOUBLE"], "DOUBLE"),
+    ("aggregate max_by", &["ANY", "ANY"], "#0"),
+    ("aggregate min_by", &["ANY", "ANY"], "#0"),
+    ("aggregate mode", &["ANY"], "#0"),
+    ("aggregate product", &["DOUBLE"], "DOUBLE"),
+    ("aggregate skewness", &["DOUBLE"], "DOUBLE"),
+];
+
+/// The names of DuckDB's functions that DataFusion lacks, and whether each is over rows.
+pub fn duckdb_only() -> impl Iterator<Item = (&'static str, bool)> {
+    DUCKDB_ONLY.iter().map(|(name, ..)| name.strip_prefix("aggregate ").map_or((*name, false), |name| (name, true)))
+}
+
+/// What one of `duckdb_only` answers of `args`; `None` where it does not take them.
+pub fn duckdb_only_answers(name: &str, args: &[Type]) -> Option<Type> {
+    let takes = |takes: &str, given: &Type| match takes {
+        "ANY" => true,
+        "MOMENT" => {
+            let given = given.to_string();
+            given == "DATE" || given.starts_with("TIMESTAMP")
+        }
+        _ => takes.parse().is_ok_and(|of| given.widens_to(&of)),
+    };
+    let mut overloads = DUCKDB_ONLY.iter().filter(|(own, ..)| own.trim_start_matches("aggregate ") == name);
+    let (.., returns) = overloads
+        .find(|(_, own, _)| own.len() == args.len() && own.iter().zip(args).all(|(own, given)| takes(own, given)))?;
+    match returns.strip_prefix('#') {
+        Some(at) => args.get(at.parse::<usize>().ok()?).cloned(),
+        None => returns.parse().ok(),
+    }
+}
+
 /// For a DuckDB client, by DuckDB's name.
 pub fn has_function(name: &str, args: &[Type]) -> bool {
     FUNCTIONS.iter().any(|f| f.duckdb.iter().any(|d| d.eq_ignore_ascii_case(name)) && f.args.take(args))
@@ -351,6 +444,20 @@ mod tests {
             };
             assert!(each.iter().all(|args| super::answers(f.datafusion, args).is_some()), "{}", f.datafusion);
         }
+    }
+
+    #[test]
+    fn every_type_duckdbs_own_name_is_one() {
+        for (name, args, returns) in DUCKDB_ONLY {
+            let known = |of: &&str| ["ANY", "MOMENT", "#0", "#1"].contains(of) || of.parse::<Type>().is_ok();
+            assert!(args.iter().chain([returns]).all(known), "{name}");
+        }
+        let answers = |name: &str, args: &[&str]| {
+            duckdb_only_answers(name, &args.iter().map(|of| of.parse().unwrap()).collect::<Vec<_>>())
+        };
+        assert_eq!(answers("strftime", &["TIMESTAMP_NS", "VARCHAR"]), Some(Type::Text));
+        assert_eq!(answers("strftime", &["VARCHAR", "VARCHAR"]), None);
+        assert_eq!(answers("arg_max", &["DATE", "DOUBLE"]), Some(Type::Date));
     }
 
     #[test]

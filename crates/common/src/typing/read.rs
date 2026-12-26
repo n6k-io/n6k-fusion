@@ -27,8 +27,8 @@ use n6k_fusion_protocol::substrait::proto::rel_common::EmitKind;
 use n6k_fusion_protocol::substrait::proto::set_rel::SetOp;
 use n6k_fusion_protocol::substrait::proto::sort_field::{SortDirection, SortKind};
 use n6k_fusion_protocol::substrait::proto::{
-    AggregateFunction, AggregateRel, AggregationPhase, Expression, ExtensionMultiRel, ExtensionSingleRel, FetchRel,
-    FunctionArgument, JoinRel, Plan, ReadRel, Rel, RelCommon, SetRel, SortField, plan_rel,
+    self, AggregateFunction, AggregateRel, AggregationPhase, Expression, ExtensionMultiRel, ExtensionSingleRel,
+    FetchRel, FunctionArgument, JoinRel, Plan, ReadRel, Rel, RelCommon, SetRel, SortField, plan_rel,
 };
 
 use super::align::{compared, compared_within, together, united};
@@ -346,7 +346,7 @@ impl<'a> Reader<'a> {
         let counts = bare(&name) == "count" && !distinct && filter.is_none();
         let untouched: fn(&TypeError) -> bool = if counts { |_| true } else { |_| false };
         let args = self.arguments(&call.arguments, &call.args, input, untouched)?;
-        let (name, of) = aggregate_of(&name, &args, distinct)?;
+        let (name, of) = aggregate_of(&name, &args, distinct, call.output_type.as_ref())?;
         let sorts = self.keys(&call.sorts, input)?;
         Ok(Expr::new(of, Is::Aggregate(Box::new(Aggregate { name, args, distinct, filter, sorts }))))
     }
@@ -467,7 +467,7 @@ impl<'a> Reader<'a> {
         let (columns, width) = (input.columns.clone(), input.columns.len());
         let number = Type::Int(Int::I64);
         let window = Window {
-            name: "row_number",
+            name: "row_number".to_owned(),
             args: Vec::new(),
             distinct: false,
             partitions,
@@ -747,7 +747,7 @@ impl<'a> Reader<'a> {
                 Ok(Expr::new(of.unwrap_or(Type::Null), Is::Coalesce(args)))
             }
             "like" => like(call, args, escape),
-            _ => called(&name, args),
+            _ => called(&name, args, call.output_type.as_ref()),
         }
     }
 
@@ -759,8 +759,8 @@ impl<'a> Reader<'a> {
         let args = self.arguments(&call.arguments, &call.args, input, |_| false)?;
         let lowercase = bare(&full).to_ascii_lowercase();
         let (name, of) = match functions::WINDOWS.iter().find(|name| **name == lowercase) {
-            Some(name) => (*name, window_answers(name, &args)?),
-            None => aggregate_of(&full, &args, distinct)?,
+            Some(name) => ((*name).to_owned(), window_answers(name, &args)?),
+            None => aggregate_of(&full, &args, distinct, call.output_type.as_ref())?,
         };
         let partitions = call.partitions.iter().map(|of| self.expression(of, input)).collect::<Result<Vec<_>, _>>()?;
         partitions.iter().try_for_each(|of| of.of.comparable())?;
@@ -909,9 +909,12 @@ fn like(call: &ScalarFunction, args: Vec<Expr>, escape: Option<char>) -> Result<
     use arrow::array::{ArrayRef, AsArray, StringArray};
     let of = call.options.iter().find(|option| option.name.eq_ignore_ascii_case("case_sensitivity"));
     if of.is_some_and(|of| !of.preference.iter().any(|value| value.eq_ignore_ascii_case("CASE_SENSITIVE"))) {
-        return Err(Error::refused("the function ~~*"));
+        return Err(Error::not_implemented("n6k-fusion does not hand a database an ILIKE"));
     }
-    declared_for("~~", &args)?;
+    let types: Vec<Type> = args.iter().map(|arg| arg.of.clone()).collect();
+    if functions::listed("~~", &types).is_none() {
+        return Err(not_served("~~", &types));
+    }
     let [value, pattern] = <[Expr; 2]>::try_from(args).map_err(|_| takes("like", 2))?;
     let (pattern, plain) = match &pattern.is {
         Is::Constant(held) => {
@@ -930,41 +933,47 @@ fn like(call: &ScalarFunction, args: Vec<Expr>, escape: Option<char>) -> Result<
     Ok(Expr::new(Type::Boolean, Is::Like { value, pattern, plain }))
 }
 
-/// An error unless the server runs `name`, by DataFusion's name, of `args`.
-fn declared_for(name: &str, args: &[Expr]) -> Result<Vec<Type>, Error> {
-    let types: Vec<Type> = args.iter().map(|arg| arg.of.clone()).collect();
-    if functions::listed(name, &types).is_some() {
-        return Ok(types);
-    }
+fn not_served(name: &str, types: &[Type]) -> Error {
     let said = types.iter().map(Type::to_string).collect::<Vec<_>>().join(", ");
-    Err(Error::refused(format!("the function {name}({said})")))
+    Error::not_implemented(format!("n6k-fusion does not serve the function {name}({said})"))
 }
 
-/// Its name in `functions`, and what it answers.
-fn listed_as(name: &str, args: &[Expr]) -> Result<(&'static str, Type), Error> {
-    let name = functions::of_substrait(name).ok_or_else(|| Error::refused(format!("the function {name}")))?;
-    let types = declared_for(name, args)?;
-    let of = functions::answers(name, &types);
-    let of = of.ok_or_else(|| Error::not_implemented(format!("n6k-fusion does not hand a database {name}")))?;
-    Ok((name, of))
+/// Its name in `functions`, or its own, and what it answers: what `functions` says, or else its plan.
+fn typed(name: &str, args: &[Expr], planned: Option<&proto::Type>) -> Result<(String, Type), Error> {
+    let types: Vec<Type> = args.iter().map(|arg| arg.of.clone()).collect();
+    let listed = functions::of_substrait(name);
+    if let Some(of) = listed.and_then(|name| functions::answers(name, &types)) {
+        return Ok((listed.unwrap_or(name).to_owned(), of));
+    }
+    let name = listed.map_or_else(|| name.to_ascii_lowercase(), str::to_owned);
+    // `/` of others than those listed is not DuckDB's, which is of fractions.
+    match planned.filter(|_| name != "/") {
+        Some(of) => Ok((name, of_substrait(of)?)),
+        None => Err(not_served(&name, &types)),
+    }
 }
 
 const AGGREGATES: [&str; 5] = ["count", "sum", "avg", "min", "max"];
 
-fn called(name: &str, args: Vec<Expr>) -> Result<Expr, Error> {
-    let (name, of) = listed_as(name, &args)?;
-    if AGGREGATES.contains(&name) {
+fn called(name: &str, args: Vec<Expr>, planned: Option<&proto::Type>) -> Result<Expr, Error> {
+    let (name, of) = typed(name, &args, planned)?;
+    if AGGREGATES.contains(&&*name) {
         return Err(invalid(format!("{name} of one row")));
     }
     Ok(Expr::new(of, Is::Call { name, args }))
 }
 
-fn aggregate_of(name: &str, args: &[Expr], distinct: bool) -> Result<(&'static str, Type), Error> {
-    let (name, of) = listed_as(bare(name), args)?;
-    if !AGGREGATES.contains(&name) {
+fn aggregate_of(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    planned: Option<&proto::Type>,
+) -> Result<(String, Type), Error> {
+    let (name, of) = typed(bare(name), args, planned)?;
+    if functions::functions().iter().any(|of| of.datafusion == name) && !AGGREGATES.contains(&&*name) {
         return Err(invalid(format!("{name} of many rows")));
     }
-    if distinct || matches!(name, "min" | "max") {
+    if distinct || matches!(&*name, "min" | "max") {
         args.iter().try_for_each(|arg| arg.of.comparable())?;
     }
     Ok((name, of))
