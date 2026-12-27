@@ -11,6 +11,7 @@ use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{Connection, hello_err, hello_pending, token_of};
 use n6k_fusion_crossing::frame::{HELLO_TIMEOUT_MS, PENDING_INTERVAL_MS};
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_host_sql::Planner;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, channel, unbounded_channel};
 use tokio::sync::{Mutex, watch};
@@ -148,7 +149,7 @@ async fn converse(host: &Host, sink: &Sink, stream: &mut Stream, peer: &str) -> 
     };
     let (sender, outbound) = unbounded_channel();
     let connection = Connection::new(Arc::clone(&host.served), Arc::clone(&context), Handle::current(), sender);
-    let mut connection = connection.with_text_capabilities(vec!["mcp".to_owned()]);
+    let mut connection = connection.with_text_capabilities(vec!["mcp".to_owned()]).with_sql(Arc::new(Planner));
     let (answers, texts) = channel(WAITING);
     let forwarding = forward(sink, outbound, texts);
     let receiving = async {

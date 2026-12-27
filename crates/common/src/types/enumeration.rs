@@ -29,6 +29,16 @@ impl Labels {
     }
 }
 
+impl Type {
+    /// The values an enum may have, in the order it sorts them; none of any other type.
+    pub fn labels(&self) -> Vec<String> {
+        match self {
+            Self::Enum(labels) => labels.iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Definition for Labels {
     fn from_arrow(_held: &DataType) -> Option<Result<Type, TypeError>> {
         None

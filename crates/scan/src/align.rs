@@ -10,11 +10,11 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{InList, InSubquery};
 use datafusion::logical_expr::{
     Between, BinaryExpr, Case, Cast, Distinct, Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, Subquery,
-    Union,
+    TryCast, Union,
 };
 
 use crate::error::external;
-use crate::types::{InExpr, Type, TypeError};
+use crate::types::{InExpr, Type, TypeError, rounded};
 
 /// One of those that are to be of one type.
 enum Part {
@@ -266,9 +266,20 @@ pub fn aligned_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
                     crate::types::Cast::new(&from, &to).map_err(external)?;
                     Ok(Transformed::yes(to.cast(&from, *cast.expr)))
                 }
+                (Some(from), Ok(to)) => {
+                    let made = rounded(*cast.expr, &from, &to);
+                    Ok(made.update_data(|of| Expr::Cast(Cast::new_from_field(Box::new(of), cast.field))))
+                }
                 _ => Ok(Transformed::no(Expr::Cast(cast))),
             }
         }
+        Expr::TryCast(cast) => match (type_of(&cast.expr, schema), Type::try_from(cast.field.as_ref())) {
+            (Some(from), Ok(to)) => {
+                let made = rounded(*cast.expr, &from, &to);
+                Ok(made.update_data(|of| Expr::TryCast(TryCast::new_from_field(Box::new(of), cast.field))))
+            }
+            _ => Ok(Transformed::no(Expr::TryCast(cast))),
+        },
         Expr::AggregateFunction(call) => {
             if call.params.distinct || matches!(call.func.name(), "min" | "max") {
                 check_comparable(&call.params.args, schema)?;

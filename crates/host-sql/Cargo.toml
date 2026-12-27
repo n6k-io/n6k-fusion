@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 datafusion.workspace = true
 datafusion-substrait = "56"
 futures.workspace = true
@@ -13,10 +14,10 @@ n6k-fusion-common.workspace = true
 n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
 n6k-fusion-protocol.workspace = true
+n6k-fusion-scan.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 n6k-fusion-provider-duckdb.workspace = true
+rmpv.workspace = true
 n6k-fusion-testing.workspace = true
-n6k-fusion-scan.workspace = true

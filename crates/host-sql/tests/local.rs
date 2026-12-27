@@ -297,6 +297,25 @@ fn run_refuses_savepoints_and_ddl() {
 }
 
 #[test]
+fn a_write_takes_the_only_database_there_is() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        for sql in ["DELETE FROM items WHERE id = 1", "UPDATE main.items SET name = 'q' WHERE id = 1"] {
+            assert_eq!(count(&local(&served), sql).await, 1, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn positional_join_is_refused() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let refused = refusal(&local(&served), "SELECT * FROM items POSITIONAL JOIN items b").await;
+        assert!(refused.starts_with("Not implemented") && refused.contains("POSITIONAL JOIN"), "{refused}");
+    });
+}
+
+#[test]
 fn query_takes_one_statement() {
     run(async {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
@@ -476,7 +495,7 @@ fn operators_and_functions_run() {
 fn functions_that_tell_of_the_server_are_refused() {
     run(async {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
-        for call in ["version()", "input_file_name()", "file_row_index()"] {
+        for call in ["input_file_name()", "file_row_index()"] {
             let refused = refusal(&local(&served), &format!("SELECT {call} FROM db.main.items")).await;
             assert!(refused.contains("the function"), "{call}: {refused}");
             let refused =

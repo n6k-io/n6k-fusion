@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::Expr;
@@ -344,10 +344,24 @@ pub async fn run(
 pub(crate) async fn rows(plan: proto::Plan, tables: &Tables) -> DataFusionResult<provider::Rows> {
     let state = state()?;
     let extensions = reader::extensions(&plan.extensions)?;
-    let logical = Reader::new(&extensions, &state, tables).relation(&reader::root(plan)?).await?;
+    let root = reader::root(plan)?;
+    let logical = Reader::new(&extensions, &state, tables).relation(&root).await?;
     let context = SessionContext::new_with_state(state.clone());
     let rows = context.execute_logical_plan(logical).await?.execute_stream().await?;
-    Ok(provider::Rows { schema: rows.schema(), batches: rows.map_err(said).boxed() })
+    let schema = rows.schema();
+    if root.names.is_empty() || schema.fields().iter().map(|field| field.name()).eq(&root.names) {
+        return Ok(provider::Rows { schema, batches: rows.map_err(said).boxed() });
+    }
+    let fields = schema.fields().iter().zip(root.names);
+    let fields: Vec<Field> = fields.map(|(field, name)| field.as_ref().clone().with_name(name)).collect();
+    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let given = Arc::clone(&schema);
+    let batches = rows.map(move |batch| {
+        let batch = batch?;
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        Ok(RecordBatch::try_new_with_options(Arc::clone(&given), batch.columns().to_vec(), &options)?)
+    });
+    Ok(provider::Rows { schema, batches: batches.map_err(said).boxed() })
 }
 
 /// DataFusion, made to mean what a plan does.

@@ -11,6 +11,8 @@ use mysql_async::{Conn, Opts};
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::types::{Type, to_substrait};
 use n6k_fusion_core::Core;
+use n6k_fusion_crossing::sql::{Planned, Sql as _};
+use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::provider::{self, ErrorKind, GrantSpec, Provider as _};
 use n6k_fusion_protocol::substrait::proto::Plan;
 use n6k_fusion_provider_mysql::MySqlProvider;
@@ -318,5 +320,69 @@ fn unsafe_functions_do_not_run_in_it() {
             let error = read(&*made.served, refused).await.unwrap_err();
             assert_eq!(error.kind, ErrorKind::NotImplemented, "{name}: {error}");
         }
+    });
+}
+
+/// It has no FULL JOIN: the sides are read from it, and joined here.
+#[test]
+fn positional_joins_pair_rows_by_their_order() {
+    run(async {
+        let held = [row(1, "a", 3.0, "x"), row(2, "b", 2.0, "y"), row(3, "c", 1.0, "x")];
+        let made = <InMySql as Provider>::make(&held).await;
+        assert_eq!(made.served.set_grants(everything()).await.unwrap(), []);
+        let core = Core::new(vec![("d".to_owned(), Provider::provider(&made))]);
+        let sql = "SELECT * FROM (SELECT id FROM items ORDER BY price) a
+                   POSITIONAL JOIN (SELECT name FROM items ORDER BY id LIMIT 2) b";
+        let planned = Planner.plan(sql, &core, &[], "d").await.map_err(|e| e.message).unwrap().0;
+        let Planned::Read(plan, _) = planned else { panic!("a read") };
+        let mut transaction = core.begin(true).await.unwrap();
+        let batches: Vec<_> = transaction.read(*plan).await.unwrap().batches.try_collect().await.unwrap();
+        assert_eq!(texts(&batches), [["3", "a"], ["2", "b"], ["1", ""]]);
+        transaction.rollback().await;
+    });
+}
+
+#[test]
+fn sql_answers_as_duckdb_does() {
+    run(async {
+        let held = [row(1, "ann", 1.5, "x"), (2, Some("Bob".into()), None, Some("y".into())), row(3, "cy", 4.0, "x")];
+        let made = <InMySql as Provider>::make(&held).await;
+        assert_eq!(made.served.set_grants(everything()).await.unwrap(), []);
+        let core = Core::new(vec![("d".to_owned(), Provider::provider(&made))]);
+        let mut wrong = Vec::new();
+        for (sql, expected) in [
+            ("SELECT median(id), median(price) FROM items", "2.0|2.75"),
+            ("SELECT stddev(id), stddev_pop(price) FROM items", "1.0|1.25"),
+            ("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) FROM items", "2.75"),
+            ("SELECT least(price, id), greatest(id, 2) FROM items ORDER BY id", "1.0|2,2.0|2,3.0|3"),
+            ("SELECT DISTINCT date_trunc('month', DATE '2024-02-29') FROM items", "2024-02-01T00:00:00"),
+            ("SELECT id FROM items WHERE name ILIKE 'bO%'", "2"),
+            ("SELECT id FROM items WHERE name LIKE 'b%'", ""),
+            ("SELECT id FROM items WHERE name NOT ILIKE 'A%' ORDER BY id", "2,3"),
+            ("SELECT id / 2 FROM items ORDER BY id", "0.5,1.0,1.5"),
+            ("SELECT id, id FROM items ORDER BY id LIMIT 1", "1|1"),
+            (
+                "SELECT id, name, m FROM items FULL JOIN (SELECT id + 2 AS id, cat AS m FROM items) b USING (id) ORDER BY id",
+                "1|ann|,2|Bob|,3|cy|x,4||y,5||x",
+            ),
+            (
+                "SELECT n, name FROM (SELECT unnest(generate_series(2, (SELECT max(id) FROM items))) AS n) s \
+              JOIN items ON items.id = s.n ORDER BY n",
+                "2|Bob,3|cy",
+            ),
+        ] {
+            let planned = Planner.plan(sql, &core, &[], "d").await.map_err(|e| e.message).unwrap().0;
+            let Planned::Read(plan, _) = planned else { panic!("a read") };
+            let mut transaction = core.begin(true).await.unwrap();
+            let read = async { transaction.read(*plan).await?.batches.try_collect::<Vec<_>>().await };
+            let given = read
+                .await
+                .map(|batches| texts(&batches).into_iter().map(|row| row.join("|")).collect::<Vec<_>>().join(","));
+            transaction.rollback().await;
+            if given.as_deref().ok() != Some(expected) {
+                wrong.push(format!("{sql}: {given:?}, not {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }

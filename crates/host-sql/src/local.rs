@@ -6,8 +6,9 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::config::Dialect;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast;
 use futures::{FutureExt, TryStreamExt};
@@ -15,18 +16,17 @@ use log::warn;
 use n6k_fusion_common::context::{self, Context, Scope};
 use n6k_fusion_common::memory::{ClientMemory, RowReservation};
 use n6k_fusion_core::Core;
-use n6k_fusion_crossing::connection::warn_aside;
 use n6k_fusion_crossing::error::{LinkError, log_panic};
 use n6k_fusion_crossing::event::{Ending, Facts, Kind, Outcome};
 use n6k_fusion_crossing::idle::{ClientTransaction, IdleWatcher};
 use n6k_fusion_crossing::run::{Logged, commit};
-use n6k_fusion_crossing::served::{Served, State};
-use n6k_fusion_protocol::provider::{Provider, Written};
-use n6k_fusion_protocol::substrait::proto::plan_rel;
+use n6k_fusion_crossing::served::Served;
+use n6k_fusion_crossing::sql::{Planned, called, names_of};
+use n6k_fusion_protocol::provider::Written;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
-use crate::plan::{self, Planned};
+use crate::plan;
 
 /// The rows of a read, all held, and counted against the client's memory for as long.
 pub struct Rows {
@@ -40,9 +40,6 @@ impl Rows {
         self.batches.iter().map(RecordBatch::num_rows).sum()
     }
 }
-
-/// A provider, by the name it is served as.
-type Named = (String, Arc<dyn Provider>);
 
 struct Current {
     transaction: Arc<ClientTransaction>,
@@ -117,7 +114,7 @@ impl Local {
     /// COMMIT and ROLLBACK end the transaction there, and the first error stops the rest and aborts the transaction.
     pub async fn run(&self, sql: &str) -> Script {
         let mut script = Script { ran: Vec::new(), error: None };
-        let statements = match plan::statements(sql) {
+        let statements = match plan::statements(sql, Dialect::Generic) {
             Ok(statements) => statements,
             Err(error) => {
                 self.abort(&error).await;
@@ -246,26 +243,6 @@ impl Local {
         }
     }
 
-    /// Those there for the context, bound to it, and those of them that cannot be used, and why.
-    fn providers(&self) -> (Vec<Named>, Vec<(String, String)>) {
-        let (mut open, mut gone) = (Vec::new(), Vec::new());
-        for name in self.served.names(&self.context) {
-            let Some(source) = self.served.get(&name, &self.context) else { continue };
-            match &source.state {
-                State::Opening => gone.push((name.clone(), format!("{name} is not open yet"))),
-                State::Failed(why) => gone.push((name, why.clone())),
-                State::Open(provider) => match provider.bind(&self.context) {
-                    Ok(bound) => open.push((name, bound.unwrap_or_else(|| Arc::clone(provider)))),
-                    Err(unbound) => {
-                        warn_aside(format!("the host may not use {name}: {}", unbound.logged));
-                        gone.push((name.clone(), format!("{name}: {}", unbound.told)));
-                    }
-                },
-            }
-        }
-        (open, gone)
-    }
-
     async fn prepare(
         &self,
         statement: Statement,
@@ -273,16 +250,16 @@ impl Local {
         transaction: &ClientTransaction,
     ) -> Result<(Planned, Vec<String>), LinkError> {
         transaction.open.ensure_not_rolled_back()?;
-        let (open, gone) = self.providers();
+        let (open, gone) = self.served.bound(&self.context);
         let names: Vec<&String> = open.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)).collect();
         let default = match names[..] {
             [only] => Some(only.clone()),
             _ => None,
         };
         self.core.serve(open);
-        let (planned, named) = plan::plan(&self.core.tables(), &gone, default.as_deref(), statement).await?;
+        let (planned, named) = plan::plan(&self.core, &gone, default.as_deref(), statement, Dialect::Generic).await?;
         match (&planned, writes) {
-            (Planned::Read(_), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
+            (Planned::Read(..), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
             (Planned::Write(_), Some(false)) => Err(LinkError::invalid_input("this writes: run it with execute")),
             _ => Ok((planned, named)),
         }
@@ -296,12 +273,9 @@ impl Local {
     ) -> Result<Ran, LinkError> {
         let _ = facts.tables.set(named);
         match planned {
-            Planned::Read(plan) => {
+            Planned::Read(plan, _lent) => {
                 let _ = facts.verb.set("select");
-                let names = match plan.relations.first().and_then(|of| of.rel_type.as_ref()) {
-                    Some(plan_rel::RelType::Root(root)) => root.names.clone(),
-                    _ => Vec::new(),
-                };
+                let names = names_of(&plan);
                 let read = transaction.open.read(&self.core, *plan).await?;
                 let (mut batches, mut kept) = (Vec::new(), RowReservation::default());
                 let mut stream = read.batches;
@@ -359,17 +333,8 @@ pub struct Script {
     pub error: Option<LinkError>,
 }
 
-/// `schema`, its columns called `names` where there are as many.
-fn called(schema: &SchemaRef, names: &[String]) -> SchemaRef {
-    if names.len() != schema.fields().len() {
-        return Arc::clone(schema);
-    }
-    let fields = schema.fields().iter().zip(names).map(|(field, name)| field.as_ref().clone().with_name(name));
-    Arc::new(Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone()))
-}
-
 fn one(sql: &str) -> Result<Statement, LinkError> {
-    let mut statements = plan::statements(sql)?;
+    let mut statements = plan::statements(sql, Dialect::Generic)?;
     match statements.len() {
         1 => Ok(statements.remove(0)),
         0 => Err(LinkError::invalid_input("there is no statement")),

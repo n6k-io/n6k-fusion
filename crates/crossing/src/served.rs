@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use crate::connection::warn_aside;
 use crate::event::Events;
 use crate::frame::{FT_PUSH, OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED, encode, strings};
 use crate::stream::Outbound;
@@ -41,7 +42,12 @@ struct Client {
     attached: Weak<Mutex<BTreeMap<i64, String>>>,
     context: Context,
     outbound: Outbound,
+    /// Told of every database that is for it, open or not.
+    attached_invalidations: bool,
 }
+
+/// A provider, by the name it is served as.
+pub type Named = (String, Arc<dyn Provider>);
 
 pub enum State {
     Opening,
@@ -95,6 +101,26 @@ impl Served {
         self.entry(name).filter(|entry| entry.is_for(context))
     }
 
+    /// Those there for `context`, bound to it, and those of them that cannot be used, and why.
+    pub fn bound(&self, context: &Context) -> (Vec<Named>, Vec<(String, String)>) {
+        let (mut open, mut gone) = (Vec::new(), Vec::new());
+        for name in self.names(context) {
+            let Some(source) = self.get(&name, context) else { continue };
+            match &source.state {
+                State::Opening => gone.push((name.clone(), format!("{name} is not open yet"))),
+                State::Failed(why) => gone.push((name, why.clone())),
+                State::Open(provider) => match provider.bind(context) {
+                    Ok(bound) => open.push((name, bound.unwrap_or_else(|| Arc::clone(provider)))),
+                    Err(unbound) => {
+                        warn_aside(format!("SQL may not use {name}: {}", unbound.logged));
+                        gone.push((name.clone(), format!("{name}: {}", unbound.told)));
+                    }
+                },
+            }
+        }
+        (open, gone)
+    }
+
     /// Whoever it is for.
     pub fn entry(&self, name: &str) -> Option<Arc<ServedDatabase>> {
         self.databases.read().expect("databases lock poisoned").get(name).cloned()
@@ -116,12 +142,21 @@ impl Served {
 
     /// `false` if `entry` has been removed.
     pub fn finish_opening(&self, name: &str, entry: &Arc<ServedDatabase>, database: Arc<dyn Provider>) -> bool {
-        self.settle(name, entry, State::Open(database))
+        let schemas = schemas_of(&*database);
+        let opened = self.settle(name, entry, State::Open(database));
+        if opened {
+            self.tell_to_look_again(name, &schemas);
+        }
+        opened
     }
 
     /// `why` is for clients to read. `false` if `entry` has been removed.
     pub fn fail_opening(&self, name: &str, entry: &Arc<ServedDatabase>, why: String) -> bool {
-        self.settle(name, entry, State::Failed(why))
+        let failed = self.settle(name, entry, State::Failed(why));
+        if failed {
+            self.tell_to_look_again(name, &[]);
+        }
+        failed
     }
 
     fn settle(&self, name: &str, entry: &Arc<ServedDatabase>, state: State) -> bool {
@@ -205,26 +240,33 @@ impl Served {
         Ok(())
     }
 
+    /// No `schemas` stands for all of them.
     fn tell_to_look_again(&self, name: &str, schemas: &[String]) {
+        let push = |ns: i64| {
+            vec![
+                ("t", FT_PUSH.into()),
+                ("op", OP_CATALOG_INVALIDATED.into()),
+                ("ns", ns.into()),
+                ("schemas", strings(schemas)),
+            ]
+        };
         self.each_client(|client, attached| {
             for (ns, _) in attached.iter().filter(|(_, open)| *open == name) {
-                let _ = client.outbound.send(encode(
-                    vec![
-                        ("t", FT_PUSH.into()),
-                        ("op", OP_CATALOG_INVALIDATED.into()),
-                        ("ns", (*ns).into()),
-                        ("schemas", strings(schemas)),
-                    ],
-                    &[],
-                ));
+                let _ = client.outbound.send(encode(push(*ns), &[]));
+            }
+            if client.attached_invalidations
+                && let Some(lowest) = attached.keys().next()
+                && self.get(name, &client.context).is_some()
+            {
+                let _ = client.outbound.send(encode([push(*lowest), vec![("catalog", name.into())]].concat(), &[]));
             }
         });
     }
 
     /// Once it has been greeted: nothing may reach a client before that.
-    pub fn add_client(&self, attached: &Attached, context: Context, outbound: Outbound) {
+    pub fn add_client(&self, attached: &Attached, context: Context, outbound: Outbound, attached_invalidations: bool) {
         let mut clients = self.clients.lock().expect("clients lock poisoned");
         clients.retain(|client| client.attached.strong_count() > 0);
-        clients.push(Client { attached: Arc::downgrade(attached), context, outbound });
+        clients.push(Client { attached: Arc::downgrade(attached), context, outbound, attached_invalidations });
     }
 }

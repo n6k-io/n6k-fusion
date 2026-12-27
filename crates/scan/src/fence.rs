@@ -141,8 +141,12 @@ pub struct Planner;
 impl QueryPlanner for Planner {
     async fn create_physical_plan(&self, plan: &LogicalPlan, session: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
         crate::unsupported::check(plan)?;
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(FencePlanner), Arc::new(crate::single::Planner)])
-            .create_physical_plan(plan, session)
-            .await
+        DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(FencePlanner),
+            Arc::new(crate::single::Planner),
+            Arc::new(crate::series::Planner),
+        ])
+        .create_physical_plan(plan, session)
+        .await
     }
 }

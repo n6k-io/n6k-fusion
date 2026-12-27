@@ -14,6 +14,7 @@ mod opening;
 mod several;
 mod shared;
 mod split;
+mod sql;
 mod suite;
 mod two_phase;
 mod upstream;

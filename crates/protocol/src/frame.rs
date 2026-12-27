@@ -66,6 +66,8 @@ pub const FRAME_TYPES: &[(&str, i64)] = &[
 pub const OP_SCHEMA_LIST: i64 = 1;
 pub const OP_TABLES_LIST: i64 = 2;
 pub const OP_TABLE_SCHEMA: i64 = 3;
+pub const OP_EXEC: i64 = 6;
+pub const OP_QUERY: i64 = 7;
 pub const OP_RPC_SCALAR: i64 = 8;
 pub const OP_CATALOG_LIST: i64 = 19;
 pub const OP_HAS_FUNCTION: i64 = 23;
@@ -74,11 +76,14 @@ pub const OP_CATALOG_INVALIDATED: i64 = 12;
 pub const OP_CATALOGS_CHANGED: i64 = 20;
 
 pub const CAP_SUPPORTS: &str = "supports";
+pub const CAP_ATTACHED_INVALIDATIONS: &str = "attached_invalidations";
 
 pub const OPS: &[(&str, i64)] = &[
     ("SCHEMA_LIST", OP_SCHEMA_LIST),
     ("TABLES_LIST", OP_TABLES_LIST),
     ("TABLE_SCHEMA", OP_TABLE_SCHEMA),
+    ("EXEC", OP_EXEC),
+    ("QUERY", OP_QUERY),
     ("RPC_SCALAR", OP_RPC_SCALAR),
     ("CATALOG_LIST", OP_CATALOG_LIST),
     ("HAS_FUNCTION", OP_HAS_FUNCTION),

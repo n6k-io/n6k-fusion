@@ -50,6 +50,7 @@ use crate::error::{self, Error, ErrorKind, external};
 use crate::fence::Fence;
 use crate::like;
 use crate::security::{check_calls, check_functions, check_logical};
+use crate::series::Series;
 use crate::single::AtMostOne;
 use crate::table::{Tables, narrowed};
 use crate::types::{self, InExpr, TypeError, of_substrait};
@@ -461,6 +462,9 @@ impl SubstraitConsumer for Reader<'_> {
         if let Some(distinct) = detail(says)? {
             return self.first_of_each(&distinct, input).await;
         }
+        if let Some(series) = detail(says)? {
+            return Series::over(self.consume_rel(input).await?, series);
+        }
         match detail::<Granted<Expression>>(says)? {
             Some(granted) => self.granted(&granted.condition, input).await,
             None => Err(invalid("an extension relation with one input")),
@@ -522,7 +526,17 @@ fn constant(expr: Expr) -> Result<Expr> {
     Ok(of.literal(ScalarValue::try_from_array(&value, 0)?))
 }
 
-/// `plan` with its columns called `names`. DataFusion would have names for a struct's fields too, which its type says.
+/// `names`, each once: those that come again are called otherwise.
+fn told_apart(names: &[String]) -> Vec<String> {
+    let mut apart: Vec<String> = Vec::with_capacity(names.len());
+    for (at, name) in names.iter().enumerate() {
+        let name = if names[..at].contains(name) { format!("{name} n6k {at}") } else { name.clone() };
+        apart.push(name);
+    }
+    apart
+}
+
+/// `plan` with its columns called `names`, but for those that come again. DataFusion would have names for a struct's fields too, which its type says.
 fn renamed(plan: LogicalPlan, names: &[String]) -> Result<LogicalPlan> {
     let columns = plan.schema().fields();
     if names.is_empty() || columns.iter().map(|column| column.name()).eq(names) {
@@ -531,6 +545,7 @@ fn renamed(plan: LogicalPlan, names: &[String]) -> Result<LogicalPlan> {
     if columns.len() != names.len() {
         return Err(invalid(format!("a plan has {} names for {} columns", names.len(), columns.len())));
     }
+    let names = told_apart(names);
     let (exprs, input) = match plan {
         LogicalPlan::Projection(projection) => (projection.expr, projection.input),
         other => (other.schema().columns().into_iter().map(Expr::Column).collect(), Arc::new(other)),

@@ -1,0 +1,487 @@
+//! SQL a client sends, as `QUERY` and `EXEC`.
+
+mod asking;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use datafusion::arrow::array::{Array, Int64Array};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::display::array_value_to_string;
+use n6k_fusion_common::context::Context;
+use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_crossing::event::{Events, Kind, Outcome};
+use n6k_fusion_crossing::frame::*;
+use n6k_fusion_crossing::served::Served;
+use n6k_fusion_host_sql::Planner;
+use n6k_fusion_protocol::provider::{GrantSpec, Provider};
+use n6k_fusion_scan::Scanned;
+use n6k_fusion_testing::client::Client;
+use n6k_fusion_testing::memory::{Memory, Row, everything, holding, row};
+use n6k_fusion_testing::{assert_memory_released, run, serving, serving_by, serving_within};
+use rmpv::Value;
+use tokio::time::timeout;
+
+use asking::{answer, ask, joined, query, refused};
+
+fn three() -> Vec<Row> {
+    vec![row(1, "a", 1.0, "x"), row(2, "b", 2.0, "y"), row(3, "c", 3.0, "x")]
+}
+
+async fn granted(memory: &Arc<Memory>, grants: Vec<GrantSpec>) -> Arc<dyn Provider> {
+    let provider = Scanned::new(Arc::clone(memory) as _);
+    assert_eq!(provider.set_grants(grants).await.unwrap(), []);
+    Arc::new(provider)
+}
+
+fn control(client: &mut Client, id: i64, frame_type: i64, rest: Vec<(&str, Value)>) {
+    client.send([vec![("t", frame_type.into()), ("id", id.into()), ("ns", 1.into())], rest].concat(), &[]);
+}
+
+fn numbers(batches: &[RecordBatch]) -> Vec<i64> {
+    let column = |batch: &RecordBatch| batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+    batches.iter().flat_map(column).collect()
+}
+
+#[test]
+fn query_gives_named_columns_of_the_catalog_it_is_asked_of() {
+    run(async {
+        let served = serving([("a", holding(&three())), ("b", holding(&[row(9, "z", 1.0, "x")]))]);
+        let mut client = joined(&served, &["a", "b"]).await;
+        let rows = query(&mut client, "SELECT id AS n, name FROM items ORDER BY id").await;
+        assert_eq!(numbers(&rows), [1, 2, 3]);
+        let schema = rows[0].schema();
+        assert_eq!(schema.fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(), ["n", "name"]);
+
+        ask(&mut client, (2, 1), OP_QUERY, "SELECT id FROM items");
+        assert_eq!(numbers(&answer(&mut client, (2, 1)).await.unwrap().0), [9]);
+        assert_eq!(numbers(&query(&mut client, "SELECT id FROM b.main.items").await), [9]);
+        assert_eq!(numbers(&query(&mut client, "SELECT id FROM items WHERE false").await), [0; 0]);
+    });
+}
+
+/// More rows than a client has credit for.
+fn many() -> Vec<Row> {
+    (0..40_000).map(|id| row(id, "n", 1.0, "x")).collect()
+}
+
+/// Takes what comes until nothing does.
+async fn chunks(client: &mut Client) -> usize {
+    let mut chunks = 0;
+    while let Ok((header, _)) = timeout(Duration::from_millis(300), client.recv()).await {
+        chunks += usize::from(header.frame_type() == FT_RESP_CHUNK);
+    }
+    chunks
+}
+
+#[test]
+fn query_waits_for_credit_while_others_run() {
+    run(async {
+        let served = serving([("db", holding(&many()))]);
+        let mut client = joined(&served, &["db"]).await;
+        ask(&mut client, (1, 1), OP_QUERY, "SELECT id FROM items");
+        assert_eq!(chunks(&mut client).await, DEFAULT_BATCH_CREDITS as usize);
+
+        ask(&mut client, (1, 2), OP_QUERY, "SELECT count(*) FROM items");
+        assert_eq!(numbers(&answer(&mut client, (1, 2)).await.unwrap().0), [40_000]);
+
+        control(&mut client, 1, FT_CREDIT, vec![("n", 2.into())]);
+        assert_eq!(chunks(&mut client).await, 2);
+
+        control(&mut client, 1, FT_CANCEL, Vec::new());
+        let (end, _) = client.recv().await;
+        assert_eq!((end.frame_type(), end.int("id"), end.bool("cancelled")), (FT_RESP_END, Some(1), Some(true)));
+        assert_eq!(
+            query(&mut client, "SELECT id FROM items").await.iter().map(|b| b.num_rows()).sum::<usize>(),
+            40_000
+        );
+    });
+}
+
+#[test]
+fn an_id_may_be_used_again_once_it_is_answered() {
+    run(async {
+        let served = serving([("db", holding(&three()))]);
+        let mut client = joined(&served, &["db"]).await;
+        for _ in 0..500 {
+            assert_eq!(numbers(&query(&mut client, "SELECT id FROM items WHERE id = 1").await), [1]);
+            refused(&mut client, OP_QUERY, "SELECT * FROM nope").await;
+        }
+    });
+}
+
+#[test]
+fn writes_are_saved_before_they_are_answered() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, everything()).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        ask(&mut client, (1, 1), OP_EXEC, "DELETE FROM items WHERE cat = 'x'");
+        let (rows, end) = answer(&mut client, (1, 1)).await.unwrap();
+        assert_eq!((rows.len(), end.int("rowcount")), (0, Some(2)));
+        assert_eq!(memory.stored(), [three()[1].clone()]);
+
+        let count = query(&mut client, "INSERT INTO items VALUES (7, 'g', 7.0, 'z')").await;
+        assert_eq!((numbers(&count), count[0].schema().field(0).name().as_str()), (vec![1], "Count"));
+        assert_eq!(memory.stored().len(), 2);
+    });
+}
+
+#[test]
+fn grants_hold() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let grants = vec![GrantSpec::new("main", "items", "select", Some("cat = $cat"))];
+        let served = serving([("db", granted(&memory, grants).await)]);
+        let context: Context = Arc::new([("cat".to_owned(), "y".into())].into());
+        let mut client = Client::with_sql(&served, context, &["db"], Arc::new(Planner)).await;
+        assert_eq!(numbers(&query(&mut client, "SELECT id FROM items").await), [2]);
+        for op in [OP_QUERY, OP_EXEC] {
+            let (kind, _) = refused(&mut client, op, "DELETE FROM items").await;
+            assert_eq!(kind, "PermissionException");
+        }
+        let (kind, _) = refused(&mut client, OP_QUERY, "SELECT * FROM hidden").await;
+        assert_eq!(kind, "PermissionException");
+        assert_eq!(memory.stored(), three());
+    });
+}
+
+#[test]
+fn what_is_not_served_is_refused() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, everything()).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        for (sql, says) in [
+            ("SELECT * FROM items positional /* a */ join items b", "ORDER BY"),
+            ("SELECT * FROM (SELECT id FROM items ORDER BY id) a POSITIONAL JOIN items b", "ORDER BY"),
+            (
+                "SELECT * FROM (SELECT id FROM items ORDER BY id) a POSITIONAL JOIN
+                 ((SELECT 1 AS x) b FULL JOIN (SELECT 2 AS y) c ON b.x = c.y)",
+                "ORDER BY",
+            ),
+            ("SELECT * FROM items a JOIN items b ON a.id = b.id POSITIONAL JOIN (SELECT 1 AS x) c", "ORDER BY"),
+            (
+                "SELECT * FROM (SELECT id FROM items ORDER BY id) a
+                 POSITIONAL JOIN LATERAL (SELECT name FROM items ORDER BY id) b",
+                "LATERAL",
+            ),
+            ("SELECT * FROM items a OUTER APPLY (SELECT 1) b", "OUTER APPLY"),
+            ("FROM items", "FROM without a SELECT"),
+            ("SELECT id FROM (FROM items)", "FROM without a SELECT"),
+            ("SELECT id ^ 2 FROM items", "power(a, b)"),
+            ("SELECT id | 1 & 2 FROM items", "parentheses"),
+            ("INSERT INTO items DEFAULT VALUES RETURNING id", ""),
+            ("ATTACH 'n6k://elsewhere' AS up (TYPE n6k)", "ATTACH"),
+            ("ATTACH IF NOT EXISTS 'n6k://elsewhere' AS up (TYPE n6k)", "ATTACH"),
+            ("DETACH up", "DETACH"),
+            ("CREATE OR REPLACE SECRET s (TYPE n6k, TOKEN 'sesame', SCOPE 'x')", "CREATE SECRET"),
+            ("CREATE SECRET (TYPE n6k, TOKEN 'sesame')", "CREATE SECRET"),
+            ("CREATE TABLE t (a INT)", ""),
+            ("DROP TABLE items", ""),
+            ("COPY items TO '/tmp/x.csv'", ""),
+            ("DELETE FROM items; DELETE FROM items", "one statement"),
+            ("BEGIN", ""),
+            ("", "no statement"),
+        ] {
+            for op in [OP_QUERY, OP_EXEC] {
+                let (_, message) = refused(&mut client, op, sql).await;
+                assert!(message.contains(says) && !message.contains("sesame"), "{sql}: {message}");
+            }
+        }
+        let (_, message) = refused(&mut client, OP_EXEC, "SELECT 1").await;
+        assert!(message.contains("QUERY"), "{message}");
+        control(&mut client, 1, FT_REQ, vec![("op", OP_QUERY.into())]);
+        assert!(answer(&mut client, (1, 1)).await.map(|_| ()).unwrap_err().1.contains("needs sql"));
+        assert_eq!(memory.stored(), three());
+
+        // It is an alias if it is said to be one.
+        let named = "SELECT positional.id FROM items AS positional JOIN items b ON positional.id = b.id";
+        assert_eq!(query(&mut client, named).await.iter().map(|rows| rows.num_rows()).sum::<usize>(), 3);
+    });
+}
+
+/// Its rows, each as its values joined by `|`, and before them the columns' names.
+async fn told(client: &mut Client, sql: &str) -> Vec<String> {
+    let batches = query(client, sql).await;
+    let schema = batches.first().expect("a batch of no rows at the least").schema();
+    let names = schema.fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>().join("|");
+    let text = |batch: &RecordBatch, i| {
+        let value = |column: &Arc<dyn Array>| match column.is_null(i) || *column.data_type() == DataType::Null {
+            true => "NULL".to_owned(),
+            false => array_value_to_string(column, i).unwrap(),
+        };
+        batch.columns().iter().map(value).collect::<Vec<_>>().join("|")
+    };
+    let rows = batches.iter().flat_map(|batch| (0..batch.num_rows()).map(move |i| text(batch, i)));
+    std::iter::once(names).chain(rows).collect()
+}
+
+fn with_nulls() -> Vec<Row> {
+    let mut rows = three();
+    rows.push((4, None, None, None));
+    rows
+}
+
+#[test]
+fn positional_joins_pair_rows_by_their_order() {
+    run(async {
+        let served = serving([("db", holding(&with_nulls()))]);
+        let mut client = joined(&served, &["db"]).await;
+        let ids = "(SELECT id FROM items ORDER BY id DESC) a";
+        for (sql, expected) in [
+            // As `ui` joins the fields of a chart.
+            (
+                r#"SELECT * FROM (SELECT "x" FROM (SELECT name FROM items ORDER BY id) AS _r("x")) POSITIONAL JOIN (SELECT "y" FROM (SELECT price FROM items ORDER BY id DESC) AS _r("y"))"#
+                    .to_owned(),
+                &["x|y", "a|NULL", "b|3.0", "c|2.0", "NULL|1.0"][..],
+            ),
+            (
+                format!("SELECT * FROM {ids} POSITIONAL JOIN (SELECT name FROM items WHERE id < 3 ORDER BY id) b"),
+                &["id|name", "4|a", "3|b", "2|NULL", "1|NULL"],
+            ),
+            (
+                format!("SELECT * FROM (SELECT name FROM items WHERE id < 3 ORDER BY id) b POSITIONAL JOIN {ids}"),
+                &["name|id", "a|4", "b|3", "NULL|2", "NULL|1"],
+            ),
+            (
+                format!(
+                    "SELECT * FROM (SELECT 7 AS one) o POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY id LIMIT 2) c
+                     POSITIONAL JOIN {ids}"
+                ),
+                &["one|n|id", "7|1|4", "NULL|2|3", "NULL|NULL|2", "NULL|NULL|1"],
+            ),
+            (
+                "SELECT * FROM (SELECT count(*) AS n FROM items) a POSITIONAL JOIN (SELECT max(id) AS m FROM items) b"
+                    .to_owned(),
+                &["n|m", "4|4"],
+            ),
+            (
+                format!("SELECT a.id, b.id FROM {ids} POSITIONAL JOIN (SELECT id FROM items ORDER BY id) b WHERE a.id > 1"),
+                &["id|id", "4|1", "3|2", "2|3"],
+            ),
+            // NULLs are last, whichever way.
+            (
+                format!("SELECT * FROM {ids} POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY price DESC) b"),
+                &["id|n", "4|3", "3|2", "2|1", "1|4"],
+            ),
+            (
+                format!("SELECT * FROM {ids} POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY id LIMIT 2 OFFSET 1) b"),
+                &["id|n", "4|2", "3|3", "2|NULL", "1|NULL"],
+            ),
+            (
+                format!(
+                    "SELECT * FROM {ids} POSITIONAL JOIN
+                     (SELECT n FROM (SELECT id AS n FROM items ORDER BY id DESC LIMIT 3) WHERE n <> 3) b"
+                ),
+                &["id|n", "4|4", "3|2", "2|NULL", "1|NULL"],
+            ),
+            (
+                format!(
+                    "WITH l AS (SELECT name FROM items ORDER BY id)
+                     SELECT id, name, price FROM {ids} POSITIONAL JOIN l JOIN (SELECT id AS i, price FROM items) p ON p.i = id
+                     ORDER BY id"
+                ),
+                &["id|name|price", "1|NULL|1.0", "2|c|2.0", "3|b|3.0", "4|a|NULL"],
+            ),
+            (
+                format!("SELECT * FROM ({ids} POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY id) b) WHERE n = 2"),
+                &["id|n", "3|2"],
+            ),
+        ] {
+            assert_eq!(told(&mut client, &sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn positional_joins_reach_several_catalogs() {
+    run(async {
+        let served = serving([("a", holding(&three())), ("b", holding(&[row(9, "z", 1.0, "x")]))]);
+        let mut client = joined(&served, &["a", "b"]).await;
+        let sql = "SELECT a.id, n FROM (SELECT id FROM a.main.items ORDER BY id) a
+                   POSITIONAL JOIN (SELECT id AS n FROM b.main.items ORDER BY id) b";
+        assert_eq!(told(&mut client, sql).await, ["id|n", "1|9", "2|NULL", "3|NULL"]);
+    });
+}
+
+#[test]
+fn what_duckdb_writes_is_read_as_it_reads_it() {
+    run(async {
+        let served = serving([("db", holding(&with_nulls()))]);
+        let mut client = joined(&served, &["db"]).await;
+        let few = "(SELECT id FROM items WHERE id > 2)";
+        for (sql, expected) in [
+            (
+                format!("SELECT id, name FROM items a SEMI JOIN {few} b ON a.id = b.id ORDER BY id"),
+                &["id|name", "3|c", "4|NULL"][..],
+            ),
+            (format!("SELECT id FROM items SEMI JOIN {few} b USING (id) ORDER BY id"), &["id", "3", "4"]),
+            (format!("SELECT id FROM items a ANTI JOIN {few} b ON a.id = b.id ORDER BY id"), &["id", "1", "2"]),
+            (format!("SELECT id FROM items ANTI JOIN {few} b USING (id) ORDER BY id"), &["id", "1", "2"]),
+            ("SELECT NULL AS n".to_owned(), &["n", "NULL"]),
+            ("SELECT NULL AS n, id FROM items WHERE id = 1".to_owned(), &["n|id", "NULL|1"]),
+            ("SELECT id FROM items WHERE id = 1 UNION ALL SELECT NULL ORDER BY id".to_owned(), &["id", "1", "NULL"]),
+            ("SELECT coalesce(NULL, id) AS i FROM items WHERE id = 1".to_owned(), &["i", "1"]),
+            ("SELECT id FROM items ORDER BY price DESC LIMIT 1".to_owned(), &["id", "3"]),
+            ("FROM items SELECT id ORDER BY id LIMIT 1".to_owned(), &["id", "1"]),
+        ] {
+            assert_eq!(told(&mut client, &sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn a_row_of_defaults_is_inserted() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, everything()).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        ask(&mut client, (1, 1), OP_EXEC, "INSERT INTO items DEFAULT VALUES");
+        assert_eq!(answer(&mut client, (1, 1)).await.unwrap().1.int("rowcount"), Some(1));
+        assert_eq!(memory.stored()[0], (0, None, None, None));
+        refused(&mut client, OP_EXEC, "INSERT INTO nope DEFAULT VALUES").await;
+
+        let memory = Arc::new(Memory::new(&three()));
+        let only_read = vec![GrantSpec::everything("select", None)];
+        let served = serving([("db", granted(&memory, only_read).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        let (kind, message) = refused(&mut client, OP_EXEC, "INSERT INTO items DEFAULT VALUES").await;
+        assert_eq!(kind, "PermissionException", "{message}");
+        assert_eq!(memory.stored(), three());
+    });
+}
+
+async fn survives(sql: &str) {
+    let served = serving([("db", holding(&three()))]);
+    let mut client = joined(&served, &["db"]).await;
+    client.with_patience(60);
+    ask(&mut client, (1, 1), OP_QUERY, sql);
+    let answered = answer(&mut client, (1, 1)).await;
+    if let Err((_, message)) = answered {
+        assert!(!message.contains("failed on this statement"), "{message}");
+    }
+    client.still_answers().await;
+}
+
+#[test]
+fn survives_nested_parentheses() {
+    run(survives(&format!("SELECT {}1{}", "(".repeat(20_000), ")".repeat(20_000))));
+}
+
+#[test]
+fn survives_a_long_sum() {
+    run(survives(&format!("SELECT 1{}", " + 1".repeat(20_000))));
+}
+
+#[test]
+fn survives_a_long_condition() {
+    run(survives(&format!("SELECT id FROM items WHERE id = 1{}", " OR id = 2".repeat(20_000))));
+}
+
+#[test]
+fn survives_nested_not() {
+    run(survives(&format!("SELECT {} true", "NOT ".repeat(20_000))));
+}
+
+#[test]
+fn survives_a_long_union() {
+    run(survives(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(5_000))));
+}
+
+#[test]
+fn survives_a_long_chain_of_casts() {
+    run(survives(&format!("SELECT 1{}", "::BIGINT".repeat(20_000))));
+}
+
+#[test]
+fn survives_a_long_join() {
+    run(survives(&format!("SELECT 1 FROM items{}", " CROSS JOIN items".repeat(2_000))));
+}
+
+#[test]
+fn survives_a_long_positional_join() {
+    run(survives(&format!("SELECT 1 FROM (SELECT 1 AS a) t{}", " POSITIONAL JOIN (SELECT 1 AS a) t".repeat(2_000))));
+}
+
+/// As many as are not refused for their number.
+#[test]
+fn survives_positional_joins_of_joins() {
+    let two = " POSITIONAL JOIN (SELECT 1) CROSS JOIN (SELECT 1)";
+    run(survives(&format!("SELECT 1 FROM (SELECT 1){}", two.repeat(60))));
+}
+
+#[test]
+fn survives_a_long_union_with_commas() {
+    run(survives(&format!("SELECT 1, 2{}", " UNION ALL SELECT 1, 2".repeat(5_000))));
+}
+
+#[test]
+fn long_sql_runs() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, everything()).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        client.with_patience(60);
+        for sql in [
+            format!("SELECT 1{}", " + 1".repeat(100)),
+            format!("SELECT id FROM items WHERE id = 1{}", " OR id = 2".repeat(100)),
+            format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(100)),
+            format!("SELECT 1{}", "::BIGINT".repeat(100)),
+        ] {
+            query(&mut client, &sql).await;
+        }
+        let rows: Vec<String> = (10..3_010).map(|id| format!("({id}, 'n', -1.0, 'x')")).collect();
+        query(&mut client, &format!("INSERT INTO items VALUES {}", rows.join(", "))).await;
+        assert_eq!(memory.stored().len(), 3_003);
+    });
+}
+
+#[test]
+fn survives_an_open_string() {
+    run(survives("SELECT '"));
+}
+
+#[test]
+fn memory_is_the_connections() {
+    run(async {
+        let served = serving_within(ServerMemory::new(8 << 20, 1 << 20), [("db", holding(&three()))]);
+        let mut client = joined(&served, &["db"]).await;
+        let (kind, message) = refused(&mut client, OP_QUERY, &format!("SELECT '{}'", "a".repeat(600_000))).await;
+        assert_eq!(kind, "OutOfMemoryException", "{message}");
+        query(&mut client, "SELECT * FROM items").await;
+        assert_memory_released(&served).await;
+    });
+}
+
+#[test]
+fn the_host_is_told() {
+    run(async {
+        let (events, mut told) = Events::new();
+        let served = serving_by(Served::within(ServerMemory::default(), None, events), [("db", holding(&three()))]);
+        let mut client = joined(&served, &["db"]).await;
+        query(&mut client, "SELECT * FROM items").await;
+        refused(&mut client, OP_QUERY, "SELECT * FROM nope").await;
+        let mut said = Vec::new();
+        for _ in 0..4 {
+            let event = told.recv().await.unwrap();
+            said.push((event.kind, event.verb, event.tables.len(), event.rows, event.outcome));
+        }
+        let statement = |verb, tables, rows, outcome| (Kind::Statement, verb, tables, rows, outcome);
+        assert!(said.contains(&statement(Some("select"), 1, Some(3), Outcome::Ok)), "{said:?}");
+        assert!(said.contains(&statement(None, 0, None, Outcome::Error)), "{said:?}");
+        assert!(said.contains(&(Kind::Transaction, Some("commit"), 0, None, Outcome::Ok)), "{said:?}");
+        assert!(said.contains(&(Kind::Transaction, Some("rollback"), 0, None, Outcome::Error)), "{said:?}");
+    });
+}
+
+#[test]
+fn without_a_planner_neither_is_served() {
+    run(async {
+        let mut client = Client::new(&serving([("db", holding(&three()))]), &["db"]).await;
+        for op in [OP_QUERY, OP_EXEC] {
+            assert_eq!(refused(&mut client, op, "SELECT 1").await.0, "NotImplementedException");
+        }
+    });
+}

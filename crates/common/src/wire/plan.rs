@@ -408,6 +408,10 @@ fn say(node: &mut Json) -> Result<(), Error> {
         Json::Array(items) => return items.iter_mut().try_for_each(say),
         _ => return Ok(()),
     };
+    // An empty list is left out, and without names it is read as a STRUCT.
+    if let Some(Json::Object(schema)) = map.get_mut("baseSchema") {
+        schema.entry("names").or_insert_with(|| json!([]));
+    }
     for key in ["detail", "enhancement"] {
         let Some(detail) = map.get_mut(key) else { continue };
         let text = |key: &str| detail.get(key).and_then(Json::as_str).unwrap_or_default().to_owned();
@@ -448,8 +452,25 @@ mod tests {
         let plan = fixture("scan");
         let error_of = |name: &str| error(&plan.replace("type.googleapis.com/crossing.Slice", name)).kind;
         assert_eq!(error_of("type.googleapis.com/crossing.Teleport"), ErrorKind::NotImplemented);
+        assert_eq!(error_of(extension::SERIES), ErrorKind::NotImplemented);
         assert_eq!(error_of("type.googleapis.com/other.Slice"), ErrorKind::Permission);
         assert_eq!(error_of(""), ErrorKind::Permission);
+    }
+
+    #[test]
+    fn a_row_without_columns_is_read_as_it_was_sent() {
+        let plan = json!({ "relations": [{ "root": { "names": ["x"], "input": { "project": {
+            "input": { "read": {
+                "baseSchema": { "struct": { "nullability": "NULLABILITY_REQUIRED" } },
+                "virtualTable": { "expressions": [{}] }
+            } },
+            "expressions": [{ "literal": { "i64": "1" } }]
+        } } } }] });
+        let plan: Plan = serde_json::from_value(plan).unwrap();
+        let slice = Slice { id: 0, work: Work::Read(Box::new(plan.clone())) };
+        let sent = said(vec![slice], Vec::new()).unwrap();
+        let Work::Read(read) = parse(&sent.to_string()).unwrap().remove(0).work else { panic!("a write") };
+        assert_eq!(read.relations, plan.relations);
     }
 
     fn on_worker_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {

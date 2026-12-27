@@ -13,6 +13,7 @@ use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{Connection, ProtocolError};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_crossing::sql::Sql;
 use rmpv::Value;
 use serde_json::Value as Json;
 use tokio::runtime::Handle;
@@ -48,12 +49,24 @@ impl Client {
     /// Has each of `catalogs` open, on ns 1, 2, ….
     pub async fn with_context(served: &Arc<Served>, context: Context, catalogs: &[&str]) -> Self {
         let mut client = Self::silent(served, context);
-        client.hello().await;
+        client.join(catalogs).await;
+        client
+    }
+
+    /// As `with_context`, of a server that reads SQL.
+    pub async fn with_sql(served: &Arc<Served>, context: Context, catalogs: &[&str], sql: Arc<dyn Sql>) -> Self {
+        let mut client = Self::silent(served, context);
+        client.connection = client.connection.with_sql(sql);
+        client.join(catalogs).await;
+        client
+    }
+
+    async fn join(&mut self, catalogs: &[&str]) {
+        self.hello().await;
         for (catalog, ns) in catalogs.iter().zip(1..) {
-            let answer = client.open(ns, catalog).await;
+            let answer = self.open(ns, catalog).await;
             assert_eq!(answer.frame_type(), FT_OPEN_ACK, "{:?}", answer.str("exception_message"));
         }
-        client
     }
 
     pub async fn new(served: &Arc<Served>, catalogs: &[&str]) -> Self {

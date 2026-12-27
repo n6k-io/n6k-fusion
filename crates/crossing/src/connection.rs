@@ -4,7 +4,8 @@ mod request;
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use rmpv::Value;
@@ -20,9 +21,10 @@ use crate::event::{self, Ending, Facts, Kind, Outcome};
 use crate::extension::{COMPAT_ESCAPE, COMPAT_SINGLE_ROWS};
 use crate::frame::*;
 use crate::idle::{Busy, ClientTransaction, IdleWatcher, OpenLink, Partial};
-use crate::rpc::{Call, bind_arguments};
+use crate::rpc::{Answering, Call, bind_arguments};
 use crate::run::{Logged, commit};
 use crate::served::{Attached, Served, ServedDatabase, State};
+use crate::sql::{Asked, Decided, Sql};
 use crate::statement::Statement;
 use crate::stream::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, QueuedFrame, Stage,
@@ -45,7 +47,7 @@ const MAX_KNOWN_LINKS: usize = 4096;
 /// Databases that are not open yet, which a socket may wait for at once.
 const MAX_OPENING: usize = 64;
 
-const SERVER_HELLO_CAPS: &[&str] = &["crossing"];
+const SERVER_HELLO_CAPS: &[&str] = &["crossing", CAP_ATTACHED_INVALIDATIONS];
 const SERVER_OPEN_CAPS: &[&str] =
     &["catalog_plans", "has_function", "rpc_signatures", CAP_SUPPORTS, COMPAT_ESCAPE, COMPAT_SINGLE_ROWS];
 
@@ -93,6 +95,8 @@ pub struct Connection {
     greeted: bool,
     /// What the host answers text frames as, of `mcp` and `jsonrpc`; once greeted, those the client offered.
     text: Vec<String>,
+    /// What reads the SQL the client sends; none is served without.
+    sql: Option<Arc<dyn Sql>>,
     sessions: BTreeMap<i64, Session>,
     /// Of the databases open on the socket.
     core: Core,
@@ -108,7 +112,15 @@ pub struct Connection {
 
 struct InFlight {
     credits: Arc<Semaphore>,
+    decided: Arc<OnceLock<Decided>>,
+    ended: Arc<AtomicBool>,
     task: JoinHandle<()>,
+}
+
+impl InFlight {
+    fn is_over(&self) -> bool {
+        self.ended.load(Ordering::SeqCst) || self.task.is_finished()
+    }
 }
 
 /// An `OPEN`ed `ns`: the database its catalog name named.
@@ -203,6 +215,7 @@ impl Connection {
             outbound,
             greeted: false,
             text: Vec::new(),
+            sql: None,
             sessions: BTreeMap::new(),
             core: Core::default(),
             opening: BTreeMap::new(),
@@ -217,6 +230,12 @@ impl Connection {
     /// `kept` is there for the callbacks of this connection, and dropped after the last.
     pub fn with_kept(mut self, kept: Arc<dyn Any + Send + Sync>) -> Self {
         self.kept = Some(kept);
+        self
+    }
+
+    /// Serves `QUERY` and `EXEC`, as `sql` reads them.
+    pub fn with_sql(mut self, sql: Arc<dyn Sql>) -> Self {
+        self.sql = Some(sql);
         self
     }
 
@@ -319,10 +338,12 @@ impl Connection {
         if let Err(message) = check_hello(header) {
             return Err((vec![hello_err("IOException", &message)], ProtocolError::HandshakeRejected));
         }
-        self.served.add_client(&self.attached, Arc::clone(&self.context), self.outbound.clone());
-        self.greeted = true;
         let offered = header.strings("capabilities");
         let mut caps = intersect(&offered, SERVER_HELLO_CAPS);
+        let attached_invalidations = caps.iter().any(|cap| cap == CAP_ATTACHED_INVALIDATIONS);
+        let context = Arc::clone(&self.context);
+        self.served.add_client(&self.attached, context, self.outbound.clone(), attached_invalidations);
+        self.greeted = true;
         self.text.retain(|name| offered.contains(name));
         caps.extend(self.text.iter().cloned());
         Ok(vec![encode(
