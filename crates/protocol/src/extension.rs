@@ -118,9 +118,11 @@ impl Relation for DistinctOn {
 }
 
 pub const SERIES: &str = "type.googleapis.com/crossing.Series";
+pub const UNNEST: &str = "type.googleapis.com/crossing.Unnest";
 
-/// Each row of its input once for each whole number from the one in its column `at` to the one in its last column, which
-/// it does not give: the number is in place of the first. None of the wire's: only fusion writes and runs one.
+/// Each row of its input once for each whole number from the one in its column `at` to the one in its last column but
+/// one, by the step in its last. It gives neither of those: the number is in place of the first. None of the wire's: only
+/// fusion writes and runs one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Series {
     pub at: usize,
@@ -131,6 +133,20 @@ pub struct Series {
 impl Relation for Series {
     const NAME: &str = "Series";
 }
+
+/// Each row of its input once for each place of the longest of the lists in its columns `at`, whose elements are in
+/// place of the lists. None of the wire's, as `Series`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct Unnest {
+    pub at: Vec<usize>,
+}
+
+impl Relation for Unnest {
+    const NAME: &str = "Unnest";
+}
+
+/// The relations that no provider is sent.
+pub const RUN_HERE: [&str; 2] = [Series::NAME, Unnest::NAME];
 
 /// Which reading a relation means, where engines read it differently (IMPLEMENTING.md, Function options).
 #[derive(Default, Serialize, Deserialize)]

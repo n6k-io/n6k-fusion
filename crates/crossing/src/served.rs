@@ -19,6 +19,8 @@ use n6k_fusion_protocol::provider::Provider;
 pub enum ServedError {
     #[error("a database named {0} is already added")]
     AlreadyServed(String),
+    #[error("a database needs a name")]
+    Unnamed,
     #[error("no database named {0} is served")]
     NotServed(String),
 }
@@ -128,6 +130,9 @@ impl Served {
 
     /// Lists `name`, which is opening until what this gives is given to `finish_opening` or `fail_opening`.
     pub fn add(&self, name: &str, include: Vec<Box<dyn Include>>) -> Result<Arc<ServedDatabase>, ServedError> {
+        if name.is_empty() {
+            return Err(ServedError::Unnamed);
+        }
         let entry = Arc::new(ServedDatabase { state: State::Opening, include: include.into() });
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
@@ -242,23 +247,19 @@ impl Served {
 
     /// No `schemas` stands for all of them.
     fn tell_to_look_again(&self, name: &str, schemas: &[String]) {
-        let push = |ns: i64| {
-            vec![
-                ("t", FT_PUSH.into()),
-                ("op", OP_CATALOG_INVALIDATED.into()),
-                ("ns", ns.into()),
-                ("schemas", strings(schemas)),
-            ]
+        let push = |ns: Option<i64>| {
+            let mut push = vec![("t", FT_PUSH.into()), ("op", OP_CATALOG_INVALIDATED.into())];
+            push.extend(ns.map(|ns| ("ns", ns.into())));
+            push.push(("schemas", strings(schemas)));
+            push
         };
         self.each_client(|client, attached| {
             for (ns, _) in attached.iter().filter(|(_, open)| *open == name) {
-                let _ = client.outbound.send(encode(push(*ns), &[]));
+                let _ = client.outbound.send(encode(push(Some(*ns)), &[]));
             }
-            if client.attached_invalidations
-                && let Some(lowest) = attached.keys().next()
-                && self.get(name, &client.context).is_some()
-            {
-                let _ = client.outbound.send(encode([push(*lowest), vec![("catalog", name.into())]].concat(), &[]));
+            if client.attached_invalidations && self.get(name, &client.context).is_some() {
+                let lowest = attached.keys().next().copied();
+                let _ = client.outbound.send(encode([push(lowest), vec![("catalog", name.into())]].concat(), &[]));
             }
         });
     }

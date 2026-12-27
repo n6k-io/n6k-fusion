@@ -11,6 +11,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use rmpv::Value;
 use tokio::sync::Semaphore;
 
+use crate::connection::NO_SESSION;
 use crate::error::{LinkError, log_panic};
 use crate::event::{Outcome, PendingEvent};
 use crate::frame::*;
@@ -65,17 +66,17 @@ pub fn bind_arguments(
     Ok(bound)
 }
 
+/// A frame that answers the request `id`.
+pub fn response(frame_type: i64, id: i64, ns: i64, rest: Vec<(&'static str, Value)>, body: &[u8]) -> Vec<u8> {
+    let mut fields = vec![("t", frame_type.into()), ("id", id.into())];
+    fields.extend((ns != NO_SESSION).then(|| ("ns", ns.into())));
+    fields.extend(rest);
+    encode(fields, body)
+}
+
 pub fn err_frame(id: i64, ns: i64, exception_type: &str, message: &str) -> Vec<u8> {
-    encode(
-        vec![
-            ("t", FT_ERR.into()),
-            ("id", id.into()),
-            ("ns", ns.into()),
-            ("exception_type", exception_type.into()),
-            ("exception_message", message.into()),
-        ],
-        &[],
-    )
+    let said = vec![("exception_type", exception_type.into()), ("exception_message", message.into())];
+    response(FT_ERR, id, ns, said, &[])
 }
 
 /// What a request that gives rows is answered with.
@@ -95,9 +96,7 @@ fn unsent(e: ArrowError) -> LinkError {
 
 impl Answering {
     fn frame(&self, frame_type: i64, rest: Vec<(&'static str, Value)>, body: &[u8]) -> Vec<u8> {
-        let mut fields = vec![("t", frame_type.into()), ("id", self.id.into()), ("ns", self.ns.into())];
-        fields.extend(rest);
-        encode(fields, body)
+        response(frame_type, self.id, self.ns, rest, body)
     }
 
     fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {

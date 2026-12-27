@@ -44,6 +44,8 @@ const MAX_CONTROL_BYTES: usize = 16 << 20;
 const PARTIAL_BYTES: usize = 256;
 /// Links a socket may have and not close, those that have ended or were refused included.
 const MAX_KNOWN_LINKS: usize = 4096;
+/// The `ns` of what is asked on no session, whose frames say none.
+pub const NO_SESSION: i64 = 0;
 /// Databases that are not open yet, which a socket may wait for at once.
 const MAX_OPENING: usize = 64;
 
@@ -256,6 +258,9 @@ impl Connection {
 
     /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.
     fn close_session(&mut self, ns: i64) {
+        if ns == NO_SESSION {
+            return;
+        }
         if let Some(opening) = self.opening.remove(&ns) {
             *opening.answer.lock().expect("answer lock poisoned") = Answer::Unwanted;
             opening.task.abort();

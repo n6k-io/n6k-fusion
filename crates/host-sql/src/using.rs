@@ -8,14 +8,15 @@ use datafusion::execution::SessionState;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
-    self, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr,
-    Ident, JoinConstraint, JoinOperator, ObjectName, OrderByKind, Query, Select, SelectItem, SetExpr, TableAlias,
-    TableFactor, TableWithJoins, VisitMut, VisitorMut, WildcardAdditionalOptions, With,
+    self, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, Ident, JoinConstraint, JoinOperator,
+    OrderByKind, Query, Select, SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    WildcardAdditionalOptions, With,
 };
 use futures::FutureExt;
 use n6k_fusion_crossing::error::LinkError;
 
 use crate::plan::failed;
+use crate::unnested::call;
 
 /// `state` has the tables that `statement` names.
 pub fn rewrite(statement: &mut Statement, state: &SessionState) -> Result<(), LinkError> {
@@ -99,17 +100,7 @@ fn column(of: &Column) -> Expr {
 
 fn coalesce(left: Expr, right: Expr) -> Expr {
     let args = [left, right].map(|of| FunctionArg::Unnamed(FunctionArgExpr::Expr(of))).to_vec();
-    let args = FunctionArgumentList { duplicate_treatment: None, args, clauses: Vec::new() };
-    Expr::Function(ast::Function {
-        name: ObjectName::from(vec![Ident::new("coalesce")]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(args),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: Vec::new(),
-    })
+    call("coalesce", args)
 }
 
 /// The one of `scope` that is `name`.

@@ -15,7 +15,7 @@ use n6k_fusion_testing::run;
 use crate::upstream::InPostgres;
 
 async fn planned(core: &Core, sql: &str) -> Planned {
-    Planner.plan(sql, core, &[], "pg").await.map_err(|e| e.message).unwrap().0
+    Planner.plan(sql, core, &[], Some("pg")).await.map_err(|e| e.message).unwrap().0
 }
 
 #[test]

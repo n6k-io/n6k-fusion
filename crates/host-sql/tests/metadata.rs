@@ -352,7 +352,6 @@ fn what_is_not_metadata_is_refused() {
             ("SELECT * FROM n6k_split_statements()", "n6k_split_statements"),
             ("SELECT * FROM n6k_split_statements('x', y := 'z')", "n6k_split_statements"),
             ("SELECT * FROM read_csv('/etc/passwd')", "read_csv"),
-            ("SELECT * FROM generate_series(1, 3)", "generate_series"),
             ("SELECT * FROM zz.information_schema.tables", "zz"),
             ("DESCRIBE SELECT 1", "DESCRIBE"),
             ("SELECT * FROM n6k_split_statements('SELECT ''')", ""),

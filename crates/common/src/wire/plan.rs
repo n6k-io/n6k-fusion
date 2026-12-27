@@ -453,6 +453,7 @@ mod tests {
         let error_of = |name: &str| error(&plan.replace("type.googleapis.com/crossing.Slice", name)).kind;
         assert_eq!(error_of("type.googleapis.com/crossing.Teleport"), ErrorKind::NotImplemented);
         assert_eq!(error_of(extension::SERIES), ErrorKind::NotImplemented);
+        assert_eq!(error_of(extension::UNNEST), ErrorKind::NotImplemented);
         assert_eq!(error_of("type.googleapis.com/other.Slice"), ErrorKind::Permission);
         assert_eq!(error_of(""), ErrorKind::Permission);
     }

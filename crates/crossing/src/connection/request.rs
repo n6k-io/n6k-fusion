@@ -9,6 +9,7 @@ use n6k_fusion_scan::calls::runs_for_duckdb;
 
 use super::*;
 use crate::extension::{Relation, Slice};
+use crate::rpc::{err_frame as err, response};
 use crate::served::schemas_of;
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
@@ -116,19 +117,6 @@ fn resp_end(id: i64, ns: i64) -> Vec<u8> {
     encode(vec![("t", FT_RESP_END.into()), ("id", id.into()), ("ns", ns.into())], &[])
 }
 
-fn err(id: i64, ns: i64, exception_type: &str, message: &str) -> Vec<u8> {
-    encode(
-        vec![
-            ("t", FT_ERR.into()),
-            ("id", id.into()),
-            ("ns", ns.into()),
-            ("exception_type", exception_type.into()),
-            ("exception_message", message.into()),
-        ],
-        &[],
-    )
-}
-
 impl Connection {
     pub(super) fn cancel_request(&mut self, key: (i64, i64)) {
         let Some(request) = self.requests.get(&key) else {
@@ -140,10 +128,7 @@ impl Connection {
         request.task.abort();
         self.requests.remove(&key);
         let (ns, id) = key;
-        let _ = self.outbound.send(encode(
-            vec![("t", FT_RESP_END.into()), ("id", id.into()), ("ns", ns.into()), ("cancelled", true.into())],
-            &[],
-        ));
+        let _ = self.outbound.send(response(FT_RESP_END, id, ns, vec![("cancelled", true.into())], &[]));
     }
 
     /// Why no other request may run now, or not as `id`.
@@ -178,7 +163,7 @@ impl Connection {
         let decided = Arc::default();
         let asked = Asked {
             sql: sql.to_owned(),
-            catalog: self.sessions[&ns].name.clone(),
+            catalog: self.sessions.get(&ns).map(|session| session.name.clone()),
             gives_rows,
             served: Arc::clone(&self.served),
             scope: self.scope(),
@@ -302,7 +287,11 @@ impl Connection {
                 encode(vec![("t", FT_RESP_END.into()), ("id", id.into())], &[]),
             ];
         }
-        let ns = header.int("ns").unwrap_or(0);
+        let ns = header.int("ns").unwrap_or(NO_SESSION);
+        if let (NO_SESSION, Some(OP_QUERY | OP_EXEC), Some(planner)) = (ns, header.int("op"), &self.sql) {
+            let planner = Arc::clone(planner);
+            return self.run_sql(header, id, ns, planner);
+        }
         if !self.sessions.contains_key(&ns) {
             return vec![err(id, ns, "IOException", &format!("ns {ns} is not open"))];
         }

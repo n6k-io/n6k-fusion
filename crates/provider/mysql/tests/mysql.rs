@@ -333,7 +333,7 @@ fn positional_joins_pair_rows_by_their_order() {
         let core = Core::new(vec![("d".to_owned(), Provider::provider(&made))]);
         let sql = "SELECT * FROM (SELECT id FROM items ORDER BY price) a
                    POSITIONAL JOIN (SELECT name FROM items ORDER BY id LIMIT 2) b";
-        let planned = Planner.plan(sql, &core, &[], "d").await.map_err(|e| e.message).unwrap().0;
+        let planned = Planner.plan(sql, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
         let Planned::Read(plan, _) = planned else { panic!("a read") };
         let mut transaction = core.begin(true).await.unwrap();
         let batches: Vec<_> = transaction.read(*plan).await.unwrap().batches.try_collect().await.unwrap();
@@ -371,7 +371,7 @@ fn sql_answers_as_duckdb_does() {
                 "2|Bob,3|cy",
             ),
         ] {
-            let planned = Planner.plan(sql, &core, &[], "d").await.map_err(|e| e.message).unwrap().0;
+            let planned = Planner.plan(sql, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
             let Planned::Read(plan, _) = planned else { panic!("a read") };
             let mut transaction = core.begin(true).await.unwrap();
             let read = async { transaction.read(*plan).await?.batches.try_collect::<Vec<_>>().await };

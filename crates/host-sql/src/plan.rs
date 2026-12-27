@@ -34,7 +34,7 @@ use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 
 use crate::names::Hidden;
-use crate::{arithmetic, functions, joins, metadata, names, using};
+use crate::{arithmetic, functions, joins, metadata, names, unnested, using};
 
 /// The schema a name without one is of.
 pub const SCHEMA: &str = "main";
@@ -49,11 +49,11 @@ impl Sql for Planner {
         sql: &str,
         core: &Core,
         gone: &[(String, String)],
-        default: &str,
+        default: Option<&str>,
     ) -> Result<(Planned, Vec<String>), LinkError> {
         let mut statements = statements(sql, Dialect::DuckDB)?;
         match (statements.pop(), statements.is_empty()) {
-            (Some(statement), true) => plan(core, gone, Some(default), statement, Dialect::DuckDB).await,
+            (Some(statement), true) => plan(core, gone, default, statement, Dialect::DuckDB).await,
             (None, _) => Err(LinkError::invalid_input("there is no statement")),
             _ => Err(LinkError::invalid_input("this is more than one statement: send one statement at a time")),
         }
@@ -206,6 +206,7 @@ pub async fn plan(
 ) -> Result<(Planned, Vec<String>), LinkError> {
     let mut tables = core.tables();
     let is_positional = joins::rewrite(&mut statement, dialect)?;
+    unnested::rewrite(&mut statement)?;
     let lent = metadata::rewrite(&mut statement, &metadata::Shown { core, tables: &tables, gone, default })?;
     tables.extend(lent.iter().map(Lent::table));
     let tables = &tables[..];

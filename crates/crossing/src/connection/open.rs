@@ -139,7 +139,7 @@ impl Connection {
 
     pub(super) fn open(&mut self, header: &Header) -> Option<Vec<u8>> {
         let ns = header.int("ns").unwrap_or(0);
-        if ns == 0 {
+        if ns == NO_SESSION {
             return Some(open_err(ns, IO, "ns 0 is reserved"));
         }
         let Some(catalog) = header.str("catalog") else {
