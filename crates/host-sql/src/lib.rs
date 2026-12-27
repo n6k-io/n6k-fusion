@@ -3,7 +3,9 @@
 
 mod functions;
 mod local;
+mod metadata;
 mod plan;
+mod text;
 
 pub use local::{Local, Ran, Rows, Script};
 pub use plan::Planner;

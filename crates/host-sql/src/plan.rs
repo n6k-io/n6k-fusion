@@ -23,18 +23,19 @@ use datafusion_substrait::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_plan, to_substrait_rex,
 };
 use n6k_fusion_common::types::{Columns, to_substrait};
+use n6k_fusion_core::{Core, Lent};
 use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_crossing::sql::{Planned, Sql};
 use n6k_fusion_protocol::extension::{Verb, Write};
 use n6k_fusion_protocol::plan;
-use n6k_fusion_protocol::provider::{Change, Declared, ROW_ID, Source, Table};
+use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, Table};
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 
-use crate::functions;
+use crate::{functions, metadata};
 
 /// The schema a name without one is of.
-const SCHEMA: &str = "main";
+pub const SCHEMA: &str = "main";
 
 /// Plans the SQL clients send.
 pub struct Planner;
@@ -44,13 +45,13 @@ impl Sql for Planner {
     async fn plan(
         &self,
         sql: &str,
-        tables: &[Table],
+        core: &Core,
         gone: &[(String, String)],
         default: &str,
     ) -> Result<(Planned, Vec<String>), LinkError> {
         let mut statements = statements(sql)?;
         match (statements.pop(), statements.is_empty()) {
-            (Some(statement), true) => plan(tables, gone, Some(default), statement).await,
+            (Some(statement), true) => plan(core, gone, Some(default), statement).await,
             (None, _) => Err(LinkError::invalid_input("there is no statement")),
             _ => Err(LinkError::invalid_input("this is more than one statement: send one statement at a time")),
         }
@@ -58,7 +59,7 @@ impl Sql for Planner {
 }
 
 /// The words of `tokens` before anything else, but for `skipped`.
-fn is_said(tokens: &[Token], words: &[&str], skipped: &[&str]) -> bool {
+pub fn is_said(tokens: &[Token], words: &[&str], skipped: &[&str]) -> bool {
     let mut words = words.iter();
     let mut wanted = words.next();
     for token in tokens {
@@ -78,7 +79,7 @@ fn is_said(tokens: &[Token], words: &[&str], skipped: &[&str]) -> bool {
 const MAX_CHAIN: usize = 1_000;
 
 /// An error for SQL whose plan could be too deep to walk.
-fn refuse_deep(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
+pub fn refuse_deep(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
     // Of each parenthesis that is open: how long the chain is, and how much of it a comma does not end.
     let mut open = vec![(0, 0)];
     for token in tokens.iter().map(|of| &of.token) {
@@ -108,18 +109,22 @@ fn refuse_deep(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
     Ok(())
 }
 
+/// What `statement` is, if its text may hold a secret, which an error of the parser would quote.
+pub fn may_hold_a_secret(statement: &[Token]) -> Option<&'static str> {
+    [("ATTACH", &["ATTACH"][..]), ("DETACH", &["DETACH"]), ("CREATE SECRET", &["CREATE", "SECRET"])]
+        .into_iter()
+        .find(|(_, words)| is_said(statement, words, &["OR", "REPLACE", "PERSISTENT", "TEMPORARY", "TEMP"]))
+        .map(|(said, _)| said)
+}
+
 /// An error for what the parser would take for something else, or whose error would quote a secret.
 fn refuse_unread(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
     let read = tokens.iter().map(|of| &of.token).filter(|token| !matches!(token, Token::Whitespace(_)));
     let read: Vec<Token> = read.cloned().collect();
     let refused = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
     for statement in read.split(|token| *token == Token::SemiColon) {
-        for (said, words) in
-            [("ATTACH", &["ATTACH"][..]), ("DETACH", &["DETACH"]), ("CREATE SECRET", &["CREATE", "SECRET"])]
-        {
-            if is_said(statement, words, &["OR", "REPLACE", "PERSISTENT", "TEMPORARY", "TEMP"]) {
-                return refused(said);
-            }
+        if let Some(said) = may_hold_a_secret(statement) {
+            return refused(said);
         }
         // It would be read as an alias, and the join as one of every row with every other.
         let positional = |at: usize| {
@@ -151,21 +156,41 @@ pub fn statements(sql: &str) -> Result<Vec<Statement>, LinkError> {
     Ok(parser.parse_statements().map_err(failed)?.into())
 }
 
-fn failed(error: DataFusionError) -> LinkError {
+pub fn failed(error: DataFusionError) -> LinkError {
     match error.find_root() {
         DataFusionError::NotImplemented(why) => LinkError::not_implemented(why.clone()),
         _ => LinkError::invalid_input(error.strip_backtrace()),
     }
 }
 
+/// The table `named` is, whose parts are all given.
+pub fn found<'a>(
+    tables: &'a [Table],
+    gone: &[(String, String)],
+    (catalog, schema, name): (&str, &str, &str),
+    named: &dyn std::fmt::Display,
+) -> Result<&'a Table, LinkError> {
+    let found = tables
+        .iter()
+        .find(|table| table.catalog.as_deref() == Some(catalog) && table.schema == schema && table.name == name);
+    found.ok_or_else(|| match gone.iter().find(|(gone, _)| gone == catalog) {
+        Some((_, why)) => LinkError::invalid_input(why.clone()),
+        None => LinkError::refused(format!("the table {named}")),
+    })
+}
+
 /// `default` is the catalog of a name without one, and `gone` those that cannot be used, and why. Also the tables it
 /// names, as `catalog.schema.name`.
 pub async fn plan(
-    tables: &[Table],
+    core: &Core,
     gone: &[(String, String)],
     default: Option<&str>,
-    statement: Statement,
+    mut statement: Statement,
 ) -> Result<(Planned, Vec<String>), LinkError> {
+    let mut tables = core.tables();
+    let lent = metadata::rewrite(&mut statement, &metadata::Shown { core, tables: &tables, gone, default })?;
+    tables.extend(lent.iter().map(Lent::table));
+    let tables = &tables[..];
     let context = SessionContext::new();
     let mut state = context.state();
     functions::register(&mut state).map_err(failed)?;
@@ -177,16 +202,10 @@ pub async fn plan(
     for reference in state.resolve_table_references(&statement).map_err(failed)? {
         let resolved = reference.clone().resolve(default.unwrap_or_default(), SCHEMA);
         let (catalog, schema, name) = (&*resolved.catalog, &*resolved.schema, &*resolved.table);
-        let found = tables
-            .iter()
-            .find(|table| table.catalog.as_deref() == Some(catalog) && table.schema == schema && table.name == name);
-        let Some(table) = found else {
-            if let Some((_, why)) = gone.iter().find(|(gone, _)| gone == catalog) {
-                return Err(LinkError::invalid_input(why.clone()));
-            }
-            return Err(LinkError::refused(format!("the table {reference}")));
-        };
-        named.push(format!("{catalog}.{schema}.{name}"));
+        let table = found(tables, gone, (catalog, schema, name), &reference)?;
+        if !lent.iter().any(|lent| lent.is(&[catalog.to_owned()])) {
+            named.push(format!("{catalog}.{schema}.{name}"));
+        }
         let held = catalogs.entry(catalog.to_owned()).or_insert_with(|| {
             let held = Arc::new(MemoryCatalogProvider::new());
             context.register_catalog(catalog, Arc::clone(&held) as _);
@@ -201,6 +220,9 @@ pub async fn plan(
             schema.register_table(name.to_owned(), empty).map_err(failed)?;
         }
     }
+    if !lent.is_empty() && !named.is_empty() {
+        return Err(LinkError::not_implemented("n6k-fusion does not serve metadata and tables in one statement"));
+    }
     let planned = state.statement_to_plan(statement).await.map_err(failed)?;
     let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
     let default = default.unwrap_or_default();
@@ -213,7 +235,7 @@ pub async fn plan(
         | LogicalPlan::Copy(_) => {
             return Err(LinkError::not_implemented("n6k-fusion serves SELECT, INSERT, UPDATE and DELETE"));
         }
-        read => Planned::Read(Box::new(substrait(&state, tables, default, &read)?)),
+        read => Planned::Read(Box::new(substrait(&state, tables, default, &read)?), lent),
     };
     Ok((planned, named))
 }
@@ -227,13 +249,20 @@ fn substrait(
 ) -> Result<proto::Plan, LinkError> {
     let mut plan = *to_substrait_plan(read, state).map_err(failed)?;
     plan::walk(&mut plan, |read| served_as(read, tables, default))?;
+    // The producer names a struct's fields too, which its type says.
+    if let Some(plan_rel::RelType::Root(root)) = plan.relations.first_mut().and_then(|of| of.rel_type.as_mut()) {
+        root.names = read.schema().fields().iter().map(|field| field.name().clone()).collect();
+    }
     Ok(plan)
 }
 
 fn served_as(read: &mut ReadRel, tables: &[Table], default: &str) {
     let Some(proto::read_rel::ReadType::NamedTable(named)) = &mut read.read_type else { return };
-    let whole = TableReference::from(named.names.join(".")).resolve(default, SCHEMA);
-    named.names = vec![whole.catalog.to_string(), whole.schema.to_string(), whole.table.to_string()];
+    match named.names.len() {
+        1 => drop(named.names.splice(0..0, [default.to_owned(), SCHEMA.to_owned()])),
+        2 => named.names.insert(0, default.to_owned()),
+        _ => {}
+    }
     let [catalog, schema, name] = &named.names[..] else { return };
     let found = tables
         .iter()
@@ -387,7 +416,7 @@ fn inserted(input: LogicalPlan, table: &Table) -> Result<(Vec<String>, LogicalPl
 }
 
 /// The columns of `table` but its row id.
-fn visible(table: &Table) -> SchemaRef {
+pub fn visible(table: &Table) -> SchemaRef {
     let fields = table.columns.fields().iter().filter(|f| f.name() != ROW_ID).cloned();
     Arc::new(Schema::new(fields.collect::<Vec<_>>()))
 }

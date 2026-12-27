@@ -12,8 +12,8 @@ use futures::{FutureExt, StreamExt, stream};
 use n6k_fusion_common::context::{self, Scope};
 use n6k_fusion_common::memory;
 use n6k_fusion_common::wire::types;
-use n6k_fusion_core::Core;
-use n6k_fusion_protocol::provider::{Change, Provider, Rows, Table, Transaction, Written};
+use n6k_fusion_core::{Core, Lent};
+use n6k_fusion_protocol::provider::{Change, Provider, Rows, Transaction, Written};
 use n6k_fusion_protocol::substrait::proto::{Plan, plan_rel};
 
 use crate::error::{LinkError, log_panic};
@@ -25,19 +25,20 @@ use crate::served::Served;
 const SQL_BYTES: usize = 32;
 
 pub enum Planned {
-    Read(Box<Plan>),
+    /// Of these rows too, if any: they are to live until it is read.
+    Read(Box<Plan>, Vec<Lent>),
     Write(Box<Change>),
 }
 
 /// Reads SQL.
 #[async_trait]
 pub trait Sql: Send + Sync {
-    /// The one statement `sql` is, over `tables`, and those it names, as `catalog.schema.name`. `gone` are the catalogs
+    /// The one statement `sql` is, over the tables of `core`, and those it names, as `catalog.schema.name`. `gone` are the catalogs
     /// that cannot be used, and why, and `default` is that of a name without one.
     async fn plan(
         &self,
         sql: &str,
-        tables: &[Table],
+        core: &Core,
         gone: &[(String, String)],
         default: &str,
     ) -> Result<(Planned, Vec<String>), LinkError>;
@@ -145,11 +146,11 @@ impl Asked {
         read.try_grow(self.sql.len().saturating_mul(SQL_BYTES))?;
         let (open, gone) = self.served.bound(&self.scope.context);
         let core = Core::new(open);
-        let (planned, named) = self.planner.plan(&self.sql, &core.tables(), &gone, &self.catalog).await?;
+        let (planned, named) = self.planner.plan(&self.sql, &core, &gone, &self.catalog).await?;
         let _ = told.facts.tables.set(named);
         match planned {
-            Planned::Read(_) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),
-            Planned::Read(plan) => {
+            Planned::Read(..) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),
+            Planned::Read(plan, _lent) => {
                 let _ = told.facts.verb.set("select");
                 let mut transaction = core.begin(true).await?;
                 let sent = self.send_read(&mut *transaction, *plan, &told.facts).await;

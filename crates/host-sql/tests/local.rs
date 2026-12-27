@@ -495,7 +495,7 @@ fn operators_and_functions_run() {
 fn functions_that_tell_of_the_server_are_refused() {
     run(async {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
-        for call in ["version()", "input_file_name()", "file_row_index()"] {
+        for call in ["input_file_name()", "file_row_index()"] {
             let refused = refusal(&local(&served), &format!("SELECT {call} FROM db.main.items")).await;
             assert!(refused.contains("the function"), "{call}: {refused}");
             let refused =

@@ -21,7 +21,7 @@ use n6k_fusion_crossing::idle::{ClientTransaction, IdleWatcher};
 use n6k_fusion_crossing::run::{Logged, commit};
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_crossing::sql::{Planned, called, names_of};
-use n6k_fusion_protocol::provider::{Provider, Written};
+use n6k_fusion_protocol::provider::Written;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
@@ -256,9 +256,9 @@ impl Local {
             _ => None,
         };
         self.core.serve(open);
-        let (planned, named) = plan::plan(&self.core.tables(), &gone, default.as_deref(), statement).await?;
+        let (planned, named) = plan::plan(&self.core, &gone, default.as_deref(), statement).await?;
         match (&planned, writes) {
-            (Planned::Read(_), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
+            (Planned::Read(..), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
             (Planned::Write(_), Some(false)) => Err(LinkError::invalid_input("this writes: run it with execute")),
             _ => Ok((planned, named)),
         }
@@ -272,7 +272,7 @@ impl Local {
     ) -> Result<Ran, LinkError> {
         let _ = facts.tables.set(named);
         match planned {
-            Planned::Read(plan) => {
+            Planned::Read(plan, _lent) => {
                 let _ = facts.verb.set("select");
                 let names = names_of(&plan);
                 let read = transaction.open.read(&self.core, *plan).await?;

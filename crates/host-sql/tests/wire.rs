@@ -1,10 +1,11 @@
 //! SQL a client sends, as `QUERY` and `EXEC`.
 
+mod asking;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::arrow::array::{Array, Int64Array};
-use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::record_batch::RecordBatch;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::memory::ServerMemory;
@@ -20,6 +21,8 @@ use n6k_fusion_testing::{assert_memory_released, run, serving, serving_by, servi
 use rmpv::Value;
 use tokio::time::timeout;
 
+use asking::{answer, ask, joined, query, refused};
+
 fn three() -> Vec<Row> {
     vec![row(1, "a", 1.0, "x"), row(2, "b", 2.0, "y"), row(3, "c", 3.0, "x")]
 }
@@ -30,57 +33,8 @@ async fn granted(memory: &Arc<Memory>, grants: Vec<GrantSpec>) -> Arc<dyn Provid
     Arc::new(provider)
 }
 
-async fn joined(served: &Arc<Served>, catalogs: &[&str]) -> Client {
-    Client::with_sql(served, Context::default(), catalogs, Arc::new(Planner)).await
-}
-
-fn ask(client: &mut Client, (ns, id): (i64, i64), op: i64, sql: &str) {
-    let request = [("t", FT_REQ), ("id", id), ("ns", ns), ("op", op)].map(|(key, value)| (key, Value::from(value)));
-    client.send([request.to_vec(), vec![("sql", sql.into())]].concat(), &[]);
-}
-
 fn control(client: &mut Client, id: i64, frame_type: i64, rest: Vec<(&str, Value)>) {
     client.send([vec![("t", frame_type.into()), ("id", id.into()), ("ns", 1.into())], rest].concat(), &[]);
-}
-
-type Answer = Result<(Vec<RecordBatch>, Header), (String, String)>;
-
-/// Takes every chunk of the one request that is running.
-async fn answer(client: &mut Client, (ns, id): (i64, i64)) -> Answer {
-    let mut arrow = Vec::new();
-    loop {
-        let (header, body) = client.recv().await;
-        assert_eq!((header.int("ns"), header.int("id")), (Some(ns), Some(id)));
-        match header.frame_type() {
-            FT_RESP_SCHEMA => arrow.extend(body),
-            FT_RESP_CHUNK => {
-                arrow.extend(body);
-                client.send(vec![("t", FT_CREDIT.into()), ("id", id.into()), ("ns", ns.into()), ("n", 1.into())], &[]);
-            }
-            FT_RESP_END => {
-                let batches = match arrow.is_empty() {
-                    true => Vec::new(),
-                    false => StreamReader::try_new(&arrow[..], None).unwrap().collect::<Result<_, _>>().unwrap(),
-                };
-                return Ok((batches, header));
-            }
-            FT_ERR => {
-                let said = |key| header.str(key).unwrap().to_owned();
-                return Err((said("exception_type"), said("exception_message")));
-            }
-            other => panic!("frame type {other}"),
-        }
-    }
-}
-
-async fn query(client: &mut Client, sql: &str) -> Vec<RecordBatch> {
-    ask(client, (1, 1), OP_QUERY, sql);
-    answer(client, (1, 1)).await.unwrap_or_else(|e| panic!("{sql}: {e:?}")).0
-}
-
-async fn refused(client: &mut Client, op: i64, sql: &str) -> (String, String) {
-    ask(client, (1, 1), op, sql);
-    answer(client, (1, 1)).await.map(|_| ()).expect_err(sql)
 }
 
 fn numbers(batches: &[RecordBatch]) -> Vec<i64> {

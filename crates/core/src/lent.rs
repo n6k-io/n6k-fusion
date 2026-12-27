@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_common::types::Columns;
-use n6k_fusion_protocol::provider::{Error, GrantSpec, Provider};
+use n6k_fusion_protocol::provider::{Error, GrantSpec, Provider, Table};
 use n6k_fusion_protocol::substrait::proto::Rel;
 use n6k_fusion_scan::{Expr, Scanned, ScannedRows, Source, SourceTable};
 
@@ -95,6 +95,22 @@ impl Lent {
 
     pub fn is(&self, names: &[String]) -> bool {
         names.first() == Some(&self.catalog)
+    }
+
+    /// As a plan may read them.
+    pub fn table(&self) -> Table {
+        Table {
+            catalog: Some(self.catalog.clone()),
+            schema: SCHEMA.to_owned(),
+            name: TABLE.to_owned(),
+            columns: Arc::clone(self.columns.arrow()),
+            primary_keys: Vec::new(),
+            unique_keys: Vec::new(),
+            row_ids: false,
+            verbs: vec!["select".to_owned()],
+            reading_can_fail: false,
+            refused: Vec::new(),
+        }
     }
 
     /// What reads them.
