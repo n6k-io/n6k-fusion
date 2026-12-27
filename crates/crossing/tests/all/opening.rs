@@ -168,6 +168,7 @@ fn statement_on_one_that_is_opened_again() {
         let error = reads(&mut client, 1).await.unwrap_err();
         assert!(error.contains("db is not open yet"), "{error}");
         served.finish_opening("db", &again, database());
+        assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
         assert_eq!(reads(&mut client, 1).await, Ok(1));
     });
 }
@@ -227,6 +228,44 @@ fn attached_invalidations_name_the_catalog_once_for_a_socket() {
 
         served.fail("other", "gone".to_owned()).unwrap();
         assert_eq!(pushed(&mut one), [tagged("other")]);
+    });
+}
+
+#[test]
+fn attached_invalidations_name_a_catalog_that_is_opened_again() {
+    run(async {
+        let served = serving([("db", database()), ("other", database())]);
+        let mut client = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["other"]).await;
+        served.remove("db").unwrap();
+        let removed = served.add("db", Vec::new()).unwrap();
+        served.remove("db").unwrap();
+        let again = served.add("db", Vec::new()).unwrap();
+        assert!(!served.finish_opening("db", &removed, database()));
+        assert_eq!(pushed(&mut client), []);
+
+        assert!(served.finish_opening("db", &again, database()));
+        assert_eq!(pushed(&mut client), [(Some(4), Some("db".to_owned()), vec!["main".to_owned()])]);
+        assert_eq!(client.open(7, "db").await.frame_type(), FT_OPEN_ACK);
+        assert_eq!(reads(&mut client, 7).await, Ok(1));
+    });
+}
+
+#[test]
+fn attached_invalidations_name_a_catalog_that_fails_to_open_again() {
+    run(async {
+        let served = serving([("db", database()), ("other", database())]);
+        let mut one = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["other"]).await;
+        let mut both = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["db", "other"]).await;
+        let mut without = offering(&served, &[], &["db", "other"]).await;
+        served.remove("db").unwrap();
+        let again = served.add("db", Vec::new()).unwrap();
+        assert!(served.fail_opening("db", &again, "db: no luck".to_owned()));
+        let tagged = || (Some(4), Some("db".to_owned()), Vec::new());
+        assert_eq!(pushed(&mut one), [tagged()]);
+        assert_eq!(pushed(&mut both), [(Some(4), None, Vec::new()), tagged()]);
+        assert_eq!(pushed(&mut without), [(Some(4), None, Vec::new())]);
+        assert_eq!(reads(&mut both, 4).await, Err("db: no luck".to_owned()));
+        assert_eq!(one.open(7, "db").await.str("exception_message"), Some("db: no luck"));
     });
 }
 

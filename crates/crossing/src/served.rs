@@ -142,12 +142,21 @@ impl Served {
 
     /// `false` if `entry` has been removed.
     pub fn finish_opening(&self, name: &str, entry: &Arc<ServedDatabase>, database: Arc<dyn Provider>) -> bool {
-        self.settle(name, entry, State::Open(database))
+        let schemas = schemas_of(&*database);
+        let opened = self.settle(name, entry, State::Open(database));
+        if opened {
+            self.tell_to_look_again(name, &schemas);
+        }
+        opened
     }
 
     /// `why` is for clients to read. `false` if `entry` has been removed.
     pub fn fail_opening(&self, name: &str, entry: &Arc<ServedDatabase>, why: String) -> bool {
-        self.settle(name, entry, State::Failed(why))
+        let failed = self.settle(name, entry, State::Failed(why));
+        if failed {
+            self.tell_to_look_again(name, &[]);
+        }
+        failed
     }
 
     fn settle(&self, name: &str, entry: &Arc<ServedDatabase>, state: State) -> bool {
@@ -231,6 +240,7 @@ impl Served {
         Ok(())
     }
 
+    /// No `schemas` stands for all of them.
     fn tell_to_look_again(&self, name: &str, schemas: &[String]) {
         let push = |ns: i64| {
             vec![
@@ -245,7 +255,6 @@ impl Served {
                 let _ = client.outbound.send(encode(push(*ns), &[]));
             }
             if client.attached_invalidations
-                && !schemas.is_empty()
                 && let Some(lowest) = attached.keys().next()
                 && self.get(name, &client.context).is_some()
             {
