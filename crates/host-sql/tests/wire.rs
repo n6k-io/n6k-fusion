@@ -61,45 +61,76 @@ fn query_gives_named_columns_of_the_catalog_it_is_asked_of() {
     });
 }
 
+/// On no session.
+async fn bare(client: &mut Client, op: i64, sql: &str) -> asking::Answer {
+    ask(client, (0, 1), op, sql);
+    answer(client, (0, 1)).await
+}
+
 #[test]
-fn no_catalog_is_needed_for_what_reads_none() {
+fn sql_needs_no_session() {
     run(async {
-        let empty = serving([]);
-        let mut client = joined(&empty, &[""]).await;
-        assert_eq!(numbers(&query(&mut client, "SELECT 1").await), [1]);
-        assert_eq!(numbers(&query(&mut client, "SELECT * FROM range(3)").await), [0, 1, 2]);
-        assert_eq!(numbers(&query(&mut client, "SELECT unnest([4, 5])").await), [4, 5]);
-        assert!(query(&mut client, "SELECT * FROM information_schema.tables").await.iter().all(|b| b.num_rows() == 0));
+        let mut client = joined(&serving([]), &[]).await;
+        client.send(vec![("t", FT_REQ.into()), ("id", 1.into()), ("op", OP_CATALOG_LIST.into())], &[]);
+        assert_eq!(client.recv().await.0.get("catalogs").and_then(Value::as_array).map(Vec::len), Some(0));
+        assert_eq!(client.recv().await.0.frame_type(), FT_RESP_END);
+
+        for (sql, gives) in
+            [("SELECT 1", vec![1]), ("SELECT * FROM range(3)", vec![0, 1, 2]), ("SELECT unnest([4, 5])", vec![4, 5])]
+        {
+            assert_eq!(numbers(&bare(&mut client, OP_QUERY, sql).await.unwrap().0), gives, "{sql}");
+        }
         for (op, sql) in [(OP_QUERY, "SELECT * FROM items"), (OP_EXEC, "DELETE FROM items")] {
-            let (_, message) = refused(&mut client, op, sql).await;
+            let (_, message) = bare(&mut client, op, sql).await.map(|_| ()).unwrap_err();
             assert!(message.contains("the table items"), "{sql}: {message}");
         }
-        refused(&mut client, OP_QUERY, "SELECT current_database()").await;
-
-        let link = client.link(1, None);
-        client.control(link, "PLAN\n1\n1\n0\n{}");
-        client.reply(link).await.unwrap_err();
-        client.still_answers().await;
+        bare(&mut client, OP_QUERY, "SELECT current_database()").await.map(|_| ()).unwrap_err();
     });
 }
 
 #[test]
-fn a_session_without_a_catalog_reads_those_it_names() {
+fn sql_on_no_session_names_its_tables_in_full() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, everything()).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        let (rows, _) = bare(&mut client, OP_QUERY, "SELECT id FROM db.main.items ORDER BY id").await.unwrap();
+        assert_eq!(numbers(&rows), [1, 2, 3]);
+        bare(&mut client, OP_QUERY, "SELECT id FROM items").await.map(|_| ()).unwrap_err();
+        let (_, end) = bare(&mut client, OP_EXEC, "DELETE FROM db.main.items WHERE id = 1").await.unwrap();
+        assert_eq!(end.int("rowcount"), Some(1));
+        assert_eq!(numbers(&query(&mut client, "SELECT id FROM items ORDER BY id").await), [2, 3]);
+    });
+}
+
+#[test]
+fn sql_on_no_session_takes_credit_and_is_cancelled() {
+    run(async {
+        let served = serving([("db", holding(&many()))]);
+        let mut client = joined(&served, &[]).await;
+        ask(&mut client, (0, 1), OP_QUERY, "SELECT id FROM db.main.items");
+        assert_eq!(chunks(&mut client).await, DEFAULT_BATCH_CREDITS as usize);
+        client.send(vec![("t", FT_CREDIT.into()), ("id", 1.into()), ("n", 2.into())], &[]);
+        assert_eq!(chunks(&mut client).await, 2);
+        client.send(vec![("t", FT_CANCEL.into()), ("id", 1.into())], &[]);
+        let (end, _) = client.recv().await;
+        assert_eq!((end.frame_type(), end.int("id"), end.bool("cancelled")), (FT_RESP_END, Some(1), Some(true)));
+        assert!(end.get("ns").is_none());
+    });
+}
+
+#[test]
+fn nothing_else_runs_on_no_session() {
     run(async {
         let served = serving([("db", holding(&three()))]);
-        let mut client = joined(&served, &["", "db"]).await;
-        assert_eq!(numbers(&query(&mut client, "SELECT id FROM db.main.items ORDER BY id").await), [1, 2, 3]);
-        refused(&mut client, OP_QUERY, "SELECT id FROM items").await;
-        ask(&mut client, (2, 1), OP_QUERY, "SELECT id FROM items ORDER BY id");
-        assert_eq!(numbers(&answer(&mut client, (2, 1)).await.unwrap().0), [1, 2, 3]);
-
-        control(&mut client, 5, FT_REQ, vec![("op", OP_TABLES_LIST.into())]);
-        let (listed, _) = client.recv().await;
-        assert_eq!(listed.get("tables").and_then(Value::as_array).map(Vec::len), Some(0));
-        client.recv().await;
-
-        client.send(vec![("t", FT_OPEN.into()), ("ns", 3.into())], &[]);
-        assert_eq!(client.recv().await.0.frame_type(), FT_OPEN_ERR);
+        let mut client = joined(&served, &[]).await;
+        for op in [OP_SCHEMA_LIST, OP_TABLES_LIST, OP_TABLE_SCHEMA, OP_HAS_FUNCTION, OP_SUPPORTS, OP_RPC_SCALAR] {
+            client.send(vec![("t", FT_REQ.into()), ("id", 1.into()), ("op", op.into())], &[]);
+            let (header, _) = client.recv().await;
+            assert_eq!(header.frame_type(), FT_ERR);
+            assert!(header.get("ns").is_none() && header.str("exception_message").unwrap().contains("not open"));
+        }
+        assert_eq!(client.open(1, "").await.frame_type(), FT_OPEN_ERR);
         assert!(served.add("", Vec::new()).is_err());
     });
 }

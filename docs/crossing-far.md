@@ -119,10 +119,10 @@ when `authenticate` failed, 1002 for a bad `HELLO` or none within 5 seconds.
 
 `CATALOGS_CHANGED` is sent to a client when a database it may see is added or removed, with all it may see.
 
-## A session without a database
+## SQL without a session
 
-`FT_OPEN` with `catalog: ""` opens a session of no database: it lists nothing, and `QUERY` and `EXEC` run on it. A table is
-then named in full, `catalog.schema.table`. An `FT_OPEN` that has no `catalog` is still refused.
+`QUERY` and `EXEC` run with no `ns` too, and need no `FT_OPEN`: no catalog is then the default, and a table is named in full,
+`catalog.schema.table`. Their replies, `CREDIT` and `CANCEL` carry no `ns`. Any other request needs a session.
 
 ## Limits not in the protocol doc
 

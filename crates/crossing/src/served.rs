@@ -247,23 +247,19 @@ impl Served {
 
     /// No `schemas` stands for all of them.
     fn tell_to_look_again(&self, name: &str, schemas: &[String]) {
-        let push = |ns: i64| {
-            vec![
-                ("t", FT_PUSH.into()),
-                ("op", OP_CATALOG_INVALIDATED.into()),
-                ("ns", ns.into()),
-                ("schemas", strings(schemas)),
-            ]
+        let push = |ns: Option<i64>| {
+            let mut push = vec![("t", FT_PUSH.into()), ("op", OP_CATALOG_INVALIDATED.into())];
+            push.extend(ns.map(|ns| ("ns", ns.into())));
+            push.push(("schemas", strings(schemas)));
+            push
         };
         self.each_client(|client, attached| {
             for (ns, _) in attached.iter().filter(|(_, open)| *open == name) {
-                let _ = client.outbound.send(encode(push(*ns), &[]));
+                let _ = client.outbound.send(encode(push(Some(*ns)), &[]));
             }
-            if client.attached_invalidations
-                && let Some(lowest) = attached.keys().next()
-                && self.get(name, &client.context).is_some()
-            {
-                let _ = client.outbound.send(encode([push(*lowest), vec![("catalog", name.into())]].concat(), &[]));
+            if client.attached_invalidations && self.get(name, &client.context).is_some() {
+                let lowest = attached.keys().next().copied();
+                let _ = client.outbound.send(encode([push(lowest), vec![("catalog", name.into())]].concat(), &[]));
             }
         });
     }

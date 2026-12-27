@@ -223,7 +223,7 @@ fn attached_invalidations_name_the_catalog_once_for_a_socket() {
         served.replace("other", database()).unwrap();
         assert_eq!(pushed(&mut both), [(Some(7), None, main()), tagged("other")]);
         assert_eq!(pushed(&mut one), [tagged("other")]);
-        assert_eq!(pushed(&mut none_open), []);
+        assert_eq!(pushed(&mut none_open), [(None, Some("other".to_owned()), main())]);
         assert_eq!(pushed(&mut without), [(Some(7), None, main())]);
 
         served.fail("other", "gone".to_owned()).unwrap();

@@ -36,10 +36,6 @@ impl Asked {
     /// `None` while it is opening.
     fn settled(&self) -> Option<Result<Session, Refused>> {
         let name = &self.catalog;
-        if name.is_empty() {
-            let database = Arc::new(Core::default());
-            return Some(Ok(Session { name: String::new(), source: None, database, gone: None }));
-        }
         let Some(source) = self.served.get(name, &self.context) else {
             return Some(Err((IO, not_served(name))));
         };
@@ -49,7 +45,7 @@ impl Asked {
             State::Open(database) => bound(database, &self.context),
         };
         Some(match database {
-            Ok(database) => Ok(Session { name: name.clone(), source: Some(source), database, gone: None }),
+            Ok(database) => Ok(Session { name: name.clone(), source, database, gone: None }),
             Err(Unbound { told, logged }) => {
                 warn_aside(format!("a client may not open {name}: {logged}"));
                 Err(("PermissionException", format!("{name}: {told}")))
@@ -143,7 +139,7 @@ impl Connection {
 
     pub(super) fn open(&mut self, header: &Header) -> Option<Vec<u8>> {
         let ns = header.int("ns").unwrap_or(0);
-        if ns == 0 {
+        if ns == NO_SESSION {
             return Some(open_err(ns, IO, "ns 0 is reserved"));
         }
         let Some(catalog) = header.str("catalog") else {

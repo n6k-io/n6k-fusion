@@ -44,6 +44,8 @@ const MAX_CONTROL_BYTES: usize = 16 << 20;
 const PARTIAL_BYTES: usize = 256;
 /// Links a socket may have and not close, those that have ended or were refused included.
 const MAX_KNOWN_LINKS: usize = 4096;
+/// The `ns` of what is asked on no session, whose frames say none.
+pub const NO_SESSION: i64 = 0;
 /// Databases that are not open yet, which a socket may wait for at once.
 const MAX_OPENING: usize = 64;
 
@@ -123,21 +125,15 @@ impl InFlight {
     }
 }
 
-/// An `OPEN`ed `ns`: the database its catalog name named, or of the name `""`, one that holds nothing.
+/// An `OPEN`ed `ns`: the database its catalog name named.
 struct Session {
     name: String,
-    /// As served when `database` was bound from it; `None` for the name `""`.
-    source: Option<Arc<ServedDatabase>>,
+    /// As served when `database` was bound from it.
+    source: Arc<ServedDatabase>,
     /// For this connection's context.
     database: Arc<dyn Provider>,
     /// Why it is not there any more.
     gone: Option<String>,
-}
-
-impl Session {
-    fn catalog(&self) -> Option<String> {
-        self.source.is_some().then(|| self.name.clone())
-    }
 }
 
 impl Drop for Connection {
@@ -262,6 +258,9 @@ impl Connection {
 
     /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.
     fn close_session(&mut self, ns: i64) {
+        if ns == NO_SESSION {
+            return;
+        }
         if let Some(opening) = self.opening.remove(&ns) {
             *opening.answer.lock().expect("answer lock poisoned") = Answer::Unwanted;
             opening.task.abort();
@@ -365,9 +364,8 @@ impl Connection {
     /// Takes up what is served now in place of each session's database, where that has been replaced or removed.
     fn refresh_sessions(&mut self) -> Result<(), String> {
         for session in self.sessions.values_mut() {
-            let Some(before) = &session.source else { continue };
             let now = self.served.entry(&session.name);
-            if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, before)) {
+            if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, &session.source)) {
                 continue;
             }
             let name = &session.name;
@@ -383,7 +381,7 @@ impl Connection {
                         warn_aside(format!("a client may no longer use {name}: {}", e.logged));
                         format!("{name}: {}", e.told)
                     })?;
-                    session.source = Some(source);
+                    session.source = source;
                     None
                 }
             };
