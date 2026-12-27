@@ -19,7 +19,7 @@ use datafusion::sql::sqlparser::ast::{
     SelectItem, TableAlias, TableFactor, Value, VisitMut, VisitorMut,
 };
 use n6k_fusion_common::memory::RowReservation;
-use n6k_fusion_common::types::{Columns, Type, UNSUPPORTED_NAME};
+use n6k_fusion_common::types::{Columns, UNSUPPORTED_NAME};
 use n6k_fusion_common::wire::types::to_client;
 use n6k_fusion_core::{Core, Lent};
 use n6k_fusion_crossing::error::LinkError;
@@ -321,10 +321,7 @@ fn columns_of(table: &Table) -> Vec<Described> {
             None => to_client(&column.data_type).as_ref().unwrap_or(&column.data_type).to_string(),
         },
         nullable: column.nullable && !table.primary_keys.contains(&column.name),
-        labels: match &column.data_type {
-            Type::Enum(labels) => labels.iter().cloned().collect(),
-            _ => Vec::new(),
-        },
+        labels: column.data_type.labels(),
     });
     described.collect()
 }
