@@ -7,7 +7,7 @@ use n6k_fusion_common::context::{Context, Include};
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::probe::{Failed, Found};
-use n6k_fusion_common::types::Columns;
+use n6k_fusion_common::types::{ColumnError, Columns};
 use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::error::LinkError;
@@ -624,8 +624,10 @@ fn context_from_python(context: &Bound<'_, PyDict>) -> PyResult<Context> {
 }
 
 fn py_rows(py: Python<'_>, rows: Rows) -> PyResult<Py<PyRows>> {
-    let columns = Columns::try_from(rows.schema.as_ref()).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Py::new(py, PyRows { columns, batches: rows.batches })
+    let wrong = |e: ColumnError| PyValueError::new_err(e.to_string());
+    let columns = Columns::try_from(rows.schema.as_ref()).map_err(wrong)?;
+    let batches = rows.batches.iter().map(|batch| columns.fit(batch)).collect::<Result<_, _>>().map_err(wrong)?;
+    Py::new(py, PyRows { columns, batches })
 }
 
 fn raised(error: LinkError) -> PyErr {

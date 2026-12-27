@@ -178,7 +178,7 @@ impl Connection {
         let decided = Arc::default();
         let asked = Asked {
             sql: sql.to_owned(),
-            catalog: self.sessions[&ns].name.clone(),
+            catalog: self.sessions[&ns].catalog(),
             gives_rows,
             served: Arc::clone(&self.served),
             scope: self.scope(),
@@ -241,7 +241,7 @@ impl Connection {
         let mut entry = self.served.events.start(Kind::Request, &self.context);
         entry.note(|event| {
             event.verb = verb_of(OP_RPC_SCALAR);
-            event.catalog = Some(self.sessions[&ns].name.clone());
+            event.catalog = self.sessions[&ns].catalog();
             event.tables = asked_of(header, event.catalog.as_deref());
         });
         let task = self.runtime.spawn(context::scope(self.scope(), call.run(entry)));
@@ -256,7 +256,7 @@ impl Connection {
         }
         let mut entry = self.served.events.start(Kind::Request, &self.context);
         let session = self.sessions.get(&header.int("ns").unwrap_or(0));
-        let catalog = session.map(|session| session.name.clone());
+        let catalog = session.and_then(Session::catalog);
         let replies = self.request(header);
         let op = header.int("op");
         if matches!(op, Some(OP_RPC_SCALAR | OP_QUERY | OP_EXEC)) && replies.is_empty() {

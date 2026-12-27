@@ -36,8 +36,7 @@ fn internal(what: &str) -> DataFusionError {
     DataFusionError::Internal(what.to_owned())
 }
 
-/// Each row of its input once for each number from the one in the column `at` to the one in its last column, which is
-/// left out: the number is in place of the first.
+/// As `extension::Series` says.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Series {
     pub input: LogicalPlan,
@@ -54,10 +53,10 @@ impl PartialOrd for Series {
 impl Series {
     pub fn over(input: LogicalPlan, says: extension::Series) -> Result<LogicalPlan> {
         let of = input.schema();
-        let last = of.fields().len().checked_sub(1).filter(|last| says.at < *last);
+        let last = of.fields().len().checked_sub(2).filter(|last| says.at < *last);
         let last = last.ok_or_else(|| error::of(ErrorKind::Invalid, "a series lacks the columns it is between"))?;
-        if [says.at, last].iter().any(|at| *of.field(*at).data_type() != DataType::Int64) {
-            return Err(error::of(ErrorKind::Invalid, "a series is between two BIGINT"));
+        if [says.at, last, last + 1].iter().any(|at| *of.field(*at).data_type() != DataType::Int64) {
+            return Err(error::of(ErrorKind::Invalid, "a series is between two BIGINT, by a third"));
         }
         let fields = of.iter().take(last).enumerate().map(|(at, (qualifier, field))| {
             let number = || Arc::new(Field::new(field.name(), DataType::Int64, true));
@@ -154,6 +153,26 @@ impl DisplayAs for Numbers {
     }
 }
 
+/// The numbers a row has yet to give.
+#[derive(Clone, Copy)]
+struct Counting {
+    next: i64,
+    step: i64,
+    /// One or more.
+    left: usize,
+}
+
+/// How many numbers there are from `from` to `to`.
+fn count(from: i64, to: i64, step: i64, inclusive: bool) -> usize {
+    let (span, step) = (i128::from(to) - i128::from(from), i128::from(step));
+    let is_away = span != 0 && (span < 0) != (step < 0);
+    if step == 0 || is_away || (span == 0 && !inclusive) {
+        return 0;
+    }
+    let reached = span.abs() - i128::from(!inclusive);
+    usize::try_from(reached / step.abs() + 1).unwrap_or(usize::MAX)
+}
+
 /// What is left to give of one batch.
 struct Left {
     batch: RecordBatch,
@@ -161,24 +180,25 @@ struct Left {
     schema: SchemaRef,
     given: Arc<AtomicUsize>,
     row: usize,
-    /// The next number of `row`, and its last.
-    numbers: Option<(i64, i64)>,
+    /// Of `row`, once it has begun.
+    numbers: Option<Counting>,
 }
 
 impl Left {
-    fn begin(&self, from: &Int64Array, to: &Int64Array) -> Result<Option<(i64, i64)>> {
-        if from.is_null(self.row) || to.is_null(self.row) {
+    fn begin(&self, of: [&Int64Array; 3]) -> Result<Option<Counting>> {
+        if of.iter().any(|of| of.is_null(self.row)) {
             return Ok(None);
         }
-        let from = from.value(self.row);
-        let to = if self.says.inclusive { Some(to.value(self.row)) } else { to.value(self.row).checked_sub(1) };
-        let Some(to) = to.filter(|to| from <= *to) else { return Ok(None) };
-        let count = usize::try_from(i128::from(to) - i128::from(from) + 1).unwrap_or(usize::MAX);
+        let [from, to, step] = of.map(|of| of.value(self.row));
+        let count = count(from, to, step, self.says.inclusive);
+        if count == 0 {
+            return Ok(None);
+        }
         let before = self.given.fetch_add(count.min(MOST + 1), Relaxed);
         if before.saturating_add(count) > MOST {
             return Err(error::of(ErrorKind::OutOfRange, format!("a series gives more than {MOST} rows")));
         }
-        Ok(Some((from, to)))
+        Ok(Some(Counting { next: from, step, left: count }))
     }
 
     fn some(&mut self) -> Result<Option<RecordBatch>> {
@@ -186,26 +206,27 @@ impl Left {
             let column = self.batch.column(at).as_primitive_opt::<Int64Type>().cloned();
             column.ok_or_else(|| internal("a series is between two BIGINT"))
         };
-        let (from, to) = (number(self.says.at)?, number(self.batch.num_columns() - 1)?);
+        let given = self.batch.num_columns() - 2;
+        let (from, to, step) = (number(self.says.at)?, number(given)?, number(given + 1)?);
         let (mut rows, mut numbers) = (Vec::new(), Vec::new());
         while numbers.len() < BATCH_ROWS && self.row < self.batch.num_rows() {
             if self.numbers.is_none() {
-                self.numbers = self.begin(&from, &to)?;
+                self.numbers = self.begin([&from, &to, &step])?;
             }
-            let Some((next, last)) = self.numbers else {
+            let Some(Counting { next, step, left }) = self.numbers else {
                 self.row += 1;
                 continue;
             };
             rows.push(u32::try_from(self.row).map_err(|_| internal("a batch is too long"))?);
             numbers.push(next);
-            self.numbers = (next < last).then(|| (next + 1, last));
+            self.numbers = (left > 1).then(|| Counting { next: next + step, step, left: left - 1 });
             self.row += usize::from(self.numbers.is_none());
         }
         if numbers.is_empty() {
             return Ok(None);
         }
         let (rows, numbers) = (UInt32Array::from(rows), Arc::new(Int64Array::from(numbers)) as ArrayRef);
-        let columns = self.batch.columns()[..self.batch.num_columns() - 1].iter().enumerate();
+        let columns = self.batch.columns()[..given].iter().enumerate();
         let columns = columns
             .map(|(at, column)| Ok(if at == self.says.at { Arc::clone(&numbers) } else { take(column, &rows, None)? }));
         Ok(Some(RecordBatch::try_new(Arc::clone(&self.schema), columns.collect::<Result<_>>()?)?))

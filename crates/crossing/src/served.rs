@@ -19,6 +19,8 @@ use n6k_fusion_protocol::provider::Provider;
 pub enum ServedError {
     #[error("a database named {0} is already added")]
     AlreadyServed(String),
+    #[error("a database needs a name")]
+    Unnamed,
     #[error("no database named {0} is served")]
     NotServed(String),
 }
@@ -128,6 +130,9 @@ impl Served {
 
     /// Lists `name`, which is opening until what this gives is given to `finish_opening` or `fail_opening`.
     pub fn add(&self, name: &str, include: Vec<Box<dyn Include>>) -> Result<Arc<ServedDatabase>, ServedError> {
+        if name.is_empty() {
+            return Err(ServedError::Unnamed);
+        }
         let entry = Arc::new(ServedDatabase { state: State::Opening, include: include.into() });
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");

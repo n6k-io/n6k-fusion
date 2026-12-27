@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
+use datafusion::common::{DFSchema, NullEquality, NullHandling, ScalarValue, TableReference, UnnestOptions};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::functions_window::expr_fn::row_number;
@@ -464,6 +464,14 @@ impl SubstraitConsumer for Reader<'_> {
         }
         if let Some(series) = detail(says)? {
             return Series::over(self.consume_rel(input).await?, series);
+        }
+        if let Some(extension::Unnest { at }) = detail(says)? {
+            let input = self.consume_rel(input).await?;
+            let columns = input.schema().columns();
+            let lists = at.iter().map(|at| columns.get(*at).cloned()).collect::<Option<Vec<_>>>();
+            let lists = lists.ok_or_else(|| invalid("an Unnest of a column that is not there"))?;
+            let nulls = UnnestOptions::new().with_null_handling(NullHandling::Drop);
+            return LogicalPlanBuilder::from(input).unnest_columns_with_options(lists, nulls)?.build();
         }
         match detail::<Granted<Expression>>(says)? {
             Some(granted) => self.granted(&granted.condition, input).await,

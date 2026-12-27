@@ -119,6 +119,11 @@ when `authenticate` failed, 1002 for a bad `HELLO` or none within 5 seconds.
 
 `CATALOGS_CHANGED` is sent to a client when a database it may see is added or removed, with all it may see.
 
+## A session without a database
+
+`FT_OPEN` with `catalog: ""` opens a session of no database: it lists nothing, and `QUERY` and `EXEC` run on it. A table is
+then named in full, `catalog.schema.table`. An `FT_OPEN` that has no `catalog` is still refused.
+
 ## Limits not in the protocol doc
 
 - A plan is at most 16 MB of text, and names at most 1,024 streams and as many slices.

@@ -56,6 +56,14 @@ async def test_reads_and_writes(provider: Provider) -> None:
     assert provider.stored() == [(1, "ann", 11.0, "x"), (3, "cy", 13.0, "x"), (4, "dee", 4.0, "y")]
 
 
+async def test_text_is_read_however_it_is_held() -> None:
+    async with Server().session() as s:
+        assert (await s.query("SELECT md5('a') AS m")).to_pylist() == [{"m": "0cc175b9c0f1b6a831c399e269772661"}]
+        joined = await s.query("SELECT string_agg(c, ',') AS s FROM (VALUES ('a'), ('b')) t(c)")
+        assert joined.to_pydict() == {"s": ["a,b"]}
+        assert pa.table(joined).to_pydict() == {"s": ["a,b"]}
+
+
 async def test_functions(provider: Provider) -> None:
     server = await serving(provider.make(ROWS), READ)
     month = "date_trunc('month', CAST('2024-01-30' AS TIMESTAMP))"

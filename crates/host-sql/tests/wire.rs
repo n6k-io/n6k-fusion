@@ -61,6 +61,49 @@ fn query_gives_named_columns_of_the_catalog_it_is_asked_of() {
     });
 }
 
+#[test]
+fn no_catalog_is_needed_for_what_reads_none() {
+    run(async {
+        let empty = serving([]);
+        let mut client = joined(&empty, &[""]).await;
+        assert_eq!(numbers(&query(&mut client, "SELECT 1").await), [1]);
+        assert_eq!(numbers(&query(&mut client, "SELECT * FROM range(3)").await), [0, 1, 2]);
+        assert_eq!(numbers(&query(&mut client, "SELECT unnest([4, 5])").await), [4, 5]);
+        assert!(query(&mut client, "SELECT * FROM information_schema.tables").await.iter().all(|b| b.num_rows() == 0));
+        for (op, sql) in [(OP_QUERY, "SELECT * FROM items"), (OP_EXEC, "DELETE FROM items")] {
+            let (_, message) = refused(&mut client, op, sql).await;
+            assert!(message.contains("the table items"), "{sql}: {message}");
+        }
+        refused(&mut client, OP_QUERY, "SELECT current_database()").await;
+
+        let link = client.link(1, None);
+        client.control(link, "PLAN\n1\n1\n0\n{}");
+        client.reply(link).await.unwrap_err();
+        client.still_answers().await;
+    });
+}
+
+#[test]
+fn a_session_without_a_catalog_reads_those_it_names() {
+    run(async {
+        let served = serving([("db", holding(&three()))]);
+        let mut client = joined(&served, &["", "db"]).await;
+        assert_eq!(numbers(&query(&mut client, "SELECT id FROM db.main.items ORDER BY id").await), [1, 2, 3]);
+        refused(&mut client, OP_QUERY, "SELECT id FROM items").await;
+        ask(&mut client, (2, 1), OP_QUERY, "SELECT id FROM items ORDER BY id");
+        assert_eq!(numbers(&answer(&mut client, (2, 1)).await.unwrap().0), [1, 2, 3]);
+
+        control(&mut client, 5, FT_REQ, vec![("op", OP_TABLES_LIST.into())]);
+        let (listed, _) = client.recv().await;
+        assert_eq!(listed.get("tables").and_then(Value::as_array).map(Vec::len), Some(0));
+        client.recv().await;
+
+        client.send(vec![("t", FT_OPEN.into()), ("ns", 3.into())], &[]);
+        assert_eq!(client.recv().await.0.frame_type(), FT_OPEN_ERR);
+        assert!(served.add("", Vec::new()).is_err());
+    });
+}
+
 /// More rows than a client has credit for.
 fn many() -> Vec<Row> {
     (0..40_000).map(|id| row(id, "n", 1.0, "x")).collect()

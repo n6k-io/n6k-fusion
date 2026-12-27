@@ -289,7 +289,7 @@ impl Connection {
         state.transaction.log.start(&self.served.events, &self.context);
         let facts = Arc::<Facts>::default();
         let mut entry = self.served.events.start(Kind::Statement, &self.context);
-        entry.note(|event| event.catalog = Some(catalog.clone()));
+        entry.note(|event| event.catalog = session.catalog());
         let logged = Logged { entry, facts: Arc::clone(&facts), transaction: Arc::clone(&state.transaction) };
         let statement = Statement {
             ns,

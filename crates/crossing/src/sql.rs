@@ -34,13 +34,13 @@ pub enum Planned {
 #[async_trait]
 pub trait Sql: Send + Sync {
     /// The one statement `sql` is, over the tables of `core`, and those it names, as `catalog.schema.name`. `gone` are the catalogs
-    /// that cannot be used, and why, and `default` is that of a name without one.
+    /// that cannot be used, and why, and `default` is that of a name without one, if there is one.
     async fn plan(
         &self,
         sql: &str,
         core: &Core,
         gone: &[(String, String)],
-        default: &str,
+        default: Option<&str>,
     ) -> Result<(Planned, Vec<String>), LinkError>;
 }
 
@@ -70,8 +70,8 @@ pub enum Decided {
 
 pub struct Asked {
     pub sql: String,
-    /// The database of the session it was asked on.
-    pub catalog: String,
+    /// The database of the session it was asked on, if that has one.
+    pub catalog: Option<String>,
     /// Of `QUERY`, rather than `EXEC`.
     pub gives_rows: bool,
     pub served: Arc<Served>,
@@ -120,7 +120,7 @@ fn wrong(message: impl Into<String>) -> LinkError {
 impl Asked {
     pub async fn run(self) {
         let mut entry = self.served.events.start(Kind::Statement, &self.scope.context);
-        entry.note(|event| event.catalog = Some(self.catalog.clone()));
+        entry.note(|event| event.catalog = self.catalog.clone());
         let mut told = Told { entry, facts: Facts::default(), log: TransactionLog::default() };
         told.log.start(&self.served.events, &self.scope.context);
         let done = AssertUnwindSafe(self.answer(&mut told)).catch_unwind().await.unwrap_or_else(|panic| {
@@ -146,7 +146,7 @@ impl Asked {
         read.try_grow(self.sql.len().saturating_mul(SQL_BYTES))?;
         let (open, gone) = self.served.bound(&self.scope.context);
         let core = Core::new(open);
-        let (planned, named) = self.planner.plan(&self.sql, &core, &gone, &self.catalog).await?;
+        let (planned, named) = self.planner.plan(&self.sql, &core, &gone, self.catalog.as_deref()).await?;
         let _ = told.facts.tables.set(named);
         match planned {
             Planned::Read(..) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),

@@ -123,15 +123,21 @@ impl InFlight {
     }
 }
 
-/// An `OPEN`ed `ns`: the database its catalog name named.
+/// An `OPEN`ed `ns`: the database its catalog name named, or of the name `""`, one that holds nothing.
 struct Session {
     name: String,
-    /// As served when `database` was bound from it.
-    source: Arc<ServedDatabase>,
+    /// As served when `database` was bound from it; `None` for the name `""`.
+    source: Option<Arc<ServedDatabase>>,
     /// For this connection's context.
     database: Arc<dyn Provider>,
     /// Why it is not there any more.
     gone: Option<String>,
+}
+
+impl Session {
+    fn catalog(&self) -> Option<String> {
+        self.source.is_some().then(|| self.name.clone())
+    }
 }
 
 impl Drop for Connection {
@@ -359,8 +365,9 @@ impl Connection {
     /// Takes up what is served now in place of each session's database, where that has been replaced or removed.
     fn refresh_sessions(&mut self) -> Result<(), String> {
         for session in self.sessions.values_mut() {
+            let Some(before) = &session.source else { continue };
             let now = self.served.entry(&session.name);
-            if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, &session.source)) {
+            if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, before)) {
                 continue;
             }
             let name = &session.name;
@@ -376,7 +383,7 @@ impl Connection {
                         warn_aside(format!("a client may no longer use {name}: {}", e.logged));
                         format!("{name}: {}", e.told)
                     })?;
-                    session.source = source;
+                    session.source = Some(source);
                     None
                 }
             };
