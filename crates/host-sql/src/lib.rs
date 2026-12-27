@@ -2,6 +2,7 @@
 //! would run it.
 
 mod functions;
+mod joins;
 mod local;
 mod metadata;
 mod plan;

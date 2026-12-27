@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, TableProvider};
-use datafusion::common::config::ConfigOptions;
+use datafusion::common::config::{ConfigOptions, Dialect};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchemaRef, TableReference};
 use datafusion::datasource::empty::EmptyTable;
@@ -17,6 +17,7 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, Projection, WriteOp};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::{DFParserBuilder, Statement};
+use datafusion::sql::sqlparser::ast;
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use datafusion_substrait::logical_plan::producer::{
@@ -26,13 +27,13 @@ use n6k_fusion_common::types::{Columns, to_substrait};
 use n6k_fusion_core::{Core, Lent};
 use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_crossing::sql::{Planned, Sql};
-use n6k_fusion_protocol::extension::{Verb, Write};
+use n6k_fusion_protocol::extension::Verb;
 use n6k_fusion_protocol::plan;
-use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, Table};
+use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, Table, Write};
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 
-use crate::{functions, metadata};
+use crate::{functions, joins, metadata};
 
 /// The schema a name without one is of.
 pub const SCHEMA: &str = "main";
@@ -49,9 +50,9 @@ impl Sql for Planner {
         gone: &[(String, String)],
         default: &str,
     ) -> Result<(Planned, Vec<String>), LinkError> {
-        let mut statements = statements(sql)?;
+        let mut statements = statements(sql, Dialect::DuckDB)?;
         match (statements.pop(), statements.is_empty()) {
-            (Some(statement), true) => plan(core, gone, Some(default), statement).await,
+            (Some(statement), true) => plan(core, gone, Some(default), statement, Dialect::DuckDB).await,
             (None, _) => Err(LinkError::invalid_input("there is no statement")),
             _ => Err(LinkError::invalid_input("this is more than one statement: send one statement at a time")),
         }
@@ -117,13 +118,14 @@ pub fn may_hold_a_secret(statement: &[Token]) -> Option<&'static str> {
         .map(|(said, _)| said)
 }
 
-/// An error for what the parser would take for something else, or whose error would quote a secret.
-fn refuse_unread(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
-    let read = tokens.iter().map(|of| &of.token).filter(|token| !matches!(token, Token::Whitespace(_)));
-    let read: Vec<Token> = read.cloned().collect();
+/// An error for what the parser would take for something else, or whose error would quote a secret. DuckDB's POSITIONAL
+/// JOIN is put as `OUTER APPLY`, which the parser reads and `joins` takes for it.
+fn refuse_unread(tokens: &mut [TokenWithSpan], dialect: Dialect) -> Result<(), LinkError> {
+    let read: Vec<usize> = (0..tokens.len()).filter(|&at| !matches!(tokens[at].token, Token::Whitespace(_))).collect();
     let refused = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
-    for statement in read.split(|token| *token == Token::SemiColon) {
-        if let Some(said) = may_hold_a_secret(statement) {
+    for at in read.split(|&at| tokens[at].token == Token::SemiColon).collect::<Vec<_>>() {
+        let statement: Vec<Token> = at.iter().map(|&at| tokens[at].token.clone()).collect();
+        if let Some(said) = may_hold_a_secret(&statement) {
             return refused(said);
         }
         // It would be read as an alias, and the join as one of every row with every other.
@@ -131,25 +133,35 @@ fn refuse_unread(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
             is_said(&statement[at..], &["POSITIONAL", "JOIN"], &[])
                 && !(at > 0 && is_said(&statement[at - 1..at], &["AS"], &[]))
         };
-        if (0..statement.len()).any(positional) {
-            return refused("POSITIONAL JOIN");
+        let positional: Vec<usize> = (0..statement.len()).filter(|&at| positional(at)).collect();
+        if dialect != Dialect::DuckDB {
+            match positional.is_empty() {
+                true => continue,
+                false => return refused("POSITIONAL JOIN"),
+            }
+        }
+        if (0..statement.len()).any(|at| is_said(&statement[at..], &["OUTER", "APPLY"], &[])) {
+            return refused("OUTER APPLY");
+        }
+        for first in positional {
+            tokens[at[first]].token = Token::make_keyword("OUTER");
+            tokens[at[first + 1]].token = Token::make_keyword("APPLY");
         }
     }
     Ok(())
 }
 
-/// The statements of `sql`, in the dialect they are planned in.
-pub fn statements(sql: &str) -> Result<Vec<Statement>, LinkError> {
+/// The statements of `sql`, to be planned in the same dialect.
+pub fn statements(sql: &str, dialect: Dialect) -> Result<Vec<Statement>, LinkError> {
     let options = ConfigOptions::default();
-    let named = options.sql_parser.dialect;
-    let dialect = dialect_from_str(named)
-        .ok_or_else(|| LinkError::invalid_input(format!("the SQL dialect {named} is not known")))?;
-    let tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize_with_location();
-    let tokens = tokens.map_err(|e| LinkError::invalid_input(e.to_string()))?;
+    let parsed = dialect_from_str(dialect)
+        .ok_or_else(|| LinkError::invalid_input(format!("the SQL dialect {dialect} is not known")))?;
+    let tokens = Tokenizer::new(parsed.as_ref(), sql).tokenize_with_location();
+    let mut tokens = tokens.map_err(|e| LinkError::invalid_input(e.to_string()))?;
     refuse_deep(&tokens)?;
-    refuse_unread(&tokens)?;
+    refuse_unread(&mut tokens, dialect)?;
     let mut parser = DFParserBuilder::new(tokens)
-        .with_dialect(dialect.as_ref())
+        .with_dialect(parsed.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit.get())
         .build()
         .map_err(failed)?;
@@ -158,7 +170,10 @@ pub fn statements(sql: &str) -> Result<Vec<Statement>, LinkError> {
 
 pub fn failed(error: DataFusionError) -> LinkError {
     match error.find_root() {
-        DataFusionError::NotImplemented(why) => LinkError::not_implemented(why.clone()),
+        // Without the plan it may quote.
+        DataFusionError::NotImplemented(why) => {
+            LinkError::not_implemented(why.split_once(" { ").map_or(&**why, |(what, _)| what))
+        }
         _ => LinkError::invalid_input(error.strip_backtrace()),
     }
 }
@@ -186,8 +201,10 @@ pub async fn plan(
     gone: &[(String, String)],
     default: Option<&str>,
     mut statement: Statement,
+    dialect: Dialect,
 ) -> Result<(Planned, Vec<String>), LinkError> {
     let mut tables = core.tables();
+    let is_positional = joins::rewrite(&mut statement, dialect)?;
     let lent = metadata::rewrite(&mut statement, &metadata::Shown { core, tables: &tables, gone, default })?;
     tables.extend(lent.iter().map(Lent::table));
     let tables = &tables[..];
@@ -197,12 +214,21 @@ pub async fn plan(
     let options = state.config_mut().options_mut();
     options.catalog.default_catalog = default.unwrap_or_default().to_owned();
     options.catalog.default_schema = SCHEMA.to_owned();
+    options.sql_parser.dialect = dialect;
+    if dialect == Dialect::DuckDB {
+        options.sql_parser.default_null_ordering = "nulls_last".to_owned();
+    }
+    if is_positional {
+        options.sql_parser.enable_subquery_sort_elimination = false;
+        state.register_relation_planner(Arc::new(joins::Positional)).map_err(failed)?;
+    }
     let mut named = Vec::new();
     let mut catalogs: HashMap<String, Arc<MemoryCatalogProvider>> = HashMap::new();
-    for reference in state.resolve_table_references(&statement).map_err(failed)? {
+    let references = state.resolve_table_references(&statement).map_err(failed)?;
+    for reference in &references {
         let resolved = reference.clone().resolve(default.unwrap_or_default(), SCHEMA);
         let (catalog, schema, name) = (&*resolved.catalog, &*resolved.schema, &*resolved.table);
-        let table = found(tables, gone, (catalog, schema, name), &reference)?;
+        let table = found(tables, gone, (catalog, schema, name), reference)?;
         if !lent.iter().any(|lent| lent.is(&[catalog.to_owned()])) {
             named.push(format!("{catalog}.{schema}.{name}"));
         }
@@ -223,7 +249,12 @@ pub async fn plan(
     if !lent.is_empty() && !named.is_empty() {
         return Err(LinkError::not_implemented("n6k-fusion does not serve metadata and tables in one statement"));
     }
-    let planned = state.statement_to_plan(statement).await.map_err(failed)?;
+    if let ([written], true) = (&references[..], is_of_defaults(&statement)) {
+        let write = write_of(tables, default.unwrap_or_default(), written)?.1;
+        let change = Change { write, declared: Vec::new(), source: None, continues: false, more: false };
+        return Ok((Planned::Write(Box::new(change)), named));
+    }
+    let planned = state.statement_to_plan(statement).await.and_then(joins::without_using).map_err(failed)?;
     let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
     let default = default.unwrap_or_default();
     let planned = match planned {
@@ -275,14 +306,21 @@ fn served_as(read: &mut ReadRel, tables: &[Table], default: &str) {
     read.base_schema = Some(NamedStruct { names, r#struct: Some(Struct { types, nullability, ..Struct::default() }) });
 }
 
-fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatement) -> Result<Change, LinkError> {
-    let whole = dml.table_name.clone().resolve(default, SCHEMA);
+/// Whether it is `INSERT INTO <table> DEFAULT VALUES` and says nothing else.
+fn is_of_defaults(statement: &Statement) -> bool {
+    let Statement::Statement(statement) = statement else { return false };
+    match &**statement {
+        ast::Statement::Insert(insert) => insert.to_string() == format!("INSERT INTO {} DEFAULT VALUES", insert.table),
+        _ => false,
+    }
+}
+
+/// The table `named` is, and an INSERT into it that sets no column.
+fn write_of<'a>(tables: &'a [Table], default: &str, named: &TableReference) -> Result<(&'a Table, Write), LinkError> {
+    let whole = named.clone().resolve(default, SCHEMA);
     let (catalog, schema, name) = (&*whole.catalog, &*whole.schema, &*whole.table);
-    let found = tables
-        .iter()
-        .find(|table| table.catalog.as_deref() == Some(catalog) && table.schema == schema && table.name == name);
-    let table = found.ok_or_else(|| LinkError::refused(format!("the table {}", dml.table_name)))?;
-    let mut write = Write {
+    let table = found(tables, &[], (catalog, schema, name), named)?;
+    let write = Write {
         catalog: Some(catalog.to_owned()),
         schema: schema.to_owned(),
         table: name.to_owned(),
@@ -298,6 +336,11 @@ fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatemen
         returning_types: Vec::new(),
         actions: Vec::new(),
     };
+    Ok((table, write))
+}
+
+fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatement) -> Result<Change, LinkError> {
+    let (table, mut write) = write_of(tables, default, &dml.table_name)?;
     let input = Arc::unwrap_or_clone(dml.input);
     let mut producer = DefaultSubstraitProducer::new(state);
     let mut source = None;

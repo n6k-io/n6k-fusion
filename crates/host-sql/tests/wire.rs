@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::arrow::array::{Array, Int64Array};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::display::array_value_to_string;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::event::{Events, Kind, Outcome};
@@ -152,8 +154,25 @@ fn what_is_not_served_is_refused() {
         let served = serving([("db", granted(&memory, everything()).await)]);
         let mut client = joined(&served, &["db"]).await;
         for (sql, says) in [
-            ("SELECT * FROM (SELECT id FROM items) POSITIONAL JOIN (SELECT id FROM items)", "POSITIONAL JOIN"),
-            ("SELECT * FROM items positional /* a */ join items b", "POSITIONAL JOIN"),
+            ("SELECT * FROM items positional /* a */ join items b", "ORDER BY"),
+            ("SELECT * FROM (SELECT id FROM items ORDER BY id) a POSITIONAL JOIN items b", "ORDER BY"),
+            (
+                "SELECT * FROM (SELECT id FROM items ORDER BY id) a POSITIONAL JOIN
+                 ((SELECT 1 AS x) b FULL JOIN (SELECT 2 AS y) c ON b.x = c.y)",
+                "ORDER BY",
+            ),
+            ("SELECT * FROM items a JOIN items b ON a.id = b.id POSITIONAL JOIN (SELECT 1 AS x) c", "ORDER BY"),
+            (
+                "SELECT * FROM (SELECT id FROM items ORDER BY id) a
+                 POSITIONAL JOIN LATERAL (SELECT name FROM items ORDER BY id) b",
+                "LATERAL",
+            ),
+            ("SELECT * FROM items a OUTER APPLY (SELECT 1) b", "OUTER APPLY"),
+            ("FROM items", "FROM without a SELECT"),
+            ("SELECT id FROM (FROM items)", "FROM without a SELECT"),
+            ("SELECT id ^ 2 FROM items", "power(a, b)"),
+            ("SELECT id | 1 & 2 FROM items", "parentheses"),
+            ("INSERT INTO items DEFAULT VALUES RETURNING id", ""),
             ("ATTACH 'n6k://elsewhere' AS up (TYPE n6k)", "ATTACH"),
             ("ATTACH IF NOT EXISTS 'n6k://elsewhere' AS up (TYPE n6k)", "ATTACH"),
             ("DETACH up", "DETACH"),
@@ -180,6 +199,157 @@ fn what_is_not_served_is_refused() {
         // It is an alias if it is said to be one.
         let named = "SELECT positional.id FROM items AS positional JOIN items b ON positional.id = b.id";
         assert_eq!(query(&mut client, named).await.iter().map(|rows| rows.num_rows()).sum::<usize>(), 3);
+    });
+}
+
+/// Its rows, each as its values joined by `|`, and before them the columns' names.
+async fn told(client: &mut Client, sql: &str) -> Vec<String> {
+    let batches = query(client, sql).await;
+    let schema = batches.first().expect("a batch of no rows at the least").schema();
+    let names = schema.fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>().join("|");
+    let text = |batch: &RecordBatch, i| {
+        let value = |column: &Arc<dyn Array>| match column.is_null(i) || *column.data_type() == DataType::Null {
+            true => "NULL".to_owned(),
+            false => array_value_to_string(column, i).unwrap(),
+        };
+        batch.columns().iter().map(value).collect::<Vec<_>>().join("|")
+    };
+    let rows = batches.iter().flat_map(|batch| (0..batch.num_rows()).map(move |i| text(batch, i)));
+    std::iter::once(names).chain(rows).collect()
+}
+
+fn with_nulls() -> Vec<Row> {
+    let mut rows = three();
+    rows.push((4, None, None, None));
+    rows
+}
+
+#[test]
+fn positional_joins_pair_rows_by_their_order() {
+    run(async {
+        let served = serving([("db", holding(&with_nulls()))]);
+        let mut client = joined(&served, &["db"]).await;
+        let ids = "(SELECT id FROM items ORDER BY id DESC) a";
+        for (sql, expected) in [
+            // As `ui` joins the fields of a chart.
+            (
+                r#"SELECT * FROM (SELECT "x" FROM (SELECT name FROM items ORDER BY id) AS _r("x")) POSITIONAL JOIN (SELECT "y" FROM (SELECT price FROM items ORDER BY id DESC) AS _r("y"))"#
+                    .to_owned(),
+                &["x|y", "a|NULL", "b|3.0", "c|2.0", "NULL|1.0"][..],
+            ),
+            (
+                format!("SELECT * FROM {ids} POSITIONAL JOIN (SELECT name FROM items WHERE id < 3 ORDER BY id) b"),
+                &["id|name", "4|a", "3|b", "2|NULL", "1|NULL"],
+            ),
+            (
+                format!("SELECT * FROM (SELECT name FROM items WHERE id < 3 ORDER BY id) b POSITIONAL JOIN {ids}"),
+                &["name|id", "a|4", "b|3", "NULL|2", "NULL|1"],
+            ),
+            (
+                format!(
+                    "SELECT * FROM (SELECT 7 AS one) o POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY id LIMIT 2) c
+                     POSITIONAL JOIN {ids}"
+                ),
+                &["one|n|id", "7|1|4", "NULL|2|3", "NULL|NULL|2", "NULL|NULL|1"],
+            ),
+            (
+                "SELECT * FROM (SELECT count(*) AS n FROM items) a POSITIONAL JOIN (SELECT max(id) AS m FROM items) b"
+                    .to_owned(),
+                &["n|m", "4|4"],
+            ),
+            (
+                format!("SELECT a.id, b.id FROM {ids} POSITIONAL JOIN (SELECT id FROM items ORDER BY id) b WHERE a.id > 1"),
+                &["id|id", "4|1", "3|2", "2|3"],
+            ),
+            // NULLs are last, whichever way.
+            (
+                format!("SELECT * FROM {ids} POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY price DESC) b"),
+                &["id|n", "4|3", "3|2", "2|1", "1|4"],
+            ),
+            (
+                format!("SELECT * FROM {ids} POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY id LIMIT 2 OFFSET 1) b"),
+                &["id|n", "4|2", "3|3", "2|NULL", "1|NULL"],
+            ),
+            (
+                format!(
+                    "SELECT * FROM {ids} POSITIONAL JOIN
+                     (SELECT n FROM (SELECT id AS n FROM items ORDER BY id DESC LIMIT 3) WHERE n <> 3) b"
+                ),
+                &["id|n", "4|4", "3|2", "2|NULL", "1|NULL"],
+            ),
+            (
+                format!(
+                    "WITH l AS (SELECT name FROM items ORDER BY id)
+                     SELECT id, name, price FROM {ids} POSITIONAL JOIN l JOIN (SELECT id AS i, price FROM items) p ON p.i = id
+                     ORDER BY id"
+                ),
+                &["id|name|price", "1|NULL|1.0", "2|c|2.0", "3|b|3.0", "4|a|NULL"],
+            ),
+            (
+                format!("SELECT * FROM ({ids} POSITIONAL JOIN (SELECT id AS n FROM items ORDER BY id) b) WHERE n = 2"),
+                &["id|n", "3|2"],
+            ),
+        ] {
+            assert_eq!(told(&mut client, &sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn positional_joins_reach_several_catalogs() {
+    run(async {
+        let served = serving([("a", holding(&three())), ("b", holding(&[row(9, "z", 1.0, "x")]))]);
+        let mut client = joined(&served, &["a", "b"]).await;
+        let sql = "SELECT a.id, n FROM (SELECT id FROM a.main.items ORDER BY id) a
+                   POSITIONAL JOIN (SELECT id AS n FROM b.main.items ORDER BY id) b";
+        assert_eq!(told(&mut client, sql).await, ["id|n", "1|9", "2|NULL", "3|NULL"]);
+    });
+}
+
+#[test]
+fn what_duckdb_writes_is_read_as_it_reads_it() {
+    run(async {
+        let served = serving([("db", holding(&with_nulls()))]);
+        let mut client = joined(&served, &["db"]).await;
+        let few = "(SELECT id FROM items WHERE id > 2)";
+        for (sql, expected) in [
+            (
+                format!("SELECT id, name FROM items a SEMI JOIN {few} b ON a.id = b.id ORDER BY id"),
+                &["id|name", "3|c", "4|NULL"][..],
+            ),
+            (format!("SELECT id FROM items SEMI JOIN {few} b USING (id) ORDER BY id"), &["id", "3", "4"]),
+            (format!("SELECT id FROM items a ANTI JOIN {few} b ON a.id = b.id ORDER BY id"), &["id", "1", "2"]),
+            (format!("SELECT id FROM items ANTI JOIN {few} b USING (id) ORDER BY id"), &["id", "1", "2"]),
+            ("SELECT NULL AS n".to_owned(), &["n", "NULL"]),
+            ("SELECT NULL AS n, id FROM items WHERE id = 1".to_owned(), &["n|id", "NULL|1"]),
+            ("SELECT id FROM items WHERE id = 1 UNION ALL SELECT NULL ORDER BY id".to_owned(), &["id", "1", "NULL"]),
+            ("SELECT coalesce(NULL, id) AS i FROM items WHERE id = 1".to_owned(), &["i", "1"]),
+            ("SELECT id FROM items ORDER BY price DESC LIMIT 1".to_owned(), &["id", "3"]),
+            ("FROM items SELECT id ORDER BY id LIMIT 1".to_owned(), &["id", "1"]),
+        ] {
+            assert_eq!(told(&mut client, &sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn a_row_of_defaults_is_inserted() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, everything()).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        ask(&mut client, (1, 1), OP_EXEC, "INSERT INTO items DEFAULT VALUES");
+        assert_eq!(answer(&mut client, (1, 1)).await.unwrap().1.int("rowcount"), Some(1));
+        assert_eq!(memory.stored()[0], (0, None, None, None));
+        refused(&mut client, OP_EXEC, "INSERT INTO nope DEFAULT VALUES").await;
+
+        let memory = Arc::new(Memory::new(&three()));
+        let only_read = vec![GrantSpec::everything("select", None)];
+        let served = serving([("db", granted(&memory, only_read).await)]);
+        let mut client = joined(&served, &["db"]).await;
+        let (kind, message) = refused(&mut client, OP_EXEC, "INSERT INTO items DEFAULT VALUES").await;
+        assert_eq!(kind, "PermissionException", "{message}");
+        assert_eq!(memory.stored(), three());
     });
 }
 
@@ -228,6 +398,18 @@ fn survives_a_long_chain_of_casts() {
 #[test]
 fn survives_a_long_join() {
     run(survives(&format!("SELECT 1 FROM items{}", " CROSS JOIN items".repeat(2_000))));
+}
+
+#[test]
+fn survives_a_long_positional_join() {
+    run(survives(&format!("SELECT 1 FROM (SELECT 1 AS a) t{}", " POSITIONAL JOIN (SELECT 1 AS a) t".repeat(2_000))));
+}
+
+/// As many as are not refused for their number.
+#[test]
+fn survives_positional_joins_of_joins() {
+    let two = " POSITIONAL JOIN (SELECT 1) CROSS JOIN (SELECT 1)";
+    run(survives(&format!("SELECT 1 FROM (SELECT 1){}", two.repeat(60))));
 }
 
 #[test]

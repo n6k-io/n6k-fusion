@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow::array::{ArrayRef, AsArray};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, FieldRef, Float64Type};
 use datafusion::common::ScalarValue;
 use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     self, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
@@ -55,6 +58,59 @@ struct Call {
 fn call(from: &Type, to: &Type, expr: Expr) -> Expr {
     let made = Call { from: from.clone(), to: to.clone(), signature: Signature::any(1, Volatility::Immutable) };
     ScalarUDF::new_from_impl(made).call(vec![expr])
+}
+
+/// `expr`, of type `from`, to be cast to `to`: rounded first where Arrow's cast would cut a fraction off.
+pub fn rounded(expr: Expr, from: &Type, to: &Type) -> Transformed<Expr> {
+    let of = match (from, to) {
+        (Type::Float(_), Type::Int(_)) => from.clone(),
+        (Type::Decimal(size), Type::Int(_)) if size.scale() > 0 => {
+            Type::Decimal(Decimal::new(size.precision(), 0).expect("it is no larger"))
+        }
+        _ => return Transformed::no(expr),
+    };
+    if is_rounded(&expr) {
+        return Transformed::no(expr);
+    }
+    let round = Round { of, signature: Signature::any(1, Volatility::Immutable) };
+    Transformed::yes(ScalarUDF::new_from_impl(round).call(vec![expr]))
+}
+
+pub fn is_rounded(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(of) if of.func.inner().downcast_ref::<Round>().is_some())
+}
+
+/// To a whole number, as DuckDB's casts do: the half of a float to the even one, of a decimal away from zero.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Round {
+    of: Type,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Round {
+    fn name(&self) -> &str {
+        "n6k_round"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(self.of.storage())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let values = ColumnarValue::values_to_arrays(&args.args)?.remove(0);
+        let made: ArrayRef = if values.data_type().is_floating() {
+            let wide = cast(&values, &DataType::Float64)?;
+            let whole = wide.as_primitive::<Float64Type>().unary::<_, Float64Type>(f64::round_ties_even);
+            cast(&whole, values.data_type())?
+        } else {
+            cast(&values, &self.of.storage())?
+        };
+        Ok(ColumnarValue::Array(made))
+    }
 }
 
 /// What `expr` casts, from and to which type, if it is a call of `Cast`.

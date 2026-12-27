@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::config::Dialect;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast;
 use futures::{FutureExt, TryStreamExt};
@@ -113,7 +114,7 @@ impl Local {
     /// COMMIT and ROLLBACK end the transaction there, and the first error stops the rest and aborts the transaction.
     pub async fn run(&self, sql: &str) -> Script {
         let mut script = Script { ran: Vec::new(), error: None };
-        let statements = match plan::statements(sql) {
+        let statements = match plan::statements(sql, Dialect::Generic) {
             Ok(statements) => statements,
             Err(error) => {
                 self.abort(&error).await;
@@ -256,7 +257,7 @@ impl Local {
             _ => None,
         };
         self.core.serve(open);
-        let (planned, named) = plan::plan(&self.core, &gone, default.as_deref(), statement).await?;
+        let (planned, named) = plan::plan(&self.core, &gone, default.as_deref(), statement, Dialect::Generic).await?;
         match (&planned, writes) {
             (Planned::Read(..), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
             (Planned::Write(_), Some(false)) => Err(LinkError::invalid_input("this writes: run it with execute")),
@@ -333,7 +334,7 @@ pub struct Script {
 }
 
 fn one(sql: &str) -> Result<Statement, LinkError> {
-    let mut statements = plan::statements(sql)?;
+    let mut statements = plan::statements(sql, Dialect::Generic)?;
     match statements.len() {
         1 => Ok(statements.remove(0)),
         0 => Err(LinkError::invalid_input("there is no statement")),

@@ -129,6 +129,8 @@ type Each<'a> = dyn FnMut(&mut Rel) -> Result<bool, Error> + 'a;
 
 struct Walk<'a, N> {
     declared: HashMap<u32, String>,
+    /// The type DataFusion gives a NULL, which it names only where it is declared.
+    null: Option<u32>,
     uses: Uses,
     table: N,
     each: Option<&'a mut Each<'a>>,
@@ -154,12 +156,16 @@ fn plain(of: &str, advanced: Option<&AdvancedExtension>) -> Result<(), Error> {
 
 impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
     fn new(declared: &[Declared], table: N) -> Self {
+        let null = declared.iter().find_map(|declared| match declared.mapping_type.as_ref()? {
+            MappingType::ExtensionType(of) if of.name == "null" => Some(of.type_anchor),
+            _ => None,
+        });
         let declared = declared.iter().filter_map(|declared| match declared.mapping_type.as_ref()? {
             MappingType::ExtensionFunction(function) => Some((function.function_anchor, function.name.clone())),
             _ => None,
         });
         let declared = declared.collect();
-        Self { declared, uses: Uses::default(), table, each: None, depth: 0, ctes: Vec::new() }
+        Self { declared, null, uses: Uses::default(), table, each: None, depth: 0, ctes: Vec::new() }
     }
 
     fn common(&mut self, of: &str, common: Option<&RelCommon>, own: Option<&AdvancedExtension>) -> Result<(), Error> {
@@ -289,8 +295,8 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
             Some(ReadType::NamedTable(table)) => plain("read", table.advanced_extension.as_ref())?,
             Some(ReadType::VirtualTable(table)) => {
                 table.expressions.iter_mut().try_for_each(|row| self.each(&mut row.fields))?;
-                for row in &table.values {
-                    row.fields.iter().try_for_each(|value| self.literal(value))?;
+                for row in &mut table.values {
+                    row.fields.iter_mut().try_for_each(|value| self.literal(value))?;
                 }
             }
             Some(ReadType::LocalFiles(_)) => return Err(Error::refused("a localFiles relation")),
@@ -439,7 +445,8 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
                 list.options.iter_mut().try_for_each(|record| self.each(&mut record.fields))
             }
             Some(RexType::Cast(cast)) => {
-                if let Some(to) = &cast.r#type {
+                if let Some(to) = &mut cast.r#type {
+                    self.name_null(to);
                     once(&mut self.uses.types, bare(to));
                 }
                 self.boxed(cast.input.as_mut())
@@ -476,7 +483,7 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
     fn switch(&mut self, switch: &mut SwitchExpression) -> Result<(), Error> {
         self.boxed(switch.r#match.as_mut())?;
         for clause in &mut switch.ifs {
-            if let Some(value) = &clause.r#if {
+            if let Some(value) = &mut clause.r#if {
                 self.literal(value)?;
             }
             self.maybe(clause.then.as_mut())?;
@@ -484,9 +491,19 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
         self.boxed(switch.r#else.as_mut())
     }
 
+    fn name_null(&self, of: &mut Type) {
+        if let Some(Kind::UserDefined(named)) = &mut of.kind
+            && named.type_parameters.is_empty()
+            && Some(named.type_reference) == self.null
+        {
+            let name = r#type::parameter::Parameter::String("NULL".to_owned());
+            named.type_parameters = vec![r#type::Parameter { parameter: Some(name) }];
+        }
+    }
+
     #[expect(deprecated)]
-    fn literal(&mut self, literal: &Literal) -> Result<(), Error> {
-        let kind = match literal.literal_type.as_ref() {
+    fn literal(&mut self, literal: &mut Literal) -> Result<(), Error> {
+        let kind = match literal.literal_type.as_mut() {
             Some(LiteralType::Boolean(_)) => Kind::Bool(r#type::Boolean::default()),
             Some(LiteralType::I8(_)) => {
                 Kind::I8(r#type::I8 { type_variation_reference: varied(literal), ..Default::default() })
@@ -530,15 +547,16 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
             }
             Some(LiteralType::Uuid(_)) => Kind::Uuid(r#type::Uuid::default()),
             Some(LiteralType::Null(of)) => {
+                self.name_null(of);
                 once(&mut self.uses.types, bare(of));
                 return Ok(());
             }
             Some(LiteralType::EmptyList(of)) => Kind::List(Box::new(of.clone())),
             Some(LiteralType::EmptyMap(of)) => Kind::Map(Box::new(of.clone())),
-            Some(LiteralType::List(of)) => return of.values.iter().try_for_each(|value| self.literal(value)),
-            Some(LiteralType::Struct(of)) => return of.fields.iter().try_for_each(|value| self.literal(value)),
+            Some(LiteralType::List(of)) => return of.values.iter_mut().try_for_each(|value| self.literal(value)),
+            Some(LiteralType::Struct(of)) => return of.fields.iter_mut().try_for_each(|value| self.literal(value)),
             Some(LiteralType::Map(of)) => {
-                let pairs = of.key_values.iter().flat_map(|pair| [&pair.key, &pair.value]);
+                let pairs = of.key_values.iter_mut().flat_map(|pair| [&mut pair.key, &mut pair.value]);
                 return pairs.flatten().try_for_each(|value| self.literal(value));
             }
             Some(LiteralType::UserDefined(_)) => return Err(Error::refused("a user-defined constant")),
@@ -744,5 +762,32 @@ mod tests {
         assert_eq!((found.functions, found.types.len()), (vec!["equal".to_owned()], 1));
         let refused = walk_write(&mut write(scalar(table(&["main", "u"]))), &declared).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::Permission);
+    }
+
+    #[test]
+    fn a_null_is_named_and_no_other_type_is() {
+        let mut given: Plan = serde_json::from_value(json!({
+            "extensions": [
+                { "extensionType": { "typeAnchor": 1, "name": "fp16" } },
+                { "extensionType": { "typeAnchor": 2, "name": "null" } },
+            ],
+            "relations": [{ "root": { "names": [], "input": { "project": {
+                "input": table(&["main", "t"]),
+                "expressions": [
+                    { "literal": { "null": { "userDefined": { "typeReference": 1 } } } },
+                    { "literal": { "null": { "userDefined": { "typeReference": 2 } } } },
+                    { "cast": {
+                        "type": { "userDefined": { "typeReference": 2 } }, "input": { "literal": { "i64": "1" } }
+                    } },
+                ],
+            } } } }],
+        }))
+        .unwrap();
+        let types = walk(&mut given, |_| {}).unwrap().types;
+        let names = types.iter().filter_map(|of| match &of.kind {
+            Some(Kind::UserDefined(of)) => Some((of.type_reference, of.type_parameters.len())),
+            _ => None,
+        });
+        assert_eq!(names.collect::<Vec<_>>(), [(1, 0), (2, 1)]);
     }
 }

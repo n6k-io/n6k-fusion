@@ -16,7 +16,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Ope
 use n6k_fusion_common::functions::{WINDOWS, has_substrait, listed};
 use n6k_fusion_common::typing::options::bare;
 
-use crate::types::{InExpr, Type, cast_call};
+use crate::types::{InExpr, Type, cast_call, is_rounded};
 
 /// These tell of the server.
 const BLOCKED: [&str; 3] = ["input_file_name", "file_row_index", "version"];
@@ -181,7 +181,7 @@ struct Undeclared<'a, F> {
 impl<F: Fn(&str, &[Type]) -> bool> Undeclared<'_, F> {
     /// The call `expr` is, if `has` does not know it.
     fn call(&self, expr: &Expr) -> Result<Option<String>> {
-        if cast_call(expr).is_some() {
+        if cast_call(expr).is_some() || is_rounded(expr) {
             return Ok(None);
         }
         let (name, args): (&str, Vec<&Expr>) = match expr {

@@ -11,6 +11,8 @@ use mysql_async::{Conn, Opts};
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::types::{Type, to_substrait};
 use n6k_fusion_core::Core;
+use n6k_fusion_crossing::sql::{Planned, Sql as _};
+use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::provider::{self, ErrorKind, GrantSpec, Provider as _};
 use n6k_fusion_protocol::substrait::proto::Plan;
 use n6k_fusion_provider_mysql::MySqlProvider;
@@ -318,5 +320,24 @@ fn unsafe_functions_do_not_run_in_it() {
             let error = read(&*made.served, refused).await.unwrap_err();
             assert_eq!(error.kind, ErrorKind::NotImplemented, "{name}: {error}");
         }
+    });
+}
+
+/// It has no FULL JOIN: the sides are read from it, and joined here.
+#[test]
+fn positional_joins_pair_rows_by_their_order() {
+    run(async {
+        let held = [row(1, "a", 3.0, "x"), row(2, "b", 2.0, "y"), row(3, "c", 1.0, "x")];
+        let made = <InMySql as Provider>::make(&held).await;
+        assert_eq!(made.served.set_grants(everything()).await.unwrap(), []);
+        let core = Core::new(vec![("d".to_owned(), Provider::provider(&made))]);
+        let sql = "SELECT * FROM (SELECT id FROM items ORDER BY price) a
+                   POSITIONAL JOIN (SELECT name FROM items ORDER BY id LIMIT 2) b";
+        let planned = Planner.plan(sql, &core, &[], "d").await.map_err(|e| e.message).unwrap().0;
+        let Planned::Read(plan, _) = planned else { panic!("a read") };
+        let mut transaction = core.begin(true).await.unwrap();
+        let batches: Vec<_> = transaction.read(*plan).await.unwrap().batches.try_collect().await.unwrap();
+        assert_eq!(texts(&batches), [["3", "a"], ["2", "b"], ["1", ""]]);
+        transaction.rollback().await;
     });
 }

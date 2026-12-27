@@ -12,6 +12,7 @@ use datafusion::arrow::array::{ListArray, new_null_array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::TableReference;
+use datafusion::common::config::Dialect;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
     self, DescribeAlias, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Select,
@@ -76,7 +77,7 @@ pub fn rewrite(statement: &mut Statement, shown: &Shown) -> Result<Vec<Lent>, Li
             ..
         } => {
             let lent = shown.lend(&described(shown.table(table_name)?)?)?;
-            *statement = statements(&format!("SELECT * FROM {}", name_of(&lent)))?.remove(0);
+            *statement = statements(&format!("SELECT * FROM {}", name_of(&lent)), Dialect::Generic)?.remove(0);
             Ok(vec![lent])
         }
         ast::Statement::Explain { describe_alias: DescribeAlias::Describe | DescribeAlias::Desc, .. } => {
