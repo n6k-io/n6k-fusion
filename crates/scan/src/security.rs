@@ -4,15 +4,20 @@
 use datafusion::arrow::datatypes::Field;
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
+use datafusion::logical_expr::{Cast, Expr, Extension, LogicalPlan, TryCast};
 
 use datafusion::error::Result;
 
 use crate::calls::{allows, undeclared};
 use crate::error::{Error, external};
 use crate::fence::Fence;
+use crate::series::Series;
 use crate::single::AtMostOne;
 use crate::types::Type;
+
+fn is_ours(node: &Extension) -> bool {
+    AtMostOne::of(node).is_some() || Fence::of(node).is_some() || Series::of(node).is_some()
+}
 
 /// Only plain relational nodes, scanning only the tables, as `(schema, table)`, the reader has `named`.
 pub fn check_logical(plan: &LogicalPlan, named: &[(String, String)]) -> Result<()> {
@@ -38,7 +43,7 @@ pub fn check_logical(plan: &LogicalPlan, named: &[(String, String)]) -> Result<(
             | LogicalPlan::Values(_)
             | LogicalPlan::Distinct(_)
             | LogicalPlan::Unnest(_) => None,
-            LogicalPlan::Extension(node) if AtMostOne::of(node).is_some() || Fence::of(node).is_some() => None,
+            LogicalPlan::Extension(node) if is_ours(node) => None,
             other => Some(format!("a {} node", other.display())),
         };
         match problem {

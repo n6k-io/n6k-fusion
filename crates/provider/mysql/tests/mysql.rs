@@ -341,3 +341,48 @@ fn positional_joins_pair_rows_by_their_order() {
         transaction.rollback().await;
     });
 }
+
+#[test]
+fn sql_answers_as_duckdb_does() {
+    run(async {
+        let held = [row(1, "ann", 1.5, "x"), (2, Some("Bob".into()), None, Some("y".into())), row(3, "cy", 4.0, "x")];
+        let made = <InMySql as Provider>::make(&held).await;
+        assert_eq!(made.served.set_grants(everything()).await.unwrap(), []);
+        let core = Core::new(vec![("d".to_owned(), Provider::provider(&made))]);
+        let mut wrong = Vec::new();
+        for (sql, expected) in [
+            ("SELECT median(id), median(price) FROM items", "2.0|2.75"),
+            ("SELECT stddev(id), stddev_pop(price) FROM items", "1.0|1.25"),
+            ("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) FROM items", "2.75"),
+            ("SELECT least(price, id), greatest(id, 2) FROM items ORDER BY id", "1.0|2,2.0|2,3.0|3"),
+            ("SELECT DISTINCT date_trunc('month', DATE '2024-02-29') FROM items", "2024-02-01T00:00:00"),
+            ("SELECT id FROM items WHERE name ILIKE 'bO%'", "2"),
+            ("SELECT id FROM items WHERE name LIKE 'b%'", ""),
+            ("SELECT id FROM items WHERE name NOT ILIKE 'A%' ORDER BY id", "2,3"),
+            ("SELECT id / 2 FROM items ORDER BY id", "0.5,1.0,1.5"),
+            ("SELECT id, id FROM items ORDER BY id LIMIT 1", "1|1"),
+            (
+                "SELECT id, name, m FROM items FULL JOIN (SELECT id + 2 AS id, cat AS m FROM items) b USING (id) ORDER BY id",
+                "1|ann|,2|Bob|,3|cy|x,4||y,5||x",
+            ),
+            (
+                "SELECT n, name FROM (SELECT unnest(generate_series(2, (SELECT max(id) FROM items))) AS n) s \
+              JOIN items ON items.id = s.n ORDER BY n",
+                "2|Bob,3|cy",
+            ),
+        ] {
+            let planned = Planner.plan(sql, &core, &[], "d").await.map_err(|e| e.message).unwrap().0;
+            let Planned::Read(plan, _) = planned else { panic!("a read") };
+            let mut transaction = core.begin(true).await.unwrap();
+            let read = async { transaction.read(*plan).await?.batches.try_collect::<Vec<_>>().await };
+            let given = read
+                .await
+                .map(|batches| texts(&batches).into_iter().map(|row| row.join("|")).collect::<Vec<_>>().join(","));
+            transaction.rollback().await;
+            if given.as_deref().ok() != Some(expected) {
+                wrong.push(format!("{sql}: {given:?}, not {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}

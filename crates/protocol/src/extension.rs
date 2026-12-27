@@ -117,6 +117,21 @@ impl Relation for DistinctOn {
     const NAME: &str = "DistinctOn";
 }
 
+pub const SERIES: &str = "type.googleapis.com/crossing.Series";
+
+/// Each row of its input once for each whole number from the one in its column `at` to the one in its last column, which
+/// it does not give: the number is in place of the first. None of the wire's: only fusion writes and runs one.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct Series {
+    pub at: usize,
+    /// Whether the last number is given too.
+    pub inclusive: bool,
+}
+
+impl Relation for Series {
+    const NAME: &str = "Series";
+}
+
 /// Which reading a relation means, where engines read it differently (IMPLEMENTING.md, Function options).
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]

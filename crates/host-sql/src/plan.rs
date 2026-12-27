@@ -12,7 +12,7 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchemaRef, TableReference};
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::error::DataFusionError;
-use datafusion::execution::SessionState;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, Projection, WriteOp};
 use datafusion::prelude::SessionContext;
@@ -33,7 +33,8 @@ use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, 
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 
-use crate::{functions, joins, metadata};
+use crate::names::Hidden;
+use crate::{arithmetic, functions, joins, metadata, names, using};
 
 /// The schema a name without one is of.
 pub const SCHEMA: &str = "main";
@@ -208,7 +209,9 @@ pub async fn plan(
     let lent = metadata::rewrite(&mut statement, &metadata::Shown { core, tables: &tables, gone, default })?;
     tables.extend(lent.iter().map(Lent::table));
     let tables = &tables[..];
-    let context = SessionContext::new();
+    let writing =
+        SessionStateBuilder::new().with_default_features().with_serializer_registry(Arc::new(arithmetic::Writer));
+    let context = SessionContext::new_with_state(writing.build());
     let mut state = context.state();
     functions::register(&mut state).map_err(failed)?;
     let options = state.config_mut().options_mut();
@@ -254,7 +257,12 @@ pub async fn plan(
         let change = Change { write, declared: Vec::new(), source: None, continues: false, more: false };
         return Ok((Planned::Write(Box::new(change)), named));
     }
-    let planned = state.statement_to_plan(statement).await.and_then(joins::without_using).map_err(failed)?;
+    using::rewrite(&mut statement, &state)?;
+    let hidden = names::hide(&mut statement);
+    let mut planned = state.statement_to_plan(statement).await.map_err(failed)?;
+    if dialect == Dialect::DuckDB {
+        planned = arithmetic::divided(planned).map_err(failed)?;
+    }
     let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
     let default = default.unwrap_or_default();
     let planned = match planned {
@@ -266,7 +274,7 @@ pub async fn plan(
         | LogicalPlan::Copy(_) => {
             return Err(LinkError::not_implemented("n6k-fusion serves SELECT, INSERT, UPDATE and DELETE"));
         }
-        read => Planned::Read(Box::new(substrait(&state, tables, default, &read)?), lent),
+        read => Planned::Read(Box::new(substrait(&state, tables, default, &read, &hidden)?), lent),
     };
     Ok((planned, named))
 }
@@ -277,12 +285,14 @@ fn substrait(
     tables: &[Table],
     default: &str,
     read: &LogicalPlan,
+    hidden: &Hidden,
 ) -> Result<proto::Plan, LinkError> {
+    let read = &arithmetic::with_series(read.clone()).map_err(failed)?;
     let mut plan = *to_substrait_plan(read, state).map_err(failed)?;
     plan::walk(&mut plan, |read| served_as(read, tables, default))?;
     // The producer names a struct's fields too, which its type says.
     if let Some(plan_rel::RelType::Root(root)) = plan.relations.first_mut().and_then(|of| of.rel_type.as_mut()) {
-        root.names = read.schema().fields().iter().map(|field| field.name().clone()).collect();
+        root.names = hidden.restore(read.schema().fields().iter().map(|field| field.name().clone()).collect());
     }
     Ok(plan)
 }
@@ -347,7 +357,7 @@ fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatemen
     match dml.op {
         WriteOp::Insert(InsertOp::Append) => {
             let (columns, rows) = inserted(input, table)?;
-            let mut plan = substrait(state, tables, default, &rows)?;
+            let mut plan = substrait(state, tables, default, &rows, &Hidden::default())?;
             let Some(plan_rel::RelType::Root(root)) = plan.relations.pop().and_then(|of| of.rel_type) else {
                 return Err(LinkError::invalid_input("an INSERT's rows are no plan"));
             };

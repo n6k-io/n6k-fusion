@@ -337,7 +337,7 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
                 let CteRef { cte } = extension::read(detail)?;
                 self.uses.open |= !self.ctes.contains(&cte);
             }
-            "Slice" | "MaterializedCte" => {}
+            "Slice" | "MaterializedCte" | "Series" => {}
             "Seam" => {
                 return Err(Error::not_implemented("n6k-fusion serves rows a client sends only as those of a slice"));
             }

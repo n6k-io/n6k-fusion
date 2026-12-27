@@ -71,6 +71,38 @@ async def test_functions(provider: Provider) -> None:
             assert rows_of(await s.query(sql)) == expected, sql
 
 
+async def test_answers_as_duckdb_does(provider: Provider) -> None:
+    held: list[Row] = [(1, "ann", 1.5, "x"), (2, "Bob", None, "y"), (3, "cy", 4.0, "x")]
+    server = await serving(provider.make(held), READ)
+    items = "d.main.items"
+    shifted = f"(SELECT id + 2 AS id, cat AS m FROM {items}) b"
+    numbers = f"(SELECT unnest(generate_series(2, (SELECT max(id) FROM {items}))) AS n) s"
+    async with server.session() as s:
+        for sql, expected in [
+            (f"SELECT median(id) AS a, median(price) AS b FROM {items}", [(2.0, 2.75)]),
+            (f"SELECT stddev(id) AS a, stddev_pop(price) AS b FROM {items}", [(1.0, 1.25)]),
+            (f"SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) AS a FROM {items}", [(2.75,)]),
+            (
+                f"SELECT least(price, id) AS a, greatest(id, 2) AS b FROM {items} ORDER BY id",
+                [(1.0, 2), (2.0, 2), (3.0, 3)],
+            ),
+            (f"SELECT id FROM {items} WHERE name ILIKE 'bO%'", [(2,)]),
+            (f"SELECT id FROM {items} WHERE name LIKE 'b%'", []),
+            (f"SELECT id FROM {items} WHERE name NOT ILIKE 'A%' ORDER BY id", [(2,), (3,)]),
+            (
+                f"SELECT id, name, m FROM {items} FULL JOIN {shifted} USING (id) ORDER BY id",
+                [(1, "ann", None), (2, "Bob", None), (3, "cy", "x"), (4, None, "y"), (5, None, "x")],
+            ),
+            (
+                f"SELECT n, name FROM {numbers} JOIN {items} i ON i.id = s.n ORDER BY n",
+                [(2, "Bob"), (3, "cy")],
+            ),
+        ]:
+            assert rows_of(await s.query(sql)) == expected, sql
+        twice = pa.table(await s.query(f"SELECT id, id, price AS id FROM {items} WHERE id = 1"))
+    assert (twice.column_names, [column.to_pylist() for column in twice.columns]) == (["id"] * 3, [[1], [1], [1.5]])
+
+
 async def test_rows_read_as_arrow(provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:

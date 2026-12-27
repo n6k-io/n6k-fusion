@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::Dialect;
-use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, JoinConstraint, JoinType, not_impl_err};
+use datafusion::common::{Column, JoinType, not_impl_err};
 use datafusion::error::Result;
 use datafusion::functions::expr_fn::coalesce;
 use datafusion::functions_window::expr_fn::row_number;
@@ -126,23 +125,6 @@ impl Rewriter {
         }
         ControlFlow::Continue(())
     }
-}
-
-/// `plan`, whose semi and anti joins with USING have ON, as Substrait does: neither gives a column of its other side.
-pub fn without_using(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let plan = plan.transform_down_with_subqueries(|plan| {
-        Ok(match plan {
-            LogicalPlan::Join(mut join)
-                if join.join_constraint == JoinConstraint::Using
-                    && matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti) =>
-            {
-                join.join_constraint = JoinConstraint::On;
-                Transformed::yes(LogicalPlan::Join(join))
-            }
-            plan => Transformed::no(plan),
-        })
-    })?;
-    Ok(plan.data)
 }
 
 /// Plans a `POSITIONAL JOIN`, as `rewrite` leaves it.

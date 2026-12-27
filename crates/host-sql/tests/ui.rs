@@ -1,6 +1,5 @@
 //! What `ui` sends, and what DuckDB reads another way than others: each answers as DuckDB does, or is refused.
 
-#[expect(dead_code, reason = "it takes what is refused as an answer")]
 mod asking;
 
 use std::sync::Arc;
@@ -40,7 +39,9 @@ fn duckdb() -> Arc<DuckDb> {
     let values = values.collect::<Vec<_>>().join(", ");
     let made = format!(
         "CREATE TABLE items (id BIGINT PRIMARY KEY DEFAULT 99, name VARCHAR DEFAULT 'new', price DOUBLE, cat VARCHAR);
-         INSERT INTO items VALUES {values}"
+         INSERT INTO items VALUES {values};
+         ATTACH ':memory:' AS other;
+         CREATE TABLE other.items AS FROM items"
     );
     db.connection().unwrap().execute_batch(&made).unwrap();
     db
@@ -90,7 +91,7 @@ enum Gives {
 }
 use Gives::{Its, Refused};
 
-async fn wrong(client: &mut Client, db: &DuckDb, sql: &str, gives: Gives) -> Option<String> {
+async fn wrong(client: &mut Client, db: &DuckDb, sql: &str, gives: Gives, is_named: bool) -> Option<String> {
     ask(client, (1, 1), OP_QUERY, sql);
     let given = answer(client, (1, 1)).await;
     match (given, gives) {
@@ -101,6 +102,12 @@ async fn wrong(client: &mut Client, db: &DuckDb, sql: &str, gives: Gives) -> Opt
             connection.execute_batch("SET arrow_lossless_conversion = false").unwrap();
             let mut statement = connection.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
             let its: Vec<RecordBatch> = statement.query_arrow([]).unwrap_or_else(|e| panic!("{sql}: {e}")).collect();
+            let names = |of: &[RecordBatch]| -> Option<Vec<String>> {
+                Some(of.first()?.schema().fields().iter().map(|field| field.name().clone()).collect())
+            };
+            if is_named && names(&its) != names(&rows) {
+                return Some(format!("DuckDB names {:?}, not {:?}", names(&its), names(&rows)));
+            }
             let (mut its, mut ours) = (texts(&its), texts(&rows));
             if !is_ordered(sql) {
                 its.sort();
@@ -117,15 +124,26 @@ async fn wrong(client: &mut Client, db: &DuckDb, sql: &str, gives: Gives) -> Opt
 
 /// `statements`, each with what it gives of DuckDB and of a table that is scanned.
 async fn check(statements: &[(&str, Gives, Gives)]) {
+    check_all(statements, false).await;
+}
+
+/// `sqls`, each of which gives DuckDB's rows, under its names.
+async fn check_named(sqls: &[&str]) {
+    check_all(&sqls.iter().map(|sql| (*sql, Its, Its)).collect::<Vec<_>>(), true).await;
+}
+
+/// `other` has the rows of `db`.
+async fn check_all(statements: &[(&str, Gives, Gives)], is_named: bool) {
     let db = duckdb();
-    let all = serving([("db", served(Arc::clone(&db)).await)]);
-    let mut duck = joined(&all, &["db"]).await;
-    let all = serving([("db", open_to_all(Memory::new(&held())))]);
-    let mut scan = joined(&all, &["db"]).await;
+    let all = serving([("db", served(Arc::clone(&db)).await), ("other", served(duckdb()).await)]);
+    let mut duck = joined(&all, &["db", "other"]).await;
+    let memory = || open_to_all(Memory::new(&held()));
+    let all = serving([("db", memory()), ("other", memory())]);
+    let mut scan = joined(&all, &["db", "other"]).await;
     let mut wrongs = Vec::new();
     for (sql, in_duckdb, scanned) in statements {
         for (of, client, gives) in [("duckdb", &mut duck, in_duckdb), ("scan", &mut scan, scanned)] {
-            if let Some(wrong) = wrong(client, &db, sql, *gives).await {
+            if let Some(wrong) = wrong(client, &db, sql, *gives, is_named).await {
                 wrongs.push(format!("{of}: {sql}\n    {wrong}"));
             }
         }
@@ -191,7 +209,6 @@ fn histogram(col: &str, bounds: &str, bins: &str, value: &str, (hue, spine): (&s
 
 #[test]
 fn histograms() {
-    const UNNEST: Gives = Refused("Unsupported plan type: Unnest");
     const BINS: &str = " FROM (SELECT unnest(generate_series(1, (SELECT n_bins FROM params))) AS bin) g";
     const HUES: &str = ", h.hue FROM (SELECT unnest(generate_series(1, (SELECT n_bins FROM params))) AS bin) g \
                         CROSS JOIN (SELECT DISTINCT hue FROM binned) h";
@@ -207,8 +224,176 @@ fn histograms() {
         histogram("\"price\"", &bounds("price"), "4", count, ("cat", HUES)),
         histogram("\"id\"", &bounds("id"), "4", count, ("", BINS)),
     ];
-    let statements: Vec<_> = made.iter().map(|sql| (&**sql, UNNEST, UNNEST)).collect();
+    let statements: Vec<_> = made.iter().map(|sql| (&**sql, Its, Its)).collect();
     run(check(&statements));
+}
+
+#[test]
+fn functions() {
+    let mut all = Vec::new();
+    for of in ["id", "CAST(id AS INTEGER)", "price"] {
+        for rows in ["", " WHERE id = 1", " WHERE id > 99"] {
+            for name in ["median", "stddev", "stddev_samp", "stddev_pop", "avg"] {
+                all.push(format!("SELECT {name}({of}) FROM items{rows}"));
+            }
+            for at in ["0", "0.5", "0.25", "1"] {
+                all.push(format!("SELECT percentile_cont({at}) WITHIN GROUP (ORDER BY {of}) FROM items{rows}"));
+            }
+        }
+    }
+    for name in ["least", "greatest"] {
+        for args in ["price, id", "price, NULL, 2", "name, cat", "NULL, NULL", "id, CAST(price AS INTEGER)"] {
+            all.push(format!("SELECT {name}({args}) FROM items"));
+        }
+    }
+    for unit in ["day", "week", "month", "quarter", "year"] {
+        for of in ["DATE '2024-02-29'", "DATE '1969-12-31'", "TIMESTAMP '1969-12-31 23:59:59.5'"] {
+            all.push(format!("SELECT date_trunc('{unit}', {of}) FROM items"));
+        }
+    }
+    for test in ["ILIKE 'F%'", "NOT ILIKE 'f%'", "ILIKE upper(name)", "ILIKE '_A'"] {
+        all.push(format!("SELECT id FROM items WHERE name {test}"));
+    }
+    let mut statements: Vec<_> = all.iter().map(|sql| (&**sql, Its, Its)).collect();
+    statements.push(("SELECT date_trunc('decade', DATE '2024-02-29')", Refused("decade"), Refused("decade")));
+    run(check(&statements));
+}
+
+const RIGHT: &str = "(SELECT id + 3 AS id, cat AS c, name FROM $.items WHERE id < 6)";
+
+/// Each way round of how the names of the sides sort.
+#[test]
+fn joins_with_using() {
+    joins_with_using_of("", ("a", "b"));
+}
+
+#[test]
+fn joins_with_using_the_other_way_round() {
+    joins_with_using_of("", ("b", "a"));
+}
+
+#[test]
+fn joins_with_using_across_catalogs() {
+    joins_with_using_of("other.main.", ("a", "b"));
+}
+
+#[test]
+fn joins_with_using_across_catalogs_the_other_way_round() {
+    joins_with_using_of("other.main.", ("b", "a"));
+}
+
+fn joins_with_using_of(catalog: &str, (l, r): (&str, &str)) {
+    let mut all = Vec::new();
+    let right = RIGHT.replace("$.", catalog);
+    // Without a name that both sides have.
+    let few = right.replace(", name", "");
+    for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+        let from = format!("FROM items {l} {join} {right} {r} USING (id)");
+        let of_few = format!("FROM items {l} {join} {few} {r} USING (id)");
+        all.extend([
+            format!("SELECT * {from}"),
+            format!("SELECT id, c {from}"),
+            format!("SELECT {l}.id, {r}.id {from}"),
+            format!("SELECT {l}.* {from}"),
+            format!("SELECT {r}.* {from}"),
+            format!("SELECT id {from} WHERE id > 3 ORDER BY id DESC"),
+            format!("SELECT price {from} ORDER BY id"),
+            format!("SELECT c AS id {from} ORDER BY id, price"),
+            format!("SELECT id, count(*) AS n {from} GROUP BY id HAVING id > 2 ORDER BY id"),
+            format!("SELECT id, row_number() OVER (ORDER BY id) AS n {from}"),
+            format!("SELECT * {from} {join} {right} c USING (id)"),
+            format!("SELECT * FROM items {l} {join} {right} {r} USING (id, name)"),
+            format!("WITH t AS (SELECT * {of_few}) SELECT * FROM t {join} t u USING (id, c)"),
+            format!("SELECT * FROM (SELECT * {of_few}) t WHERE id IN (SELECT id FROM items b JOIN items c USING (id))"),
+            format!("SELECT * FROM items {join} {right} USING (id)"),
+            format!("SELECT * {from}, (SELECT 1 AS one) o"),
+            format!("SELECT id {from} UNION ALL SELECT id {from}"),
+        ]);
+    }
+    for join in ["SEMI JOIN", "ANTI JOIN"] {
+        all.push(format!("SELECT * FROM items {l} {join} {right} {r} USING (id)"));
+        all.push(format!("SELECT id FROM items {l} {join} {right} {r} USING (id) ORDER BY id"));
+    }
+    run(check_named(&all.iter().map(|sql| &**sql).collect::<Vec<_>>()));
+}
+
+#[test]
+fn joins_that_name_no_one_column() {
+    let refused = |sql, says| (sql, Refused(says), Refused(says));
+    run(check(&[
+        refused("SELECT * FROM items a JOIN items b ON a.id = b.id JOIN items c USING (id)", "ambiguous"),
+        refused("SELECT id FROM items a JOIN items b USING (id) JOIN items c ON c.id = a.id", "ambiguous"),
+        refused("SELECT * FROM items a JOIN items b USING (nope)", "nope"),
+        refused("SELECT * EXCLUDE (id) FROM items a JOIN items b USING (id)", "a * with more to it"),
+        refused("SELECT * FROM items a NATURAL JOIN items b", "NATURAL"),
+        refused("SELECT * FROM (items a JOIN items b USING (id)) t", "alias of a join"),
+    ]));
+}
+
+#[test]
+fn names_given_twice() {
+    let mut all = Vec::new();
+    for catalog in ["", "other.main."] {
+        let from = format!("FROM items a JOIN {catalog}items b ON a.id = b.id + 1");
+        all.extend([
+            format!("SELECT a.id, b.id {from}"),
+            format!("SELECT * {from}"),
+            format!("SELECT a.id AS x, b.id AS x {from}"),
+            format!("SELECT a.name, b.name FROM items a CROSS JOIN {catalog}items b"),
+            format!("SELECT *, b.id {from}"),
+        ]);
+    }
+    let one = [
+        "SELECT id, id FROM items",
+        "SELECT *, id FROM items ORDER BY id DESC",
+        "SELECT *, price * 2 AS id FROM items",
+        "SELECT id, price AS id, cat AS id, 1 AS one FROM items",
+        "SELECT cat AS x, count(*) AS n, count(id) AS n FROM items GROUP BY x",
+    ];
+    run(check_named(&all.iter().map(|sql| &**sql).chain(one).collect::<Vec<_>>()));
+    run(check(&[("SELECT count(*), count(*), max(id) FROM items", Its, Its)]));
+}
+
+#[test]
+fn series() {
+    const ONE: &str = "n6k-fusion serves unnest only of one";
+    let refused = |sql, says| (sql, Refused(says), Refused(says));
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT unnest(generate_series(1, 3)) AS n"),
+        gives("SELECT unnest(generate_series(3, 3)) AS n"),
+        gives("SELECT unnest(generate_series(3, 1)) AS n"),
+        gives("SELECT unnest(generate_series(-2, 2)) AS n"),
+        gives("SELECT unnest(range(1, 3)) AS n"),
+        gives("SELECT unnest(range(1, 1)) AS n"),
+        gives("SELECT unnest(generate_series(1, NULL)) AS n"),
+        gives("SELECT unnest(generate_series(9223372036854775806, 9223372036854775807)) AS n"),
+        gives("SELECT unnest(generate_series(1, (SELECT max(id) FROM items))) AS n"),
+        gives("SELECT id, unnest(generate_series(id, 5)) AS n, name FROM items"),
+        gives("SELECT name, unnest(range(2, id)) + 1 AS n FROM items WHERE id > 3"),
+        gives("SELECT i.name FROM (SELECT unnest(generate_series(2, 3)) AS n) s JOIN other.main.items i ON i.id = s.n"),
+        refused("SELECT unnest(generate_series(-9223372036854775807, 9223372036854775807))", "more than 1000000 rows"),
+        refused("SELECT unnest(generate_series(1, 200000 * id)) AS n FROM items", "more than 1000000 rows"),
+        refused("SELECT unnest(generate_series(1, 9, 2)) AS n", ONE),
+        refused("SELECT unnest(generate_series(1, 2)) AS a, unnest(range(1, 5)) AS b", ONE),
+        refused("SELECT unnest([1, 2]) AS n", ONE),
+        refused("SELECT * FROM generate_series(1, 3)", "generate_series"),
+    ]));
+}
+
+/// Without DuckDB beside it, which first writes such a list out as text.
+#[test]
+fn series_as_long_as_may_be() {
+    run(async {
+        let all = serving([("db", open_to_all(Memory::new(&held())))]);
+        let mut client = joined(&all, &["db"]).await;
+        let counted =
+            |to: usize| format!("SELECT count(*), max(n) FROM (SELECT unnest(generate_series(1, {to})) AS n)");
+        let rows = asking::query(&mut client, &counted(1_000_000)).await;
+        assert_eq!(texts(&rows), [[Some("1000000".to_owned()), Some("1000000".to_owned())]]);
+        let (_, message) = asking::refused(&mut client, OP_QUERY, &counted(1_000_001)).await;
+        assert!(message.contains("more than 1000000 rows"), "{message}");
+    });
 }
 
 #[test]
@@ -241,7 +426,7 @@ fn operators() {
     run(check(&[
         ("SELECT id ^ 2 FROM items", Refused("power(a, b)"), Refused("power(a, b)")),
         ("SELECT 2 * id ^ 2 FROM items", Refused("power(a, b)"), Refused("power(a, b)")),
-        ("SELECT id / 2 FROM items", Refused("/(BIGINT, BIGINT)"), Refused("/(BIGINT, BIGINT)")),
+        ("SELECT id / 2 FROM items", Its, Its),
         ("SELECT price / 2 FROM items", Its, Its),
         ("SELECT price / id FROM items", Its, Its),
         ("SELECT price / 0 FROM items", Its, Its),
@@ -306,7 +491,7 @@ fn operators() {
         ("SELECT CAST(id AS DOUBLE) / 2 FROM items", Its, Its),
         ("SELECT round(price) FROM items", Its, Its),
         ("SELECT 1.5 * id FROM items", Its, Its),
-        ("SELECT 7 / 2", Refused("/(BIGINT, BIGINT)"), Refused("/(BIGINT, BIGINT)")),
+        ("SELECT 7 / 2", Its, Its),
         ("SELECT id FROM items WHERE name LIKE 'F_'", Its, Its),
         ("SELECT id FROM items ORDER BY price DESC LIMIT 1", Its, Its),
         ("SELECT id FROM items ORDER BY price, id", Its, Its),

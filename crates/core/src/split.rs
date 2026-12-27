@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use n6k_fusion_common::types::{Column, Columns, Type, of_substrait, to_substrait};
 use n6k_fusion_common::typing;
+use n6k_fusion_protocol::extension::{Relation, Series};
 use n6k_fusion_protocol::plan::{self, Uses, names};
 use n6k_fusion_protocol::provider::{Declared, Error, Provider, ROW_ID, Supported, Supports, Table};
 use n6k_fusion_protocol::substrait::proto::expression::RexType;
@@ -88,7 +89,11 @@ impl Answers {
     /// Of what runs here.
     pub fn here(uses: &Uses) -> Result<Self, Error> {
         let asked = asked(uses)?;
-        let said = n6k_fusion_scan::supports(&asked);
+        let mut said = n6k_fusion_scan::supports(&asked);
+        // Which no provider is sent.
+        for (name, has) in asked.relations.iter().zip(&mut said.relations) {
+            *has |= *name == format!("crossing.{}", Series::NAME);
+        }
         Ok(Self { asked, said })
     }
 
