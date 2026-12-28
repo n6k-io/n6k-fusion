@@ -51,7 +51,7 @@ use crate::calls;
 use crate::error::{self, Error, ErrorKind, external};
 use crate::fence::Fence;
 use crate::like;
-use crate::own::{AsOf, Does, Own, Pivot, Sample, ordered};
+use crate::own::{AsOf, Does, Own, Pivot, Sample, is_ordered, ordered, orders_kept};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::series::Series;
 use crate::single::AtMostOne;
@@ -71,6 +71,8 @@ const MOST_OF_CTES: usize = 100_000;
 
 /// Numbers the left rows of a single join.
 const SINGLE_ROW: &str = "__n6k_single_row";
+/// Numbers the rows a `DISTINCT ON` is of, as they were sorted.
+const PLACE: &str = "__n6k_place";
 
 fn invalid(message: impl Into<String>) -> DataFusionError {
     error::of(ErrorKind::Invalid, message)
@@ -217,7 +219,7 @@ impl<'a> Reader<'a> {
         let logical = calls::as_listed(logical)?;
         unsupported::refuse_any(logical.schema())?;
         let logical = like::plan_backslashed(logical)?;
-        null_aware_in(aligned(logical)?)
+        orders_kept(null_aware_in(aligned(logical)?)?)
     }
 
     /// An expression over the columns of `schema`.
@@ -260,7 +262,7 @@ impl<'a> Reader<'a> {
     }
 
     async fn first_of_each(&self, distinct: &DistinctOn, input: &Rel) -> Result<LogicalPlan> {
-        let input = self.consume_rel(input).await?;
+        let mut input = self.consume_rel(input).await?;
         let schema = Arc::clone(input.schema());
         let partition_by = from_substrait_rex_vec(self, &distinct.targets, &schema).await?;
         let mut order_by = from_substrait_sorts(self, &distinct.sorts, &schema).await?;
@@ -270,6 +272,10 @@ impl<'a> Reader<'a> {
             WindowFrameBound::CurrentRow,
         );
         window_frame.regularize_order_bys(&mut order_by)?;
+        if is_ordered(&input) {
+            input = LogicalPlanBuilder::from(input).window([row_number().alias(PLACE)])?.build()?;
+            order_by.push(col(PLACE).sort(true, false));
+        }
         let number = Expr::from(WindowFunction {
             fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
             params: WindowFunctionParams {

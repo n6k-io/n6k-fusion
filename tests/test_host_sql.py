@@ -64,6 +64,21 @@ async def test_text_is_read_however_it_is_held() -> None:
         assert pa.table(joined).to_pydict() == {"s": ["a,b"]}
 
 
+async def test_a_null_of_no_type(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS), READ)
+    items = "d.main.items"
+    async with server.session() as s:
+        for sql, expected in [
+            (f"SELECT id, NULL AS x FROM {items} ORDER BY id", [(1, None), (2, None), (3, None)]),
+            (f"SELECT count(*), NULL FROM {items}", [(3, None)]),
+            (f"SELECT coalesce(NULL, NULL), CASE WHEN id = 1 THEN NULL END FROM {items} WHERE id = 1", [(None, None)]),
+            (f"SELECT id + NULL FROM {items} WHERE id = 1", [(None,)]),
+            (f"SELECT id FROM {items} WHERE id = 1 UNION ALL SELECT NULL FROM {items} WHERE id = 2", [(1,), (None,)]),
+            (f"SELECT x FROM (SELECT id, NULL AS x FROM {items}) t WHERE x IS NULL AND id = 1", [(None,)]),
+        ]:
+            assert rows_of(await s.query(sql)) == expected, sql
+
+
 async def test_functions(provider: Provider) -> None:
     server = await serving(provider.make(ROWS), READ)
     month = "date_trunc('month', CAST('2024-01-30' AS TIMESTAMP))"
@@ -211,8 +226,17 @@ async def test_memory_limit_holds() -> None:
     big = pa.table({"id": list(range(200_000)), "name": ["x" * 100] * 200_000})
     server = await serving(python_database("main.items", big), READ, client_memory_limit=1 << 20)
     async with server.session() as s:
-        with pytest.raises(ValueError, match="memory"):
+        with pytest.raises(n6k_fusion.OutOfMemory, match="memory"):
             await s.query("SELECT * FROM d.main.items")
+
+
+@pytest.mark.parametrize("sql", ["SELEC 1", "SELECT nope FROM d.main.items", "SELECT 1 // 0"])
+async def test_wrong_sql_is_a_plain_value_error(sql: str) -> None:
+    server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
+    async with server.session() as s:
+        with pytest.raises(ValueError) as raised:
+            await s.query(sql)
+    assert raised.type is ValueError
 
 
 # DuckDB counts its rows for minutes, on every core.
@@ -336,6 +360,22 @@ async def test_cancel_during_commit_lets_it_end(provider: Provider) -> None:
                 break
             await asyncio.sleep(0.05)
     assert provider.stored() == ROWS[1:]
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_a_connection_lost_during_commit(provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    with pg_connection(autocommit=True) as admin:
+        admin.execute("""
+            CREATE OR REPLACE FUNCTION main.dies() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$;
+            CREATE CONSTRAINT TRIGGER at_commit AFTER DELETE ON main.items
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION main.dies();
+        """)
+    async with server.session() as s:
+        await s.execute("DELETE FROM d.main.items WHERE id = 1")
+        with pytest.raises(n6k_fusion.Unavailable, match="lost during COMMIT.*may or may not be saved"):
+            await s.commit()
 
 
 def test_a_client_sums_integers_past_bigint(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) -> None:

@@ -219,7 +219,7 @@ impl Begun {
             ErrorKind::Down => {
                 let lost = "the connection to Postgres was lost during COMMIT: what was written there may or may not be \
                             saved";
-                Error::new(ErrorKind::Transaction, lost)
+                Error::new(ErrorKind::Unavailable, lost)
             }
             _ => error,
         })

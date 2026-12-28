@@ -8,6 +8,7 @@ use n6k_fusion_protocol::provider::{Error, ErrorKind};
 pub struct LinkError {
     pub exception_type: &'static str,
     pub message: String,
+    pub is_bug: bool,
 }
 
 /// Logs what a task panicked with, which is for the host alone.
@@ -18,11 +19,11 @@ pub fn log_panic(what: &str, panic: &(dyn Any + Send)) {
 
 impl LinkError {
     pub fn not_implemented(message: impl Into<String>) -> Self {
-        Self { exception_type: "Not implemented", message: message.into() }
+        Self { exception_type: "Not implemented", message: message.into(), is_bug: false }
     }
 
     pub fn permission(message: impl Into<String>) -> Self {
-        Self { exception_type: "Permission", message: message.into() }
+        Self { exception_type: "Permission", message: message.into(), is_bug: false }
     }
 
     pub fn refused(what: impl std::fmt::Display) -> Self {
@@ -30,18 +31,23 @@ impl LinkError {
     }
 
     pub fn interrupted(message: impl Into<String>) -> Self {
-        Self { exception_type: "INTERRUPT", message: message.into() }
+        Self { exception_type: "INTERRUPT", message: message.into(), is_bug: false }
     }
 
     pub fn idle(timeout: std::time::Duration) -> Self {
         Self {
             exception_type: "TransactionContext",
             message: format!("the transaction waited {timeout:?} for its client, so it was rolled back"),
+            is_bug: false,
         }
     }
 
     pub fn invalid_input(message: impl Into<String>) -> Self {
-        Self { exception_type: "Invalid Input", message: message.into() }
+        Self { exception_type: "Invalid Input", message: message.into(), is_bug: false }
+    }
+
+    pub fn bug(message: impl Into<String>) -> Self {
+        Self { is_bug: true, ..Self::invalid_input(message) }
     }
 }
 
@@ -63,7 +69,7 @@ impl From<Error> for LinkError {
             ErrorKind::Exhausted => format!("n6k-fusion is out of memory: {message}"),
             _ => message,
         };
-        Self { exception_type, message }
+        Self { exception_type, message, is_bug: kind == ErrorKind::Internal }
     }
 }
 
@@ -93,6 +99,7 @@ mod tests {
         ] {
             let error = LinkError::from(Error::new(kind, "said"));
             assert_eq!((error.exception_type, error.message.as_str()), (exception_type, "said"));
+            assert_eq!(error.is_bug, kind == ErrorKind::Internal);
         }
     }
 }

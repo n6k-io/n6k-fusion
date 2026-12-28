@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::FieldRef;
-use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchemaRef, JoinType, not_impl_err};
+use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DFSchema, DFSchemaRef, JoinType, ScalarValue, not_impl_err};
 use datafusion::error::Result;
 use datafusion::execution::SessionState;
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{MaterializedCtePlan, Sort};
-use datafusion::logical_expr::{Distinct, DistinctOn, Expr, Extension, LogicalPlan, Projection, SortExpr};
+use datafusion::logical_expr::{Distinct, DistinctOn, Expr, Extension, LogicalPlan, Projection, SortExpr, Values};
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_rel, to_substrait_rex,
@@ -54,6 +55,38 @@ fn of_whole_rows(plan: LogicalPlan) -> Result<LogicalPlan> {
             rows = LogicalPlan::Sort(Sort { expr: sorts, input: Arc::new(rows), fetch: None });
         }
         Projection::try_new(select_expr, Arc::new(rows)).map(|plan| Transformed::yes(LogicalPlan::Projection(plan)))
+    })?;
+    Ok(plan.data)
+}
+
+/// `plan`, in which a NULL that is of no type is a text, as in a client's plan. Its types are to be settled: one that
+/// anything gives a type has it by then.
+pub fn with_typed_nulls(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let plan = plan.transform_up_with_subqueries(|node| {
+        let names = NamePreserver::new(&node);
+        let node = node.map_expressions(|expr| {
+            let saved = names.save(&expr);
+            let typed = expr.transform_up(|expr| {
+                Ok(match expr {
+                    Expr::Literal(ScalarValue::Null, of) => {
+                        Transformed::yes(Expr::Literal(ScalarValue::Utf8(None), of))
+                    }
+                    other => Transformed::no(other),
+                })
+            })?;
+            Ok(typed.update_data(|expr| saved.restore(expr)))
+        })?;
+        node.map_data(|node| match node {
+            LogicalPlan::Values(values) => {
+                let fields = values.schema.iter().map(|(of, field)| {
+                    let text = || Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8));
+                    (of.cloned(), if field.data_type().is_null() { text() } else { Arc::clone(field) })
+                });
+                let schema = DFSchema::new_with_metadata(fields.collect(), values.schema.metadata().clone())?;
+                Ok(LogicalPlan::Values(Values { schema: Arc::new(schema), values: values.values }))
+            }
+            other => other.recompute_schema(),
+        })
     })?;
     Ok(plan.data)
 }

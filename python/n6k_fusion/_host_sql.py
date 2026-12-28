@@ -19,7 +19,7 @@ class HostSession:
     ``async with``, or ``close``, rolls back what is not committed.
 
     ``PermissionError`` refuses what the context may not reach, ``NotImplementedError`` what is not served, and
-    ``ValueError`` the rest."""
+    ``ValueError`` the rest, of which ``OutOfMemory``, ``Unavailable`` and ``InternalError`` are kinds."""
 
     def __init__(self, server: Server, context: dict[str, object]) -> None:
         self._server = server

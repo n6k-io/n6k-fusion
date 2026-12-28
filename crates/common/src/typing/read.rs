@@ -744,7 +744,7 @@ impl<'a> Reader<'a> {
             "is_not_null" => Ok(boolean(Is::Not(Box::new(boolean(Is::IsNull(one(args)?)))))),
             "coalesce" => {
                 let (args, of) = together(args)?;
-                Ok(Expr::new(of.unwrap_or(Type::Null), Is::Coalesce(args)))
+                Ok(Expr::new(of.unwrap_or_else(|| of_nulls(&args)), Is::Coalesce(args)))
             }
             "like" => like(call, args, escape),
             _ => called(&name, args, call.output_type.as_ref()),
@@ -894,15 +894,21 @@ fn joined(kind: Join, left: Relation, right: Relation, on: Option<Expr>) -> Rela
     Relation { columns, node: Node::Join { kind, left: Box::new(left), right: Box::new(right), on } }
 }
 
+/// The type of what is one of `nulls`: that which any is said to be of.
+fn of_nulls(nulls: &[Expr]) -> Type {
+    nulls.iter().map(|null| &null.of).find(|of| **of != Type::Null).cloned().unwrap_or(Type::Null)
+}
+
 fn case_of(whens: Vec<Expr>, then: Vec<Expr>, otherwise: Option<Expr>) -> Result<Expr, Error> {
     if whens.is_empty() {
         return Err(invalid("a CASE without a condition"));
     }
     let otherwise_there = otherwise.is_some();
     let (mut results, of) = together(then.into_iter().chain(otherwise).collect())?;
+    let of = of.unwrap_or_else(|| of_nulls(&results));
     let otherwise = if otherwise_there { results.pop().map(Box::new) } else { None };
     let whens = whens.into_iter().zip(results).collect();
-    Ok(Expr::new(of.unwrap_or(Type::Null), Is::Case { whens, otherwise }))
+    Ok(Expr::new(of, Is::Case { whens, otherwise }))
 }
 
 fn like(call: &ScalarFunction, args: Vec<Expr>, escape: Option<char>) -> Result<Expr, Error> {

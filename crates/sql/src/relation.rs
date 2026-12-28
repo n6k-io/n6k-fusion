@@ -17,6 +17,7 @@ pub struct Renderer<'a, D: Dialect, G> {
     /// so only where something can fail.
     fence: bool,
     names: usize,
+    in_union: bool,
     /// What each column of the queries this one is within is called, the nearest last.
     outer: Vec<Vec<String>>,
     /// What each may be read as where it writes now.
@@ -57,7 +58,7 @@ fn conjuncts(on: &Expr) -> Vec<&Expr> {
 
 impl<'a, D: Dialect, G> Renderer<'a, D, G> {
     pub fn new(of: &'a Granting<'a, D>, params: &'a mut Params<G>, fence: bool) -> Self {
-        Self { of, params, fence, names: 0, outer: Vec::new(), ctes: Vec::new() }
+        Self { of, params, fence, names: 0, in_union: false, outer: Vec::new(), ctes: Vec::new() }
     }
 
     fn name(&mut self) -> String {
@@ -83,7 +84,10 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
             }
             Node::Filter { input, condition } => self.filtered(input, condition, "")?,
             Node::Granted { input, condition } => self.filtered(input, condition, D::fence())?,
-            Node::Sort { input, keys } => self.sorted(input, keys)?,
+            Node::Sort { input, keys } => {
+                let sql = self.sorted(input, keys)?;
+                if self.in_union { sql + D::in_order() } else { sql }
+            }
             Node::Fetch { input, count, skip } => {
                 // A database may drop the order of a query within another.
                 let sql = match &input.node {
@@ -112,6 +116,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
             Node::Join { kind, left, right, on } => self.join(*kind, left, right, on.as_ref())?,
             Node::Set { of, all, inputs } => {
                 let mut parts = Vec::new();
+                let was_in_union = std::mem::replace(&mut self.in_union, *all && matches!(of, Set::Union));
                 for input in inputs {
                     let mut from = self.from(input)?;
                     for (sql, _) in from.columns.iter_mut().zip(&input.columns).filter(|(_, c)| is_raw(c)) {
@@ -119,6 +124,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
                     }
                     parts.push(format!("({} FROM {})", select(&from.columns), from.sql));
                 }
+                self.in_union = was_in_union;
                 let of = match of {
                     Set::Union => "UNION",
                     Set::Intersect => "INTERSECT",

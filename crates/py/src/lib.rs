@@ -630,8 +630,15 @@ fn py_rows(py: Python<'_>, rows: Rows) -> PyResult<Py<PyRows>> {
     Py::new(py, PyRows { columns, batches })
 }
 
+pyo3::import_exception!(n6k_fusion._errors, InternalError);
+pyo3::import_exception!(n6k_fusion._errors, OutOfMemory);
+pyo3::import_exception!(n6k_fusion._errors, Unavailable);
+
 fn raised(error: LinkError) -> PyErr {
     match error.exception_type {
+        _ if error.is_bug => InternalError::new_err(error.message),
+        "IO" => Unavailable::new_err(error.message),
+        "Out of Memory" => OutOfMemory::new_err(error.message),
         "Permission" => PyPermissionError::new_err(error.message),
         "Not implemented" => PyNotImplementedError::new_err(error.message),
         _ => PyValueError::new_err(error.message),

@@ -132,7 +132,7 @@ impl Statement {
         let executed = AssertUnwindSafe(self.execute()).catch_unwind().await;
         let executed = executed.unwrap_or_else(|panic| {
             log_panic("a statement", &*panic);
-            Err(LinkError::invalid_input("n6k-fusion failed on this plan"))
+            Err(LinkError::bug("n6k-fusion failed on this plan"))
         });
         match &executed {
             Ok(()) => logged.end(Outcome::Ok, None),

@@ -155,6 +155,7 @@ pub fn failed(error: DataFusionError) -> LinkError {
         DataFusionError::NotImplemented(why) => {
             LinkError::not_implemented(why.split_once(" { ").map_or(&**why, |(what, _)| what))
         }
+        DataFusionError::Internal(_) => LinkError::bug(error.strip_backtrace()),
         _ => LinkError::invalid_input(error.strip_backtrace()),
     }
 }
@@ -185,7 +186,7 @@ pub async fn plan(
     dialect: Dialect,
 ) -> Result<(Planned, Vec<String>), LinkError> {
     let mut tables = core.tables();
-    let is_positional = joins::rewrite(&mut statement, dialect)?;
+    joins::rewrite(&mut statement, dialect)?;
     unnested::rewrite(&mut statement)?;
     let lent = metadata::rewrite(&mut statement, &metadata::Shown { core, tables: &tables, gone, default })?;
     tables.extend(lent.iter().map(Lent::table));
@@ -202,9 +203,7 @@ pub async fn plan(
     if dialect == Dialect::DuckDB {
         options.sql_parser.default_null_ordering = "nulls_last".to_owned();
     }
-    if is_positional {
-        options.sql_parser.enable_subquery_sort_elimination = false;
-    }
+    options.sql_parser.enable_subquery_sort_elimination = false;
     state.register_relation_planner(Arc::new(joins::Marked)).map_err(failed)?;
     let mut named = Vec::new();
     let mut catalogs: HashMap<String, Arc<MemoryCatalogProvider>> = HashMap::new();
@@ -245,6 +244,7 @@ pub async fn plan(
     let (planned, told) = names::with_casts(planned).map_err(failed)?;
     let planned = arithmetic::divided(planned).map_err(failed)?;
     let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
+    let planned = writer::with_typed_nulls(planned).map_err(failed)?;
     let default = default.unwrap_or_default();
     let planned = match planned {
         LogicalPlan::Dml(dml) => Planned::Write(Box::new(write(&state, tables, default, dml)?)),

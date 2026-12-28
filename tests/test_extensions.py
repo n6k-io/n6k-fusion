@@ -211,3 +211,20 @@ async def test_over_every_kind_of_database(provider: Provider, client: duckdb.Du
     ]:
         assert sorted(await asyncio.to_thread(run_within, client, sql)) == expected, sql
     del web.servers[n]
+
+
+ORDERED = "(SELECT * FROM {many} ORDER BY id DESC) s"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT id FROM {ORDERED}",
+        f"SELECT id FROM {ORDERED} WHERE id % 2 = 0 LIMIT 3",
+        f"SELECT sum(id) FROM (SELECT id FROM {ORDERED} LIMIT 3)",
+        f"SELECT string_agg(id::VARCHAR, ',') FROM {ORDERED}",
+        f"SELECT unnest([id, 0]) FROM {ORDERED}",
+    ],
+)
+def test_the_order_of_a_query_within_another(run: Run, sql: str) -> None:
+    assert run(sql)[0] == local(sql)

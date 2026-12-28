@@ -22,6 +22,7 @@ use n6k_fusion_common::memory::{ClientMemory, Reservation, RowReservation};
 use super::{BATCH_ROWS, Batches};
 use crate::error::{self, ErrorKind};
 use crate::memory::exhausted;
+use crate::pause::pause;
 
 /// Its expressions are those of the left that are to be equal, those of the right, the left's and the right's that are
 /// compared, and then, over the columns of both, what else is to be true, if anything.
@@ -144,7 +145,7 @@ impl AsOf {
                 futures::stream::try_unfold((matching, Some(left)), |(mut matching, left)| async move {
                     let Some(mut left) = left else { return Ok::<_, DataFusionError>(None) };
                     match left.try_next().await? {
-                        Some(batch) => Ok(Some((vec![matching.beside(&batch)?], (matching, Some(left))))),
+                        Some(batch) => Ok(Some((vec![matching.beside(&batch).await?], (matching, Some(left))))),
                         None => Ok(Some((matching.unmatched()?, (matching, None)))),
                     }
                 })
@@ -285,7 +286,7 @@ impl Matching {
     }
 
     /// The rows of `batch`, of the left, beside those they match.
-    fn beside(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
+    async fn beside(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
         let count = self.join.equal_nulls.len();
         let keys = self.converters.keys(&self.exprs[..count], &self.exprs[2 * count], batch)?;
         // Of each row: those alike, and how many of them are still to be tried, the last first.
@@ -301,6 +302,7 @@ impl Matching {
             tried.retain(|(_, rows)| !rows.is_empty());
             let mut left = Vec::new();
             for some in tried.chunks(BATCH_ROWS) {
+                pause().await;
                 let pairs = some.iter().map(|(row, rows)| (*row, rows[rows.len() - 1])).collect::<Vec<_>>();
                 let holds = match more {
                     Some(more) => Some(self.holds(more, batch, &pairs)?),
@@ -354,5 +356,47 @@ impl Matching {
             self.put(&self.schema, [(&none, nulls), (&self.rows, some.to_vec().into())])
         };
         rest.chunks(BATCH_ROWS).map(some).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, col};
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+    use crate::own::{Does, Own};
+
+    fn numbers(name: &str) -> LogicalPlan {
+        let context = SessionContext::new();
+        let ids = Arc::new(Int64Array::from_iter_values(0..500));
+        let table = context.read_batch(RecordBatch::try_from_iter([(name, ids as _)]).unwrap()).unwrap();
+        LogicalPlanBuilder::from(table.into_optimized_plan().unwrap()).build().unwrap()
+    }
+
+    /// Each row of the left is beside that which is 400 before it.
+    #[test]
+    fn it_pauses_as_it_looks_further() {
+        let (left, right) = (numbers("a"), numbers("b"));
+        let on = col("a").gt(col("b")).and((col("a") - col("b")).gt_eq(datafusion::logical_expr::lit(400_i64)));
+        let (join, exprs) = AsOf::read(JoinType::Inner, on, left.schema(), right.schema()).unwrap();
+        let plan = Own::over(Does::AsOf(join), vec![left, right], exprs).unwrap();
+        let context = SessionContext::new_with_state(crate::state().unwrap());
+        let run = async { context.execute_logical_plan(plan).await?.execute_stream().await };
+        let mut given = futures::executor::block_on(run).unwrap();
+        let mut task = Context::from_waker(Waker::noop());
+        let (mut pauses, mut rows) = (0, 0);
+        loop {
+            match given.poll_next_unpin(&mut task) {
+                Poll::Ready(Some(batch)) => rows += batch.unwrap().num_rows(),
+                Poll::Ready(None) => break,
+                Poll::Pending => pauses += 1,
+            }
+        }
+        assert_eq!(rows, 100);
+        assert!(pauses >= 400, "{pauses}");
     }
 }

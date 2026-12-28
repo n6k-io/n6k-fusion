@@ -1,5 +1,6 @@
 """``N6kRemote``: what a remote n6k server serves, served again. Against this server, and DuckDB's."""
 
+import asyncio
 import contextlib
 import gc
 import logging
@@ -18,7 +19,7 @@ import pyarrow as pa
 import pytest
 from conftest import Hosted, Web
 from helpers import EVERYTHING, ITEMS, add_postgres, connect, free_port, run_within, wait_until_open
-from n6k_fusion import Event, N6kRemote, PythonDatabase, Rows, Server
+from n6k_fusion import Event, N6kRemote, PythonDatabase, Rows, Server, Unavailable
 from n6k_fusion.grants import Grants
 from n6k_fusion.n6k import _listen
 from n6k_server.extension import load_n6k_server
@@ -892,6 +893,38 @@ def test_remote_changes_are_heard(
     remote.add("src", functions)
     assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
     assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
+
+
+async def test_a_session_on_a_remote_that_is_not_there(
+    hosts: Callable[[Server], str], through: Callable[[str], Cut]
+) -> None:
+    remote, server = Server(), Server()
+    remote.add("src", Kept().functions)
+    cut = through(hosts(remote))
+    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
+    await server.wait_until_open()
+    cut.open = False
+    cut.cut()
+    async with server.session() as s:
+        with pytest.raises(Unavailable, match="cannot be reached"):
+            await s.query("SELECT * FROM d.main.items")
+
+
+async def test_a_remote_lost_during_commit(hosts: Callable[[Server], str], through: Callable[[str], Cut]) -> None:
+    remote, server = Server(), Server()
+    remote.add("src", Kept().functions)
+    cut = through(hosts(remote))
+    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
+    await server.wait_until_open()
+    async with server.session() as s:
+        await s.execute("INSERT INTO d.main.items (id) VALUES (6)")
+        cut.held.clear()
+        cut.flows.clear()
+        committing = asyncio.ensure_future(s.commit())
+        assert await asyncio.to_thread(cut.held.wait, 10)
+        cut.cut()
+        with pytest.raises(Unavailable, match="lost during COMMIT.*may or may not be saved"):
+            await committing
 
 
 def test_changes_while_the_remote_is_not_there(

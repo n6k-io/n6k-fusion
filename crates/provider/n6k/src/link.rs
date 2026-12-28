@@ -283,7 +283,7 @@ impl Link {
         self.control(CROSSING_COMMIT)?;
         self.discard_rest().await.map_err(|error| match self.lent.is_lost() {
             true => Error::new(
-                ErrorKind::Transaction,
+                ErrorKind::Unavailable,
                 "the connection to the remote n6k server was lost during COMMIT: what was written there may or may not \
                  be saved",
             ),

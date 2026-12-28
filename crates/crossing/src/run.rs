@@ -14,7 +14,7 @@ pub async fn commit(transaction: &ClientTransaction) -> Result<(), LinkError> {
         Ok(done) => Ok(done?),
         Err(panic) => {
             log_panic("a COMMIT", &*panic);
-            Err(LinkError::invalid_input("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
+            Err(LinkError::bug("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
         }
     }
 }

@@ -13,6 +13,7 @@ pub mod hint;
 mod like;
 pub mod memory;
 mod own;
+mod pause;
 mod reader;
 mod scanned;
 mod security;

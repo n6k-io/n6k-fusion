@@ -6,13 +6,14 @@ mod positional;
 mod sample;
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, internal_err};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -40,11 +41,15 @@ pub use sample::Sample;
 type Batches = BoxStream<'static, Result<RecordBatch>>;
 
 const BATCH_ROWS: usize = 2_048;
+/// The aggregates whose answer the order of their rows changes.
+const BY_ORDER: [&str; 4] = ["array_agg", "string_agg", "first_value", "last_value"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Does {
     /// Nothing, but that DataFusion keeps the order of its input, which it drops where nothing it knows of is to have it.
     Ordered,
+    /// The rows of each input of a union after those of the one before.
+    InTurn,
     Positional,
     AsOf(AsOf),
     Sample(Sample),
@@ -55,6 +60,7 @@ impl Does {
     fn name(&self) -> &'static str {
         match self {
             Self::Ordered => "Ordered",
+            Self::InTurn => "InTurn",
             Self::Positional => "PositionalJoin",
             Self::AsOf(_) => "AsOfJoin",
             Self::Sample(_) => "Sample",
@@ -66,18 +72,36 @@ impl Does {
         match (self, inputs) {
             (Self::Positional, [left, right]) => positional::schema(left.schema(), right.schema()),
             (Self::AsOf(join), [left, right]) => join.schema(left.schema(), right.schema()),
-            (Self::Sample(_) | Self::Ordered, [input]) => Ok(input.schema().as_ref().clone()),
+            (Self::Sample(_) | Self::Ordered | Self::InTurn, [input]) => Ok(input.schema().as_ref().clone()),
             (Self::Pivot(pivot), [input]) => pivot.schema(input.schema()),
             _ => internal_err!("a {} of {} inputs", self.name(), inputs.len()),
         }
     }
 }
 
-/// `plan`, whose rows stay in the order it sorts them in, if it does.
+/// What gives `plan` its rows, but for what leaves them in their order.
+fn source(mut plan: &LogicalPlan) -> &LogicalPlan {
+    while let LogicalPlan::Projection(_)
+    | LogicalPlan::SubqueryAlias(_)
+    | LogicalPlan::Filter(_)
+    | LogicalPlan::Limit(_) = plan
+    {
+        plan = plan.inputs()[0];
+    }
+    plan
+}
+
+/// Whether the rows of `plan` come in an order that it says.
+pub fn is_ordered(plan: &LogicalPlan) -> bool {
+    matches!(source(plan), LogicalPlan::Sort(_) | LogicalPlan::Union(_))
+}
+
+/// `plan`, whose rows stay in the order it says they come in, if it does.
 pub fn ordered(plan: LogicalPlan) -> Result<LogicalPlan> {
     match &plan {
         LogicalPlan::Sort(_) => Own::over(Does::Ordered, vec![plan], Vec::new()),
-        LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Filter(_) | LogicalPlan::Limit(_) => {
+        LogicalPlan::Union(_) => Own::over(Does::InTurn, vec![sides_ordered(plan)?], Vec::new()),
+        _ if is_ordered(&plan) => {
             let input = ordered(LogicalPlan::clone(plan.inputs()[0]))?;
             plan.with_new_exprs(plan.expressions(), vec![input])
         }
@@ -85,7 +109,46 @@ pub fn ordered(plan: LogicalPlan) -> Result<LogicalPlan> {
     }
 }
 
-/// Nothing over one is pushed below it.
+/// `plan`, a union, with `ordered` sides. A side that is a union itself is one with it.
+fn sides_ordered(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let sides = plan.inputs().into_iter().cloned().map(|side| match side {
+        LogicalPlan::Union(_) => sides_ordered(side),
+        side => ordered(side),
+    });
+    let sides = sides.collect::<Result<_>>()?;
+    plan.with_new_exprs(Vec::new(), sides)
+}
+
+/// `plan`, whose operators that go by the order of their input are given it in the one it says, and which gives its rows so.
+pub fn orders_kept(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let goes_by_order = |node: &LogicalPlan| match node {
+        LogicalPlan::Aggregate(aggregate) => aggregate.aggr_expr.iter().any(|expr| match expr.clone().unalias() {
+            Expr::AggregateFunction(call) => call.params.order_by.is_empty() && BY_ORDER.contains(&call.func.name()),
+            _ => false,
+        }),
+        LogicalPlan::Window(window) => window.window_expr.iter().any(|expr| match expr.clone().unalias() {
+            Expr::WindowFunction(call) => call.params.order_by.is_empty(),
+            _ => false,
+        }),
+        LogicalPlan::Unnest(_) => true,
+        // DataFusion keeps what is sorted for it.
+        LogicalPlan::Limit(limit) => matches!(source(&limit.input), LogicalPlan::Union(_)),
+        _ => false,
+    };
+    let kept = plan.transform_up_with_subqueries(|node| {
+        if !goes_by_order(&node) || !is_ordered(node.inputs()[0]) {
+            return Ok(Transformed::no(node));
+        }
+        let input = ordered(LogicalPlan::clone(node.inputs()[0]))?;
+        node.with_new_exprs(node.expressions(), vec![input]).map(Transformed::yes)
+    })?;
+    match source(&kept.data) {
+        LogicalPlan::Union(_) => ordered(kept.data),
+        _ => Ok(kept.data),
+    }
+}
+
+/// Nothing over one is pushed below it, unless it only orders rows.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Own {
     pub inputs: Vec<LogicalPlan>,
@@ -108,6 +171,10 @@ impl Own {
 
     pub fn of(node: &Extension) -> Option<&Self> {
         node.node.as_any().downcast_ref()
+    }
+
+    fn only_orders(&self) -> bool {
+        matches!(self.does, Does::Ordered | Does::InTurn)
     }
 
     /// Those its rows are matched by.
@@ -140,6 +207,22 @@ impl UserDefinedLogicalNodeCore for Own {
 
     fn expressions(&self) -> Vec<Expr> {
         self.exprs.clone()
+    }
+
+    fn prevent_predicate_push_down_columns(&self) -> HashSet<String> {
+        match self.only_orders() {
+            true => HashSet::new(),
+            false => self.schema.fields().iter().map(|field| field.name().clone()).collect(),
+        }
+    }
+
+    fn necessary_children_exprs(&self, output: &[usize]) -> Option<Vec<Vec<usize>>> {
+        self.only_orders().then(|| vec![output.to_vec()])
+    }
+
+    fn supports_limit_pushdown(&self) -> bool {
+        // A limit right over a union takes from any side.
+        self.does == Does::Ordered
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -196,14 +279,18 @@ impl Run {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
         schema: SchemaRef,
     ) -> Self {
-        let orders = inputs.iter().map(|input| input.output_ordering().cloned().map(OrderingRequirements::from));
+        let order = |input: &Arc<dyn ExecutionPlan>| match does {
+            // One that all sides have would merge them.
+            Does::InTurn => None,
+            _ => input.output_ordering().cloned().map(OrderingRequirements::from),
+        };
+        let orders = inputs.iter().map(order).collect();
         let properties = PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(1),
             EmissionType::Final,
             Boundedness::Bounded,
         );
-        let orders = orders.collect();
         Self { does, inputs, orders, exprs, memory: context::memory(), properties: Arc::new(properties) }
     }
 }
@@ -277,7 +364,7 @@ impl ExecutionPlan for Run {
                 let sides = [self.inputs[0].schema(), self.inputs[1].schema()];
                 join.matched((left, right), sides, self.exprs.clone(), Arc::clone(&schema), memory)
             }
-            (Does::Ordered, Err(mut one)) if one.len() == 1 => one.remove(0),
+            (Does::Ordered | Does::InTurn, Err(mut one)) if one.len() == 1 => one.remove(0),
             (Does::Sample(sample), Err(mut one)) if one.len() == 1 => sample.sampled(one.remove(0), memory),
             (Does::Pivot(pivot), Err(mut one)) if one.len() == 1 => {
                 let (pivot, schema) = (pivot.clone(), Arc::clone(&schema));

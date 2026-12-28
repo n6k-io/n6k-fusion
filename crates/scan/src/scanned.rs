@@ -27,6 +27,7 @@ use crate::checked::{Checked, quotient};
 use crate::error::said;
 use crate::fence;
 use crate::grants::Grants;
+use crate::pause::Pauses;
 use crate::reader::{self, Reader};
 use crate::table::{RowIds, Tables};
 use crate::unnest::unnest;
@@ -383,6 +384,7 @@ pub fn state() -> DataFusionResult<SessionState> {
         .with_default_features()
         .with_runtime_env(crate::memory::runtime()?)
         .with_physical_optimizer_rule(Arc::new(CountWindows(context::memory())))
+        .with_physical_optimizer_rule(Arc::new(Pauses::default()))
         .build();
     state.register_udf(Arc::new(quotient()))?;
     state.register_udf(Arc::new(unnest()))?;

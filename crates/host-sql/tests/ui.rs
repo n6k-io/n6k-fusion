@@ -80,7 +80,7 @@ fn alike(a: &[Vec<Option<String>>], b: &[Vec<Option<String>>]) -> bool {
 /// Whether its rows have an order.
 fn is_ordered(sql: &str) -> bool {
     let last = sql.rfind(')').map_or(sql, |at| &sql[at..]);
-    last.contains("ORDER BY") || sql.contains("POSITIONAL")
+    last.contains("ORDER BY") || sql.contains("POSITIONAL") || sql.contains("AS sorted")
 }
 
 #[derive(Clone, Copy)]
@@ -355,6 +355,61 @@ fn names_given_twice() {
 }
 
 #[test]
+fn the_order_of_a_query_within_another() {
+    let sorted = "(SELECT * FROM items ORDER BY id DESC) AS sorted";
+    let on_top = [
+        "SELECT id FROM {}",
+        "SELECT id AS x FROM {} LIMIT 3",
+        "SELECT name FROM {} WHERE id <> 3 LIMIT 2 OFFSET 1",
+        "SELECT id + 1 FROM (SELECT * FROM {} WHERE id > 1) b WHERE id < 6",
+        "SELECT sum(id) FROM (SELECT id FROM {} LIMIT 2) b",
+        "SELECT (SELECT id FROM {} LIMIT 1) AS a",
+        "SELECT id, row_number() OVER () AS n FROM {}",
+        "SELECT sum(id) FROM (SELECT id, row_number() OVER () AS n FROM {}) b WHERE n <= 2",
+        "SELECT string_agg(name, ',') FROM {} WHERE id > 1",
+        "SELECT cat, string_agg(name, ',') FROM {} GROUP BY cat ORDER BY cat",
+        "SELECT array_agg(id) FROM {}",
+        "SELECT unnest([id, 0]) FROM {}",
+        "SELECT DISTINCT ON (cat) cat, id FROM {} ORDER BY cat",
+        "SELECT id FROM {} ORDER BY id",
+    ];
+    let mut all: Vec<String> = on_top.iter().map(|sql| sql.replace("{}", sorted)).collect();
+    all.push("WITH s AS (SELECT * FROM items ORDER BY id DESC) SELECT id FROM s AS sorted LIMIT 3".to_owned());
+    all.push(
+        "SELECT * FROM (SELECT cat, count(*) AS n FROM items GROUP BY cat ORDER BY cat DESC) AS sorted".to_owned(),
+    );
+    all.push("SELECT i AS x FROM (SELECT i FROM range(50000) AS t(i) ORDER BY i DESC) AS sorted LIMIT 3".to_owned());
+    run(check(&all.iter().map(|sql| (sql.as_str(), Its, Its)).collect::<Vec<_>>()));
+}
+
+#[test]
+fn the_rows_of_a_union_all_come_in_turn() {
+    let down = "SELECT id FROM (SELECT id FROM items ORDER BY id DESC) a";
+    let up = "SELECT id FROM (SELECT id FROM other.main.items ORDER BY id) b";
+    let all = [
+        "SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4".to_owned(),
+        "(SELECT 3 AS a UNION ALL SELECT 2.5) UNION ALL (SELECT 2 UNION ALL SELECT 1)".to_owned(),
+        format!("{down} UNION ALL {up}"),
+        format!("{down} UNION ALL {down}"),
+        "(SELECT id FROM items ORDER BY id DESC) UNION ALL (SELECT id FROM other.main.items ORDER BY id)".to_owned(),
+        "(SELECT id FROM items ORDER BY id DESC LIMIT 3) UNION ALL SELECT -1".to_owned(),
+        format!("SELECT * FROM ({down} UNION ALL SELECT 1) c LIMIT 3"),
+        format!("SELECT id + 1 AS x FROM ({down} UNION ALL {up}) c WHERE id > 1 LIMIT 4 OFFSET 2"),
+        format!("SELECT sum(id) FROM (SELECT id FROM ({down} UNION ALL {up}) c LIMIT 2) d"),
+        format!("SELECT id, row_number() OVER () AS n FROM ({down} UNION ALL {up}) c"),
+        format!("WITH c AS ({down} UNION ALL {up}) SELECT id FROM c"),
+        format!("SELECT unnest([id, 0]) AS x FROM ({down} UNION ALL {up}) c"),
+        "SELECT i FROM range(5000) AS t(i) UNION ALL SELECT -1 UNION ALL SELECT i FROM range(3000) AS t(i)".to_owned(),
+        "SELECT name FROM (SELECT * FROM items ORDER BY id DESC) a UNION ALL SELECT cat FROM other.main.items WHERE id = 1"
+            .to_owned(),
+    ];
+    let all: Vec<String> =
+        all.iter().map(|sql| format!("SELECT * FROM ({sql}) AS sorted")).chain(all.clone()).collect();
+    let marked: Vec<String> = all.iter().map(|sql| format!("{sql} -- AS sorted")).collect();
+    run(check(&marked.iter().map(|sql| (sql.as_str(), Its, Its)).collect::<Vec<_>>()));
+}
+
+#[test]
 fn positional_joins_of_what_has_no_order() {
     let gives = |sql| (sql, Its, Its);
     run(check(&[
@@ -510,6 +565,35 @@ fn as_of_joins() {
             assert!(message.contains(says), "{sql}: {message}");
         }
     });
+}
+
+#[test]
+fn nulls_of_no_type() {
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT id, NULL AS x FROM items"),
+        gives("SELECT NULL FROM items"),
+        gives("SELECT count(*), NULL AS x FROM items"),
+        gives("SELECT id + NULL, NULL + 1, -id * NULL FROM items"),
+        gives("SELECT x + 1, x || 'q' FROM (SELECT NULL AS x FROM items) s"),
+        gives("SELECT id FROM items UNION ALL SELECT NULL"),
+        gives("SELECT NULL AS id UNION ALL SELECT id FROM items"),
+        gives("SELECT price, id FROM items UNION ALL SELECT NULL, NULL"),
+        gives("SELECT NULL AS x UNION ALL SELECT NULL"),
+        gives("SELECT id FROM items WHERE id = NULL OR name = NULL OR id = 1"),
+        gives("SELECT id FROM items WHERE id IN (1, NULL)"),
+        gives("SELECT id FROM items WHERE NULL"),
+        gives("SELECT coalesce(NULL, id), coalesce(NULL, name), coalesce(NULL, NULL) FROM items"),
+        gives("SELECT CASE WHEN id = 1 THEN NULL ELSE id END, CASE WHEN id = 1 THEN NULL END FROM items"),
+        gives("SELECT * FROM (VALUES (1, NULL), (2, NULL)) v"),
+        gives("SELECT * FROM (VALUES (NULL, 1), (2, NULL)) v"),
+        gives("SELECT DISTINCT NULL AS x FROM items"),
+        gives("SELECT x, count(*) FROM (SELECT NULL AS x FROM items) s GROUP BY x"),
+        gives("SELECT a.id, b.x FROM items a LEFT JOIN (SELECT id, NULL AS x FROM items) b ON a.id = b.id"),
+        gives("SELECT id, NULL AS x FROM items ORDER BY x, id LIMIT 2"),
+        gives("SELECT unnest([1, NULL]) AS n"),
+        gives("SELECT max(x), count(x) FROM (SELECT NULL AS x FROM items) s"),
+    ]));
 }
 
 /// A cast is no part of the name DataFusion gives an expression.
@@ -951,6 +1035,9 @@ fn edits() {
             "INSERT INTO items (\"id\", \"name\") VALUES (10, 'it''s')",
             "UPDATE items SET \"price\" = 7.5 WHERE \"id\" = 3",
             "UPDATE items SET \"name\" = NULL WHERE \"id\" = 3",
+            "UPDATE items SET \"price\" = NULL WHERE \"id\" = 3",
+            "INSERT INTO items (id, name, price) VALUES (10, NULL, NULL)",
+            "INSERT INTO items (id, name, price) SELECT id + 20, NULL, NULL FROM items",
             "UPDATE items SET \"price\" = id // 2 WHERE id ^ 2 = 9",
             "DELETE FROM items WHERE id // 2 = 1",
             "UPDATE items SET \"price\" = id::DOUBLE, \"name\" = id::VARCHAR WHERE id::VARCHAR = '3'",

@@ -19,19 +19,18 @@ use n6k_fusion_scan::{AsOf, Does, Own, Sample};
 use crate::arithmetic;
 use crate::syntax::{nested, sampled};
 
-/// Renames the joins of `statement` as DataFusion has them. Whether one is a `POSITIONAL JOIN`.
-pub fn rewrite(statement: &mut Statement, dialect: Dialect) -> Result<bool, LinkError> {
-    let Statement::Statement(inner) = statement else { return Ok(false) };
-    let mut rewriter = Rewriter { dialect, is_positional: false };
+/// Renames the joins of `statement` as DataFusion has them.
+pub fn rewrite(statement: &mut Statement, dialect: Dialect) -> Result<(), LinkError> {
+    let Statement::Statement(inner) = statement else { return Ok(()) };
+    let mut rewriter = Rewriter { dialect };
     match inner.visit(&mut rewriter) {
         ControlFlow::Break(error) => Err(error),
-        ControlFlow::Continue(()) => Ok(rewriter.is_positional),
+        ControlFlow::Continue(()) => Ok(()),
     }
 }
 
 struct Rewriter {
     dialect: Dialect,
-    is_positional: bool,
 }
 
 fn refused(what: &str) -> ControlFlow<LinkError> {
@@ -52,12 +51,6 @@ impl VisitorMut for Rewriter {
         match factor {
             TableFactor::NestedJoin { table_with_joins, .. } if !is_ours(table_with_joins) => {
                 self.joins(table_with_joins)
-            }
-            // Those that `joins` has made come here too.
-            TableFactor::NestedJoin { table_with_joins, .. } => {
-                let join = &table_with_joins.joins[0];
-                self.is_positional |= matches!(join.join_operator, JoinOperator::OuterApply) && sampled(join).is_none();
-                ControlFlow::Continue(())
             }
             _ => ControlFlow::Continue(()),
         }

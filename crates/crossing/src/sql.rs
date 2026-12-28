@@ -125,7 +125,7 @@ impl Asked {
         told.log.start(&self.served.events, &self.scope.context);
         let done = AssertUnwindSafe(self.answer(&mut told)).catch_unwind().await.unwrap_or_else(|panic| {
             log_panic("a statement", &*panic);
-            Err(wrong("n6k-fusion failed on this statement"))
+            Err(LinkError::bug("n6k-fusion failed on this statement"))
         });
         match done {
             Ok(None) => {
@@ -210,7 +210,7 @@ impl Asked {
                 Ok(done) => done.map_err(LinkError::from),
                 Err(panic) => {
                     log_panic("a COMMIT", &*panic);
-                    Err(wrong("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
+                    Err(LinkError::bug("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
                 }
             };
             if let Err(error) = done {
@@ -240,7 +240,7 @@ impl Asked {
 
 impl From<LinkError> for RpcError {
     /// By the name of the exception's class, as a request's errors go.
-    fn from(LinkError { exception_type, message }: LinkError) -> Self {
+    fn from(LinkError { exception_type, message, .. }: LinkError) -> Self {
         let exception_type = match exception_type {
             "Permission" => "PermissionException",
             "Not implemented" => "NotImplementedException",
