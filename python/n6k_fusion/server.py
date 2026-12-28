@@ -3,14 +3,16 @@ import inspect
 import logging
 import threading
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 
 from starlette.websockets import WebSocket
 
 from n6k_fusion import _core
-from n6k_fusion._backend import Backend, ServingLoop, why_of
+from n6k_fusion._backend import Backend, ServingLoop, all_locked, why_of
 from n6k_fusion._client import Authenticate, Client
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._host_sql import HostSession
@@ -21,16 +23,27 @@ from n6k_fusion.provider import Provider
 _log = logging.getLogger(__name__)
 # By ``Server._id``.
 _servers: weakref.WeakValueDictionary[int, Server] = weakref.WeakValueDictionary()
+# Held while what a name serves is replaced or removed, here and wherever it is served again.
+_moving = threading.Lock()
+
+
+class _Kept(Enum):
+    KEPT = "kept"
 
 
 @dataclass
 class _Served:
     provider: Provider
     backend: Backend
-    includes: list[str]
+    include: list[str]
     entry: _core.Entry
     # Done once it is open, or is not going to be: then it is why.
     opening: Future[str | None] = field(default_factory=Future)
+    replacing: threading.Lock = field(default_factory=threading.Lock)
+    again: weakref.WeakSet[_ServedBackend] = field(default_factory=weakref.WeakSet)
+
+    def conditions(self) -> list[str]:
+        return [*self.backend.context_conditions(), *self.include]
 
 
 class _ServedBackend(Backend):
@@ -38,10 +51,13 @@ class _ServedBackend(Backend):
 
     def __init__(self, server: Server, name: str, served: _Served) -> None:
         super().__init__(None, served.backend.provided.served_from(served.entry))
-        self.lock = served.backend.lock
         self.server = server
         self.name = name
         self.served = served
+        served.again.add(self)
+
+    def current_lock(self) -> threading.RLock:
+        return self.served.backend.current_lock()
 
     def wait_until_ready(self) -> None:
         wait([self.served.opening])
@@ -59,7 +75,7 @@ class _ServedBackend(Backend):
         return provider
 
     def context_conditions(self) -> list[str]:
-        return self.served.includes
+        return self.served.conditions()
 
     def add_loop(self, loop: weakref.ref[ServingLoop]) -> None:
         super().add_loop(loop)
@@ -121,9 +137,9 @@ class Server:
         checked against its tables. A client that attaches meanwhile waits for it. If that fails it is logged,
         ``wait_until_open`` raises, and a client that attaches is told why, until ``remove``. It is not tried again."""
         backend = provider._backend
-        includes = [*backend.context_conditions(), *([] if include is None else [include])]
+        own = [] if include is None else [include]
         with self._lock:
-            served = _Served(provider, backend, includes, self._core.add(name, includes))
+            served = _Served(provider, backend, own, self._core.add(name, [*backend.context_conditions(), *own]))
             self._databases[name] = served
         # It cannot be cancelled, by way of ``wait_until_open``.
         served.opening.set_running_or_notify_cancel()
@@ -134,15 +150,8 @@ class Server:
         backend = served.backend
         _log.debug("server %d: opening %s, a %s", self._id, name, type(served.provider).__name__)
         try:
-            backend.wait_until_ready()
-            with backend.lock, backend.opened_by_this_thread():
-                try:
-                    database = backend.database() or backend.open()
-                except Exception as exc:
-                    raise ValueError(f"{name}: {why_of(exc)}") from exc
-                # Before a client can reach it: what is async asks for a server's loop.
-                backend.add_loop(weakref.ref(self._serving))
-                is_open = backend.provided.serve(self._core, name, served.entry, database)
+            with self._opened(name, backend) as database:
+                is_open = backend.provided.serve(self._core, name, served.entry, database, served.include)
         except BaseException as exc:
             why = why_of(exc)
             _log.debug("server %d: %s failed to open: %s", self._id, name, why)
@@ -152,6 +161,100 @@ class Server:
         else:
             _log.debug("server %d: %s opened, and served: %s", self._id, name, is_open)
             served.opening.set_result(None if is_open else f"{name} was removed before it was open")
+
+    @contextmanager
+    def _opened(self, name: str, backend: Backend) -> Iterator[_core.Provider]:
+        """With its lock."""
+        backend.wait_until_ready()
+        with backend.locked(), backend.opened_by_this_thread():
+            try:
+                database = backend.database() or backend.open()
+            except Exception as exc:
+                raise ValueError(f"{name}: {why_of(exc)}") from exc
+            # Before a client can reach it: what is async asks for a server's loop.
+            backend.add_loop(weakref.ref(self._serving))
+            yield database
+
+    async def replace(self, name: str, provider: Provider, *, include: str | None | _Kept = _Kept.KEPT) -> None:
+        """Serves ``provider`` as ``name`` in place of what it does, once that is open: until then clients go on with what
+        there is. Their next statement is on ``provider``, and they are told. A statement that runs finishes on what was
+        replaced, and a transaction that has used that may still commit.
+
+        ``include`` stays as it was unless it is given; ``None`` is for every client. The grants are ``provider``'s.
+
+        Wherever ``name`` is served by way of ``Server.provider``, that is replaced too, under the grants and
+        ``include`` there.
+
+        ``ValueError`` if ``provider`` cannot be opened, or its grants or those of a server that serves it again do not
+        fit it, or ``name`` is removed meanwhile. Then, or if this is cancelled first, nothing has changed. If ``name``
+        is still being opened, this waits for that; if it could not be, it is replaced."""
+        served = self._entry(name)
+        given = include if isinstance(include, _Kept) else [] if include is None else [include]
+        if not isinstance(given, _Kept):
+            self._core.check_include(name, given)
+        done: Future[str | None] = Future()
+        provider._backend.add_opening(done)
+        threading.Thread(target=self._open_and_replace, args=(name, served, provider, given, done), daemon=True).start()
+        if (why := await asyncio.wrap_future(done)) is not None:
+            raise ValueError(why)
+
+    def _open_and_replace(
+        self, name: str, served: _Served, provider: Provider, include: list[str] | _Kept, done: Future[str | None]
+    ) -> None:
+        _log.debug("server %d: opening %s, a %s, to replace what it is", self._id, name, type(provider).__name__)
+        why = None
+        try:
+            with served.replacing:
+                wait([served.opening])
+                self._ensure_not_by_way_of_itself(name, served, provider)
+                with self._opened(name, provider._backend) as opened:
+                    pass
+                with all_locked(served.backend, provider._backend):
+                    if not self._replace(name, served, provider, include, opened, done):
+                        return
+        except BaseException as exc:
+            why = why_of(exc)
+            _log.debug("server %d: %s is not replaced: %s", self._id, name, why)
+        if done.running() or done.set_running_or_notify_cancel():
+            done.set_result(why)
+
+    def _ensure_not_by_way_of_itself(self, name: str, served: _Served, provider: Provider) -> None:
+        if provider._backend.provided.is_by_way_of(served.entry):
+            raise ValueError(f"{name}: it cannot be replaced by itself, by way of Server.provider")
+
+    def _replace(
+        self,
+        name: str,
+        served: _Served,
+        provider: Provider,
+        include: list[str] | _Kept,
+        opened: _core.Provider,
+        done: Future[str | None],
+    ) -> bool:
+        """With the locks of both. ``False``, and nothing is done, if ``done`` has been cancelled."""
+        before, backend = served.backend, provider._backend
+        if (database := backend.provided.database()) is None:
+            database = opened
+            backend.provided.govern_all(name, database)
+        followers = before.provided.followers(database, served.entry)
+        with _moving:
+            if self._databases.get(name) is not served:
+                raise ValueError(f"{name} was removed before it was replaced")
+            self._ensure_not_by_way_of_itself(name, served, provider)
+            if backend.provided.again is not None and backend.provided.source() is None:
+                raise ValueError(f"{name}: the server it is of no longer serves it")
+            if not done.set_running_or_notify_cancel():
+                return False
+            for again in list(served.again):
+                for loop in again.loops:
+                    backend.add_loop(loop)
+                for opening in again.openings:
+                    backend.add_opening(opening)
+            own = served.include if isinstance(include, _Kept) else include
+            before.provided.move(backend.provided, self._core, name, served.entry, database, own, followers)
+            served.provider, served.backend, served.include, served.opening = provider, backend, own, done
+        _log.debug("server %d: %s replaced", self._id, name)
+        return True
 
     async def wait_until_open(self) -> None:
         """Waits until every database added is open, and raises ``ValueError`` if any could not be, with the reason for
@@ -168,8 +271,8 @@ class Server:
         context of the other server's client, and its memory limits, ``idle_timeout`` and ``on_event`` apply, not this
         one's. This server need not serve any client itself.
 
-        What changes here changes there: the provider's ``set_grants``, a ``sync``, a table added. ``remove`` removes it
-        there."""
+        What changes here changes there: the provider's ``set_grants``, a ``sync``, a table added, ``replace``.
+        ``remove`` removes it there."""
         with self._lock:
             given = Provider(_ServedBackend(self, name, self._entry(name)))
         if grants is not None:
@@ -179,14 +282,15 @@ class Server:
     def remove(self, name: str) -> None:
         """Stops serving ``name``, and tells the clients it was there for. A statement that runs on it finishes, and a
         transaction that has used it may still commit. The next statement on it is refused. So too wherever it is served
-        by way of ``provider``."""
+        by way of ``provider``. To serve another in its place, use ``replace``."""
         _log.debug("server %d: removing %s", self._id, name)
-        for server, as_name in self._entry(name).backend.provided.remove(self._core, name):
-            if (of := _servers.get(server)) is not None:
-                with of._lock:
-                    # Another may have been added under the name since.
-                    if not of._core.lists(as_name):
-                        of._databases.pop(as_name, None)
+        with _moving:
+            for server, as_name in self._entry(name).backend.provided.remove(self._core, name):
+                if (of := _servers.get(server)) is not None:
+                    with of._lock:
+                        # Another may have been added under the name since.
+                        if not of._core.lists(as_name):
+                            of._databases.pop(as_name, None)
 
     def session(self, context: dict[str, object] | None = None) -> HostSession:
         """SQL from the host, run as a client with ``context`` (as ``handle`` takes it) would run it. See

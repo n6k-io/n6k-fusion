@@ -7,7 +7,8 @@ import threading
 import weakref
 from collections.abc import Iterator
 from concurrent.futures import Future, wait
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from n6k_fusion import _context, _core
@@ -53,10 +54,29 @@ def _fits(problems: Problems, names: set[str]) -> None:
 
 
 class _Serving:
-    def __init__(self, server: _core.Server, name: str, entry: _core.Entry) -> None:
+    def __init__(self, server: _core.Server, name: str, entry: _core.Entry, include: list[str]) -> None:
         self.server = weakref.ref(server)
         self.name = name
         self.entry = entry
+        # Without the conditions of what it is served again of.
+        self.include = include
+
+
+@dataclass
+class Following:
+    """One served again, over what its source is to be replaced with."""
+
+    provision: Provision
+    reads: _core.Served
+    provider: _core.Provider
+    followed_by: list[Following]
+
+    def serve(self) -> None:
+        of = self.provision
+        of.reads, of.provider, of._failure = self.reads, self.provider, None
+        for server, serving in of._alive():
+            server.replace_with_include(serving.name, self.provider, [*of.conditions(), *serving.include])
+        of._serve_followers(self.provider, self.followed_by)
 
 
 class Provision:
@@ -114,15 +134,77 @@ class Provision:
     def failure(self) -> str | None:
         return self._failure
 
-    def serve(self, server: _core.Server, name: str, entry: _core.Entry, provider: _core.Provider) -> bool:
+    def conditions(self) -> list[str]:
+        """On a client's context, of what this is served again of."""
+        if self.again is None:
+            return []
+        of, entry = self.again
+        return [
+            *of.conditions(),
+            *(sql for serving in of.servings if serving.entry is entry for sql in serving.include),
+        ]
+
+    def govern_all(self, name: str, provider: _core.Provider) -> None:
         if problems := self.govern(provider):
             of, why = problems[0]
             raise ValueError(f"{name}: {of}: {why}")
+
+    def serve(
+        self, server: _core.Server, name: str, entry: _core.Entry, provider: _core.Provider, include: list[str]
+    ) -> bool:
+        self.govern_all(name, provider)
         if not server.serve(name, entry, provider):
             return False
-        self.servings.append(_Serving(server, name, entry))
+        self.servings.append(_Serving(server, name, entry, include))
         self.provider = provider
         return True
+
+    def is_by_way_of(self, entry: _core.Entry) -> bool:
+        return self.again is not None and (self.again[1] is entry or self.again[0].is_by_way_of(entry))
+
+    def followers(self, source: _core.Provider, entry: _core.Entry | None = None) -> list[Following]:
+        """Each that serves this again, of ``entry`` if given, over ``source``. Raises if its grants do not fit that.
+        Nothing is served by it."""
+        followers: list[Following] = []
+        for dependent in list(self.dependents):
+            is_of_entry = entry is None or (dependent.again is not None and dependent.again[1] is entry)
+            if not is_of_entry or dependent.database() is None:
+                continue
+            reads = _core.Served(source)
+            provider = reads.provider()
+            dependent.govern_all(dependent.servings[0].name, provider)
+            followers.append(Following(dependent, reads, provider, dependent.followers(provider)))
+        return followers
+
+    def move(
+        self,
+        to: Provision,
+        server: _core.Server,
+        name: str,
+        entry: _core.Entry,
+        provider: _core.Provider,
+        include: list[str],
+        followers: list[Following],
+    ) -> None:
+        """Serves ``provider``, of ``to``, as ``entry`` in place of this. ``followers``: those of ``entry``, over it."""
+        server.replace_with_include(name, provider, [*to.conditions(), *include])
+        self.servings = [serving for serving in self.servings if serving.entry is not entry]
+        to.servings.append(_Serving(server, name, entry, include))
+        to.provider = provider
+        for dependent in list(self.dependents):
+            if dependent.again is not None and dependent.again[1] is entry:
+                self.dependents.discard(dependent)
+                dependent.again = (to, entry)
+                to.dependents.add(dependent)
+        to._serve_followers(provider, followers)
+
+    def _serve_followers(self, source: _core.Provider, followers: list[Following]) -> None:
+        for dependent in list(self.dependents):
+            # Opened, and to be served.
+            if dependent.provider is None and dependent.reads is not None:
+                dependent.reads.serve(source)
+        for follower in followers:
+            follower.serve()
 
     def replace(self, provider: _core.Provider, gone: Problems | None = None) -> ProblemsByServedName:
         """Serves ``provider`` wherever this is served. With ``gone``, it has its grants already: ``reopened`` gave it,
@@ -252,18 +334,43 @@ class ServingLoop:
         self.loop: asyncio.AbstractEventLoop | None = None
 
 
+@contextmanager
+def all_locked(*backends: Backend) -> Iterator[None]:
+    """Holds the lock of each."""
+    while True:
+        held = [backend.current_lock() for backend in backends]
+        # In one order, whoever asks.
+        locks = sorted(held, key=id)
+        for lock in locks:
+            lock.acquire()
+        try:
+            if all(backend.current_lock() is lock for backend, lock in zip(backends, held, strict=True)):
+                yield
+                return
+        finally:
+            for lock in locks:
+                lock.release()
+
+
 class Backend:
     def __init__(self, grants: Grants | None, provided: Provision | None = None) -> None:
         # Its grants, and where it is served. Without grants all it has is granted: those of another server hold
         # already.
         self.provided = provided or Provision(specs_of(grants or {}), grants is None)
-        # Held while it is opened or changed, which may call the host's functions.
-        self.lock = threading.RLock()
+        self._lock = threading.RLock()
         # Of the servers it was ever added to: a transaction may commit after ``Server.remove``.
         self.loops: list[weakref.ref[ServingLoop]] = []
         # Of each server it is being added to (``Served.opening``).
         self.openings: list[Future[str | None]] = []
         self.opener: int | None = None
+
+    def current_lock(self) -> threading.RLock:
+        """Held while it is opened or changed, which may call the host's functions. Use ``locked``: what another server
+        serves has the lock of what that is now."""
+        return self._lock
+
+    def locked(self) -> AbstractContextManager[None]:
+        return all_locked(self)
 
     def open(self) -> _core.Provider:
         """Nothing of it granted."""
@@ -316,7 +423,7 @@ class Backend:
         if self.opener != threading.get_ident():
             wait(self.openings)
             self.wait_until_ready()
-        with self.lock:
+        with self.locked():
             yield
 
     def running_loop(self) -> asyncio.AbstractEventLoop:
@@ -335,7 +442,7 @@ class Backend:
         return asyncio.run_coroutine_threadsafe(_await_in_context(value, current), self.running_loop()).result()
 
     def fail(self, exc: BaseException) -> None:
-        with self.lock:
+        with self.locked():
             self.provided.fail(why_of(exc))
 
     def raise_if_failed(self) -> None:

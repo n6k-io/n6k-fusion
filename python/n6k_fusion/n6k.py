@@ -156,7 +156,7 @@ class _N6kBackend(Backend):
             database, gone = before.reopened()
             try:
                 at("waits for the provider's lock")
-                with self.lock:
+                with self.locked():
                     at("replaces what is served")
                     self.replace(database, gone)
             except Exception as exc:

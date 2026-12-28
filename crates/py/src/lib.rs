@@ -472,6 +472,12 @@ fn open_functions(functions: &PyFunctionDatabase) -> PyProvider {
     PyProvider::of_scanned(Scanned::new(Arc::clone(&functions.inner) as _))
 }
 
+/// Of the database `name`: conditions on a client's context.
+fn conditions(name: &str, include: &[String]) -> PyResult<Vec<Box<dyn Include>>> {
+    let include = include.iter().map(|sql| Condition::new(sql).map(|of| Box::new(of) as Box<dyn Include>));
+    include.collect::<Result<_, _>>().map_err(|e| PyValueError::new_err(format!("{name}: {e}")))
+}
+
 /// What a `Server` lists under a name.
 #[pyclass(name = "Entry", frozen)]
 struct PyEntry(Arc<ServedDatabase>);
@@ -509,9 +515,7 @@ impl PyServer {
     /// Lists `name`, which is opening until a `Provided` is to `serve` what this gives, or `fail_opening` is called. `include`: conditions on a
     /// client's context, which must all hold for the database to be there.
     fn add(&self, name: &str, include: Vec<String>) -> PyResult<PyEntry> {
-        let include = include.iter().map(|sql| Condition::new(sql).map(|of| Box::new(of) as Box<dyn Include>));
-        let include = include.collect::<Result<_, _>>();
-        let include = include.map_err(|e| PyValueError::new_err(format!("{name}: {e}")))?;
+        let include = conditions(name, &include)?;
         self.served.add(name, include).map(PyEntry).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
@@ -528,6 +532,19 @@ impl PyServer {
     /// Serves `provider` as `name` in place of what it does, and tells attached clients.
     fn replace(&self, name: &str, provider: &PyProvider) -> PyResult<()> {
         self.served.replace(name, Arc::clone(&provider.inner)).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// As `replace`, but for the clients `include` holds for, as in `add`.
+    fn replace_with_include(&self, name: &str, provider: &PyProvider, include: Vec<String>) -> PyResult<()> {
+        let include = conditions(name, &include)?;
+        let replaced = self.served.replace_with_include(name, Arc::clone(&provider.inner), include);
+        replaced.map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Raises if `add` would, for an `include` that is no condition.
+    #[staticmethod]
+    fn check_include(name: &str, include: Vec<String>) -> PyResult<()> {
+        conditions(name, &include).map(drop)
     }
 
     /// Refuses every client's statements on `name` with `why`, until it is replaced.

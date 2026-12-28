@@ -141,7 +141,7 @@ impl Served {
             }
             databases.insert(name.to_owned(), Arc::clone(&entry));
         }
-        self.tell_of_change(&entry);
+        self.tell_of_change(|context| entry.is_for(context));
         Ok(entry)
     }
 
@@ -184,15 +184,15 @@ impl Served {
     pub fn remove(&self, name: &str) -> Result<(), ServedError> {
         let removed = self.databases.write().expect("databases lock poisoned").remove(name);
         let removed = removed.ok_or_else(|| ServedError::NotServed(name.to_owned()))?;
-        self.tell_of_change(&removed);
+        self.tell_of_change(|context| removed.is_for(context));
         self.settled.send_replace(());
         Ok(())
     }
 
-    /// Each client `entry` is for has another list now.
-    fn tell_of_change(&self, entry: &ServedDatabase) {
+    /// Each client `has_another` holds for has another list now.
+    fn tell_of_change(&self, has_another: impl Fn(&Context) -> bool) {
         self.each_client(|client, _| {
-            if entry.is_for(&client.context) {
+            if has_another(&client.context) {
                 let names = self.names(&client.context);
                 let push =
                     vec![("t", FT_PUSH.into()), ("op", OP_CATALOGS_CHANGED.into()), ("catalogs", strings(&names))];
@@ -214,14 +214,39 @@ impl Served {
     /// Serves `database` as `name`, to whom it was served before, from each client's next statement on, and tells
     /// those that have it open.
     pub fn replace(&self, name: &str, database: Arc<dyn Provider>) -> Result<(), ServedError> {
+        self.put_in_place(name, database, None)
+    }
+
+    /// As `replace`, but to whom `include` allows, from the same statement on.
+    pub fn replace_with_include(
+        &self,
+        name: &str,
+        database: Arc<dyn Provider>,
+        include: Vec<Box<dyn Include>>,
+    ) -> Result<(), ServedError> {
+        self.put_in_place(name, database, Some(include.into()))
+    }
+
+    fn put_in_place(
+        &self,
+        name: &str,
+        database: Arc<dyn Provider>,
+        include: Option<Arc<[Box<dyn Include>]>>,
+    ) -> Result<(), ServedError> {
         let mut schemas = schemas_of(&*database);
-        {
+        let is_for_others = include.is_some();
+        let (before, now) = {
             let mut databases = self.databases.write().expect("databases lock poisoned");
             let served = databases.get_mut(name).ok_or_else(|| ServedError::NotServed(name.to_owned()))?;
             if let State::Open(before) = &served.state {
                 schemas.extend(schemas_of(&**before));
             }
-            *served = Arc::new(ServedDatabase { state: State::Open(database), include: Arc::clone(&served.include) });
+            let include = include.unwrap_or_else(|| Arc::clone(&served.include));
+            let now = Arc::new(ServedDatabase { state: State::Open(database), include });
+            (std::mem::replace(served, Arc::clone(&now)), now)
+        };
+        if is_for_others {
+            self.tell_of_change(|context| before.is_for(context) != now.is_for(context));
         }
         schemas.sort_unstable();
         schemas.dedup();

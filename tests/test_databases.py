@@ -198,6 +198,43 @@ def test_sync_keeps_who_a_database_is_for(server: Server, host: str, reset_postg
         connect(host, "ann/1")
 
 
+def empty() -> PythonDatabase:
+    provided = PythonDatabase()
+    provided.set_grants({})
+    return provided
+
+
+async def test_replacing_keeps_changes_or_clears_who_it_is_for(server: Server, host: str) -> None:
+    server.add("d", empty(), include="$sub = 'hr'")
+    await server.wait_until_open()
+    async with websockets.connect(f"ws://{host}/hr/1/ws") as hr, websockets.connect(f"ws://{host}/ann/1/ws") as ann:
+        await hello(hr)
+        await hello(ann)
+        await server.replace("d", empty())
+        assert (await told(hr), await told(ann)) == (None, None)
+        await server.replace("d", empty(), include="$sub = 'ann'")
+        assert (await told(hr), await told(ann)) == (["db"], ["d", "db"])
+        await server.replace("d", empty())
+        assert (await told(hr), await told(ann)) == (None, None)
+        await server.replace("d", empty(), include=None)
+        assert (await told(hr), await told(ann)) == (["d", "db"], None)
+
+
+def test_transaction_commits_to_the_one_that_was_replaced(provider: Provider, server: Server, host: str) -> None:
+    provided = provider.make(ROWS)
+    provided.set_grants({"main.items": {"select": True, "insert": True}})
+    server.add("d", provided)
+    client = connect(host, "ann/1")
+    client.execute("BEGIN")
+    run_within(client, "INSERT INTO d.main.items VALUES (3, 'cy', 3.0, 'x')")
+    other = PythonDatabase()
+    other.table("main.items", lambda: B)
+    asyncio.run(server.replace("d", other))
+    client.execute("COMMIT")
+    assert [row[0] for row in provider.stored()] == [1, 2, 3]
+    assert ids(client) == [2]
+
+
 def test_removing_what_is_not_served(server: Server) -> None:
     with pytest.raises(ValueError, match="nope"):
         server.remove("nope")
