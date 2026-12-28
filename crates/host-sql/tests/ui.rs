@@ -355,6 +355,200 @@ fn names_given_twice() {
 }
 
 #[test]
+fn positional_joins_of_what_has_no_order() {
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT * FROM items a POSITIONAL JOIN items b"),
+        gives("SELECT a.id, b.name FROM items a POSITIONAL JOIN (SELECT * FROM items LIMIT 2) b"),
+        gives("SELECT a.id, b.id FROM items a POSITIONAL JOIN other.main.items b"),
+        gives("SELECT a.id, b.id, c.id FROM items a POSITIONAL JOIN items b POSITIONAL JOIN items c"),
+        gives(
+            "SELECT count(a.id), sum(c.n) FROM items a JOIN items b ON a.id = b.id POSITIONAL JOIN (SELECT 1 AS n) c",
+        ),
+        gives("SELECT a.id, b.id FROM items a POSITIONAL JOIN items b JOIN items c ON c.id = a.id ORDER BY a.id"),
+        gives(
+            "SELECT * FROM (SELECT name FROM items ORDER BY id DESC) a POSITIONAL JOIN (SELECT id FROM items ORDER BY price DESC, id) b",
+        ),
+        gives(
+            "SELECT * FROM (SELECT name FROM (SELECT * FROM items ORDER BY id DESC) s WHERE id < 6 LIMIT 3) a POSITIONAL JOIN items b",
+        ),
+        gives("SELECT * FROM (SELECT id FROM items ORDER BY id DESC) a POSITIONAL JOIN range(9) b"),
+        gives("SELECT * FROM range(3) a POSITIONAL JOIN (SELECT id FROM items WHERE false) b"),
+    ]));
+}
+
+#[test]
+fn distinct_on() {
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT DISTINCT ON (cat) cat, id FROM items ORDER BY cat, id"),
+        gives("SELECT DISTINCT ON (cat) cat, id FROM items ORDER BY cat DESC, id DESC"),
+        gives("SELECT DISTINCT ON (cat) id FROM items ORDER BY cat, id"),
+        gives("SELECT DISTINCT ON (cat) cat, id FROM items ORDER BY id DESC"),
+        gives("SELECT DISTINCT ON (cat) name, price FROM items ORDER BY id LIMIT 2"),
+        gives("SELECT DISTINCT ON (id % 2) id % 2 AS odd, id FROM items ORDER BY id % 2, id DESC"),
+        gives("SELECT DISTINCT ON (cat) cat AS c, id AS i FROM items ORDER BY c, i DESC"),
+        gives("SELECT DISTINCT ON (cat) cat, id FROM items ORDER BY 1, 2 DESC"),
+        gives("SELECT DISTINCT ON (cat, id > 2) cat, id FROM items ORDER BY cat, id > 2, id"),
+        gives("SELECT DISTINCT ON (cat) * FROM items ORDER BY cat, id"),
+        gives("SELECT count(*) FROM (SELECT DISTINCT ON (cat) * FROM items) s"),
+        gives(
+            "SELECT * FROM (SELECT DISTINCT ON (cat) cat, id FROM items ORDER BY cat, id) s WHERE id > 1 ORDER BY id",
+        ),
+        gives(
+            "SELECT DISTINCT ON (a.cat) a.cat, b.id FROM items a JOIN other.main.items b ON a.id = b.id ORDER BY a.cat, b.id",
+        ),
+        gives("SELECT DISTINCT ON (cat) cat, sum(price) FROM items GROUP BY cat, name ORDER BY cat, sum(price)"),
+    ]));
+}
+
+#[test]
+fn materialized_ctes() {
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("WITH m AS MATERIALIZED (SELECT id FROM items) SELECT * FROM m"),
+        gives("WITH m AS MATERIALIZED (SELECT id FROM items) SELECT a.id, b.id FROM m a, m b"),
+        gives("WITH m AS NOT MATERIALIZED (SELECT id FROM items) SELECT a.id, b.id FROM m a, m b"),
+        gives("WITH m(n) AS MATERIALIZED (SELECT id FROM items) SELECT n + 1 FROM m WHERE n IN (SELECT max(n) FROM m)"),
+        gives(
+            "WITH a AS MATERIALIZED (SELECT id FROM items), b AS MATERIALIZED (SELECT id + 1 AS id FROM a) SELECT * FROM a JOIN b USING (id)",
+        ),
+        gives(
+            "WITH m AS MATERIALIZED (WITH n AS (SELECT id FROM items) SELECT * FROM n WHERE id > 1) SELECT count(*) FROM m",
+        ),
+        gives("WITH m AS MATERIALIZED (VALUES (1), (2)) SELECT count(*) FROM m"),
+        gives("SELECT 1 AS materialized"),
+    ]));
+}
+
+#[test]
+fn samples() {
+    let gives = |sql| (sql, Its, Its);
+    let fails = |sql, says| (sql, Refused(says), Refused(says));
+    run(check(&[
+        gives("SELECT count(*) FROM items TABLESAMPLE 0 PERCENT"),
+        gives("SELECT * FROM items TABLESAMPLE 100 PERCENT"),
+        gives("SELECT * FROM items x TABLESAMPLE bernoulli(100%) WHERE x.id > 1"),
+        gives("SELECT count(*) FROM items TABLESAMPLE reservoir(2 ROWS)"),
+        gives("SELECT count(*) FROM items TABLESAMPLE (2 ROWS)"),
+        gives("SELECT count(*) FROM items USING SAMPLE 2 ROWS"),
+        gives("SELECT count(*) FROM items USING SAMPLE 2"),
+        gives("SELECT count(*) FROM items USING SAMPLE 100% (bernoulli)"),
+        gives("SELECT * FROM items USING SAMPLE 100 PERCENT (system, 42)"),
+        gives("SELECT count(*) FROM items USING SAMPLE reservoir(50 PERCENT) REPEATABLE (7)"),
+        gives("SELECT count(*) FROM (SELECT * FROM items USING SAMPLE 1 ROWS) s"),
+        gives("SELECT count(*) FROM (SELECT id FROM items USING SAMPLE 3 ROWS) a JOIN items b USING (id)"),
+        gives("SELECT count(*) FROM items a, items b USING SAMPLE 5 ROWS"),
+        gives("SELECT a.id FROM items a JOIN items b ON a.id = b.id USING SAMPLE 100 PERCENT"),
+        gives("SELECT * FROM items a JOIN items b USING (id) USING SAMPLE 100 PERCENT"),
+        gives(
+            "SELECT cat, count(*) FROM items WHERE id > 1 GROUP BY cat USING SAMPLE 100 PERCENT ORDER BY cat LIMIT 2",
+        ),
+        gives("SELECT count(*) FROM items a TABLESAMPLE 2 ROWS, items b TABLESAMPLE 3 ROWS"),
+        gives("SELECT count(*) FROM (SELECT * FROM items) s TABLESAMPLE 2 ROWS"),
+        gives("SELECT count(*) FROM range(100) USING SAMPLE 7 ROWS"),
+        gives("SELECT id FROM items WHERE id IS NOT DISTINCT FROM 1 USING SAMPLE 100%"),
+        gives("SELECT count(*) FROM items UNION ALL SELECT count(*) FROM items USING SAMPLE 1 ROWS"),
+        gives("WITH s AS (SELECT id FROM items USING SAMPLE 2 ROWS) SELECT count(*) FROM s a JOIN s b USING (id)"),
+        fails("SELECT * FROM items SAMPLE (10)", "sample"),
+    ]));
+    run(async {
+        let mut client = joined(&serving([]), &[]).await;
+        for sql in [
+            "SELECT * FROM range(9) USING SAMPLE bernoulli(2 ROWS)",
+            "SELECT * FROM range(9) USING SAMPLE 101 PERCENT",
+            "SELECT * FROM range(9) USING SAMPLE other(10 PERCENT)",
+            "SELECT * FROM range(9) USING SAMPLE",
+            "SELECT 1 USING SAMPLE 2",
+        ] {
+            ask(&mut client, (0, 1), OP_QUERY, sql);
+            assert!(answer(&mut client, (0, 1)).await.is_err(), "{sql}");
+        }
+    });
+}
+
+#[test]
+fn as_of_joins() {
+    const EVENTS: &str = "(VALUES (1, 'a'), (5, 'a'), (9, 'b'), (NULL, 'a'), (5, NULL), (3, 'c')) e(t, k)";
+    const PRICES: &str = "(VALUES (0, 'a', 1.5), (4, 'a', 2.5), (8, 'b', 3.5), (99, 'z', 4.5), (2, NULL, 5.5), (NULL, 'a', 6.5)) p(t, k, p)";
+    let mut all: Vec<String> = Vec::new();
+    for kind in ["", "INNER", "LEFT", "LEFT OUTER", "RIGHT", "FULL"] {
+        all.push(format!("SELECT e.*, p.* FROM {EVENTS} ASOF {kind} JOIN {PRICES} ON e.k = p.k AND e.t >= p.t"));
+        all.push(format!("SELECT * FROM {EVENTS} ASOF {kind} JOIN {PRICES} USING (k, t)"));
+    }
+    for kind in ["SEMI", "ANTI"] {
+        all.push(format!("SELECT e.* FROM {EVENTS} ASOF {kind} JOIN {PRICES} ON e.k = p.k AND e.t >= p.t"));
+    }
+    for on in [
+        "e.t > p.t",
+        "e.t <= p.t",
+        "e.t < p.t",
+        "p.t <= e.t AND p.k = e.k",
+        "e.k IS NOT DISTINCT FROM p.k AND e.t >= p.t",
+    ] {
+        all.push(format!("SELECT e.t, e.k, p.t, p.k FROM {EVENTS} ASOF JOIN {PRICES} ON {on}"));
+    }
+    all.push(format!(
+        "SELECT e.t, p.p FROM {EVENTS} ASOF LEFT JOIN {PRICES} ON e.k = p.k AND e.t >= p.t AND e.t + p.p < 7"
+    ));
+    all.push(format!(
+        "SELECT e.t, p FROM {EVENTS} ASOF JOIN {PRICES} ON e.k = p.k AND e.t::DOUBLE >= p.p WHERE e.t > 2"
+    ));
+    all.push("SELECT a.id, b.id FROM items a ASOF JOIN items b ON a.cat = b.cat AND a.price > b.price".to_owned());
+    all.push("SELECT a.id, b.id FROM items a ASOF LEFT JOIN other.main.items b ON a.price > b.price".to_owned());
+    all.push("SELECT a.id, c.id FROM items a JOIN items b ON a.id = b.id ASOF JOIN items c ON a.id > c.id JOIN items d ON d.id = c.id".to_owned());
+    run(check(&all.iter().map(|sql| (&**sql, Its, Its)).collect::<Vec<_>>()));
+    run(async {
+        let mut client = joined(&serving([]), &[]).await;
+        for (sql, says) in [
+            ("SELECT * FROM range(2) a(x) ASOF JOIN range(2) b(y) ON x = y", "compares nothing"),
+            ("SELECT * FROM range(2) a(x) ASOF JOIN range(2) b(y)", "ON"),
+            ("SELECT * FROM range(2) a(x) GLOBAL JOIN range(2) b(y) ON x = y", "GLOBAL"),
+        ] {
+            ask(&mut client, (0, 1), OP_QUERY, sql);
+            let (_, message) = answer(&mut client, (0, 1)).await.map(|_| ()).unwrap_err();
+            assert!(message.contains(says), "{sql}: {message}");
+        }
+    });
+}
+
+/// A cast is no part of the name DataFusion gives an expression.
+#[test]
+fn casts_beside_what_they_cast() {
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT id, CAST(id AS DOUBLE) FROM items"),
+        gives("SELECT id, id::DOUBLE, id::VARCHAR, TRY_CAST(id AS INTEGER) FROM items"),
+        gives("SELECT CAST(id AS DOUBLE), CAST(id AS DOUBLE) FROM items"),
+        gives("SELECT upper(name), upper(CAST(name AS VARCHAR)) FROM items"),
+        gives("SELECT sum(id) AS a, sum(CAST(id AS DOUBLE)) AS b FROM items"),
+        gives("SELECT sum(id) / sum(id::DOUBLE) FROM items"),
+        gives("SELECT cat, sum(id), sum(id::DOUBLE), count(*) FROM items GROUP BY cat HAVING sum(id::DOUBLE) > 1"),
+        gives("SELECT id, id::DOUBLE, count(*) FROM items GROUP BY id, CAST(id AS DOUBLE)"),
+        gives("SELECT items.id::DOUBLE, count(*) FROM items GROUP BY CAST(id AS DOUBLE)"),
+        gives("SELECT id::VARCHAR, count(*) FROM items GROUP BY 1"),
+        gives("SELECT * FROM (SELECT id, id::DOUBLE FROM items) s"),
+        gives("WITH c AS (SELECT id, id::DOUBLE FROM items) SELECT * FROM c"),
+        gives("SELECT id, id::DOUBLE FROM items UNION ALL SELECT id, id::DOUBLE FROM items"),
+        gives("SELECT DISTINCT cat, cat::VARCHAR FROM items"),
+        gives("SELECT id, id::DOUBLE FROM items ORDER BY id::DOUBLE DESC LIMIT 2"),
+        gives("SELECT id FROM items ORDER BY id::VARCHAR DESC"),
+        gives("SELECT id, sum(id) OVER (ORDER BY id), sum(id::DOUBLE) OVER (ORDER BY id::DOUBLE) FROM items"),
+        gives("SELECT id, row_number() OVER (PARTITION BY cat::VARCHAR ORDER BY id::DOUBLE) FROM items"),
+        gives("SELECT a.id, b.id::DOUBLE FROM items a JOIN items b ON a.id::DOUBLE = b.id::DOUBLE"),
+        gives("SELECT a.id::DOUBLE, b.id::DOUBLE FROM items a JOIN other.main.items b ON a.id = b.id + 1"),
+        gives("SELECT id, id::DOUBLE FROM items a JOIN (SELECT id, id::VARCHAR FROM items) b USING (id)"),
+        gives("SELECT id FROM items WHERE id::DOUBLE IN (SELECT id::DOUBLE FROM items WHERE id > 2)"),
+        gives("SELECT (SELECT max(id::DOUBLE) FROM items), (SELECT max(id) FROM items)"),
+        gives("SELECT id, (id + 1)::DOUBLE, id + 1::DOUBLE FROM items"),
+        gives("SELECT CASE WHEN id::DOUBLE > 2 THEN id::VARCHAR ELSE 'q' END, id::VARCHAR FROM items"),
+        gives("SELECT * FROM (VALUES (1, 1::DOUBLE), (2, 2::DOUBLE)) v"),
+        gives("SELECT unnest(range(1::BIGINT, 3::BIGINT)) AS n"),
+        gives("SELECT 1, 1::DOUBLE, '1'::INTEGER"),
+    ]));
+}
+
+#[test]
 fn series() {
     const ONE: &str = "n6k-fusion serves unnest only of one";
     let refused = |sql, says| (sql, Refused(says), Refused(says));
@@ -493,8 +687,8 @@ fn positional_joins() {
         (
             "SELECT * FROM (SELECT * FROM (VALUES (1, 'drop'), (2, 'drop')) t(a, b)) \
              POSITIONAL JOIN (SELECT id FROM items ORDER BY id)",
-            Refused("ORDER BY"),
-            Refused("ORDER BY"),
+            Its,
+            Its,
         ),
     ]));
 }
@@ -502,13 +696,11 @@ fn positional_joins() {
 #[test]
 fn operators() {
     run(check(&[
-        ("SELECT id ^ 2 FROM items", Refused("power(a, b)"), Refused("power(a, b)")),
-        ("SELECT 2 * id ^ 2 FROM items", Refused("power(a, b)"), Refused("power(a, b)")),
         ("SELECT id / 2 FROM items", Its, Its),
         ("SELECT price / 2 FROM items", Its, Its),
         ("SELECT price / id FROM items", Its, Its),
         ("SELECT price / 0 FROM items", Its, Its),
-        ("SELECT id // 2 FROM items", Refused("DIV"), Refused("DIV")),
+        ("SELECT id / 0, id / NULL FROM items", Its, Its),
         ("SELECT id % 3 FROM items", Its, Its),
         ("SELECT -id % 3 FROM items", Its, Its),
         ("SELECT id % 0 FROM items", Refused("ivision by zero"), Refused("Divide by zero")),
@@ -579,6 +771,150 @@ fn operators() {
 }
 
 #[test]
+fn powers() {
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT id ^ 2 FROM items"),
+        gives("SELECT 2 * id ^ 2 FROM items"),
+        gives("SELECT id ^ 2 * 2 FROM items"),
+        gives("SELECT 2 ^ 3 ^ 2"),
+        gives("SELECT -id ^ 2 FROM items"),
+        gives("SELECT 10 - id ^ 2 + 1 FROM items"),
+        gives("SELECT -3 * 2 ^ 2 * 2 - 1"),
+        gives("SELECT 2 * 3 ^ 2 / 4 ^ 1 % 5"),
+        gives("SELECT (2 * 3) ^ 2"),
+        gives("SELECT 2 ^ (1 + 2)"),
+        gives("SELECT 2 ^ 0.5"),
+        gives("SELECT 2 ^ 70"),
+        gives("SELECT 2 ^ NULL"),
+        gives("SELECT 2 ^ 2::INTEGER"),
+        gives("SELECT price ^ id FROM items"),
+        gives("SELECT 2 ^ 2 = 4 AND NOT 3 ^ 2 = 8"),
+        gives("SELECT id FROM items WHERE id ^ 2 > 5 ORDER BY id ^ 2 DESC"),
+        gives("SELECT sum(id ^ 2) FROM items GROUP BY cat"),
+    ]));
+}
+
+#[test]
+fn whole_division() {
+    let gives = |sql| (sql, Its, Its);
+    let fails = |sql| (sql, Refused("ivi"), Refused("ivi"));
+    run(check(&[
+        gives("SELECT 7 // 2, -7 // 2, 7 // -2, -7 // -2"),
+        gives("SELECT id // 2 FROM items"),
+        gives("SELECT 7 // id FROM items"),
+        gives("SELECT 7 // 2 * 3, 7 * 3 // 2, 7 // 2 / 2, 1 + 7 // 2, 7 % 4 // 2"),
+        gives("SELECT 7 // 2 ^ 1"),
+        gives("SELECT CAST(id AS TINYINT) // CAST(2 AS INTEGER) FROM items"),
+        gives("SELECT NULL // 2, 2 // NULL"),
+        gives("SELECT 7.5 // 2, 7 // 2.0, price // 2 FROM items"),
+        gives("SELECT sum(id) // 2, count(*) // 2 FROM items"),
+        gives("SELECT id // 2 AS half, count(*) FROM items GROUP BY id // 2"),
+        gives("SELECT name FROM items WHERE id // 2 = 1"),
+        gives("SELECT 9007199254740993 // 1"),
+        fails("SELECT 7 // 0"),
+        fails("SELECT id // 0 FROM items"),
+        fails("SELECT price // 0 FROM items"),
+        ("SELECT (-9223372036854775807 - 1) // -1", Refused("verflow"), Refused("verflow")),
+    ]));
+}
+
+const MOMENTS: &str = "(VALUES (1, TIMESTAMP '2024-02-29 00:00:00'), (2, TIMESTAMP '1969-12-31 23:59:59.5'), \
+    (3, TIMESTAMP '2023-01-01 12:34:56.789012'), (4, TIMESTAMP '2024-12-30 13:00:00.000001'), (5, NULL), \
+    (6, TIMESTAMP '2021-01-03 11:59:59'), (7, TIMESTAMP '2020-12-31 21:00:00')) v(i, t)";
+const DAYS: &str = "(VALUES (1, DATE '0044-03-15'), (2, DATE '1582-10-15'), (3, DATE '1900-03-01'), \
+    (4, DATE '2000-02-29'), (5, DATE '1999-12-31'), (6, DATE '2016-01-03'), (7, DATE '2015-12-31'), (8, NULL)) v(i, t)";
+
+#[test]
+fn parts_of_moments() {
+    const PARTS: [&str; 10] =
+        ["year", "month", "day", "hour", "minute", "second", "quarter", "week", "dayofweek", "dayofyear"];
+    let mut all: Vec<String> =
+        PARTS.iter().flat_map(|part| [MOMENTS, DAYS].map(|of| format!("SELECT i, {part}(t) FROM {of}"))).collect();
+    all.push(format!("SELECT year(t) AS y, count(*) FROM {MOMENTS} GROUP BY year(t)"));
+    run(check(&all.iter().map(|sql| (&**sql, Its, Its)).collect::<Vec<_>>()));
+}
+
+#[test]
+fn moments_as_text() {
+    let mut all = Vec::new();
+    for code in "abcdfghjmnpuwxyzABGHIMSTUVWXYZ".chars() {
+        all.extend([MOMENTS, DAYS].map(|of| format!("SELECT i, strftime(t, '<%{code}>') FROM {of}")));
+    }
+    for code in "dmyHIMSj".chars() {
+        all.push(format!("SELECT i, strftime(t, '%-{code}') FROM {MOMENTS}"));
+    }
+    all.push(format!("SELECT i, strftime(t, 'é%Y/%m %% %d') FROM {MOMENTS}"));
+    all.push("SELECT strftime(DATE '2024-01-01', NULL)".to_owned());
+    run(check(&all.iter().map(|sql| (&**sql, Its, Its)).collect::<Vec<_>>()));
+    run(async {
+        let mut client = joined(&serving([]), &[]).await;
+        for (format, says) in [("%e", "%e"), ("%-Y", "%-Y"), ("a%", "%"), ("", "empty")] {
+            ask(&mut client, (0, 1), OP_QUERY, &format!("SELECT strftime(DATE '2024-01-01', '{format}')"));
+            let (_, message) = answer(&mut client, (0, 1)).await.map(|_| ()).unwrap_err();
+            assert!(message.contains(says), "{format}: {message}");
+        }
+    });
+}
+
+#[test]
+fn matches_of_a_regex() {
+    let of = |value: &str, regex: &str| format!("SELECT regexp_matches({value}, '{regex}')");
+    let mut all: Vec<String> = [
+        ("chr(1637)", "\\d"),
+        ("'é'", "\\w"),
+        ("'é'", "\\W"),
+        ("'é'", "[\\w]"),
+        ("'é'", "[^\\w]"),
+        ("'7'", "[\\d]"),
+        ("'a\u{a0}b'", "\\s"),
+        ("chr(11)", "\\s"),
+        ("'éa'", "\\ba"),
+        ("'éa'", "\\Ba"),
+        ("'a' || chr(10) || 'b'", "a.b"),
+        ("'a' || chr(10) || 'b'", "(?s)a.b"),
+        ("'a' || chr(10) || 'b'", "a$"),
+        ("'a' || chr(10) || 'b'", "(?m)a$"),
+        ("'a' || chr(10) || 'b'", "^b"),
+        ("'É'", "(?i)é"),
+        ("'&'", "[a&&b]"),
+        ("'b'", "[a-c--b]"),
+        ("','", "[a-c--b]"),
+        ("'.'", "[a-c--b]"),
+        ("'~'", "[a~~b]"),
+        ("'['", "[[]"),
+        ("']'", "[]a]"),
+        ("'a'", "[[:alpha:]]"),
+        ("'a'", "[[:^alpha:]]"),
+        ("'a'", ""),
+        ("'a{,2}'", "a{,2}"),
+        ("'aa'", "^a{,2}$"),
+        ("'aa'", "^a{2}$"),
+        ("'aaa'", "^a{2,}$"),
+        ("'a.b'", "\\Qa.b\\E"),
+        ("'axb'", "\\Qa.b\\E"),
+        ("'<a'", "\\<a"),
+        ("'2024-01-01'", "^\\d{4}-\\d{2}"),
+        ("'foo@bar.com'", "^[\\w.]+@[\\w.]+\\.(com|org)$"),
+        ("NULL", "a"),
+    ]
+    .iter()
+    .map(|(value, regex)| of(value, regex))
+    .collect();
+    all.push("SELECT regexp_matches('a', NULL)".to_owned());
+    all.push("SELECT id FROM items WHERE regexp_matches(name, '^[a-c]')".to_owned());
+    all.push("SELECT id, regexp_matches(name, cat), regexp_matches(cat, name) FROM items".to_owned());
+    run(check(&all.iter().map(|sql| (&**sql, Its, Its)).collect::<Vec<_>>()));
+    run(async {
+        let mut client = joined(&serving([]), &[]).await;
+        for regex in ["(", "(?x)a b", "a{1001}", "[[:nope:]]", "(?u:a)", "[+--]"] {
+            ask(&mut client, (0, 1), OP_QUERY, &of("'a'", regex));
+            assert!(answer(&mut client, (0, 1)).await.is_err(), "{regex}");
+        }
+    });
+}
+
+#[test]
 fn casts_of_fractions() {
     run(check(&[
         ("SELECT CAST(price * 2.5 AS INTEGER) FROM items", Its, Its),
@@ -615,6 +951,11 @@ fn edits() {
             "INSERT INTO items (\"id\", \"name\") VALUES (10, 'it''s')",
             "UPDATE items SET \"price\" = 7.5 WHERE \"id\" = 3",
             "UPDATE items SET \"name\" = NULL WHERE \"id\" = 3",
+            "UPDATE items SET \"price\" = id // 2 WHERE id ^ 2 = 9",
+            "DELETE FROM items WHERE id // 2 = 1",
+            "UPDATE items SET \"price\" = id::DOUBLE, \"name\" = id::VARCHAR WHERE id::VARCHAR = '3'",
+            "INSERT INTO items (id, price) SELECT id + 10, id::DOUBLE FROM items WHERE id::DOUBLE < 3",
+            "INSERT INTO items (id, price) VALUES ('11'::BIGINT, 2::DOUBLE)",
         ] {
             let stored = |db: &DuckDb| -> Vec<RecordBatch> {
                 let connection = db.connection().unwrap();

@@ -11,16 +11,20 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_core::Core;
 use n6k_fusion_crossing::event::{Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
+use n6k_fusion_crossing::sql::{Planned, Sql};
 use n6k_fusion_host_sql::Planner;
+use n6k_fusion_protocol::plan;
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
 use n6k_fusion_scan::Scanned;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, Row, everything, holding, row};
 use n6k_fusion_testing::{assert_memory_released, run, serving, serving_by, serving_within};
 use rmpv::Value;
+use serde_json::{Value as Json, json};
 use tokio::time::timeout;
 
 use asking::{answer, ask, joined, query, refused};
@@ -135,6 +139,188 @@ fn nothing_else_runs_on_no_session() {
     });
 }
 
+/// The functions and the relations of crossing's own that the plan of `sql` names.
+async fn said(sql: &str) -> (Vec<String>, Vec<String>) {
+    let core = Core::new(vec![("db".to_owned(), holding(&three()))]);
+    let Ok((Planned::Read(mut plan, _), _)) = Planner.plan(sql, &core, &[], Some("db")).await else { panic!("{sql}") };
+    let uses = plan::walk(&mut plan, |_| {}).unwrap();
+    let own = uses.relations.into_iter().filter(|name| name.starts_with("crossing.")).collect();
+    (uses.functions.iter().map(|name| name.split(':').next().unwrap().to_owned()).collect(), own)
+}
+
+#[test]
+fn plans_say_things_as_the_protocol_does() {
+    run(async {
+        assert_eq!(said("SELECT id // 2 FROM items").await, (vec!["divide_int".to_owned()], vec![]));
+        let (functions, own) = said("SELECT id, unnest([id, 7]) FROM items").await;
+        assert!(functions.contains(&"unnest".to_owned()), "{functions:?}");
+        assert_eq!(own, [""; 0]);
+        for (sql, expected) in [
+            ("SELECT * FROM range(3)", vec!["crossing.Series"]),
+            ("SELECT * FROM items a POSITIONAL JOIN items b", vec!["crossing.PositionalJoin"]),
+            ("SELECT * FROM items a ASOF JOIN items b ON a.id >= b.id", vec!["crossing.AsOfJoin"]),
+            ("SELECT * FROM items USING SAMPLE 2 ROWS", vec!["crossing.Sample"]),
+            ("SELECT * FROM items TABLESAMPLE 10 PERCENT", vec!["crossing.Sample"]),
+            ("SELECT DISTINCT ON (cat) * FROM items ORDER BY cat, id", vec!["crossing.DistinctOn"]),
+            (
+                "WITH m AS MATERIALIZED (SELECT id FROM items) SELECT * FROM m a, m b",
+                vec!["crossing.MaterializedCte", "crossing.CteRef"],
+            ),
+        ] {
+            assert_eq!(said(sql).await.1, expected, "{sql}");
+        }
+    });
+}
+
+fn unnested(args: Json, expressions: Json) -> Json {
+    let number = json!({ "i64": { "nullability": "NULLABILITY_NULLABLE" } });
+    let read = json!({ "read": {
+        "baseSchema": { "names": ["id"], "struct": { "types": [number], "nullability": "NULLABILITY_REQUIRED" } },
+        "namedTable": { "names": ["main", "items"] }
+    } });
+    let call = json!({ "scalarFunction": {
+        "functionReference": 1, "outputType": number, "arguments": [{ "value": args }]
+    } });
+    let all: Vec<Json> = std::iter::once(call).chain(expressions.as_array().unwrap().iter().cloned()).collect();
+    json!({
+        "extensions": [{ "extensionFunction": { "functionAnchor": 1, "name": "unnest" } }],
+        "relations": [{ "root": { "names": ["id", "n"], "input": { "extensionSingle": {
+            "detail": { "@type": "type.googleapis.com/crossing.Slice" },
+            "input": { "project": { "input": read, "expressions": all } }
+        } } } }]
+    })
+}
+
+/// As DuckDB writes one: the elements come after the columns of the input.
+#[test]
+fn an_unnest_in_a_clients_plan() {
+    run(async {
+        let served = serving([("db", holding(&three()))]);
+        let mut client = joined(&served, &["db"]).await;
+        let value = |n: &str| json!({ "literal": { "i64": n } });
+        let list = json!({ "literal": { "list": { "values": [{ "i64": "4" }, { "i64": "5" }] } } });
+        let rows = client.alone(1, &unnested(list, json!([]))).await.unwrap();
+        assert_eq!(rows.iter().map(RecordBatch::num_columns).collect::<Vec<_>>(), vec![2; rows.len()]);
+        assert_eq!(numbers(&rows), [1, 1, 2, 2, 3, 3]);
+
+        let refused = client.alone(1, &unnested(value("4"), json!([]))).await.unwrap_err();
+        assert!(refused.contains("unnest takes a list"), "{refused}");
+        client.still_answers().await;
+    });
+}
+
+fn sliced(input: Json, names: &[&str], functions: &[&str]) -> Json {
+    let declared = functions
+        .iter()
+        .enumerate()
+        .map(|(at, name)| json!({ "extensionFunction": { "functionAnchor": at, "name": name } }));
+    json!({ "extensions": declared.collect::<Vec<_>>(), "relations": [{ "root": { "names": names, "input": {
+        "extensionSingle": { "detail": { "@type": "type.googleapis.com/crossing.Slice" }, "input": input }
+    } } }] })
+}
+
+/// `values` as the rows of a table of its own.
+fn given(names: &[&str], types: Json, values: Json) -> Json {
+    let rows = values.as_array().unwrap().iter().map(|row| json!({ "fields": row })).collect::<Vec<_>>();
+    json!({ "read": {
+        "baseSchema": { "names": names, "struct": { "types": types, "nullability": "NULLABILITY_REQUIRED" } },
+        "virtualTable": { "expressions": rows }
+    } })
+}
+
+fn detail(name: &str, says: Json) -> Json {
+    let mut detail = says;
+    detail["@type"] = format!("type.googleapis.com/crossing.{name}").into();
+    detail
+}
+
+/// Which no client sends of itself today.
+#[test]
+fn a_pivot_in_a_clients_plan() {
+    run(async {
+        let mut client = joined(&serving([("db", holding(&three()))]), &["db"]).await;
+        let (number, text) = (
+            json!({ "i64": { "nullability": "NULLABILITY_NULLABLE" } }),
+            json!({ "string": { "nullability": "NULLABILITY_NULLABLE" } }),
+        );
+        let list = |of: &Json| json!({ "list": { "type": of, "nullability": "NULLABILITY_NULLABLE" } });
+        let numbers = |of: &[i64]| json!({ "literal": { "list": { "values": of.iter().map(|n| json!({ "i64": n.to_string() })).collect::<Vec<_>>() } } });
+        let names = |of: &[&str]| json!({ "literal": { "list": { "values": of.iter().map(|n| json!({ "string": n })).collect::<Vec<_>>() } } });
+        let input = given(
+            &["g", "n", "s", "of"],
+            json!([number, list(&number), list(&number), list(&text)]),
+            json!([
+                [{ "literal": { "i64": "1" } }, numbers(&[5, 6]), numbers(&[50, 60]), names(&["b", "a"])],
+                [{ "literal": { "i64": "2" } }, numbers(&[7, 8]), numbers(&[70, 80]), names(&["a", "other"])],
+            ]),
+        );
+        let says = json!({
+            "groupCount": 1,
+            "pivotValues": ["a", "b"],
+            "empty": [{ "literal": { "i64": "0" } }, { "literal": { "null": number } }],
+            "types": vec![number.clone(); 5]
+        });
+        let pivot = |says: Json| json!({ "extensionSingle": { "detail": detail("Pivot", says), "input": input } });
+        let columns = ["g", "a_n", "a_s", "b_n", "b_s"];
+        let rows = client.alone(1, &sliced(pivot(says.clone()), &columns, &[])).await.unwrap();
+        let text =
+            |row: usize| (0..5).map(|at| array_value_to_string(rows[0].column(at), row).unwrap()).collect::<Vec<_>>();
+        assert_eq!([text(0), text(1)], [["1", "6", "60", "5", "50"], ["2", "7", "70", "0", ""]]);
+
+        for (key, value) in [("groupCount", json!(2)), ("types", json!([])), ("empty", json!([]))] {
+            let mut says = says.clone();
+            says[key] = value;
+            client.alone(1, &sliced(pivot(says), &columns, &[])).await.unwrap_err();
+        }
+        client.still_answers().await;
+    });
+}
+
+#[test]
+fn what_says_no_join_or_sample_there_is() {
+    run(async {
+        let mut client = joined(&serving([("db", holding(&three()))]), &["db"]).await;
+        let number = json!({ "i64": { "nullability": "NULLABILITY_NULLABLE" } });
+        let one = given(&["n"], json!([number]), json!([[{ "literal": { "i64": "1" } }]]));
+        let single =
+            |name: &str, says: Json| json!({ "extensionSingle": { "detail": detail(name, says), "input": one } });
+        let multi = |name: &str, says: Json, inputs: usize| json!({ "extensionMulti": { "detail": detail(name, says), "inputs": vec![one.clone(); inputs] } });
+        let field = |at: usize| json!({ "value": { "selection": { "directReference": { "structField": { "field": at } }, "rootReference": {} } } });
+        let by = |arguments: Vec<Json>| {
+            json!({ "scalarFunction": {
+            "functionReference": 0, "outputType": { "bool": { "nullability": "NULLABILITY_NULLABLE" } }, "arguments": arguments
+        } })
+        };
+        for (input, says) in [
+            (single("Sample", json!({ "method": "System", "size": "-1", "percentage": true })), "sample"),
+            (single("Sample", json!({ "method": "System", "size": "101", "percentage": true })), "sample"),
+            (single("Sample", json!({ "method": "System", "size": "nan", "percentage": true })), "sample"),
+            (single("Sample", json!({ "method": "Bernoulli", "size": "2", "percentage": false })), "sample"),
+            (single("Sample", json!({ "method": "Other", "size": "2", "percentage": true })), "sample"),
+            (multi("PositionalJoin", json!({}), 1), "two inputs"),
+            (multi("PositionalJoin", json!({}), 3), "two inputs"),
+            (multi("AsOfJoin", json!({ "type": "JOIN_TYPE_INNER" }), 2), "condition"),
+            (
+                multi("AsOfJoin", json!({ "type": "JOIN_TYPE_INNER", "expression": by(vec![field(0), field(0)]) }), 2),
+                "compares nothing",
+            ),
+            (
+                multi(
+                    "AsOfJoin",
+                    json!({ "type": "JOIN_TYPE_LEFT_MARK", "expression": by(vec![field(0), field(1)]) }),
+                    2,
+                ),
+                "MARK",
+            ),
+            (single("Teleport", json!({})), "Teleport"),
+        ] {
+            let refused = client.alone(1, &sliced(input, &["n"], &["gte"])).await.unwrap_err();
+            assert!(refused.contains(says), "{refused}");
+        }
+        client.still_answers().await;
+    });
+}
+
 /// More rows than a client has credit for.
 fn many() -> Vec<Row> {
     (0..40_000).map(|id| row(id, "n", 1.0, "x")).collect()
@@ -228,14 +414,6 @@ fn what_is_not_served_is_refused() {
         let served = serving([("db", granted(&memory, everything()).await)]);
         let mut client = joined(&served, &["db"]).await;
         for (sql, says) in [
-            ("SELECT * FROM items positional /* a */ join items b", "ORDER BY"),
-            ("SELECT * FROM (SELECT id FROM items ORDER BY id) a POSITIONAL JOIN items b", "ORDER BY"),
-            (
-                "SELECT * FROM (SELECT id FROM items ORDER BY id) a POSITIONAL JOIN
-                 ((SELECT 1 AS x) b FULL JOIN (SELECT 2 AS y) c ON b.x = c.y)",
-                "ORDER BY",
-            ),
-            ("SELECT * FROM items a JOIN items b ON a.id = b.id POSITIONAL JOIN (SELECT 1 AS x) c", "ORDER BY"),
             (
                 "SELECT * FROM (SELECT id FROM items ORDER BY id) a
                  POSITIONAL JOIN LATERAL (SELECT name FROM items ORDER BY id) b",
@@ -244,7 +422,6 @@ fn what_is_not_served_is_refused() {
             ("SELECT * FROM items a OUTER APPLY (SELECT 1) b", "OUTER APPLY"),
             ("FROM items", "FROM without a SELECT"),
             ("SELECT id FROM (FROM items)", "FROM without a SELECT"),
-            ("SELECT id ^ 2 FROM items", "power(a, b)"),
             ("SELECT id | 1 & 2 FROM items", "parentheses"),
             ("INSERT INTO items DEFAULT VALUES RETURNING id", ""),
             ("ATTACH 'n6k://elsewhere' AS up (TYPE n6k)", "ATTACH"),

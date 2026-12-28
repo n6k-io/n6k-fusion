@@ -21,7 +21,7 @@ use substrait::proto::{
     AggregateFunction, Expression, FunctionArgument, Plan, ReadRel, Rel, RelCommon, SortField, Type, plan_rel,
 };
 
-use crate::extension::{self, Compat, CteRef, DistinctOn, Granted, MaterializedCte, Relation};
+use crate::extension::{self, AsOfJoin, Compat, CteRef, DistinctOn, Granted, MaterializedCte, Pivot, Relation};
 use crate::provider::{Declared, Error, Write};
 
 /// Those a provider may be sent, by `SUPPORTS`' names. The last is of whoever narrows what a read gives.
@@ -325,6 +325,22 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
                     *detail = distinct.any();
                 }
             }
+            AsOfJoin::NAME => {
+                let mut join: AsOfJoin = extension::read(detail)?;
+                let before = join.clone();
+                self.maybe(join.expression.as_mut())?;
+                if join != before {
+                    *detail = join.any();
+                }
+            }
+            Pivot::NAME => {
+                let mut pivot: Pivot = extension::read(detail)?;
+                let before = pivot.clone();
+                self.each(&mut pivot.empty)?;
+                if pivot != before {
+                    *detail = pivot.any();
+                }
+            }
             Granted::<Expression>::NAME => {
                 let mut granted: Granted<Expression> = extension::read(detail)?;
                 let before = granted.clone();
@@ -337,7 +353,7 @@ impl<N: FnMut(&mut ReadRel)> Walk<'_, N> {
                 let CteRef { cte } = extension::read(detail)?;
                 self.uses.open |= !self.ctes.contains(&cte);
             }
-            "Slice" | "MaterializedCte" | "Series" | "Unnest" => {}
+            "Slice" | "MaterializedCte" | "Series" | "PositionalJoin" | "Sample" => {}
             "Seam" => {
                 return Err(Error::not_implemented("n6k-fusion serves rows a client sends only as those of a slice"));
             }

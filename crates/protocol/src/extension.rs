@@ -6,7 +6,7 @@ use pbjson_types::Any;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value as Json, json};
-use substrait::proto::{Expression, SortField};
+use substrait::proto::{Expression, SortField, Type};
 
 use crate::provider::Error;
 
@@ -117,8 +117,67 @@ impl Relation for DistinctOn {
     const NAME: &str = "DistinctOn";
 }
 
+/// The rows of its two inputs side by side, by their places.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PositionalJoin {}
+
+impl Relation for PositionalJoin {
+    const NAME: &str = "PositionalJoin";
+}
+
+/// Each row of its first input beside the nearest of its second.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AsOfJoin {
+    /// As a join's, `JOIN_TYPE_…`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Over the columns of both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression: Option<Expression>,
+}
+
+impl Relation for AsOfJoin {
+    const NAME: &str = "AsOfJoin";
+}
+
+/// Some rows of its input.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sample {
+    /// `Reservoir`, `Bernoulli` or `System`.
+    pub method: String,
+    pub size: String,
+    pub percentage: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+impl Relation for Sample {
+    const NAME: &str = "Sample";
+}
+
+/// Its input has `group_count` columns, then for each aggregate a list, and last a list of names, as long as those: what
+/// is at a name's place is the value of that name's column, and `empty` that of a column whose name is not there.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Pivot {
+    #[serde(alias = "group_count")]
+    pub group_count: usize,
+    #[serde(alias = "pivot_values")]
+    pub pivot_values: Vec<String>,
+    /// Of each aggregate.
+    pub empty: Vec<Expression>,
+    /// Of each column it gives.
+    pub types: Vec<Type>,
+}
+
+impl Relation for Pivot {
+    const NAME: &str = "Pivot";
+}
+
 pub const SERIES: &str = "type.googleapis.com/crossing.Series";
-pub const UNNEST: &str = "type.googleapis.com/crossing.Unnest";
 
 /// Each row of its input once for each whole number from the one in its column `at` to the one in its last column but
 /// one, by the step in its last. It gives neither of those: the number is in place of the first. None of the wire's: only
@@ -133,20 +192,6 @@ pub struct Series {
 impl Relation for Series {
     const NAME: &str = "Series";
 }
-
-/// Each row of its input once for each place of the longest of the lists in its columns `at`, whose elements are in
-/// place of the lists. None of the wire's, as `Series`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
-pub struct Unnest {
-    pub at: Vec<usize>,
-}
-
-impl Relation for Unnest {
-    const NAME: &str = "Unnest";
-}
-
-/// The relations that no provider is sent.
-pub const RUN_HERE: [&str; 2] = [Series::NAME, Unnest::NAME];
 
 /// Which reading a relation means, where engines read it differently (IMPLEMENTING.md, Function options).
 #[derive(Default, Serialize, Deserialize)]

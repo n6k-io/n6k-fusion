@@ -132,6 +132,9 @@ fn make_readable(node: &mut Json, levels: usize) -> Result<(), Error> {
                 return Err(invalid("an extension relation says nothing"));
             };
             let kind = body.remove("@type").unwrap_or_default();
+            if kind == extension::SERIES {
+                return Err(Error::not_implemented("n6k-fusion does not serve crossing.Series: it is its own"));
+            }
             let bytes = serde_json::to_vec(&body).map_err(not_a_plan)?;
             let value = base64::engine::general_purpose::STANDARD.encode(bytes);
             map.insert(key.to_owned(), json!({ "typeUrl": kind.as_str().unwrap_or_default(), "value": value }));
@@ -240,7 +243,8 @@ fn slice(plan: &Plan, relation: PlanRel) -> Result<Slice, Error> {
     let detail = sliced.detail.ok_or_else(not_a_slice)?;
     match extension::name_of(&detail)? {
         extension::Slice::NAME => {}
-        name @ ("Seam" | "Write" | "MaterializedCte" | "CteRef" | "DistinctOn" | "Compat" | "Granted") => {
+        name @ ("Seam" | "Write" | "MaterializedCte" | "CteRef" | "DistinctOn" | "Compat" | "Granted" | "AsOfJoin"
+        | "Pivot" | "PositionalJoin" | "Sample") => {
             return Err(invalid(&format!("a plan's relation is a {name}, not a Slice")));
         }
         name => return Err(Error::not_implemented(format!("n6k-fusion does not serve crossing.{name} yet"))),
@@ -453,9 +457,26 @@ mod tests {
         let error_of = |name: &str| error(&plan.replace("type.googleapis.com/crossing.Slice", name)).kind;
         assert_eq!(error_of("type.googleapis.com/crossing.Teleport"), ErrorKind::NotImplemented);
         assert_eq!(error_of(extension::SERIES), ErrorKind::NotImplemented);
-        assert_eq!(error_of(extension::UNNEST), ErrorKind::NotImplemented);
         assert_eq!(error_of("type.googleapis.com/other.Slice"), ErrorKind::Permission);
         assert_eq!(error_of(""), ErrorKind::Permission);
+    }
+
+    #[test]
+    fn a_series_is_refused_wherever_it_is() {
+        let series = json!({ "extensionSingle": {
+            "input": { "read": { "namedTable": { "names": ["main", "t"] } } },
+            "detail": { "@type": extension::SERIES, "at": 0, "inclusive": true }
+        } });
+        let filter = json!({ "filter": { "input": series, "condition": { "literal": { "boolean": true } } } });
+        for within in [series, filter] {
+            let plan = json!({ "relations": [{ "root": { "names": ["n"], "input": { "extensionSingle": {
+                "input": within,
+                "detail": { "@type": "type.googleapis.com/crossing.Slice" }
+            } } } }] });
+            let refused = error(&plan.to_string());
+            assert_eq!(refused.kind, ErrorKind::NotImplemented);
+            assert!(refused.message.contains("crossing.Series"), "{}", refused.message);
+        }
     }
 
     #[test]

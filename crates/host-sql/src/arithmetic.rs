@@ -1,21 +1,107 @@
-//! What DuckDB computes otherwise than DataFusion plans it: `/` of integers, and `unnest`.
+//! What DuckDB computes otherwise than DataFusion plans it: `/` of integers, `//`, `^`, and `unnest`.
 
-use std::cmp::Ordering;
-use std::fmt;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, DFSchemaRef, NullHandling, internal_err, not_impl_err};
+use datafusion::common::{DFSchema, NullHandling, not_impl_err};
 use datafusion::error::Result;
-use datafusion::execution::registry::SerializerRegistry;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{
-    BinaryExpr, Expr, ExprSchemable, Extension, LogicalPlan, Operator, Projection, Unnest, UserDefinedLogicalNode,
-    UserDefinedLogicalNodeCore, cast, lit,
-};
+use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Projection, Unnest, cast, lit};
+use datafusion::sql::sqlparser::ast::{self, BinaryOperator, FunctionArg, FunctionArgExpr};
 use n6k_fusion_protocol::extension;
 use n6k_fusion_scan::Series;
+
+use crate::unnested::call;
+
+/// `a ^ b` and `a // b` as DuckDB binds and computes them, which the parser binds `^` looser than `*` for.
+pub fn rewrite(expr: &mut ast::Expr) {
+    if let ast::Expr::BinaryOp { op, .. } = &*expr
+        && binding(op).is_some()
+    {
+        let (mut operands, mut operators) = (Vec::new(), Vec::new());
+        flatten(expr.clone(), &mut operands, &mut operators);
+        if operators.contains(&BinaryOperator::BitwiseXor) {
+            *expr = bound(operands, operators);
+        }
+    }
+    if let ast::Expr::BinaryOp {
+        op: BinaryOperator::DuckIntegerDivide | BinaryOperator::MyIntegerDivide,
+        left,
+        right,
+    } = expr
+    {
+        *expr = call("divide_int", [left, right].map(|side| argument(ast::Expr::clone(side))).to_vec());
+    }
+}
+
+/// How tightly the parser binds what it binds as tightly as `^` or tighter.
+fn binding(op: &BinaryOperator) -> Option<u8> {
+    use BinaryOperator::*;
+    Some(match op {
+        BitwiseXor | PGBitwiseShiftLeft | PGBitwiseShiftRight => 0,
+        BitwiseAnd => 1,
+        Plus | Minus => 2,
+        Multiply | Divide | Modulo | StringConcat | DuckIntegerDivide | MyIntegerDivide => 3,
+        _ => return None,
+    })
+}
+
+/// The operands of `expr` from the left, and the operators between them.
+fn flatten(expr: ast::Expr, operands: &mut Vec<ast::Expr>, operators: &mut Vec<BinaryOperator>) {
+    match expr {
+        ast::Expr::BinaryOp { left, op, right } if binding(&op).is_some() => {
+            flatten(*left, operands, operators);
+            operators.push(op);
+            flatten(*right, operands, operators);
+        }
+        operand => operands.push(operand),
+    }
+}
+
+fn bound(operands: Vec<ast::Expr>, operators: Vec<BinaryOperator>) -> ast::Expr {
+    let mut operands = operands.into_iter();
+    let mut left = vec![operands.next().expect("an operator has a left side")];
+    let mut waiting: Vec<BinaryOperator> = Vec::new();
+    let join = |left: &mut Vec<ast::Expr>, op| {
+        let right = Box::new(left.pop().expect("an operator has a right side"));
+        let before = Box::new(left.pop().expect("an operator has a left side"));
+        left.push(ast::Expr::BinaryOp { left: before, op, right });
+    };
+    for (op, right) in operators.into_iter().zip(operands) {
+        if op == BinaryOperator::BitwiseXor {
+            let base = left.pop().expect("an operator has a left side");
+            left.push(power(base, right));
+            continue;
+        }
+        while let Some(before) = waiting.pop_if(|before| binding(before) >= binding(&op)) {
+            join(&mut left, before);
+        }
+        waiting.push(op);
+        left.push(right);
+    }
+    while let Some(before) = waiting.pop() {
+        join(&mut left, before);
+    }
+    left.pop().expect("there is one left")
+}
+
+fn argument(of: ast::Expr) -> FunctionArg {
+    FunctionArg::Unnamed(FunctionArgExpr::Expr(of))
+}
+
+/// Of fractions, whatever it is given.
+fn power(base: ast::Expr, exponent: ast::Expr) -> ast::Expr {
+    let fraction = |of| {
+        argument(ast::Expr::Cast {
+            kind: ast::CastKind::Cast,
+            expr: Box::new(of),
+            data_type: ast::DataType::Double(ast::ExactNumberInfo::None),
+            format: None,
+        })
+    };
+    call("power", vec![fraction(base), fraction(exponent)])
+}
 
 /// `plan`, whose `/` of integers is of fractions.
 pub fn divided(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -31,7 +117,8 @@ pub fn divided(plan: LogicalPlan) -> Result<LogicalPlan> {
                 let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Divide, right }) = &expr else {
                     return Ok(Transformed::no(expr));
                 };
-                if !left.get_type(&schema)?.is_integer() || !right.get_type(&schema)?.is_integer() {
+                let is_whole = |of: DataType| of.is_integer() || of.is_null();
+                if !is_whole(left.get_type(&schema)?) || !is_whole(right.get_type(&schema)?) {
                     return Ok(Transformed::no(expr));
                 }
                 let of = |side: &Expr| Box::new(cast(side.clone(), DataType::Float64));
@@ -45,14 +132,14 @@ pub fn divided(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan.data)
 }
 
-/// `plan`, whose unnested series are `Series`, and its other unnested lists `Lists`.
+/// `plan`, whose unnested series are `Series`, and its other unnested lists calls of `unnest`.
 pub fn with_series(plan: LogicalPlan) -> Result<LogicalPlan> {
     let plan = plan.transform_up_with_subqueries(|node| {
         let LogicalPlan::Unnest(unnest) = node else { return Ok(Transformed::no(node)) };
         if let Some(series) = series(&unnest)? {
             return Ok(Transformed::yes(series));
         }
-        match lists(unnest) {
+        match lists(unnest)? {
             Some(lists) => Ok(Transformed::yes(lists)),
             None => not_impl_err!(
                 "n6k-fusion serves unnest only of one generate_series or range, of whole numbers, or of lists"
@@ -106,78 +193,23 @@ fn series(unnest: &Unnest) -> Result<Option<LogicalPlan>> {
     Series::over(input, extension::Series { at, inclusive }).map(Some)
 }
 
-fn lists(unnest: Unnest) -> Option<LogicalPlan> {
+/// The projection the protocol says an unnest as: each list in a call of `unnest`.
+fn lists(unnest: Unnest) -> Result<Option<LogicalPlan>> {
     let at: Vec<usize> = unnest.list_type_columns.iter().map(|(at, _)| *at).collect();
-    let LogicalPlan::Projection(projection) = &*unnest.input else { return None };
+    let LogicalPlan::Projection(projection) = &*unnest.input else { return Ok(None) };
     let is_series = |at: &usize| projection.expr.get(*at).is_none_or(|expr| series_of(expr).is_some());
     if !is_in_place(&unnest) || unnest.options.null_handling != NullHandling::Drop || at.iter().any(is_series) {
-        return None;
+        return Ok(None);
     }
-    let lists =
-        Lists { input: Arc::unwrap_or_clone(unnest.input), says: extension::Unnest { at }, schema: unnest.schema };
-    Some(LogicalPlan::Extension(Extension { node: Arc::new(lists) }))
-}
-
-/// An `Unnest`, which a plan is written with and no plan is run with.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Lists {
-    input: LogicalPlan,
-    says: extension::Unnest,
-    schema: DFSchemaRef,
-}
-
-impl PartialOrd for Lists {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (&self.input, &self.says).partial_cmp(&(&other.input, &other.says)).filter(|of| of.is_ne() || self == other)
-    }
-}
-
-impl UserDefinedLogicalNodeCore for Lists {
-    fn name(&self) -> &'static str {
-        extension::UNNEST
-    }
-
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![&self.input]
-    }
-
-    fn schema(&self) -> &DFSchemaRef {
-        &self.schema
-    }
-
-    fn expressions(&self) -> Vec<Expr> {
-        Vec::new()
-    }
-
-    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "Unnest: {:?}", self.says.at)
-    }
-
-    fn with_exprs_and_inputs(&self, _: Vec<Expr>, mut inputs: Vec<LogicalPlan>) -> Result<Self> {
-        match (inputs.pop(), inputs.is_empty()) {
-            (Some(input), true) => Ok(Self { input, says: self.says.clone(), schema: Arc::clone(&self.schema) }),
-            _ => internal_err!("an unnest has one input"),
+    let call = n6k_fusion_scan::unnest();
+    let columns = unnest.input.schema().columns().into_iter().map(Expr::Column).enumerate();
+    let columns = columns.zip(unnest.schema.iter()).map(|((place, column), (qualifier, field))| {
+        if at.contains(&place) {
+            call.call(vec![column]).alias_qualified(qualifier.cloned(), field.name())
+        } else {
+            column
         }
-    }
-}
-
-/// Writes a `Series` and `Lists` in a plan.
-#[derive(Debug)]
-pub struct Writer;
-
-impl SerializerRegistry for Writer {
-    fn serialize_logical_plan(&self, node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
-        let node = node.as_any();
-        if let Some(series) = node.downcast_ref::<Series>() {
-            return Ok(extension::Relation::any(&series.says).value.to_vec());
-        }
-        match node.downcast_ref::<Lists>() {
-            Some(lists) => Ok(extension::Relation::any(&lists.says).value.to_vec()),
-            None => not_impl_err!("n6k-fusion writes only its own relations"),
-        }
-    }
-
-    fn deserialize_logical_plan(&self, name: &str, _: &[u8]) -> Result<Arc<dyn UserDefinedLogicalNode>> {
-        not_impl_err!("n6k-fusion does not read a {name} here")
-    }
+    });
+    let columns = columns.collect();
+    Projection::try_new_with_schema(columns, unnest.input, unnest.schema).map(|of| Some(LogicalPlan::Projection(of)))
 }

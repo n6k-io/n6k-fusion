@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use datafusion::common::config::ConfigOptions;
+use datafusion::sql;
 use datafusion::sql::sqlparser::ast::{
     CreateTable, CreateView, DescribeAlias, FromTable, ObjectName, ObjectType, Query, SetExpr, Statement, TableFactor,
     TableObject, TableWithJoins, UpdateTableFromKind,
@@ -14,6 +15,7 @@ use n6k_fusion_crossing::error::LinkError;
 
 use crate::metadata::{Shown, wrong};
 use crate::plan::{SCHEMA, is_said, may_hold_a_secret, refuse_deep};
+use crate::syntax;
 
 fn tokens(sql: &str) -> Result<Vec<TokenWithSpan>, LinkError> {
     Tokenizer::new(&DuckDbDialect {}, sql).tokenize_with_location().map_err(wrong)
@@ -119,9 +121,14 @@ pub fn tables(sql: &str, shown: &Shown) -> Result<BTreeSet<Named>, LinkError> {
         if is_said(&said, &["SUMMARIZE"], &[]) {
             read[0].token = Token::make_keyword("DESCRIBE");
         }
+        syntax::mark(&mut read)?;
         let parser = Parser::new(&DuckDbDialect {}).with_recursion_limit(limit);
         for statement in parser.with_tokens_with_locations(read).parse_statements().map_err(wrong)? {
-            walk.statement(&statement, &HashSet::new());
+            let mut settled = sql::parser::Statement::Statement(Box::new(statement));
+            syntax::settle(&mut settled)?;
+            if let sql::parser::Statement::Statement(statement) = settled {
+                walk.statement(&statement, &HashSet::new());
+            }
         }
     }
     Ok(walk.found)

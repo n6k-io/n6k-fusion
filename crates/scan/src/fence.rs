@@ -145,6 +145,7 @@ impl QueryPlanner for Planner {
             Arc::new(FencePlanner),
             Arc::new(crate::single::Planner),
             Arc::new(crate::series::Planner),
+            Arc::new(crate::own::Planner),
         ])
         .create_physical_plan(plan, session)
         .await

@@ -13,6 +13,7 @@ use datafusion::logical_expr::{
 };
 use n6k_fusion_common::functions::{duckdb_only, duckdb_only_answers};
 use n6k_fusion_common::types::Type;
+use n6k_fusion_scan::quotient;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Elsewhere {
@@ -98,6 +99,7 @@ impl AggregateUDFImpl for Elsewhere {
 }
 
 pub fn register(state: &mut SessionState) -> Result<()> {
+    state.register_udf(Arc::new(quotient()))?;
     for (name, over_rows) in duckdb_only() {
         let own = Elsewhere { name, signature: Signature::user_defined(Volatility::Volatile) };
         if over_rows {

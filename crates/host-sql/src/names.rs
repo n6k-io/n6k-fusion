@@ -1,12 +1,144 @@
-//! Columns of one name, which SQL may give and DataFusion does not plan.
+//! Columns of one name, which SQL may give and DataFusion does not plan, and those it would give one name.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::exec_err;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::error::Result as Planning;
+use datafusion::execution::{FunctionRegistry, SessionState};
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::{
+    self as logical, ColumnarValue, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
+};
 use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast::{self, Expr, Ident, SelectItem, SetExpr, Visit, Visitor};
+use datafusion::sql::sqlparser::ast::{
+    self, Expr, FunctionArg, FunctionArgExpr, Ident, SelectItem, SetExpr, Visit, VisitMut, Visitor, VisitorMut,
+};
+use n6k_fusion_common::types::Type;
 
+use crate::unnested::call;
 use crate::using::{called, normal};
+
+const TOLD: &str = "n6k cast";
+
+/// A cast, while it is planned: DataFusion names one as what it casts, and so takes the two for one column.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CastNamed(Signature);
+
+impl ScalarUDFImpl for CastNamed {
+    fn name(&self) -> &'static str {
+        TOLD
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Planning<DataType> {
+        Ok(types[0].clone())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Planning<FieldRef> {
+        Ok(Arc::clone(&args.arg_fields[0]))
+    }
+
+    fn schema_name(&self, args: &[logical::Expr]) -> Planning<String> {
+        let (how, of, to) = match &args[0] {
+            logical::Expr::Cast(cast) => ("CAST", &cast.expr, &cast.field),
+            logical::Expr::TryCast(cast) => ("TRY_CAST", &cast.expr, &cast.field),
+            other => return Ok(other.schema_name().to_string()),
+        };
+        let to = Type::try_from(to.as_ref()).map_or_else(|_| to.data_type().to_string(), |to| to.to_string());
+        Ok(format!("{how}({} AS {to})", of.schema_name()))
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Planning<ColumnarValue> {
+        exec_err!("{TOLD} is only planned")
+    }
+}
+
+pub fn register(state: &mut SessionState) -> Planning<()> {
+    let told = CastNamed(Signature::any(1, Volatility::Immutable));
+    state.register_udf(Arc::new(ScalarUDF::new_from_impl(told))).map(drop)
+}
+
+struct Casts;
+
+impl VisitorMut for Casts {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if matches!(expr, Expr::Cast { .. }) {
+            *expr = call(TOLD, vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(expr.clone()))]);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Puts each cast of `statement` as a `CastNamed`.
+pub fn tell_casts(statement: &mut Statement) {
+    if let Statement::Statement(inner) = statement {
+        let _ = inner.visit(&mut Casts);
+    }
+}
+
+/// The name each cast was planned by, and that of what it casts, from the longest.
+#[derive(Default)]
+pub struct Told(Vec<(String, String)>);
+
+impl Told {
+    /// `names` as DataFusion has them, but for those it would give more than once.
+    pub fn untold(&self, names: Vec<String>) -> Vec<String> {
+        let untold = |name: &String| self.0.iter().fold(name.clone(), |name, (told, of)| name.replace(told, of));
+        let own: Vec<String> = names.iter().map(untold).collect();
+        let is_one = |name: &String| own.iter().filter(|other| *other == name).count() == 1;
+        names.into_iter().zip(&own).map(|(name, own)| if is_one(own) { own.clone() } else { name }).collect()
+    }
+}
+
+/// `plan` with the casts themselves, under the names they were planned by.
+pub fn with_casts(plan: LogicalPlan) -> Planning<(LogicalPlan, Told)> {
+    let mut told = Vec::new();
+    let plan = plan.transform_up_with_subqueries(|node| {
+        let names = NamePreserver::new(&node);
+        node.map_expressions(|expr| {
+            let saved = names.save(&expr);
+            let cast = expr.transform_up(|expr| {
+                let name = expr.schema_name().to_string();
+                Ok(match expr {
+                    logical::Expr::ScalarFunction(mut call) if call.name() == TOLD => {
+                        let cast = call.args.remove(0);
+                        told.push((name.clone(), untold(&cast)));
+                        Transformed::yes(cast.alias(name))
+                    }
+                    other => Transformed::no(other),
+                })
+            })?;
+            Ok(cast.update_data(|expr| saved.restore(expr)))
+        })
+    })?;
+    told.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    told.dedup();
+    Ok((plan.data, Told(told)))
+}
+
+/// What DataFusion calls `cast`, whose own casts have been given their names.
+fn untold(cast: &logical::Expr) -> String {
+    let mut of = cast;
+    while let logical::Expr::Cast(logical::Cast { expr, .. }) | logical::Expr::TryCast(logical::TryCast { expr, .. }) =
+        of
+    {
+        of = expr;
+        while let logical::Expr::Alias(alias) = of {
+            of = &alias.expr;
+        }
+    }
+    of.schema_name().to_string()
+}
 
 /// What a column is called in place of its name while it is planned.
 #[derive(Default)]
