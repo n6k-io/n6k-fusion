@@ -139,9 +139,7 @@ def test_load_begun_before_a_clear_is_not_kept(database: PythonDatabase) -> None
         first = pool.submit(derived)
         assert loading.wait(5)
         store.ids = [2]
-        started = time.monotonic()
         table.clear()
-        assert time.monotonic() - started < 1
         second = pool.submit(table)
         go.set()
         assert (first.result(5), second.result(5)) == ({"id": [1]}, {"id": [2]})

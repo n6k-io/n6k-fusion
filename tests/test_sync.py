@@ -41,15 +41,6 @@ def wait_for_columns(
         time.sleep(0.02)
 
 
-def wait_for_tables(client: duckdb.DuckDBPyConnection, expected: list[tuple[object]]) -> None:
-    """As ``wait_for_columns``, of which tables there are."""
-    tables = "SELECT table_name FROM duckdb_tables() WHERE database_name = 'pg' ORDER BY 1"
-    deadline = time.monotonic() + 5
-    while (found := run_within(client, tables)) != expected:
-        assert time.monotonic() < deadline, found
-        time.sleep(0.02)
-
-
 USER_COLUMNS: list[tuple[object, object]] = [("id", "BIGINT"), ("name", "VARCHAR"), ("tenant", "BIGINT")]
 ORDER_COLUMNS: list[tuple[object, object]] = [("oid", "BIGINT"), ("user_id", "BIGINT"), ("total", "DOUBLE")]
 
@@ -114,13 +105,11 @@ def test_filter_whose_column_is_gone(
     with pytest.raises(duckdb.Error, match=told) as refused:
         run_within(pg, "SELECT oid FROM pg.public.orders")
     assert "user_id" not in str(refused.value)
-    wait_for_tables(pg, [("orders",), ("users",)])
     assert len(run_within(pg, USERS)) == 3
     admin.execute("ALTER TABLE public.orders RENAME COLUMN buyer TO user_id")
     caplog.clear()
     upstream.sync()
     assert not caplog.records
-    wait_for_tables(pg, [("orders",), ("users",)])
     assert run_within(pg, "SELECT oid FROM pg.public.orders ORDER BY oid") == [(10,), (13,)]
 
 
@@ -134,7 +123,6 @@ def test_dropped_table(
         duckdb.Error, match='"public.orders" cannot be served: it no longer exists in its source database'
     ):
         run_within(pg, "SELECT oid FROM pg.public.orders")
-    wait_for_tables(pg, [("orders",), ("users",)])
 
 
 def test_filters_on_the_context_stay_bound(

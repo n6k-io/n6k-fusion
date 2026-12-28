@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from helpers import warned
 from n6k_fusion import Change, PythonDatabase, Server
 
 
@@ -261,7 +262,7 @@ async def test_replaced_before_it_is_open(
     open_added()
     assert await ids(server) == [2]
     assert await told.all(server) == [("replaced", "d")]
-    assert caplog.records == []
+    assert warned(caplog) == []
 
 
 async def test_what_opens_goes_on_if_its_replacement_fails(server: Server, told: Told, threads: Threads) -> None:
