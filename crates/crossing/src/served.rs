@@ -148,23 +148,15 @@ impl Served {
     /// `false` if `entry` has been removed.
     pub fn finish_opening(&self, name: &str, entry: &Arc<ServedDatabase>, database: Arc<dyn Provider>) -> bool {
         let schemas = schemas_of(&*database);
-        let opened = self.settle(name, entry, State::Open(database));
-        if opened {
-            self.tell_to_look_again(name, &schemas);
-        }
-        opened
+        self.settle(name, entry, State::Open(database), &schemas)
     }
 
     /// `why` is for clients to read. `false` if `entry` has been removed.
     pub fn fail_opening(&self, name: &str, entry: &Arc<ServedDatabase>, why: String) -> bool {
-        let failed = self.settle(name, entry, State::Failed(why));
-        if failed {
-            self.tell_to_look_again(name, &[]);
-        }
-        failed
+        self.settle(name, entry, State::Failed(why), &[])
     }
 
-    fn settle(&self, name: &str, entry: &Arc<ServedDatabase>, state: State) -> bool {
+    fn settle(&self, name: &str, entry: &Arc<ServedDatabase>, state: State, schemas: &[String]) -> bool {
         {
             let mut databases = self.databases.write().expect("databases lock poisoned");
             let Some(served) = databases.get_mut(name).filter(|served| Arc::ptr_eq(served, entry)) else {
@@ -172,6 +164,8 @@ impl Served {
             };
             *served = Arc::new(ServedDatabase { state, include: Arc::clone(&entry.include) });
         }
+        self.tell_to_look_again(name, schemas);
+        // Last, as in `put_in_place`.
         self.settled.send_replace(());
         true
     }
