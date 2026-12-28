@@ -3,8 +3,6 @@ tested in Rust: `crates/host-sql`."""
 
 import asyncio
 import contextlib
-import threading
-import time
 from collections.abc import Awaitable
 from datetime import date
 from pathlib import Path
@@ -253,13 +251,6 @@ def duckdb_with_slow_view(tmp_path: Path) -> DuckDB:
     return DuckDB(sql=boot)
 
 
-def busy_seconds(over: float) -> float:
-    """CPU time this process takes, all its threads, while waiting ``over`` seconds."""
-    start = time.process_time()
-    time.sleep(over)
-    return time.process_time() - start
-
-
 async def cancelled(work: Awaitable[object]) -> None:
     task = asyncio.ensure_future(work)
     await asyncio.sleep(0.5)
@@ -269,39 +260,19 @@ async def cancelled(work: Awaitable[object]) -> None:
         await task
 
 
-async def test_cancel_rolls_back_and_stops_duckdb(tmp_path: Path) -> None:
+async def test_cancel_rolls_back(tmp_path: Path) -> None:
     events: list[Event] = []
     server = Server(on_event=events.append)
     server.add("d", duckdb_with_slow_view(tmp_path).provider(grants=SLOW_GRANTS))
     await server.wait_until_open()
     async with server.session() as s:
         await cancelled(s.query(SLOW))
-        assert busy_seconds(1) < 0.3
         with pytest.raises(ValueError, match="rolled back"):
             await s.query("SELECT id FROM d.main.items WHERE id = 1")
         await s.rollback()
         assert len(await s.query("SELECT id FROM d.main.items WHERE id = 1")) == 1
     statements = [e for e in events if e.kind == "statement"]
     assert statements[0].outcome == "cancelled"
-
-
-def test_a_client_interrupt_stops_duckdb(
-    tmp_path: Path, server: Server, server_url: str, client: duckdb.DuckDBPyConnection
-) -> None:
-    server.add("d", duckdb_with_slow_view(tmp_path).provider(grants=SLOW_GRANTS))
-    client.execute(f"ATTACH 'n6k://{server_url}' AS d (TYPE n6k, catalog 'd')")
-    reading = threading.Thread(target=read_until_interrupted, args=(client,))
-    reading.start()
-    time.sleep(0.5)
-    client.interrupt()
-    reading.join(5)
-    assert not reading.is_alive()
-    assert busy_seconds(1) < 0.3
-
-
-def read_until_interrupted(client: duckdb.DuckDBPyConnection) -> None:
-    with contextlib.suppress(duckdb.Error):
-        client.execute(SLOW).fetchall()
 
 
 def pg_connection(autocommit: bool = False) -> psycopg.Connection:

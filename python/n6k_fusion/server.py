@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import threading
+import time
 import weakref
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, wait
@@ -13,6 +14,7 @@ from starlette.websockets import WebSocket
 
 from n6k_fusion import _core
 from n6k_fusion._backend import Backend, ServingLoop, all_locked, why_of
+from n6k_fusion._change import Change, ChangeKind, Changes, OnChange
 from n6k_fusion._client import Authenticate, Client
 from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._host_sql import HostSession
@@ -39,11 +41,21 @@ class _Served:
     entry: _core.Entry
     # Done once it is open, or is not going to be: then it is why.
     opening: Future[str | None] = field(default_factory=Future)
-    replacing: threading.Lock = field(default_factory=threading.Lock)
+    # Held while it is opened, failed or replaced: after the locks of backends, before ``_moving``.
+    settling: threading.Lock = field(default_factory=threading.Lock)
+    # Open, failed or replaced.
+    is_settled: bool = False
+    # ``replace`` calls are numbered from 1, and ``live`` is of the one served: 0 is what was added.
+    replaces: int = 0
+    live: int = 0
     again: weakref.WeakSet[_ServedBackend] = field(default_factory=weakref.WeakSet)
 
     def conditions(self) -> list[str]:
         return [*self.backend.context_conditions(), *self.include]
+
+
+def _superseded(name: str) -> str:
+    return f"{name}: superseded by a later replace"
 
 
 class _ServedBackend(Backend):
@@ -100,7 +112,13 @@ class Server:
 
     ``on_event`` is called with an ``Event`` as each connection, transaction, statement and request ends. It may be
     async. It runs on the event loop that serves, one event at a time, so one that blocks holds up every client; one
-    that raises is logged."""
+    that raises is logged.
+
+    ``on_change`` is called with a ``Change`` as each database is open, replaced or removed, or fails to be. It may be
+    async. It runs on the host's event loop, one change at a time and in order, and one that raises is logged. That is the
+    loop that ``Server``, or ``add``, ``replace``, ``wait_until_open`` or ``handle``, is first called on; until then
+    changes wait. There is none for what a later ``replace`` superseded, a ``replace`` that was cancelled, or anything
+    that ends after ``remove``."""
 
     def __init__(
         self,
@@ -109,6 +127,7 @@ class Server:
         client_memory_limit: int = 256 << 20,
         idle_timeout: float | None = None,
         on_event: OnEvent | None = None,
+        on_change: OnChange | None = None,
     ) -> None:
         if memory_limit <= 0 or client_memory_limit <= 0:
             raise ValueError("a memory limit is a positive number of bytes")
@@ -124,6 +143,8 @@ class Server:
         self._on_event = on_event
         self._delivering: asyncio.Task[None] | None = None
         self._serving = ServingLoop()
+        self._changes = None if on_change is None else Changes(on_change)
+        self._offer_running_loop()
 
     def add(self, name: str, provider: Provider, *, include: str | None = None) -> None:
         """``name`` is what a client's ``ATTACH … AS name`` (or its ``catalog`` option) names. Clients it is there for are
@@ -135,32 +156,56 @@ class Server:
 
         This returns at once, and ``provider`` is opened on a thread: it connects, if it has to, and what is granted is
         checked against its tables. A client that attaches meanwhile waits for it. If that fails it is logged,
-        ``wait_until_open`` raises, and a client that attaches is told why, until ``remove``. It is not tried again."""
+        ``wait_until_open`` raises, and a client that attaches is told why, until ``replace`` or ``remove``. It is not tried again."""
+        began = time.monotonic()
+        self._offer_running_loop()
         backend = provider._backend
         own = [] if include is None else [include]
         with self._lock:
             served = _Served(provider, backend, own, self._core.add(name, [*backend.context_conditions(), *own]))
             self._databases[name] = served
         # It cannot be cancelled, by way of ``wait_until_open``.
-        served.opening.set_running_or_notify_cancel()
-        backend.add_opening(served.opening)
-        threading.Thread(target=self._open_and_serve, args=(name, served), daemon=True).start()
+        opening = served.opening
+        opening.set_running_or_notify_cancel()
+        backend.add_opening(opening)
+        threading.Thread(target=self._open_and_serve, args=(name, served, backend, opening, began), daemon=True).start()
 
-    def _open_and_serve(self, name: str, served: _Served) -> None:
-        backend = served.backend
-        _log.debug("server %d: opening %s, a %s", self._id, name, type(served.provider).__name__)
+    def _open_and_serve(
+        self, name: str, served: _Served, backend: Backend, opening: Future[str | None], began: float
+    ) -> None:
+        provider = served.provider
+        _log.debug("server %d: opening %s, a %s", self._id, name, type(provider).__name__)
         try:
-            with self._opened(name, backend) as database:
+            with self._opened(name, backend) as database, served.settling:
+                if served.is_settled:
+                    return
                 is_open = backend.provided.serve(self._core, name, served.entry, database, served.include)
+                if is_open:
+                    served.is_settled = True
+                    self._tell("opened", name, served, provider, None, began)
         except BaseException as exc:
             why = why_of(exc)
             _log.debug("server %d: %s failed to open: %s", self._id, name, why)
-            if self._core.fail_opening(name, served.entry, why):
-                _log.error("a database is not served: %s", why, exc_info=exc)
-            served.opening.set_result(why)
+            with served.settling:
+                if served.is_settled:
+                    return
+                served.is_settled = True
+                if self._core.fail_opening(name, served.entry, why):
+                    _log.error("a database is not served: %s", why, exc_info=exc)
+                    self._tell("open_failed", name, served, provider, why, began)
+            opening.set_result(why)
         else:
             _log.debug("server %d: %s opened, and served: %s", self._id, name, is_open)
-            served.opening.set_result(None if is_open else f"{name} was removed before it was open")
+            opening.set_result(None if is_open else f"{name} was removed before it was open")
+
+    def _tell(
+        self, kind: ChangeKind, name: str, served: _Served, provider: Provider, error: str | None, began: float
+    ) -> None:
+        if self._changes is None:
+            return
+        with self._lock:
+            if self._databases.get(name) is served:
+                self._changes.tell(Change(kind, name, provider, error, time.monotonic() - began))
 
     @contextmanager
     def _opened(self, name: str, backend: Backend) -> Iterator[_core.Provider]:
@@ -186,37 +231,79 @@ class Server:
         ``include`` there.
 
         ``ValueError`` if ``provider`` cannot be opened, or its grants or those of a server that serves it again do not
-        fit it, or ``name`` is removed meanwhile. Then, or if this is cancelled first, nothing has changed. If ``name``
-        is still being opened, this waits for that; if it could not be, it is replaced."""
+        fit it, or ``name`` is removed meanwhile. Then, or if this is cancelled first, nothing has changed.
+
+        This waits for nothing else that is being opened as ``name``, by ``add`` or an earlier ``replace``. Once
+        ``provider`` is open those are superseded: they are not served, and that ``replace`` raises ``ValueError``. If it
+        cannot be opened they go on."""
+        began = time.monotonic()
+        self._offer_running_loop()
         served = self._entry(name)
         given = include if isinstance(include, _Kept) else [] if include is None else [include]
         if not isinstance(given, _Kept):
             self._core.check_include(name, given)
+        with self._lock:
+            served.replaces += 1
+            number = served.replaces
         done: Future[str | None] = Future()
         provider._backend.add_opening(done)
-        threading.Thread(target=self._open_and_replace, args=(name, served, provider, given, done), daemon=True).start()
+        args = (name, served, number, provider, given, done, began)
+        threading.Thread(target=self._open_and_replace, args=args, daemon=True).start()
         if (why := await asyncio.wrap_future(done)) is not None:
             raise ValueError(why)
 
     def _open_and_replace(
-        self, name: str, served: _Served, provider: Provider, include: list[str] | _Kept, done: Future[str | None]
+        self,
+        name: str,
+        served: _Served,
+        number: int,
+        provider: Provider,
+        include: list[str] | _Kept,
+        done: Future[str | None],
+        began: float,
     ) -> None:
         _log.debug("server %d: opening %s, a %s, to replace what it is", self._id, name, type(provider).__name__)
         why = None
         try:
-            with served.replacing:
-                wait([served.opening])
-                self._ensure_not_by_way_of_itself(name, served, provider)
-                with self._opened(name, provider._backend) as opened:
-                    pass
-                with all_locked(served.backend, provider._backend):
-                    if not self._replace(name, served, provider, include, opened, done):
-                        return
+            self._ensure_not_by_way_of_itself(name, served, provider)
+            with self._opened(name, provider._backend) as opened:
+                pass
+            if not self._replace_once_free(name, served, number, provider, include, opened, done, began):
+                return
         except BaseException as exc:
             why = why_of(exc)
             _log.debug("server %d: %s is not replaced: %s", self._id, name, why)
-        if done.running() or done.set_running_or_notify_cancel():
-            done.set_result(why)
+            if not (done.running() or done.set_running_or_notify_cancel()):
+                return
+            with served.settling:
+                if served.live > number:
+                    why = _superseded(name)
+                else:
+                    self._tell("replace_failed", name, served, provider, why, began)
+        done.set_result(why)
+
+    def _replace_once_free(
+        self,
+        name: str,
+        served: _Served,
+        number: int,
+        provider: Provider,
+        include: list[str] | _Kept,
+        opened: _core.Provider,
+        done: Future[str | None],
+        began: float,
+    ) -> bool:
+        """``False``, and nothing is done, if ``done`` has been cancelled."""
+        while True:
+            before, is_settled = served.backend, served.is_settled
+            # The thread that opens ``before`` has its lock until it has.
+            locked = [before, provider._backend] if is_settled else [provider._backend]
+            with all_locked(*locked), served.settling:
+                if served.backend is not before or served.is_settled is not is_settled:
+                    continue
+                if served.live > number:
+                    raise ValueError(_superseded(name))
+                return self._replace(name, served, number, provider, include, opened, done, began)
 
     def _ensure_not_by_way_of_itself(self, name: str, served: _Served, provider: Provider) -> None:
         if provider._backend.provided.is_by_way_of(served.entry):
@@ -226,12 +313,14 @@ class Server:
         self,
         name: str,
         served: _Served,
+        number: int,
         provider: Provider,
         include: list[str] | _Kept,
         opened: _core.Provider,
         done: Future[str | None],
+        began: float,
     ) -> bool:
-        """With the locks of both. ``False``, and nothing is done, if ``done`` has been cancelled."""
+        """With the locks. ``False``, and nothing is done, if ``done`` has been cancelled."""
         before, backend = served.backend, provider._backend
         if (database := backend.provided.database()) is None:
             database = opened
@@ -252,13 +341,19 @@ class Server:
                     backend.add_opening(opening)
             own = served.include if isinstance(include, _Kept) else include
             before.provided.move(backend.provided, self._core, name, served.entry, database, own, followers)
+            superseded = None if served.is_settled else served.opening
             served.provider, served.backend, served.include, served.opening = provider, backend, own, done
+            served.is_settled, served.live = True, number
+            self._tell("replaced", name, served, provider, None, began)
+            if superseded is not None:
+                superseded.set_result(None)
         _log.debug("server %d: %s replaced", self._id, name)
         return True
 
     async def wait_until_open(self) -> None:
         """Waits until every database added is open, and raises ``ValueError`` if any could not be, with the reason for
         each. Await it once all are added, so that a host does not go on without one. Clients may be served meanwhile."""
+        self._offer_running_loop()
         while opening := [served.opening for served in self._databases.values() if not served.opening.done()]:
             await asyncio.wait([asyncio.wrap_future(one) for one in opening])
         if failed := [why for served in self._databases.values() if (why := served.opening.result()) is not None]:
@@ -285,21 +380,21 @@ class Server:
         by way of ``provider``. To serve another in its place, use ``replace``."""
         _log.debug("server %d: removing %s", self._id, name)
         with _moving:
-            for server, as_name in self._entry(name).backend.provided.remove(self._core, name):
-                if (of := _servers.get(server)) is not None:
-                    with of._lock:
-                        # Another may have been added under the name since.
-                        if not of._core.lists(as_name):
-                            of._databases.pop(as_name, None)
+            self._entry(name).backend.provided.remove(self._core, name, _stop_serving)
 
     def session(self, context: dict[str, object] | None = None) -> HostSession:
         """SQL from the host, run as a client with ``context`` (as ``handle`` takes it) would run it. See
         ``HostSession``."""
         return HostSession(self, context or {})
 
+    def _offer_running_loop(self) -> None:
+        if self._changes is not None:
+            self._changes.offer_running_loop()
+
     def _serve_here(self) -> None:
         """Serves on the running event loop: what is async asks for it, and ``on_event`` is called on it."""
         loop = self._serving.loop = asyncio.get_running_loop()
+        self._offer_running_loop()
         if self._on_event is not None and (
             self._delivering is None or self._delivering.done() or self._delivering.get_loop() is not loop
         ):
@@ -369,6 +464,18 @@ class Server:
             capabilities=granted,
         )
         await client.run()
+
+
+def _stop_serving(core: _core.Server, name: str) -> None:
+    server = _servers.get(core.id)
+    if server is None:
+        core.remove(name)
+        return
+    with server._lock:
+        core.remove(name)
+        served = server._databases.pop(name)
+        if server._changes is not None:
+            server._changes.tell(Change("removed", name, served.provider, None, None))
 
 
 async def _deliver_events(core: _core.Server, on_event: OnEvent) -> None:

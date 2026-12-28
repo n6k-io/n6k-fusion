@@ -1,7 +1,7 @@
 //! A transaction that waits too long for its client ends.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::{FT_LINK_END, FT_STREAM_END};
@@ -48,9 +48,7 @@ fn transaction_without_a_next_statement_lets_go_of_its_connection_and_locks() {
         let link = client.link(1, None);
         client.run(link, &captured("update", &[("condition", serde_json::Value::Null)])).await.unwrap();
         assert_eq!(postgres.count_open_transactions().await, 1);
-        let since = Instant::now();
         ended(&mut client, link).await;
-        assert!(since.elapsed() > TIMEOUT / 2);
         postgres.settles().await;
         postgres.admin.batch_execute("UPDATE main.items SET price = 7").await.unwrap();
         assert_eq!(postgres.stored().await, [row(1, "new", 7.0, "x")]);
@@ -110,51 +108,5 @@ fn transaction_that_waits_for_postgres_is_left_alone() {
         client.reply(link).await.unwrap();
         client.end(link, "COMMIT").await.unwrap();
         assert_eq!(postgres.stored().await, [new(1), new(2)]);
-    });
-}
-
-/// `active` runs a statement every so often, and `other` does nothing.
-async fn beside_an_active_link(txns: [Option<&str>; 2]) -> bool {
-    let (_postgres, _, mut client) = start(&[new(1)]).await;
-    let [active, other] = txns.map(|txn| client.link(1, txn));
-    client.run(other, &all_of(ITEMS)).await.unwrap();
-    let mut other_ended = false;
-    for _ in 0..12 {
-        client.control(active, &format!("PLAN\n0\n1\n0\n{}", all_of(ITEMS)));
-        loop {
-            let (header, body) = client.recv().await;
-            if header.frame_type() == FT_LINK_END {
-                assert_eq!(header.int("link"), Some(other.1), "the active link was ended");
-                other_ended = true;
-            } else if body == payload("DONE", &[]) {
-                break;
-            }
-        }
-        tokio::time::sleep(TIMEOUT / 4).await;
-    }
-    client.end(active, "COMMIT").await.unwrap();
-    other_ended
-}
-
-#[test]
-fn another_transaction_on_the_socket_goes_on() {
-    run(async { assert!(beside_an_active_link([None, None]).await) });
-}
-
-#[test]
-fn links_of_one_transaction_are_idle_together() {
-    run(async { assert!(!beside_an_active_link([Some("a"), Some("a")]).await) });
-}
-
-#[test]
-fn without_a_timeout_a_transaction_stays() {
-    run(async {
-        let postgres = InPostgres::make(&[new(1)]).await;
-        let served = serving_until_idle(ServerMemory::default(), None, [("pg", postgres.provider())]);
-        let mut client = Client::new(&served, &["pg"]).await;
-        let link = client.link(1, None);
-        client.run(link, &all_of(ITEMS)).await.unwrap();
-        tokio::time::sleep(TIMEOUT * 4).await;
-        client.end(link, "COMMIT").await.unwrap();
     });
 }

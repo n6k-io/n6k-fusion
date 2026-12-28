@@ -295,17 +295,6 @@ async def test_removed_while_it_is_replaced(server: Server, slow: Slow, is_added
         assert await host_ids(server) == [7]
 
 
-async def test_replaced_while_it_opens(server: Server, slow: Slow) -> None:
-    server.add("d", slow)
-    replacing = asyncio.create_task(server.replace("d", items()))
-    await until(slow.started)
-    assert not replacing.done()
-    slow.go.set()
-    await replacing
-    await server.wait_until_open()
-    assert await host_ids(server) == [7]
-
-
 async def test_one_that_failed_is_replaced(server: Server, host: str, slow: Slow) -> None:
     slow.fails = "no luck"
     slow.go.set()
@@ -315,18 +304,6 @@ async def test_one_that_failed_is_replaced(server: Server, host: str, slow: Slow
     await server.replace("d", items())
     await server.wait_until_open()
     assert await client_ids(await asyncio.to_thread(connect, host, "ann/1")) == [7]
-
-
-async def test_replaced_one_after_the_other(server: Server, slow: Slow) -> None:
-    server.add("d", items())
-    first = asyncio.create_task(server.replace("d", slow))
-    await until(slow.started)
-    second = asyncio.create_task(server.replace("d", items()))
-    await asyncio.sleep(0.1)
-    assert not second.done()
-    slow.go.set()
-    await asyncio.gather(first, second)
-    assert await host_ids(server) == [7]
 
 
 async def test_replaced_by_itself(server: Server) -> None:
