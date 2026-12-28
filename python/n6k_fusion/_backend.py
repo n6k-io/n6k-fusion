@@ -5,7 +5,7 @@ import inspect
 import logging
 import threading
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, wait
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -252,19 +252,16 @@ class Provision:
         for dependent in list(self.dependents):
             dependent.fail(why)
 
-    def remove(self, server: _core.Server, name: str) -> list[tuple[int, str]]:
-        """Stops ``server`` serving this as ``name``, and whatever serves that again: the server and name of each."""
-        removed: list[tuple[int, str]] = []
+    def remove(self, server: _core.Server, name: str, stop: Callable[[_core.Server, str], None]) -> None:
+        """Has ``stop`` stop ``server`` serving this as ``name``, and each server that serves that again."""
         at = next((serving for serving in self.servings if serving.server() is server and serving.name == name), None)
         if at is not None:
             self.servings.remove(at)
             for dependent in list(self.dependents):
                 if dependent.again is not None and dependent.again[1] is at.entry:
                     for again, serving in dependent._alive():
-                        removed.extend(dependent.remove(again, serving.name))
-        server.remove(name)
-        removed.append((server.id, name))
-        return removed
+                        dependent.remove(again, serving.name, stop)
+        stop(server, name)
 
     def _change(self, change: Any, database: _core.Provider | None, names: set[str]) -> ProblemsByServedName:
         before = (list(self.specs), self.passes)

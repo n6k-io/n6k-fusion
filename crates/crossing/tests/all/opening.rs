@@ -63,6 +63,20 @@ fn failure_is_told_to_those_who_wait_and_those_who_come_later() {
 }
 
 #[test]
+fn replaced_while_a_client_waits() {
+    run(async {
+        let (served, late) = served();
+        let mut client = Client::new(&served, &["db"]).await;
+        assert_eq!(client.open(2, "late").await.frame_type(), FT_OPEN_PENDING);
+        served.replace_with_include("late", database(), Vec::new()).unwrap();
+        assert_eq!(client.recv().await.0.frame_type(), FT_OPEN_ACK);
+        assert!(!served.finish_opening("late", &late, database()));
+        assert!(!served.fail_opening("late", &late, String::new()));
+        assert_eq!(reads(&mut client, 2).await, Ok(1));
+    });
+}
+
+#[test]
 fn removed_while_a_client_waits() {
     run(async {
         let (served, late) = served();

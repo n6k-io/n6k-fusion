@@ -556,10 +556,6 @@ impl PyServer {
         self.served.remove(name).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    fn lists(&self, name: &str) -> bool {
-        self.served.entry(name).is_some()
-    }
-
     /// A client was refused before it had a `Connection`.
     fn record_refused(&self, error: String) {
         self.served.events.refused(error);

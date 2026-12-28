@@ -1,3 +1,4 @@
+from n6k_fusion._change import Change
 from n6k_fusion._context import context, session
 from n6k_fusion._errors import InternalError, OutOfMemory, Unavailable
 from n6k_fusion._event import Event
@@ -15,6 +16,7 @@ from n6k_fusion.python import PythonDatabase
 from n6k_fusion.server import Server
 
 __all__ = [
+    "Change",
     "CheckFailed",
     "CustomProvider",
     "DuckDB",

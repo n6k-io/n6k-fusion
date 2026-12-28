@@ -245,6 +245,7 @@ impl Served {
             let now = Arc::new(ServedDatabase { state: State::Open(database), include });
             (std::mem::replace(served, Arc::clone(&now)), now)
         };
+        self.settled.send_replace(());
         if is_for_others {
             self.tell_of_change(|context| before.is_for(context) != now.is_for(context));
         }
