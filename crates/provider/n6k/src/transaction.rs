@@ -98,7 +98,7 @@ impl Transaction {
 
     async fn open_link(&self) -> Result<Link, Error> {
         let (lent, opened) = self.remote.lend_to_client(&self.catalog).await?;
-        Ok(Link::open(lent, opened.ns)?)
+        Ok(Link::open(lent, &self.catalog, opened.ns)?)
     }
 
     /// The link, once no other statement runs on it.

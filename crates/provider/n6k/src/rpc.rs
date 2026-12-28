@@ -66,8 +66,10 @@ pub async fn call(
         if let Some(schema) = rows.decoder.schema() {
             break schema;
         }
-        if !rows.read().await? {
-            return Err(RemoteError::unexpected("rows of no schema").into());
+        match rows.read().await {
+            Ok(true) => {}
+            Ok(false) => return Err(RemoteError::unexpected("rows of no schema").into()),
+            Err(error) => return Err(rows.reply.lent().explain(catalog, error).await),
         }
     };
     let batches = stream::try_unfold(rows, |mut rows| async { Ok(rows.next().await?.map(|batch| (batch, rows))) });

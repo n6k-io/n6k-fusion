@@ -31,6 +31,7 @@ enum Said {
 
 pub struct Link {
     lent: Lent,
+    catalog: String,
     ns: i64,
     id: i64,
     frames: UnboundedReceiver<Frame>,
@@ -46,6 +47,8 @@ pub struct Link {
     first: i64,
     next: i64,
     running: bool,
+    /// Nothing has been said of the statement that runs.
+    unanswered: bool,
     /// The statement that runs is all of its transaction: the link's end is its own.
     alone: bool,
     over: bool,
@@ -54,11 +57,12 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn open(lent: Lent, ns: i64) -> Result<Self, RemoteError> {
+    pub fn open(lent: Lent, catalog: &str, ns: i64) -> Result<Self, RemoteError> {
         let id = lent.next_number();
         let frames = lent.subscribe_answers(AnswerTo::Link(ns, id))?;
         let link = Self {
             lent,
+            catalog: catalog.to_owned(),
             ns,
             id,
             frames,
@@ -70,6 +74,7 @@ impl Link {
             first: 0,
             next: 0,
             running: false,
+            unanswered: false,
             alone: false,
             over: false,
             failure: None,
@@ -106,7 +111,7 @@ impl Link {
         let slices = slices.collect();
         let plan = wire::plan::said(slices, declared)?.to_string();
         (self.running, self.arrow, self.stashed, self.ended) = (true, HashMap::new(), VecDeque::new(), HashSet::new());
-        (self.alone, self.first, self.next) = (alone, first, next);
+        (self.unanswered, self.alone, self.first, self.next) = (true, alone, first, next);
         let frame = PlanFrame { ends_transaction: alone, streams: 1, slices: (first..next).collect(), plan };
         Ok(self.control(&frame.text())?)
     }
@@ -135,7 +140,15 @@ impl Link {
     async fn receive_event(&mut self) -> Result<Said, Error> {
         let said = self.read_event().await;
         self.failure = said.as_ref().err().cloned();
-        said
+        let is_first = std::mem::replace(&mut self.unanswered, false);
+        match said {
+            Err(error) if is_first => {
+                let error = self.lent.explain(&self.catalog, error).await;
+                self.failure = Some(error.clone());
+                Err(error)
+            }
+            said => said,
+        }
     }
 
     async fn read_event(&mut self) -> Result<Said, Error> {
@@ -279,7 +292,7 @@ impl Link {
 
     pub async fn commit(&mut self) -> Result<(), Error> {
         self.ensure_idle()?;
-        (self.running, self.alone) = (true, false);
+        (self.running, self.unanswered, self.alone) = (true, false, false);
         self.control(CROSSING_COMMIT)?;
         self.discard_rest().await.map_err(|error| match self.lent.is_lost() {
             true => Error::new(

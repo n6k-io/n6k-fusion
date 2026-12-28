@@ -55,6 +55,7 @@ ATTACH 'n6k://localhost:8000' AS db (TYPE n6k, TOKEN 'secret');
 SELECT * FROM db.main.events;
 ```
 
+
 ## Standalone server
 
 `n6k-fusion` is one executable, without Python, that serves Postgres, Parquet files and other n6k servers. There are

@@ -30,6 +30,8 @@ const STALL: Duration = Duration::from_secs(10);
 /// How long a socket is quiet before it is asked whether it is there, and before it is taken for lost.
 const QUIET: Duration = Duration::from_secs(15);
 const SILENT: Duration = Duration::from_secs(45);
+/// How long an error waits to be told apart from its catalog being gone.
+const DOUBT: Duration = Duration::from_secs(1);
 pub const LOG: &str = "n6k_fusion::remote";
 const IDLE_SOCKETS: usize = 8;
 const MOST_MESSAGE: usize = 256 << 20;
@@ -338,7 +340,25 @@ impl Socket {
         if let Some(opened) = self.waiting.lock().expect("waiting lock poisoned").opened.get(catalog) {
             return Ok(opened.clone());
         }
+        let opened = self.open_as(self.next_number(), catalog).await?;
+        self.waiting.lock().expect("waiting lock poisoned").opened.insert(catalog.to_owned(), opened.clone());
+        Ok(opened)
+    }
+
+    /// Why the remote no longer opens `catalog`, if it says so.
+    async fn refusal(&self, catalog: &str) -> Option<RemoteError> {
         let ns = self.next_number();
+        let opened = timeout(DOUBT, self.open_as(ns, catalog)).await;
+        if let Ok(Err(refused @ RemoteError::NotServed(_))) = opened {
+            self.waiting.lock().expect("waiting lock poisoned").opened.remove(catalog);
+            return Some(refused);
+        }
+        self.forget(AnswerTo::Open(ns));
+        let _ = self.send(encode(vec![("t", FT_CANCEL.into()), ("ns", ns.into()), ("id", 0.into())], &[]));
+        None
+    }
+
+    async fn open_as(&self, ns: i64, catalog: &str) -> Result<Opened, RemoteError> {
         debug!(target: LOG, "socket {}: opening {catalog:?} as ns {ns}", self.id);
         let mut answers = self.subscribe_answers(AnswerTo::Open(ns))?;
         self.send(encode(
@@ -365,9 +385,7 @@ impl Socket {
         };
         self.forget(AnswerTo::Open(ns));
         debug!(target: LOG, "socket {}: ns {ns}: {}", self.id, outcome(&opened));
-        let opened = opened?;
-        self.waiting.lock().expect("waiting lock poisoned").opened.insert(catalog.to_owned(), opened.clone());
-        Ok(opened)
+        opened
     }
 
     /// Everything the remote answers a request with, up to its end: each header, and the Arrow parts as one.
@@ -432,6 +450,12 @@ impl<S: Deref<Target = Socket>> Reply<S> {
             _ => {}
         }
         Ok(Some(frame))
+    }
+}
+
+impl Reply<Lent> {
+    pub fn lent(&self) -> &Lent {
+        &self.socket
     }
 }
 
@@ -614,6 +638,18 @@ impl Lent {
     /// Lent until the answer is let go of.
     pub fn ask(self, ns: i64, op: i64, fields: Vec<(&str, Value)>) -> Result<Reply<Self>, RemoteError> {
         Reply::to(self, ns, op, fields)
+    }
+
+    /// `error`, which is all that was answered, or that `catalog` is unavailable. It may have gone since it was opened,
+    /// before this socket heard of it, and an error of that is like others.
+    pub async fn explain(&self, catalog: &str, error: Error) -> Error {
+        if !matches!(error.kind, ErrorKind::Invalid | ErrorKind::Unavailable) {
+            return error;
+        }
+        match self.refusal(catalog).await {
+            Some(refused) => self.remote.outage(catalog).begin(refused.told(), refused.to_string()),
+            None => error,
+        }
     }
 }
 
