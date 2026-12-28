@@ -131,6 +131,9 @@ impl Dialect for Duck {
             let texts = !types.is_empty() && types.iter().all(|of| *of == Type::Text);
             return match (name, args) {
                 ("modulus", [left, right]) if OWN.takes("mod", types, false) => Some(format!("({left} % {right})")),
+                ("divide_int", [left, right]) if functions::listed(name, types).is_some() => {
+                    Some(format!("({left} // {right})"))
+                }
                 ("negate" | "negative", [of]) if OWN.takes("abs", types, false) => Some(format!("(- {of})")),
                 ("str_concat", [left, right]) if texts => Some(format!("({left} || {right})")),
                 ("regex_match", [of, regex]) if texts => Some(format!("regexp_matches({of}, {regex})")),

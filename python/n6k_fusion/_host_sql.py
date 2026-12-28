@@ -11,14 +11,15 @@ if TYPE_CHECKING:
 class HostSession:
     """SQL from the host, run as a client with ``context`` would run it (``Server.session``): its grants, ``include``
     and limits hold, and ``on_event`` is told. DataFusion's SQL, with each table named ``catalog.schema.table``; with
-    one database served, ``schema.table`` or ``table`` will do, and the schema is ``main`` if not given.
+    one database served, ``schema.table`` or ``table`` will do, and the schema is ``main`` if not given. ``/``, ``//`` and
+    ``^`` are DuckDB's: ``7 / 2`` is 3.5, ``7 // 2`` is 3 and ``2 ^ 3`` is 8.
 
     Its statements are one transaction, until ``commit`` or ``rollback``; one that is refused before it runs leaves it
     as it was, and one that fails while it runs rolls it back, so that those after it fail until ``rollback``. Leaving
     ``async with``, or ``close``, rolls back what is not committed.
 
     ``PermissionError`` refuses what the context may not reach, ``NotImplementedError`` what is not served, and
-    ``ValueError`` the rest."""
+    ``ValueError`` the rest, of which ``OutOfMemory``, ``Unavailable`` and ``InternalError`` are kinds."""
 
     def __init__(self, server: Server, context: dict[str, object]) -> None:
         self._server = server

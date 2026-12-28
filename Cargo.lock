@@ -3494,6 +3494,7 @@ dependencies = [
  "n6k-fusion-scan",
  "n6k-fusion-testing",
  "rmpv",
+ "serde_json",
  "tokio",
 ]
 

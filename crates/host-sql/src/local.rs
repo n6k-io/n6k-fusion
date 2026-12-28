@@ -193,7 +193,7 @@ impl Local {
         };
         tokio::spawn(context::scope(self.scope(), ending)).await.unwrap_or_else(|panic| {
             log_panic("a COMMIT", &*panic.into_panic());
-            Err(LinkError::invalid_input("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
+            Err(LinkError::bug("n6k-fusion failed on this COMMIT: what was written may or may not be saved"))
         })
     }
 
@@ -221,7 +221,7 @@ impl Local {
         };
         let ran = AssertUnwindSafe(context::scope(self.scope(), work)).catch_unwind().await.unwrap_or_else(|panic| {
             log_panic("a statement", &*panic);
-            Err((LinkError::invalid_input("n6k-fusion failed on this statement"), true))
+            Err((LinkError::bug("n6k-fusion failed on this statement"), true))
         });
         stopped.0 = None;
         match ran {

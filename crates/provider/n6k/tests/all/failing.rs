@@ -5,14 +5,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
+use n6k_fusion_crossing::served::Served;
 use n6k_fusion_protocol::frame::*;
-use n6k_fusion_protocol::provider::{Change, Commits, Error, Provider, Rows, Source, Transaction, Written};
+use n6k_fusion_protocol::provider::{Change, Commits, Error, ErrorKind, Provider, Rows, Source, Transaction, Written};
 use n6k_fusion_protocol::substrait::proto::Plan;
 use n6k_fusion_provider_n6k::{Dial, N6kProvider, Remote, Wire};
+use n6k_fusion_scan::{Answer, RpcFunction};
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{batch, everything, holding, items, row};
+use n6k_fusion_testing::memory::{Memory, batch, everything, holding, items, open_to_all as open_all, row};
 use n6k_fusion_testing::plans::{Functions, WIDTH, all_of, table};
 use n6k_fusion_testing::suite::plan;
 use n6k_fusion_testing::wrapped::Wrapped;
@@ -197,6 +200,97 @@ fn catalog_that_is_refused_keeps_its_tables() {
         let entry = served.add("remote", Vec::new()).unwrap();
         served.finish_opening("remote", &entry, holding(&[]));
         assert!(client.alone(1, &all_of(&["main", "items"])).await.is_ok());
+    });
+}
+
+/// Never says that its catalogs have changed.
+struct KeepsQuiet(Here);
+
+#[async_trait]
+impl Dial for KeepsQuiet {
+    async fn dial(&self) -> Result<Wire, String> {
+        let Wire { send, receive: mut replies } = self.0.dial().await?;
+        let (on, receive) = unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(Ok(frame)) = replies.recv().await {
+                let (header, _) = decode(&frame).unwrap();
+                if header.int("op") == Some(OP_CATALOGS_CHANGED) {
+                    continue;
+                }
+                if on.send(Ok(frame)).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Wire { send, receive })
+    }
+}
+
+struct FailsToAnswer;
+
+#[async_trait]
+impl RpcFunction for FailsToAnswer {
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        Err("the disk is gone".to_owned())
+    }
+}
+
+async fn quiet() -> (Arc<Served>, N6kProvider) {
+    let source = Memory::new(&[]).with_rpc("fails", Arc::new(FailsToAnswer));
+    let served = serving([("remote", open_all(source))]);
+    let dial = KeepsQuiet(Here(Arc::clone(&served)));
+    let provider = N6kProvider::open(&Remote::new(dial, ""), "remote").await.unwrap();
+    assert_eq!(provider.set_grants(everything()).await.unwrap(), []);
+    (served, provider)
+}
+
+async fn read_fails(transaction: &mut dyn Transaction) -> Error {
+    match transaction.read(all()).await {
+        Ok(rows) => rows.batches.try_collect::<Vec<RecordBatch>>().await.unwrap_err(),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn catalog_that_went_unheard_of_is_unavailable() {
+    run(async {
+        for what in ["read", "read on", "write", "call"] {
+            let (served, provider) = quiet().await;
+            let mut transaction = provider.begin(what == "read").await.unwrap();
+            if what == "read on" {
+                transaction.read(all()).await.unwrap().batches.try_collect::<Vec<RecordBatch>>().await.unwrap();
+            }
+            served.remove("remote").unwrap();
+            let error = match what {
+                "write" => transaction.write(insert(false, false)).await.err().unwrap(),
+                "call" => transaction.call("main", "fails", Vec::new()).await.err().unwrap(),
+                _ => read_fails(&mut *transaction).await,
+            };
+            assert_eq!(error.kind, ErrorKind::Down, "{what}: {error}");
+            let told = "its remote n6k server says: this server has no database named remote";
+            assert!(error.message.starts_with(told), "{what}: {error}");
+            assert!(provider.outage().down().is_some(), "{what}");
+
+            let entry = served.add("remote", Vec::new()).unwrap();
+            served.finish_opening("remote", &entry, holding(&[]));
+            let rows = provider.begin(true).await.unwrap().read(all()).await.unwrap().batches;
+            rows.try_collect::<Vec<RecordBatch>>().await.unwrap();
+            assert!(provider.outage().down().is_none(), "{what}");
+        }
+    });
+}
+
+#[test]
+fn error_of_a_catalog_that_is_served_is_told_as_it_is() {
+    run(async {
+        let (_served, provider) = quiet().await;
+        let mut transaction = provider.begin(false).await.unwrap();
+        for _ in 0..2 {
+            let error = transaction.call("main", "fails", Vec::new()).await.err().unwrap();
+            assert!(error.message.contains("the disk is gone") && error.kind != ErrorKind::Down, "{error}");
+        }
+        assert!(provider.outage().down().is_none());
+        transaction.read(all()).await.unwrap().batches.try_collect::<Vec<RecordBatch>>().await.unwrap();
     });
 }
 

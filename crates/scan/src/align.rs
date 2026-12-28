@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::error::external;
+use crate::own::Own;
 use crate::types::{InExpr, Type, TypeError, rounded};
 
 /// One of those that are to be of one type.
@@ -313,6 +314,10 @@ fn check_keys(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
         }
         LogicalPlan::Distinct(Distinct::On(distinct)) => check_comparable(&distinct.on_expr, schema),
         LogicalPlan::Join(join) => check_comparable(join.on.iter().flat_map(|(left, right)| [left, right]), schema),
+        LogicalPlan::Extension(node) => match Own::of(node) {
+            Some(own) => check_comparable(own.keys(), schema),
+            None => Ok(()),
+        },
         _ => Ok(()),
     }
 }

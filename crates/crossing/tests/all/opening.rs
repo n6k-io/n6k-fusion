@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use n6k_fusion_common::context::Context;
+use n6k_fusion_common::context::{self, Context};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::{Served, ServedDatabase};
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
@@ -170,6 +170,48 @@ fn statement_on_one_that_is_opened_again() {
         served.finish_opening("db", &again, database());
         assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
         assert_eq!(reads(&mut client, 1).await, Ok(1));
+    });
+}
+
+fn only(sql: &str) -> Vec<Box<dyn context::Include>> {
+    vec![Box::new(Include::new(sql).unwrap())]
+}
+
+#[test]
+fn replaced_with_another_include_serves_the_next_statement() {
+    run(async {
+        let (served, _) = served();
+        let mut client = Client::new(&served, &["db"]).await;
+        assert_eq!(reads(&mut client, 1).await, Ok(1));
+        let two = holding(&[row(2, "b", 2.0, "y"), row(3, "c", 3.0, "y")]);
+        served.replace_with_include("db", two, Vec::new()).unwrap();
+        assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
+        assert_eq!(reads(&mut client, 1).await, Ok(2));
+        assert!(served.replace_with_include("nope", database(), Vec::new()).is_err());
+    });
+}
+
+#[test]
+fn another_include_is_told_to_those_who_gain_or_lose_it() {
+    run(async {
+        let served = serving([("db", database())]);
+        let of = |sub: &str| Context::new([("sub".to_owned(), sub.into())].into());
+        let mut hr = Client::with_context(&served, of("hr"), &["db"]).await;
+        let mut ann = Client::with_context(&served, of("ann"), &["db"]).await;
+        let lists = |client: &mut Client| -> Vec<Vec<String>> {
+            std::iter::from_fn(|| client.answered())
+                .filter(|(header, _)| header.int("op") == Some(OP_CATALOGS_CHANGED))
+                .map(|(header, _)| header.strings("catalogs"))
+                .collect()
+        };
+        served.replace_with_include("db", database(), only("$sub = 'hr'")).unwrap();
+        assert_eq!((lists(&mut hr), lists(&mut ann)), (vec![], vec![vec![]]));
+        assert_eq!(reads(&mut hr, 1).await, Ok(1));
+        assert!(reads(&mut ann, 1).await.unwrap_err().contains("no database named db"));
+
+        served.replace_with_include("db", database(), Vec::new()).unwrap();
+        assert_eq!((lists(&mut hr), lists(&mut ann)), (vec![], vec![vec!["db".to_owned()]]));
+        assert_eq!(reads(&mut ann, 1).await, Ok(1));
     });
 }
 

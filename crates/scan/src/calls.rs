@@ -16,7 +16,9 @@ use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Ope
 use n6k_fusion_common::functions::{WINDOWS, has_substrait, listed};
 use n6k_fusion_common::typing::options::bare;
 
+use crate::as_duckdb;
 use crate::types::{InExpr, Type, cast_call, is_rounded};
+use crate::unnest;
 
 /// These tell of the server.
 const BLOCKED: [&str; 3] = ["input_file_name", "file_row_index", "version"];
@@ -62,12 +64,16 @@ static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
 /// By Substrait's name, bare or compound: whether it runs here.
 pub fn has(name: &str) -> bool {
     let name = bare(name).to_ascii_lowercase();
-    has_substrait(&name) || EXPRESSIONS.contains(&&*name) || NAMES.contains(&name)
+    has_substrait(&name)
+        || EXPRESSIONS.contains(&&*name)
+        || NAMES.contains(&name)
+        || as_duckdb::has(&name)
+        || name == unnest::NAME
 }
 
 /// By DataFusion's name. `/` of others than those listed is not DuckDB's, which is of fractions.
 pub fn allows(name: &str, types: &[Type]) -> bool {
-    !BLOCKED.contains(&name) && (name != "/" || listed(name, types).is_some())
+    !BLOCKED.contains(&name) && name != unnest::NAME && (name != "/" || listed(name, types).is_some())
 }
 
 /// DuckDB's of these names are other functions, take other arguments or fail on other values.

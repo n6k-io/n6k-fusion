@@ -307,11 +307,62 @@ fn a_write_takes_the_only_database_there_is() {
 }
 
 #[test]
-fn positional_join_is_refused() {
+fn casts_are_named_apart_only_where_they_clash() {
     run(async {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
-        let refused = refusal(&local(&served), "SELECT * FROM items POSITIONAL JOIN items b").await;
-        assert!(refused.starts_with("Not implemented") && refused.contains("POSITIONAL JOIN"), "{refused}");
+        let local = local(&served);
+        for (sql, expected) in [
+            (
+                "SELECT CAST(id AS DOUBLE), sum(price::BIGINT) + 1 FROM items i GROUP BY 1",
+                vec!["i.id", "sum(i.price) + Int64(1)"],
+            ),
+            ("SELECT id, id::DOUBLE FROM items i", vec!["id", "i.id"]),
+            ("SELECT id::DOUBLE, id::VARCHAR FROM items i", vec!["CAST(i.id AS DOUBLE)", "CAST(i.id AS VARCHAR)"]),
+            ("SELECT id::DOUBLE::VARCHAR FROM items i", vec!["i.id"]),
+        ] {
+            let schema = local.query(sql).await.map_err(|e| e.message).unwrap().schema;
+            let names: Vec<&str> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+            assert_eq!(names, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn arithmetic_is_as_on_the_wire() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, expected) in [
+            ("SELECT 7 / 2", "3.5"),
+            ("SELECT id / 2 FROM items WHERE id = 3", "1.5"),
+            ("SELECT 7 // 2", "3"),
+            ("SELECT 2 ^ 3", "8.0"),
+            ("SELECT 2 * 3 ^ 2", "18.0"),
+        ] {
+            assert_eq!(one(&local, sql).await, expected, "{sql}");
+        }
+        for sql in ["UPDATE items SET price = id // 2 WHERE id ^ 2 = 9", "DELETE FROM items WHERE id / 2 = 1"] {
+            assert_eq!(count(&local, sql).await, 1, "{sql}");
+            local.commit().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn joins_and_samples_are_as_on_the_wire() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, expected) in [
+            ("SELECT count(b.id) FROM items a POSITIONAL JOIN items b", "3"),
+            ("SELECT count(*) FROM items TABLESAMPLE 0 PERCENT", "0"),
+            ("SELECT count(*) FROM items USING SAMPLE 2 ROWS", "2"),
+            ("SELECT sum(b.id) FROM items a ASOF JOIN items b ON a.id > b.id", "3"),
+            ("SELECT count(*) FROM (SELECT DISTINCT ON (cat) * FROM items) s", "2"),
+            ("WITH m AS MATERIALIZED (SELECT id FROM items) SELECT count(*) FROM m a, m b", "9"),
+        ] {
+            assert_eq!(one(&local, sql).await, expected, "{sql}");
+        }
     });
 }
 
@@ -545,12 +596,12 @@ fn functions_of_duckdbs_alone_run_in_it() {
 fn functions_of_duckdbs_alone_run_nowhere_else() {
     run(async {
         let served = serving([("duck", in_duckdb().await), ("db", open(&Arc::new(Memory::new(&three()))))]);
-        let sql = "SELECT strftime(t.ts, i.name) FROM duck.main.t JOIN db.main.items i ON i.id = t.n";
+        let sql = "SELECT strptime(t.name, i.name) FROM duck.main.t JOIN db.main.items i ON i.id = t.n";
         let refused = refusal(&local(&served), sql).await;
-        assert!(refused.contains("strftime runs only in duck"), "{refused}");
+        assert!(refused.contains("strptime runs only in duck"), "{refused}");
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
-        let refused = refusal(&local(&served), "SELECT regexp_matches(name, 'a') FROM db.main.items").await;
-        assert!(refused.contains("db does not serve the function regexp_matches"), "{refused}");
+        let refused = refusal(&local(&served), "SELECT regexp_extract(name, 'a') FROM db.main.items").await;
+        assert!(refused.contains("db does not serve the function regexp_extract"), "{refused}");
         let refused = refusal(&local(&served), "SELECT year(name) FROM db.main.items").await;
         assert!(refused.contains("there is no function year(VARCHAR)"), "{refused}");
     });

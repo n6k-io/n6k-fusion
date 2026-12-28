@@ -336,6 +336,11 @@ impl Dialect for My {
         " LIMIT 18446744073709551615"
     }
 
+    /// It drops an `ORDER BY` there unless it has a `LIMIT`.
+    fn in_order() -> &'static str {
+        Self::fence()
+    }
+
     fn once() -> &'static str {
         ""
     }

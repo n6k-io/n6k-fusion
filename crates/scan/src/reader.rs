@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, NullEquality, NullHandling, ScalarValue, TableReference, UnnestOptions};
+use datafusion::common::{DFSchema, NullEquality, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::functions_window::expr_fn::row_number;
@@ -21,7 +21,7 @@ use datafusion::logical_expr::{
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_aggregate_rel, from_join_rel, from_read_rel,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_aggregate_rel, from_join_rel, from_project_rel, from_read_rel,
     from_scalar_function, from_substrait_rel, from_substrait_rex, from_substrait_rex_vec, from_substrait_sorts,
 };
 use n6k_fusion_protocol::substrait::proto::expression::ScalarFunction;
@@ -31,14 +31,16 @@ use n6k_fusion_protocol::substrait::proto::read_rel::ReadType;
 use n6k_fusion_protocol::substrait::proto::rel::RelType;
 use n6k_fusion_protocol::substrait::proto::r#type::{Kind, UserDefined};
 use n6k_fusion_protocol::substrait::proto::{
-    AggregateRel, Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, ReadRel, Rel, RelRoot, Type,
+    AggregateRel, Expression, ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, ProjectRel, ReadRel, Rel,
+    RelRoot, Type,
 };
 use n6k_fusion_protocol::substrait::proto::{JoinRel, join_rel};
 
 use n6k_fusion_common::functions;
 use n6k_fusion_common::typing::options;
 use n6k_fusion_protocol::extension::{
-    self, COMPAT_SINGLE_ROWS as SINGLE_ROWS, Compat, CteRef, DistinctOn, Granted, MaterializedCte, Relation,
+    self, AsOfJoin, COMPAT_SINGLE_ROWS as SINGLE_ROWS, Compat, CteRef, DistinctOn, Granted, MaterializedCte,
+    PositionalJoin, Relation,
 };
 use n6k_fusion_protocol::pbjson_types::Any;
 use n6k_fusion_protocol::provider::Declared;
@@ -49,11 +51,13 @@ use crate::calls;
 use crate::error::{self, Error, ErrorKind, external};
 use crate::fence::Fence;
 use crate::like;
+use crate::own::{AsOf, Does, Own, Pivot, Sample, is_ordered, ordered, orders_kept};
 use crate::security::{check_calls, check_functions, check_logical};
 use crate::series::Series;
 use crate::single::AtMostOne;
 use crate::table::{Tables, narrowed};
 use crate::types::{self, InExpr, TypeError, of_substrait};
+use crate::unnest;
 use crate::unsupported;
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::logical_expr::TableScan;
@@ -67,6 +71,8 @@ const MOST_OF_CTES: usize = 100_000;
 
 /// Numbers the left rows of a single join.
 const SINGLE_ROW: &str = "__n6k_single_row";
+/// Numbers the rows a `DISTINCT ON` is of, as they were sorted.
+const PLACE: &str = "__n6k_place";
 
 fn invalid(message: impl Into<String>) -> DataFusionError {
     error::of(ErrorKind::Invalid, message)
@@ -213,7 +219,7 @@ impl<'a> Reader<'a> {
         let logical = calls::as_listed(logical)?;
         unsupported::refuse_any(logical.schema())?;
         let logical = like::plan_backslashed(logical)?;
-        null_aware_in(aligned(logical)?)
+        orders_kept(null_aware_in(aligned(logical)?)?)
     }
 
     /// An expression over the columns of `schema`.
@@ -256,7 +262,7 @@ impl<'a> Reader<'a> {
     }
 
     async fn first_of_each(&self, distinct: &DistinctOn, input: &Rel) -> Result<LogicalPlan> {
-        let input = self.consume_rel(input).await?;
+        let mut input = self.consume_rel(input).await?;
         let schema = Arc::clone(input.schema());
         let partition_by = from_substrait_rex_vec(self, &distinct.targets, &schema).await?;
         let mut order_by = from_substrait_sorts(self, &distinct.sorts, &schema).await?;
@@ -266,6 +272,10 @@ impl<'a> Reader<'a> {
             WindowFrameBound::CurrentRow,
         );
         window_frame.regularize_order_bys(&mut order_by)?;
+        if is_ordered(&input) {
+            input = LogicalPlanBuilder::from(input).window([row_number().alias(PLACE)])?.build()?;
+            order_by.push(col(PLACE).sort(true, false));
+        }
         let number = Expr::from(WindowFunction {
             fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
             params: WindowFunctionParams {
@@ -281,6 +291,23 @@ impl<'a> Reader<'a> {
         let is_first = col(datafusion::common::Column::from_name(number.schema_name().to_string())).eq(lit(1_u64));
         let columns = schema.columns().into_iter().map(Expr::Column);
         LogicalPlanBuilder::from(input).window([number])?.filter(is_first)?.project(columns)?.build()
+    }
+
+    async fn pivoted(&self, says: extension::Pivot, input: &Rel) -> Result<LogicalPlan> {
+        let input = self.consume_rel(input).await?;
+        let mut empty = Vec::new();
+        for value in &says.empty {
+            match self.consume_expression(value, &DFSchema::empty()).await?.unalias() {
+                Expr::Literal(value, _) => empty.push(value),
+                _ => return Err(invalid("what a pivot has for no value is a constant")),
+            }
+        }
+        let columns = says.group_count + says.pivot_values.len() * empty.len();
+        if says.types.len() != columns {
+            return Err(invalid(format!("a pivot of {columns} columns has {} types", says.types.len())));
+        }
+        let pivot = Pivot { groups: says.group_count, names: says.pivot_values, empty };
+        Own::over(Does::Pivot(pivot), vec![input], Vec::new())
     }
 
     /// The rows of `read` that meet `condition`, below a fence: nothing of the client's runs on one it drops.
@@ -390,6 +417,10 @@ impl SubstraitConsumer for Reader<'_> {
         from_join_rel(self, &JoinRel { expression: Some(Box::new(always)), ..join.clone() }).await
     }
 
+    async fn consume_project(&self, project: &ProjectRel) -> Result<LogicalPlan> {
+        unnest::rows(from_project_rel(self, project).await?)
+    }
+
     async fn consume_scalar_function(&self, call: &ScalarFunction, schema: &DFSchema) -> Result<Expr> {
         let name = self.get_extensions().functions.get(&call.function_reference).cloned().unwrap_or_default();
         options::check_options(&name, call).map_err(external)?;
@@ -465,13 +496,12 @@ impl SubstraitConsumer for Reader<'_> {
         if let Some(series) = detail(says)? {
             return Series::over(self.consume_rel(input).await?, series);
         }
-        if let Some(extension::Unnest { at }) = detail(says)? {
+        if let Some(sample) = detail(says)? {
             let input = self.consume_rel(input).await?;
-            let columns = input.schema().columns();
-            let lists = at.iter().map(|at| columns.get(*at).cloned()).collect::<Option<Vec<_>>>();
-            let lists = lists.ok_or_else(|| invalid("an Unnest of a column that is not there"))?;
-            let nulls = UnnestOptions::new().with_null_handling(NullHandling::Drop);
-            return LogicalPlanBuilder::from(input).unnest_columns_with_options(lists, nulls)?.build();
+            return Own::over(Does::Sample(Sample::read(&sample)?), vec![input], Vec::new());
+        }
+        if let Some(pivot) = detail(says)? {
+            return self.pivoted(pivot, input).await;
         }
         match detail::<Granted<Expression>>(says)? {
             Some(granted) => self.granted(&granted.condition, input).await,
@@ -480,10 +510,33 @@ impl SubstraitConsumer for Reader<'_> {
     }
 
     async fn consume_extension_multi(&self, multi: &ExtensionMultiRel) -> Result<LogicalPlan> {
-        match multi.detail.as_ref().map(detail).transpose()?.flatten() {
-            Some(cte) => self.with_cte(&cte, &multi.inputs).await,
-            None => Err(invalid("an extension relation with several inputs")),
+        let Some(says) = &multi.detail else { return Err(invalid("an extension relation without its detail")) };
+        if let Some(cte) = detail(says)? {
+            return self.with_cte(&cte, &multi.inputs).await;
         }
+        let join = detail::<AsOfJoin>(says)?;
+        if join.is_none() && detail::<PositionalJoin>(says)?.is_none() {
+            return Err(invalid("an extension relation with several inputs"));
+        }
+        let [left, right] = &multi.inputs[..] else { return Err(invalid("a join is of two inputs")) };
+        let left = LogicalPlanBuilder::from(self.consume_rel(left).await?);
+        let right = LogicalPlanBuilder::from(self.consume_rel(right).await?);
+        let (left, right, _) = requalify_sides_if_needed(left, right)?;
+        let (left, right) = (left.build()?, right.build()?);
+        let Some(AsOfJoin { kind, expression }) = join else {
+            return Own::over(Does::Positional, vec![ordered(left)?, ordered(right)?], Vec::new());
+        };
+        let on = expression.ok_or_else(|| invalid("an as-of join without a condition"))?;
+        let on = self.consume_expression(&on, &left.schema().join(right.schema())?).await?;
+        let kind = match kind.as_str() {
+            "JOIN_TYPE_INNER" => JoinType::Inner,
+            "JOIN_TYPE_LEFT" => JoinType::Left,
+            "JOIN_TYPE_RIGHT" => JoinType::Right,
+            "JOIN_TYPE_OUTER" => JoinType::Full,
+            other => return Err(error::of(ErrorKind::NotImplemented, format!("an as-of join is no {other:?}"))),
+        };
+        let (join, exprs) = AsOf::read(kind, on, left.schema(), right.schema())?;
+        Own::over(Does::AsOf(join), vec![left, right], exprs)
     }
 
     /// What a type's Arrow form alone does not tell, such as that 16 bytes are a uuid.

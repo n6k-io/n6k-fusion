@@ -205,6 +205,139 @@ def test_change_made_while_it_opens_waits(server: Server, host: str, slow: Slow)
     assert ids(connect(host, "ann/1")) == []
 
 
+# Replacing
+
+
+async def until(event: threading.Event) -> None:
+    assert await asyncio.to_thread(event.wait, 5)
+
+
+async def host_ids(server: Server) -> list[int]:
+    async with server.session() as session:
+        return [row["id"] for row in (await session.query("SELECT id FROM d.main.items")).to_pylist()]
+
+
+async def client_ids(client: duckdb.DuckDBPyConnection) -> list[object]:
+    return await asyncio.to_thread(ids, client)
+
+
+async def test_statements_go_on_while_it_is_replaced(server: Server, host: str, slow: Slow) -> None:
+    server.add("d", items())
+    client = await asyncio.to_thread(connect, host, "ann/1")
+    replacing = asyncio.create_task(server.replace("d", slow))
+    await until(slow.started)
+    assert await client_ids(client) == [7] and await host_ids(server) == [7]
+    assert not replacing.done()
+    slow.go.set()
+    await replacing
+    assert await client_ids(client) == [1] and await host_ids(server) == [1]
+    await server.wait_until_open()
+
+
+@pytest.mark.parametrize(
+    "provider, why",
+    [
+        (Slow(fails="no luck"), "d: RuntimeError: no luck"),
+        (Slow(grants={"main.nope": {"select": True}}), "d: main.nope"),
+    ],
+    ids=["does not open", "grants do not fit"],
+)
+async def test_one_that_cannot_replace_changes_nothing(server: Server, host: str, provider: Slow, why: str) -> None:
+    server.add("d", items())
+    client = await asyncio.to_thread(connect, host, "ann/1")
+    provider.go.set()
+    with pytest.raises(ValueError, match=why):
+        await server.replace("d", provider)
+    assert await client_ids(client) == [7]
+    await server.wait_until_open()
+
+
+async def test_bad_include_is_refused_before_it_opens(server: Server, slow: Slow) -> None:
+    server.add("d", items())
+    with pytest.raises(ValueError, match="include"):
+        await server.replace("d", slow, include="$sub = ")
+    assert not slow.started.is_set()
+
+
+async def test_replacing_what_is_not_served(server: Server, slow: Slow) -> None:
+    with pytest.raises(ValueError, match="nope"):
+        await server.replace("nope", slow)
+    assert not slow.started.is_set()
+
+
+async def test_replacing_that_is_given_up_does_not_happen(server: Server, slow: Slow) -> None:
+    server.add("d", items())
+    await server.wait_until_open()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(server.replace("d", slow), 0.05)
+    slow.go.set()
+    # Waits for it to have been given up.
+    await asyncio.to_thread(slow.set_grants, EVERYTHING)
+    assert slow.opened == 1 and slow._backend.provided.database() is None
+    assert await host_ids(server) == [7]
+    await server.replace("d", slow)
+    assert await host_ids(server) == [1]
+
+
+@pytest.mark.parametrize("is_added_again", [False, True])
+async def test_removed_while_it_is_replaced(server: Server, slow: Slow, is_added_again: bool) -> None:
+    server.add("d", items())
+    replacing = asyncio.create_task(server.replace("d", slow))
+    await until(slow.started)
+    server.remove("d")
+    if is_added_again:
+        server.add("d", items())
+    slow.go.set()
+    with pytest.raises(ValueError, match="d was removed"):
+        await replacing
+    await server.wait_until_open()
+    if is_added_again:
+        assert await host_ids(server) == [7]
+
+
+async def test_replaced_while_it_opens(server: Server, slow: Slow) -> None:
+    server.add("d", slow)
+    replacing = asyncio.create_task(server.replace("d", items()))
+    await until(slow.started)
+    assert not replacing.done()
+    slow.go.set()
+    await replacing
+    await server.wait_until_open()
+    assert await host_ids(server) == [7]
+
+
+async def test_one_that_failed_is_replaced(server: Server, host: str, slow: Slow) -> None:
+    slow.fails = "no luck"
+    slow.go.set()
+    server.add("d", slow)
+    with pytest.raises(ValueError, match="no luck"):
+        await server.wait_until_open()
+    await server.replace("d", items())
+    await server.wait_until_open()
+    assert await client_ids(await asyncio.to_thread(connect, host, "ann/1")) == [7]
+
+
+async def test_replaced_one_after_the_other(server: Server, slow: Slow) -> None:
+    server.add("d", items())
+    first = asyncio.create_task(server.replace("d", slow))
+    await until(slow.started)
+    second = asyncio.create_task(server.replace("d", items()))
+    await asyncio.sleep(0.1)
+    assert not second.done()
+    slow.go.set()
+    await asyncio.gather(first, second)
+    assert await host_ids(server) == [7]
+
+
+async def test_replaced_by_itself(server: Server) -> None:
+    database = items()
+    server.add("d", database)
+    await server.replace("d", database)
+    database.table("more", lambda: {"id": [3]})
+    async with server.session() as session:
+        assert (await session.query("SELECT id FROM d.main.more")).to_pylist() == [{"id": 3}]
+
+
 # Functions that tell the columns of their tables
 
 

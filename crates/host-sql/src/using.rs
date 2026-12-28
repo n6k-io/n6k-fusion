@@ -16,6 +16,7 @@ use futures::FutureExt;
 use n6k_fusion_crossing::error::LinkError;
 
 use crate::plan::failed;
+use crate::syntax::sampled;
 use crate::unnested::call;
 
 /// `state` has the tables that `statement` names.
@@ -215,25 +216,30 @@ impl Rewriter<'_> {
     fn joined(&mut self, of: &mut TableWithJoins) -> Result<Scope, LinkError> {
         let mut left = self.factor(&mut of.relation)?;
         for join in &mut of.joins {
+            if sampled(join).is_some() {
+                continue;
+            }
+            let is_as_of = join.global;
             let mut right = self.factor(&mut join.relation)?;
             let operator = &mut join.join_operator;
-            let is_asof = matches!(operator, JoinOperator::AsOf { .. });
             let of = operator.clone();
             match constraint(operator) {
                 Some(JoinConstraint::Natural) => return Err(refused("a NATURAL JOIN: name its columns with USING")),
-                Some(JoinConstraint::Using(_)) if is_asof => return Err(refused("an ASOF JOIN")),
                 Some(on @ JoinConstraint::Using(_)) => {
                     let JoinConstraint::Using(keys) = std::mem::replace(on, JoinConstraint::None) else {
                         unreachable!("matched above")
                     };
                     let mut all: Option<Expr> = None;
-                    for key in keys {
+                    let last = keys.len() - 1;
+                    for (at, key) in keys.into_iter().enumerate() {
                         let [ast::ObjectNamePart::Identifier(key)] = &key.0[..] else {
                             return Err(LinkError::invalid_input("a USING takes the names of columns alone"));
                         };
                         let name = normal(key);
                         let (own, other) = (the_one(&left, &name)?.expr.clone(), the_one(&right, &name)?.expr.clone());
-                        let same = binary(own.clone(), BinaryOperator::Eq, other.clone());
+                        // The last of an ASOF JOIN's is what is nearest.
+                        let op = if is_as_of && at == last { BinaryOperator::GtEq } else { BinaryOperator::Eq };
+                        let same = binary(own.clone(), op, other.clone());
                         all = Some(match all {
                             Some(before) => binary(before, BinaryOperator::And, same),
                             None => same,

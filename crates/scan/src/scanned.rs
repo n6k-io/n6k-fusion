@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::error::Result as DataFusionResult;
-use datafusion::execution::{SessionState, SessionStateBuilder};
+use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder};
 use datafusion::logical_expr::Expr;
 use datafusion::optimizer::Optimizer;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -21,13 +21,16 @@ use n6k_fusion_protocol::provider::{
 };
 use n6k_fusion_protocol::substrait::proto;
 
+use crate::as_duckdb;
 use crate::calls;
-use crate::checked::Checked;
+use crate::checked::{Checked, quotient};
 use crate::error::said;
 use crate::fence;
 use crate::grants::Grants;
+use crate::pause::Pauses;
 use crate::reader::{self, Reader};
 use crate::table::{RowIds, Tables};
+use crate::unnest::unnest;
 use crate::windows::CountWindows;
 use crate::write::{self, Rows, Statement};
 
@@ -320,12 +323,17 @@ impl Transaction for Held {
     async fn rollback(self: Box<Self>) {}
 }
 
+fn has_relation(name: &str) -> bool {
+    const OWN: [&str; 4] = ["crossing.PositionalJoin", "crossing.AsOfJoin", "crossing.Sample", "crossing.Pivot"];
+    RELATIONS.contains(&name) || OWN.contains(&name)
+}
+
 /// Of what a plan may use, that which runs here.
 pub fn supports(asked: &Supports) -> Supported {
     // Such a column is held as its text: what it may be given to is checked where it is.
     let known = |name: &String| name == UNSUPPORTED_NAME || name.parse::<Type>().is_ok();
     Supported {
-        relations: asked.relations.iter().map(|name| RELATIONS.contains(&name.as_str())).collect(),
+        relations: asked.relations.iter().map(|name| has_relation(name)).collect(),
         functions: asked.functions.iter().map(|name| calls::has(name)).collect(),
         types: asked.types.iter().map(known).collect(),
     }
@@ -369,12 +377,19 @@ pub fn state() -> DataFusionResult<SessionState> {
     let config = SessionConfig::new().with_batch_size(BATCH_ROWS).with_round_robin_repartition(false);
     let mut rules = Optimizer::new().rules;
     rules.push(Arc::new(Checked));
-    Ok(SessionStateBuilder::new()
+    let mut state = SessionStateBuilder::new()
         .with_config(config)
         .with_optimizer_rules(rules)
         .with_query_planner(Arc::new(fence::Planner))
         .with_default_features()
         .with_runtime_env(crate::memory::runtime()?)
         .with_physical_optimizer_rule(Arc::new(CountWindows(context::memory())))
-        .build())
+        .with_physical_optimizer_rule(Arc::new(Pauses::default()))
+        .build();
+    state.register_udf(Arc::new(quotient()))?;
+    state.register_udf(Arc::new(unnest()))?;
+    for function in as_duckdb::functions() {
+        state.register_udf(Arc::new(function))?;
+    }
+    Ok(state)
 }

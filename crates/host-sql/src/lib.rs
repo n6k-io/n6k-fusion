@@ -8,9 +8,11 @@ mod local;
 mod metadata;
 mod names;
 mod plan;
+mod syntax;
 mod text;
 mod unnested;
 mod using;
+mod writer;
 
 pub use local::{Local, Ran, Rows, Script};
 pub use plan::Planner;

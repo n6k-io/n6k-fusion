@@ -20,9 +20,7 @@ use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::ast;
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
-use datafusion_substrait::logical_plan::producer::{
-    DefaultSubstraitProducer, SubstraitProducer, to_substrait_plan, to_substrait_rex,
-};
+use datafusion_substrait::logical_plan::producer::{SubstraitProducer, to_substrait_rex};
 use n6k_fusion_common::types::{Columns, to_substrait};
 use n6k_fusion_core::{Core, Lent};
 use n6k_fusion_crossing::error::LinkError;
@@ -33,8 +31,9 @@ use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, 
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 
-use crate::names::Hidden;
-use crate::{arithmetic, functions, joins, metadata, names, unnested, using};
+use crate::names::{Hidden, Told};
+use crate::writer::Writer;
+use crate::{arithmetic, functions, joins, metadata, names, syntax, unnested, using, writer};
 
 /// The schema a name without one is of.
 pub const SCHEMA: &str = "main";
@@ -119,34 +118,12 @@ pub fn may_hold_a_secret(statement: &[Token]) -> Option<&'static str> {
         .map(|(said, _)| said)
 }
 
-/// An error for what the parser would take for something else, or whose error would quote a secret. DuckDB's POSITIONAL
-/// JOIN is put as `OUTER APPLY`, which the parser reads and `joins` takes for it.
-fn refuse_unread(tokens: &mut [TokenWithSpan], dialect: Dialect) -> Result<(), LinkError> {
-    let read: Vec<usize> = (0..tokens.len()).filter(|&at| !matches!(tokens[at].token, Token::Whitespace(_))).collect();
-    let refused = |what: &str| Err(LinkError::not_implemented(format!("n6k-fusion does not serve {what}")));
-    for at in read.split(|&at| tokens[at].token == Token::SemiColon).collect::<Vec<_>>() {
-        let statement: Vec<Token> = at.iter().map(|&at| tokens[at].token.clone()).collect();
-        if let Some(said) = may_hold_a_secret(&statement) {
-            return refused(said);
-        }
-        // It would be read as an alias, and the join as one of every row with every other.
-        let positional = |at: usize| {
-            is_said(&statement[at..], &["POSITIONAL", "JOIN"], &[])
-                && !(at > 0 && is_said(&statement[at - 1..at], &["AS"], &[]))
-        };
-        let positional: Vec<usize> = (0..statement.len()).filter(|&at| positional(at)).collect();
-        if dialect != Dialect::DuckDB {
-            match positional.is_empty() {
-                true => continue,
-                false => return refused("POSITIONAL JOIN"),
-            }
-        }
-        if (0..statement.len()).any(|at| is_said(&statement[at..], &["OUTER", "APPLY"], &[])) {
-            return refused("OUTER APPLY");
-        }
-        for first in positional {
-            tokens[at[first]].token = Token::make_keyword("OUTER");
-            tokens[at[first + 1]].token = Token::make_keyword("APPLY");
+/// An error for a statement whose text an error of the parser would quote, a secret with it.
+fn refuse_secrets(tokens: &[TokenWithSpan]) -> Result<(), LinkError> {
+    for statement in tokens.split(|of| of.token == Token::SemiColon) {
+        let read = statement.iter().map(|of| &of.token).filter(|token| !matches!(token, Token::Whitespace(_)));
+        if let Some(said) = may_hold_a_secret(&read.cloned().collect::<Vec<_>>()) {
+            return Err(LinkError::not_implemented(format!("n6k-fusion does not serve {said}")));
         }
     }
     Ok(())
@@ -160,13 +137,16 @@ pub fn statements(sql: &str, dialect: Dialect) -> Result<Vec<Statement>, LinkErr
     let tokens = Tokenizer::new(parsed.as_ref(), sql).tokenize_with_location();
     let mut tokens = tokens.map_err(|e| LinkError::invalid_input(e.to_string()))?;
     refuse_deep(&tokens)?;
-    refuse_unread(&mut tokens, dialect)?;
+    refuse_secrets(&tokens)?;
+    syntax::mark(&mut tokens)?;
     let mut parser = DFParserBuilder::new(tokens)
         .with_dialect(parsed.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit.get())
         .build()
         .map_err(failed)?;
-    Ok(parser.parse_statements().map_err(failed)?.into())
+    let mut statements: Vec<Statement> = parser.parse_statements().map_err(failed)?.into();
+    statements.iter_mut().try_for_each(syntax::settle)?;
+    Ok(statements)
 }
 
 pub fn failed(error: DataFusionError) -> LinkError {
@@ -175,6 +155,7 @@ pub fn failed(error: DataFusionError) -> LinkError {
         DataFusionError::NotImplemented(why) => {
             LinkError::not_implemented(why.split_once(" { ").map_or(&**why, |(what, _)| what))
         }
+        DataFusionError::Internal(_) => LinkError::bug(error.strip_backtrace()),
         _ => LinkError::invalid_input(error.strip_backtrace()),
     }
 }
@@ -205,16 +186,16 @@ pub async fn plan(
     dialect: Dialect,
 ) -> Result<(Planned, Vec<String>), LinkError> {
     let mut tables = core.tables();
-    let is_positional = joins::rewrite(&mut statement, dialect)?;
+    joins::rewrite(&mut statement, dialect)?;
     unnested::rewrite(&mut statement)?;
     let lent = metadata::rewrite(&mut statement, &metadata::Shown { core, tables: &tables, gone, default })?;
     tables.extend(lent.iter().map(Lent::table));
     let tables = &tables[..];
-    let writing =
-        SessionStateBuilder::new().with_default_features().with_serializer_registry(Arc::new(arithmetic::Writer));
+    let writing = SessionStateBuilder::new().with_default_features();
     let context = SessionContext::new_with_state(writing.build());
     let mut state = context.state();
     functions::register(&mut state).map_err(failed)?;
+    names::register(&mut state).map_err(failed)?;
     let options = state.config_mut().options_mut();
     options.catalog.default_catalog = default.unwrap_or_default().to_owned();
     options.catalog.default_schema = SCHEMA.to_owned();
@@ -222,10 +203,8 @@ pub async fn plan(
     if dialect == Dialect::DuckDB {
         options.sql_parser.default_null_ordering = "nulls_last".to_owned();
     }
-    if is_positional {
-        options.sql_parser.enable_subquery_sort_elimination = false;
-        state.register_relation_planner(Arc::new(joins::Positional)).map_err(failed)?;
-    }
+    options.sql_parser.enable_subquery_sort_elimination = false;
+    state.register_relation_planner(Arc::new(joins::Marked)).map_err(failed)?;
     let mut named = Vec::new();
     let mut catalogs: HashMap<String, Arc<MemoryCatalogProvider>> = HashMap::new();
     let references = state.resolve_table_references(&statement).map_err(failed)?;
@@ -258,13 +237,14 @@ pub async fn plan(
         let change = Change { write, declared: Vec::new(), source: None, continues: false, more: false };
         return Ok((Planned::Write(Box::new(change)), named));
     }
+    names::tell_casts(&mut statement);
     using::rewrite(&mut statement, &state)?;
     let hidden = names::hide(&mut statement);
-    let mut planned = state.statement_to_plan(statement).await.map_err(failed)?;
-    if dialect == Dialect::DuckDB {
-        planned = arithmetic::divided(planned).map_err(failed)?;
-    }
+    let planned = state.statement_to_plan(statement).await.map_err(failed)?;
+    let (planned, told) = names::with_casts(planned).map_err(failed)?;
+    let planned = arithmetic::divided(planned).map_err(failed)?;
     let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
+    let planned = writer::with_typed_nulls(planned).map_err(failed)?;
     let default = default.unwrap_or_default();
     let planned = match planned {
         LogicalPlan::Dml(dml) => Planned::Write(Box::new(write(&state, tables, default, dml)?)),
@@ -275,7 +255,7 @@ pub async fn plan(
         | LogicalPlan::Copy(_) => {
             return Err(LinkError::not_implemented("n6k-fusion serves SELECT, INSERT, UPDATE and DELETE"));
         }
-        read => Planned::Read(Box::new(substrait(&state, tables, default, &read, &hidden)?), lent),
+        read => Planned::Read(Box::new(substrait(&state, tables, default, &read, (&told, &hidden))?), lent),
     };
     Ok((planned, named))
 }
@@ -286,15 +266,13 @@ fn substrait(
     tables: &[Table],
     default: &str,
     read: &LogicalPlan,
-    hidden: &Hidden,
+    (told, hidden): (&Told, &Hidden),
 ) -> Result<proto::Plan, LinkError> {
-    let read = &arithmetic::with_series(read.clone()).map_err(failed)?;
-    let mut plan = *to_substrait_plan(read, state).map_err(failed)?;
+    let names = read.schema().fields().iter().map(|field| field.name().clone()).collect();
+    let names = hidden.restore(told.untold(names));
+    let mut plan =
+        writer::plan(arithmetic::with_series(read.clone()).map_err(failed)?, state, names).map_err(failed)?;
     plan::walk(&mut plan, |read| served_as(read, tables, default))?;
-    // The producer names a struct's fields too, which its type says.
-    if let Some(plan_rel::RelType::Root(root)) = plan.relations.first_mut().and_then(|of| of.rel_type.as_mut()) {
-        root.names = hidden.restore(read.schema().fields().iter().map(|field| field.name().clone()).collect());
-    }
     Ok(plan)
 }
 
@@ -353,12 +331,12 @@ fn write_of<'a>(tables: &'a [Table], default: &str, named: &TableReference) -> R
 fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatement) -> Result<Change, LinkError> {
     let (table, mut write) = write_of(tables, default, &dml.table_name)?;
     let input = Arc::unwrap_or_clone(dml.input);
-    let mut producer = DefaultSubstraitProducer::new(state);
+    let mut producer = Writer::new(state);
     let mut source = None;
     match dml.op {
         WriteOp::Insert(InsertOp::Append) => {
             let (columns, rows) = inserted(input, table)?;
-            let mut plan = substrait(state, tables, default, &rows, &Hidden::default())?;
+            let mut plan = substrait(state, tables, default, &rows, (&Told::default(), &Hidden::default()))?;
             let Some(plan_rel::RelType::Root(root)) = plan.relations.pop().and_then(|of| of.rel_type) else {
                 return Err(LinkError::invalid_input("an INSERT's rows are no plan"));
             };
@@ -402,11 +380,7 @@ fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatemen
     Ok(Change { write, declared, source, continues: false, more: false })
 }
 
-fn rex(
-    producer: &mut DefaultSubstraitProducer,
-    expr: &Expr,
-    over: &DFSchemaRef,
-) -> Result<proto::Expression, LinkError> {
+fn rex(producer: &mut Writer<'_>, expr: &Expr, over: &DFSchemaRef) -> Result<proto::Expression, LinkError> {
     to_substrait_rex(producer, expr, over).map_err(failed)
 }
 

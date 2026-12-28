@@ -205,6 +205,90 @@ def test_inner_removal(server: Server, host: str) -> None:
     assert ids(client) == [1, 2, 3]
 
 
+MORE: list[Row] = [*ROWS, (4, "ann", 4.0, "y"), (5, "bob", 5.0, "y")]
+
+
+async def test_replacing_is_followed(server: Server, host: str) -> None:
+    first, second = Server(), Server()
+    before = items()
+    first.add("a", before, include="$tenant = 1")
+    first.add("other", before)
+    second.add("b", granted(first.provider("a"), {"*": {"select": "cat = 'y'"}}))
+    server.add("d", granted(second.provider("b"), {"*": {"select": "id > 2"}}), include="$sub = 'ann' OR $sub = 'bob'")
+    server.add("e", first.provider("other"))
+    await server.wait_until_open()
+    client = await asyncio.to_thread(connect, host, "ann/1")
+    assert await asyncio.to_thread(ids, client) == [3]
+
+    after = granted(items(MORE), {"*": {"select": "name = 'ann'"}})
+    await first.replace("a", after, include="$tenant = 2 OR $sub = 'ann'")
+    assert await asyncio.to_thread(ids, client) == [3, 4]
+    there = [path for path in ("ann/1/ws", "bob/1/ws", "bob/2/ws", "cy/2/ws") if "d" in await listed(host, path)]
+    assert there == ["ann/1/ws", "bob/2/ws"]
+
+    after.set_grants({"*": {"select": "id = 4"}})
+    assert await asyncio.to_thread(ids, client) == [4]
+    before.set_grants({"*": {"select": "id = 1"}})
+    assert await asyncio.to_thread(ids, client) == [4]
+    async with server.session({"sub": "ann", "tenant": 1}) as session:
+        assert (await session.query("SELECT id FROM e.main.items")).to_pylist() == [{"id": 1}]
+
+    first.remove("a")
+    assert "d" not in await listed(host, "ann/1/ws")
+
+
+async def test_replacing_that_does_not_fit_an_outer_grant_changes_nothing(server: Server) -> None:
+    first, second = Server(), Server()
+    first.add("a", items())
+    second.add("b", first.provider("a"))
+    server.add("d", granted(second.provider("b"), READ))
+    await server.wait_until_open()
+    other = PythonDatabase()
+    other.table("main.other", lambda: table_of(MORE))
+    with pytest.raises(ValueError, match="d: main.items"):
+        await first.replace("a", other)
+    for of, name in ((first, "a"), (second, "b"), (server, "d")):
+        async with of.session() as session:
+            assert len(listed_rows(await session.query(f"SELECT id FROM {name}.main.items"))) == 3
+
+
+def listed_rows(rows: Rows) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = rows.to_pylist()
+    return found
+
+
+async def test_replaced_by_an_async_provider_of_a_server_that_never_serves(server: Server, host: str) -> None:
+    first, second = Server(), Server()
+    first.add("a", items())
+    second.add("b", first.provider("a"))
+    server.add("d", second.provider("b"))
+    client = await asyncio.to_thread(connect, host, "ann/1")
+    await first.replace("a", Later())
+    assert await asyncio.to_thread(run_within, client, "SELECT name FROM d.main.items") == [("ann",)]
+
+
+async def test_replaced_by_itself_by_way_of_another_server(server: Server) -> None:
+    inner = Server()
+    inner.add("a", items())
+    server.add("d", inner.provider("a"))
+    await server.wait_until_open()
+    for provider in (inner.provider("a"), server.provider("d")):
+        with pytest.raises(ValueError, match="a: .*itself"):
+            await inner.replace("a", provider)
+    async with server.session() as session:
+        assert len(listed_rows(await session.query("SELECT id FROM d.main.items"))) == 3
+
+
+async def test_replaced_by_what_another_server_serves(server: Server) -> None:
+    inner = Server()
+    inner.add("a", items())
+    server.add("d", items([]))
+    await server.replace("d", inner.provider("a"), include="$sub = 'ann'")
+    await inner.replace("a", items(MORE))
+    async with server.session({"sub": "ann"}) as session:
+        assert len(listed_rows(await session.query("SELECT id FROM d.main.items"))) == 5
+
+
 def test_outer_removal_leaves_the_inner(server: Server, host: str) -> None:
     inner = Server()
     inner.add("a", items())

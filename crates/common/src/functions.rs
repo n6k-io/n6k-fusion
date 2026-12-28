@@ -73,6 +73,8 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
     all.extend([
         // Integers' `/` differs: DuckDB's is float division.
         function("/", &["/"], pairs(&FLOATS), true),
+        function("divide_int", &[], pairs(&FLOATS), false),
+        function("divide_int", &[], pairs(&INTEGERS), false),
         function("~~", &["~~"], Args::Of(vec![vec![Type::Text, Type::Text]]), false),
         function("count", &["count_star"], Args::Of(vec![vec![]]), true),
         function("count", &["count"], Args::AnyOne, true),
@@ -296,7 +298,9 @@ pub fn answers(name: &str, args: &[Type]) -> Option<Type> {
         return Some(returns);
     }
     Some(match name {
-        "+" | "-" | "*" | "/" | "min" | "max" | "abs" | "ceil" | "floor" | "round" => args.first()?.clone(),
+        "+" | "-" | "*" | "/" | "divide_int" | "min" | "max" | "abs" | "ceil" | "floor" | "round" => {
+            args.first()?.clone()
+        }
         "acos" | "atan" | "atan2" | "cos" | "exp" | "sin" | "tan" => match args.first()? {
             Type::Float(of) => Type::Float(*of),
             _ => Type::Float(Float::F64),

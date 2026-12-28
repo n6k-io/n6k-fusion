@@ -3,12 +3,15 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, Datum};
-use datafusion::arrow::compute::kernels::numeric::{add, mul, sub};
+use datafusion::arrow::compute::kernels::cmp::eq;
+use datafusion::arrow::compute::kernels::numeric::{add, div, mul, sub};
+use datafusion::arrow::compute::{and, is_not_null};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
-use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DFSchema, ScalarValue, plan_err};
 use datafusion::error::Result;
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility,
@@ -55,6 +58,58 @@ impl ScalarUDFImpl for Arithmetic {
         let sides: Vec<&dyn Array> = arrays.iter().map(AsRef::as_ref).collect();
         Ok(ColumnarValue::Array(self.kernel()(&sides[0], &sides[1])?))
     }
+}
+
+/// DuckDB's `//`: of whole numbers, their quotient cut off, and of fractions, `/`. Neither divides by zero.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Quotient(Signature);
+
+impl ScalarUDFImpl for Quotient {
+    fn name(&self) -> &'static str {
+        "divide_int"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        Ok(args.iter().map(|arg| arg.schema_name().to_string()).collect::<Vec<_>>().join(" // "))
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(types[0].clone())
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let [left, right] = types else { return plan_err!("// takes two numbers") };
+        let is_whole = |of: &DataType| of.is_integer() || of.is_null();
+        let of = match (left, right) {
+            (left, right) if left.is_null() && right.is_null() => DataType::Int64,
+            (left, right) if is_whole(left) && is_whole(right) => {
+                comparison_coercion(left, right).filter(DataType::is_signed_integer).unwrap_or(DataType::Int64)
+            }
+            (left, right) if [left, right].iter().all(|of| of.is_numeric() || of.is_null()) => DataType::Float64,
+            _ => return plan_err!("// takes two numbers, not {left} and {right}"),
+        };
+        Ok(vec![of.clone(), of])
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let [left, right] = &arrays[..] else { return plan_err!("// takes two numbers") };
+        if left.data_type().is_floating() {
+            let zero = ScalarValue::new_zero(right.data_type())?.to_scalar()?;
+            if and(&is_not_null(left)?, &eq(right, &zero)?)?.has_true() {
+                return Err(ArrowError::DivideByZero.into());
+            }
+        }
+        Ok(ColumnarValue::Array(div(left, right)?))
+    }
+}
+
+pub fn quotient() -> ScalarUDF {
+    ScalarUDF::new_from_impl(Quotient(Signature::user_defined(Volatility::Immutable)))
 }
 
 /// `expr` with its integer `+`, `-` and `*` failing on overflow.

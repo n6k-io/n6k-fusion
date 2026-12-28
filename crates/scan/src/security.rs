@@ -11,12 +11,13 @@ use datafusion::error::Result;
 use crate::calls::{allows, undeclared};
 use crate::error::{Error, external};
 use crate::fence::Fence;
+use crate::own::Own;
 use crate::series::Series;
 use crate::single::AtMostOne;
 use crate::types::Type;
 
 fn is_ours(node: &Extension) -> bool {
-    AtMostOne::of(node).is_some() || Fence::of(node).is_some() || Series::of(node).is_some()
+    AtMostOne::of(node).is_some() || Fence::of(node).is_some() || Series::of(node).is_some() || Own::of(node).is_some()
 }
 
 /// Only plain relational nodes, scanning only the tables, as `(schema, table)`, the reader has `named`.

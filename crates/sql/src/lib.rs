@@ -115,6 +115,11 @@ pub trait Dialect: 'static {
         " OFFSET 0"
     }
 
+    /// What follows an `ORDER BY` in a side of a `UNION ALL`, for its rows to come in that order.
+    fn in_order() -> &'static str {
+        ""
+    }
+
     /// What follows the `AS` of a query that is run once, however often it is read.
     fn once() -> &'static str {
         "MATERIALIZED "

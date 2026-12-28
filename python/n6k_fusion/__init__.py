@@ -1,4 +1,5 @@
 from n6k_fusion._context import context, session
+from n6k_fusion._errors import InternalError, OutOfMemory, Unavailable
 from n6k_fusion._event import Event
 from n6k_fusion._host_sql import HostSession
 from n6k_fusion._members import Rpc, Table, catalogs
@@ -22,7 +23,9 @@ __all__ = [
     "Filter",
     "Found",
     "HostSession",
+    "InternalError",
     "N6kRemote",
+    "OutOfMemory",
     "Postgres",
     "Provider",
     "PythonDatabase",
@@ -32,6 +35,7 @@ __all__ = [
     "Server",
     "Table",
     "TextSession",
+    "Unavailable",
     "catalogs",
     "context",
     "session",
