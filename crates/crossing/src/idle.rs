@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use n6k_fusion_common::memory::Reservation;
 use n6k_fusion_core::Core;
@@ -12,6 +12,7 @@ use n6k_fusion_protocol::provider::{Change, Error, Provider, Rows, Transaction, 
 use n6k_fusion_protocol::substrait::proto;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use crate::error::LinkError;
 use crate::event::{Ending, Outcome, TransactionLog};

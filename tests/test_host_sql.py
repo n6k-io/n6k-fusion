@@ -3,7 +3,8 @@ tested in Rust: `crates/host-sql`."""
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable
+import threading
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -237,42 +238,43 @@ async def test_wrong_sql_is_a_plain_value_error(sql: str) -> None:
     assert raised.type is ValueError
 
 
-# DuckDB counts its rows for minutes, on every core.
-SLOW = "SELECT n FROM d.main.slow"
-SLOW_GRANTS = {"main.slow": READ, "main.items": READ}
+async def until(what: Callable[[], object]) -> None:
+    async with asyncio.timeout(10):
+        while not what():
+            await asyncio.sleep(0.01)
 
 
-def duckdb_with_slow_view(tmp_path: Path) -> DuckDB:
-    boot = tmp_path / "boot.sql"
-    boot.write_text(
-        "CREATE VIEW main.slow AS SELECT count(*) AS n FROM range(1000000) a, range(1000000) b;"
-        "CREATE TABLE main.items AS SELECT range AS id FROM range(10);"
-    )
-    return DuckDB(sql=boot)
-
-
-async def cancelled(work: Awaitable[object]) -> None:
-    task = asyncio.ensure_future(work)
-    await asyncio.sleep(0.5)
-    assert not task.done(), task
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
-
-
-async def test_cancel_rolls_back(tmp_path: Path) -> None:
+async def test_cancel_rolls_back() -> None:
     events: list[Event] = []
+    started, release = threading.Event(), threading.Event()
+
+    def slow() -> dict[str, list[int]]:
+        started.set()
+        release.wait(20)
+        return {"id": [1]}
+
+    database = python_database("main.items", pa.table({"id": [1, 2]}))
+    database.table("main.slow", slow, returns={"id": int})
+    database.set_grants({"main.slow": READ, "main.items": READ})
     server = Server(on_event=events.append)
-    server.add("d", duckdb_with_slow_view(tmp_path).provider(grants=SLOW_GRANTS))
+    server.add("d", database)
     await server.wait_until_open()
-    async with server.session() as s:
-        await cancelled(s.query(SLOW))
-        with pytest.raises(ValueError, match="rolled back"):
-            await s.query("SELECT id FROM d.main.items WHERE id = 1")
-        await s.rollback()
-        assert len(await s.query("SELECT id FROM d.main.items WHERE id = 1")) == 1
-    statements = [e for e in events if e.kind == "statement"]
-    assert statements[0].outcome == "cancelled"
+    try:
+        async with server.session() as s:
+            reading = asyncio.ensure_future(s.query("SELECT id FROM d.main.slow"))
+            await until(started.is_set)
+            reading.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reading
+            with pytest.raises(ValueError, match="rolled back"):
+                await s.query("SELECT id FROM d.main.items WHERE id = 1")
+            await s.rollback()
+            assert len(await s.query("SELECT id FROM d.main.items WHERE id = 1")) == 1
+        await until(lambda: any(e.tables == ["d.main.slow"] for e in events))
+    finally:
+        release.set()
+    (statement,) = [e for e in events if e.tables == ["d.main.slow"]]
+    assert (statement.kind, statement.outcome) == ("statement", "cancelled")
 
 
 def pg_connection(autocommit: bool = False) -> psycopg.Connection:
@@ -312,25 +314,24 @@ async def test_cancel_stops_postgres(provider: Provider) -> None:
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
 async def test_cancel_during_commit_lets_it_end(provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
-    with pg_connection(autocommit=True) as admin:
+    with pg_connection(autocommit=True) as blocker, pg_connection(autocommit=True) as admin:
         admin.execute("""
             CREATE OR REPLACE FUNCTION main.slowly() RETURNS trigger LANGUAGE plpgsql AS
-                $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$;
+                $$ BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NULL; END $$;
             CREATE CONSTRAINT TRIGGER at_commit AFTER DELETE ON main.items
                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION main.slowly();
         """)
-    async with server.session() as s:
-        await s.execute("DELETE FROM d.main.items WHERE id = 1")
-        committing = asyncio.ensure_future(s.commit())
-        await asyncio.sleep(0.3)
-        committing.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await committing
-        for _ in range(100):
-            if provider.stored() == ROWS[1:]:
-                break
-            await asyncio.sleep(0.05)
-    assert provider.stored() == ROWS[1:]
+        blocker.execute("SELECT pg_advisory_lock(1)")
+        async with server.session() as s:
+            await s.execute("DELETE FROM d.main.items WHERE id = 1")
+            committing = asyncio.ensure_future(s.commit())
+            await until(lambda: waiting_on_locks(admin))
+            committing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await committing
+            assert provider.stored() == ROWS
+            blocker.execute("SELECT pg_advisory_unlock(1)")
+            await until(lambda: provider.stored() == ROWS[1:])
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)

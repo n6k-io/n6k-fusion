@@ -110,6 +110,7 @@ def test_filter_whose_column_is_gone(
     caplog.clear()
     upstream.sync()
     assert not caplog.records
+    wait_for_columns(pg, ORDER_COLUMNS, "pg.public.orders")
     assert run_within(pg, "SELECT oid FROM pg.public.orders ORDER BY oid") == [(10,), (13,)]
 
 

@@ -883,7 +883,7 @@ def test_remote_changes_are_heard(
     functions.set_grants({"main.items": {"select": "id = 1"}})
     assert_eventually_equals(lambda: tables(client), ["items"])
     assert run_within(client, "SELECT id FROM d.items") == [(1,)]
-    assert "not serving main.more: it is gone" in caplog.text
+    assert_eventually_equals(lambda: "not serving main.more: it is gone" in caplog.text, True)
     remote.remove("src")
     assert_eventually_equals(lambda: "could not be brought up to date" in caplog.text, True)
     assert tables(client) == ["items"]
@@ -928,8 +928,13 @@ async def test_a_remote_lost_during_commit(hosts: Callable[[Server], str], throu
 
 
 def test_changes_while_the_remote_is_not_there(
-    server: Server, host: str, hosts: Callable[[Server], str], through: Callable[[str], Cut]
+    server: Server,
+    host: str,
+    hosts: Callable[[Server], str],
+    through: Callable[[str], Cut],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.DEBUG, "n6k_fusion")
     functions, remote = Kept().functions, Server()
     remote.add("src", functions)
     cut = through(hosts(remote))
@@ -937,7 +942,7 @@ def test_changes_while_the_remote_is_not_there(
     client = connect(host, "ann/1")
     assert tables(client) == ["items", "orders"]
     cut.open = False
-    cut.cut()
+    cut_until_noticed(cut, caplog)
     functions.table("main.more", lambda: DATA["items"])
     with pytest.raises(duckdb.Error, match='IO Error: "d" is unavailable: its remote n6k server cannot be reached'):
         run_within(client, "SELECT count(*) FROM d.items")

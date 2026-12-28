@@ -11,10 +11,10 @@ use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_crossing::served::Served;
 use n6k_fusion_scan::{Answer, RpcFunction};
-use n6k_fusion_testing::client::Client;
+use n6k_fusion_testing::client::{Client, ROWS, ipc, payload};
 use n6k_fusion_testing::memory::{Memory, batch, open_to_all, row};
 use n6k_fusion_testing::plans::{all_of, captured};
-use n6k_fusion_testing::{run, serving_by};
+use n6k_fusion_testing::{run, run_paused, serving_by};
 use rmpv::Value;
 use serde_json::json;
 use tokio::sync::mpsc::Receiver;
@@ -92,7 +92,7 @@ fn statements_that_end_well() {
 /// Each way a transaction of two reads can end.
 #[test]
 fn transactions_are_told_of_once() {
-    run(async {
+    run_paused(async {
         let ways = [
             ("COMMIT", "commit", Outcome::Ok),
             ("ROLLBACK", "rollback", Outcome::Ok),
@@ -119,7 +119,7 @@ fn transactions_are_told_of_once() {
             assert_eq!((ended.verb, ended.outcome), (Some(verb), outcome), "{how}");
             assert_eq!(ended.error.is_some(), matches!(how, "fail" | "wait"), "{how}: {:?}", ended.error);
             drop(client);
-            while let Some(event) = timeout(Duration::from_millis(200), host.0.recv()).await.ok().flatten() {
+            while let Some(event) = timeout(Duration::from_secs(5), host.0.recv()).await.expect("the server goes on") {
                 assert_ne!(event.kind, Kind::Transaction, "{how}, twice");
             }
         }
@@ -128,21 +128,23 @@ fn transactions_are_told_of_once() {
 
 #[test]
 fn statements_that_do_not() {
-    run(async {
-        let (mut host, mut client) = Host::start(Some(Duration::from_millis(200))).await;
+    run_paused(async {
+        let (mut host, mut client) = Host::start(None).await;
         let error = client.alone(1, &all_of(&["db", "main", "nope"])).await.unwrap_err();
         let refused = host.told(Kind::Statement).await;
         assert_eq!((refused.outcome, refused.error), (Outcome::Error, Some(error)));
 
-        // Each waits for rows that do not come.
+        // Each waits for the end of its rows, which does not come.
         let insert = format!("PLAN\n0\n1\n0\n{}", captured("insert", &[]));
         let link = client.link(1, None);
         client.control(link, &insert);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.data(link, ROWS, true, &payload("0 0 0 0", &ipc(&batch(&[row(8, "n", 1.0, "x")]))));
+        while client.recv().await.0.frame_type() != FT_STREAM_CREDIT {}
         client.on(FT_LINK_CANCEL, link, Vec::new());
         let cancelled = host.told(Kind::Statement).await;
         assert_eq!(said(&cancelled), (Some("insert"), vec!["db.main.items"], Some(0), Outcome::Cancelled));
 
+        let (mut host, mut client) = Host::start(Some(Duration::from_millis(200))).await;
         let link = client.link(1, None);
         client.control(link, &insert);
         let idle = host.told(Kind::Statement).await;

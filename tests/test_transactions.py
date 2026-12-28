@@ -1,11 +1,9 @@
-import time
-
 import duckdb
 import pyarrow as pa
 import pytest
 from conftest import Web
-from helpers import ITEMS, run_within
-from n6k_fusion import PythonDatabase, Rows, Server
+from helpers import ITEMS, assert_eventually_equals, run_within
+from n6k_fusion import Event, PythonDatabase, Rows, Server
 from test_writes import Recorder
 
 
@@ -133,13 +131,14 @@ def test_idle_transaction_is_rolled_back_and_the_client_goes_on(
     saved: list[pa.Table] = []
     schema = pa.schema([("id", pa.int64())])
     database.table("main.t", schema.empty_table, on_insert=saved.append)
-    server = Server(idle_timeout=0.2)
+    events: list[Event] = []
+    server = Server(idle_timeout=1, on_event=events.append)
     server.add("db", database)
     web.servers[0] = server
     client.execute(f"ATTACH 'n6k://127.0.0.1:{web.port}/0' AS db (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, "INSERT INTO db.main.t VALUES (1)")
-    time.sleep(0.6)
+    assert_eventually_equals(lambda: [e.outcome for e in events if e.kind == "transaction"], ["idle"])
     with pytest.raises(duckdb.Error, match="rolled back"):
         client.execute("COMMIT")
     assert saved == []

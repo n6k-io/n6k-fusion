@@ -15,7 +15,7 @@ use n6k_fusion_testing::client::{CONTROL, Client, Link, payload};
 use n6k_fusion_testing::memory::holding;
 use n6k_fusion_testing::plans::{all_of, captured};
 use n6k_fusion_testing::wrapped::Wrapped;
-use n6k_fusion_testing::{run, serving_by};
+use n6k_fusion_testing::{run, run_paused, serving_by};
 use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Receiver;
@@ -192,7 +192,7 @@ fn commit_that_panics_is_an_error() {
 /// It waits for the database, not for its client.
 #[test]
 fn commit_that_takes_long_is_not_idle() {
-    run(async {
+    run_paused(async {
         let (mut host, mut client) = Host::start(Some(Duration::from_millis(100))).await;
         let link = host.committing(&mut client).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -224,7 +224,7 @@ fn link_cancelled_just_after_done_ends_once() {
 
 #[test]
 fn link_that_ended_for_being_idle_takes_nothing_more() {
-    run(async {
+    run_paused(async {
         let (mut host, mut client) = Host::start(Some(Duration::from_millis(100))).await;
         let link = client.link(1, None);
         client.run(link, &all_of(ITEMS)).await.unwrap();
@@ -242,7 +242,7 @@ fn link_that_ended_for_being_idle_takes_nothing_more() {
 /// `a` is kept by the link it was ended on, which the client has not closed yet.
 #[test]
 fn link_opened_on_a_transaction_that_was_idle_is_told() {
-    run(async {
+    run_paused(async {
         let (mut host, mut client) = Host::start(Some(Duration::from_millis(100))).await;
         let first = client.link(1, Some("a"));
         client.run(first, &all_of(ITEMS)).await.unwrap();
