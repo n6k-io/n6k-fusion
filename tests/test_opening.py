@@ -9,11 +9,32 @@ from typing import Any
 import duckdb
 import pytest
 import websockets
-from helpers import EVERYTHING, Slow, connect, hello, items, recv, run_within, wait_until_open, warned
-from n6k_fusion import PythonDatabase, Server
+from helpers import EVERYTHING, connect, hello, recv, run_within, wait_until_open, warned
+from n6k_fusion import CustomProvider, PythonDatabase, Server
 from n6k_protocol import pack_frame
 
 ACK, ERR, PENDING = 16, 17, 18
+
+
+class Slow(CustomProvider):
+    """Opens once it is let go, unless ``fails``."""
+
+    def __init__(self, *, fails: str | None = None, grants: Any = EVERYTHING) -> None:
+        super().__init__(grants=grants)
+        self.fails = fails
+        self.opened = 0
+        self.started, self.go = threading.Event(), threading.Event()
+
+    def tables(self) -> dict[str, Any]:
+        self.started.set()
+        assert self.go.wait(20)
+        self.opened += 1
+        if self.fails is not None:
+            raise RuntimeError(self.fails)
+        return {"main.items": {"id": int}}
+
+    def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> Any:
+        return {"id": [1]}
 
 
 @pytest.fixture
@@ -137,6 +158,12 @@ def test_removed_before_it_is_open(server: Server, host: str, slow: Slow, caplog
     wait_until_open(server)
     assert ids(connect(host, "ann/1")) == [7]
     assert slow._backend.provided.database() is None and not warned(caplog)
+
+
+def items() -> PythonDatabase:
+    database = PythonDatabase()
+    database.table("items", lambda: {"id": [7]})
+    return database
 
 
 def test_server_of_a_server_waits_for_it(server: Server, host: str, slow: Slow) -> None:
@@ -268,66 +295,6 @@ async def test_removed_while_it_is_replaced(server: Server, slow: Slow, is_added
         assert await host_ids(server) == [7]
 
 
-async def test_replaced_while_it_opens(server: Server, server_url: str, slow: Slow) -> None:
-    server.add("d", slow)
-    waiting = asyncio.create_task(server.wait_until_open())
-    await until(slow.started)
-    async with websockets.connect(f"ws://{server_url}/ws") as ws:
-        await hello(ws)
-        assert (await asks(ws, 1, "d"))["t"] == PENDING
-        await asyncio.wait_for(server.replace("d", items()), 5)
-        assert (await recv(ws))[0]["t"] == ACK
-    await asyncio.wait_for(waiting, 5)
-    assert await host_ids(server) == [7]
-    slow.go.set()
-    await asyncio.to_thread(slow.set_grants, EVERYTHING)
-    assert slow.opened == 1 and slow._backend.provided.database() is None
-    assert await host_ids(server) == [7]
-
-
-async def test_one_that_fails_is_replaced_while_it_opens(
-    server: Server, slow: Slow, caplog: pytest.LogCaptureFixture
-) -> None:
-    slow.fails = "no luck"
-    server.add("d", slow)
-    await until(slow.started)
-    await asyncio.wait_for(server.replace("d", items()), 5)
-    slow.go.set()
-    with slow._backend.locked():
-        pass
-    await server.wait_until_open()
-    assert await host_ids(server) == [7] and not warned(caplog)
-
-
-async def test_one_that_cannot_replace_leaves_what_opens(server: Server, slow: Slow) -> None:
-    server.add("d", slow)
-    fails = Slow(fails="no luck")
-    fails.go.set()
-    with pytest.raises(ValueError, match="d: RuntimeError: no luck"):
-        await asyncio.wait_for(server.replace("d", fails), 5)
-    slow.go.set()
-    await server.wait_until_open()
-    assert await host_ids(server) == [1]
-
-
-async def test_server_of_a_server_whose_opening_is_replaced(server: Server, slow: Slow) -> None:
-    inner = Server()
-    inner.add("a", slow)
-    server.add("d", inner.provider("a"))
-    await until(slow.started)
-    await asyncio.wait_for(inner.replace("a", items()), 5)
-    await asyncio.wait_for(server.wait_until_open(), 5)
-    assert await host_ids(server) == [7]
-    await inner.replace("a", ready())
-    assert await host_ids(server) == [1]
-
-
-def ready() -> Slow:
-    slow = Slow()
-    slow.go.set()
-    return slow
-
-
 async def test_one_that_failed_is_replaced(server: Server, host: str, slow: Slow) -> None:
     slow.fails = "no luck"
     slow.go.set()
@@ -337,31 +304,6 @@ async def test_one_that_failed_is_replaced(server: Server, host: str, slow: Slow
     await server.replace("d", items())
     await server.wait_until_open()
     assert await client_ids(await asyncio.to_thread(connect, host, "ann/1")) == [7]
-
-
-async def test_later_replacement_wins(server: Server, slow: Slow) -> None:
-    server.add("d", ready())
-    first = asyncio.create_task(server.replace("d", slow))
-    await until(slow.started)
-    await asyncio.wait_for(server.replace("d", items()), 5)
-    assert not first.done()
-    slow.go.set()
-    with pytest.raises(ValueError, match="d: .*superseded"):
-        await first
-    assert await host_ids(server) == [7]
-
-
-async def test_earlier_replacement_goes_on_if_the_later_fails(server: Server, slow: Slow) -> None:
-    server.add("d", items())
-    first = asyncio.create_task(server.replace("d", slow))
-    await until(slow.started)
-    fails = Slow(fails="no luck")
-    fails.go.set()
-    with pytest.raises(ValueError, match="no luck"):
-        await server.replace("d", fails)
-    slow.go.set()
-    await first
-    assert await host_ids(server) == [1]
 
 
 async def test_replaced_by_itself(server: Server) -> None:

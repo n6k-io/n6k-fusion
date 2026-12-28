@@ -20,7 +20,7 @@ import pyarrow as pa
 import pytest
 import uvicorn
 import websockets
-from n6k_fusion import CustomProvider, Postgres, PythonDatabase, Server
+from n6k_fusion import Postgres, Server
 from n6k_protocol import pack_frame, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from n6k_server.extension import load_n6k
@@ -325,30 +325,3 @@ TYPES: dict[str, tuple[str, str, str, str | None]] = {
     'odd "na\\me': ("integer", "5", "INTEGER", None),
     'odd "ca\\st': ("n6k_level", "'low'", "ENUM('low', 'medium', 'high')", None),
 }
-
-
-class Slow(CustomProvider):
-    """Opens once it is let go, unless ``fails``."""
-
-    def __init__(self, *, fails: str | None = None, grants: Any = EVERYTHING) -> None:
-        super().__init__(grants=grants)
-        self.fails = fails
-        self.opened = 0
-        self.started, self.go = threading.Event(), threading.Event()
-
-    def tables(self) -> dict[str, Any]:
-        self.started.set()
-        assert self.go.wait(20)
-        self.opened += 1
-        if self.fails is not None:
-            raise RuntimeError(self.fails)
-        return {"main.items": {"id": int}}
-
-    def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> Any:
-        return {"id": [1]}
-
-
-def items() -> PythonDatabase:
-    database = PythonDatabase()
-    database.table("items", lambda: {"id": [7]})
-    return database
