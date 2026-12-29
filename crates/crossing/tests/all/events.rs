@@ -14,7 +14,7 @@ use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::client::{Client, ROWS, ipc, payload};
 use n6k_fusion_testing::memory::{Memory, batch, open_to_all, row};
 use n6k_fusion_testing::plans::{all_of, captured};
-use n6k_fusion_testing::{run, run_paused, serving_by};
+use n6k_fusion_testing::{HANGS, run, run_paused, serving_by};
 use rmpv::Value;
 use serde_json::json;
 use tokio::sync::mpsc::Receiver;
@@ -52,7 +52,7 @@ impl Host {
     /// The next event of `kind`.
     async fn told(&mut self, kind: Kind) -> Event {
         loop {
-            let event = timeout(Duration::from_secs(5), self.0.recv()).await.expect("no event").unwrap();
+            let event = timeout(HANGS, self.0.recv()).await.expect("no event").unwrap();
             assert_eq!(event.context, ann());
             if event.kind == kind {
                 return event;
@@ -119,7 +119,7 @@ fn transactions_are_told_of_once() {
             assert_eq!((ended.verb, ended.outcome), (Some(verb), outcome), "{how}");
             assert_eq!(ended.error.is_some(), matches!(how, "fail" | "wait"), "{how}: {:?}", ended.error);
             drop(client);
-            while let Some(event) = timeout(Duration::from_secs(5), host.0.recv()).await.expect("the server goes on") {
+            while let Some(event) = timeout(HANGS, host.0.recv()).await.expect("the server goes on") {
                 assert_ne!(event.kind, Kind::Transaction, "{how}, twice");
             }
         }

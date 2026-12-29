@@ -6,7 +6,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import assert_eventually_equals, connect, hello, recv, run_within, wait_until_open
+from helpers import Logs, connect, hello, recv, run_within, wait_until_open
 from n6k_fusion import Postgres, PythonDatabase, Server
 from n6k_protocol import pack_frame
 from providers import PROVIDERS, Grants, Provider, Row
@@ -278,7 +278,7 @@ async def test_include_conditions(server: Server, host: str, include: str, there
     "include, told", [("$missing = 1", 'no "missing"'), ("$sub", "not a condition")], ids=["missing", "no condition"]
 )
 def test_include_that_fails_is_logged(
-    server: Server, host: str, caplog: pytest.LogCaptureFixture, include: str, told: str
+    server: Server, host: str, caplog: pytest.LogCaptureFixture, logs: Logs, include: str, told: str
 ) -> None:
     provided = PythonDatabase()
     provided.set_grants({})
@@ -286,4 +286,5 @@ def test_include_that_fails_is_logged(
     for _ in range(2):
         with pytest.raises(duckdb.Error, match="no database named d"):
             connect(host, "ann/1")
-    assert_eventually_equals(lambda: caplog.text.count(told), 1)
+    logs.wait_for(told)
+    assert caplog.text.count(told) <= 1

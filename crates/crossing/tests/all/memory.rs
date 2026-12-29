@@ -14,7 +14,7 @@ use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::client::{self, Client};
 use n6k_fusion_testing::memory::{Memory, Row, batch, everything, info, items, open_to_all, row};
 use n6k_fusion_testing::plans::{self, Functions, WIDTH, captured, field, nullable_type};
-use n6k_fusion_testing::{assert_memory_released, run, serving_within};
+use n6k_fusion_testing::{assert_memory_released, run_paused, serving_within};
 use serde_json::{Value as Json, json};
 
 const MB: usize = 1 << 20;
@@ -63,7 +63,7 @@ fn large() -> Arc<Served> {
 async fn is_refused(plan: &Json) {
     let served = large();
     let mut client = Client::new(&served, &["db"]).await;
-    let error = client.with_patience(60).alone(1, plan).await.map(drop).unwrap_err();
+    let error = client.alone(1, plan).await.map(drop).unwrap_err();
     assert!(error.contains("16 MB") || error.contains("out of memory"), "{error}");
     assert_memory_released(&served).await;
     client.still_answers().await;
@@ -72,10 +72,10 @@ async fn is_refused(plan: &Json) {
 /// 64 MB pass through 16.
 #[test]
 fn read_larger_than_the_limit_is_served() {
-    run(async {
+    run_paused(async {
         let served = large();
         let mut client = Client::new(&served, &["db"]).await;
-        let rows = client.with_patience(60).alone(1, &plans::all_of(ITEMS)).await.unwrap();
+        let rows = client.alone(1, &plans::all_of(ITEMS)).await.unwrap();
         assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), (BATCHES * ROWS) as usize);
         assert_memory_released(&served).await;
     });
@@ -84,14 +84,14 @@ fn read_larger_than_the_limit_is_served() {
 #[test]
 fn sort_over_the_limit_is_refused() {
     let sorts = json!([{ "expr": field(1), "direction": "SORT_DIRECTION_DESC_NULLS_LAST" }]);
-    run(async move {
+    run_paused(async move {
         is_refused(&plans::query(json!({ "sort": { "input": plans::table(ITEMS), "sorts": sorts } }), WIDTH)).await
     });
 }
 
 #[test]
 fn join_over_the_limit_is_refused() {
-    run(async {
+    run_paused(async {
         let mut functions = Functions::default();
         let on = functions.call("equal", "bool", &[field(1), field(WIDTH + 1)]);
         let (left, right) = (plans::table(ITEMS), plans::table(ITEMS));
@@ -102,7 +102,7 @@ fn join_over_the_limit_is_refused() {
 
 #[test]
 fn aggregate_over_the_limit_is_refused() {
-    run(async {
+    run_paused(async {
         let mut functions = Functions::default();
         let count = plans::aggregate(plans::table(ITEMS), functions.declare("count"), "i64", field(0));
         let mut by_name = count;
@@ -115,7 +115,7 @@ fn aggregate_over_the_limit_is_refused() {
 /// `max(name) OVER ()`
 #[test]
 fn window_over_the_limit_is_refused() {
-    run(async {
+    run_paused(async {
         let mut functions = Functions::default();
         let window = json!({ "windowFunction": {
             "functionReference": functions.declare("max"),
@@ -133,7 +133,7 @@ fn window_over_the_limit_is_refused() {
 
 #[test]
 fn plan_that_takes_too_much_to_read_is_refused() {
-    run(async {
+    run_paused(async {
         let served = large();
         let mut client = Client::new(&served, &["db"]).await;
         let link = client.link(1, None);
@@ -147,11 +147,11 @@ fn plan_that_takes_too_much_to_read_is_refused() {
 /// Rows a source makes for one client are its to count: 32 MB of them do not fit in 16.
 #[test]
 fn rows_made_for_a_client_are_counted() {
-    run(async {
+    run_paused(async {
         let held: Vec<Row> = (0..32 * ROWS).map(wide).collect();
         let served = serving_within(ServerMemory::new(1024 * MB, 16 * MB), [("db", open_to_all(Memory::new(&held)))]);
         let mut client = Client::new(&served, &["db"]).await;
-        let error = client.with_patience(60).alone(1, &plans::all_of(ITEMS)).await.unwrap_err();
+        let error = client.alone(1, &plans::all_of(ITEMS)).await.unwrap_err();
         assert!(error.contains("16 MB"), "{error}");
         assert_memory_released(&served).await;
     });
@@ -173,7 +173,7 @@ fn holding(server: usize, client: usize) -> (Arc<Memory>, Arc<Served>) {
 
 #[test]
 fn insert_over_the_limit_saves_nothing() {
-    run(async {
+    run_paused(async {
         let (memory, served) = holding(1024, 16);
         let mut client = Client::new(&served, &["db"]).await;
         let link = client.link(1, None);
@@ -200,7 +200,7 @@ fn insert_over_the_limit_saves_nothing() {
 
 #[test]
 fn rows_held_for_commit_are_counted_until_the_transaction_ends() {
-    run(async {
+    run_paused(async {
         for end in ["COMMIT", "ROLLBACK", "disconnect"] {
             let (memory, served) = holding(1024, 64);
             let mut client = Client::new(&served, &["db"]).await;
@@ -222,7 +222,7 @@ fn rows_held_for_commit_are_counted_until_the_transaction_ends() {
 /// Two clients of 16 MB share 20.
 #[test]
 fn clients_do_not_use_each_others_memory_but_share_the_servers() {
-    run(async {
+    run_paused(async {
         let (_, served) = holding(20, 16);
         let (mut ann, mut bob) = (Client::new(&served, &["db"]).await, Client::new(&served, &["db"]).await);
         let held = [ann.link(1, None), ann.link(1, None)];
@@ -319,7 +319,7 @@ impl Source for Streams {
 /// the provider waits for them.
 #[test]
 fn rows_held_for_a_write_to_their_own_provider_are_counted() {
-    run(async {
+    run_paused(async {
         let held = Scanned::new(Arc::new(Streams));
         assert_eq!(held.set_grants(everything()).await.unwrap(), []);
         let uncounted = n6k_fusion_testing::wrapped::Wrapped::lacking(
@@ -334,7 +334,7 @@ fn rows_held_for_a_write_to_their_own_provider_are_counted() {
         let link = client.link(1, None);
         let both = [plans::table(&["db", "main", "items"]), plans::table(&["other", "main", "items"])];
         let plan = plans::inserting(json!({ "set": { "inputs": both, "op": "SET_OP_UNION_ALL" } }));
-        let error = client.with_patience(60).run(link, &plan).await.unwrap_err();
+        let error = client.run(link, &plan).await.unwrap_err();
         assert!(error.contains("16 MB"), "{error}");
         assert_memory_released(&served).await;
     });

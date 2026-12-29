@@ -3,7 +3,7 @@
 import asyncio
 import gc
 import logging
-import time
+import threading
 import weakref
 from collections.abc import Callable
 from typing import Any
@@ -13,7 +13,18 @@ import psycopg
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import EVERYTHING, ITEMS, add_postgres, connect, hello, recv, run_within, wait_until_open
+from helpers import (
+    EVERYTHING,
+    HANGS_S,
+    ITEMS,
+    add_postgres,
+    catch_up,
+    connect,
+    hello,
+    recv,
+    run_within,
+    wait_until_open,
+)
 from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
 from n6k_fusion import Provider as Served
 from n6k_protocol import pack_frame
@@ -30,14 +41,6 @@ def ids(client: duckdb.DuckDBPyConnection, table: str = "d.main.items") -> list[
 def tables(client: duckdb.DuckDBPyConnection) -> list[object]:
     found = run_within(client, "SELECT table_name FROM duckdb_tables() WHERE database_name = 'd' ORDER BY 1")
     return [row[0] for row in found]
-
-
-def assert_eventually_equals(value: Callable[[], object], expected: object) -> None:
-    """The client drops what it knew when the server's notice reaches it."""
-    deadline = time.monotonic() + 5
-    while value() != expected:
-        assert time.monotonic() < deadline, value()
-        time.sleep(0.02)
 
 
 def items(rows: list[Row] = ROWS) -> PythonDatabase:
@@ -140,7 +143,8 @@ def test_changes_reach_attached_clients(server: Server, host: str) -> None:
     client = connect(host, "ann/1")
     assert tables(client) == ["items"]
     functions.table("main.more", lambda: table_of(ROWS))
-    assert_eventually_equals(lambda: tables(client), ["items", "more"])
+    catch_up(client)
+    assert tables(client) == ["items", "more"]
     assert ids(client, "d.main.more") == [2, 3]
 
 
@@ -167,7 +171,8 @@ def test_inner_grants_change(server: Server, host: str, caplog: pytest.LogCaptur
     with pytest.raises(duckdb.Error):
         ids(client)
     provided.set_grants(READ)
-    assert_eventually_equals(lambda: tables(client), ["items"])
+    catch_up(client)
+    assert tables(client) == ["items"]
     assert ids(client) == [2, 3]
 
 
@@ -308,7 +313,8 @@ def test_sync_through_a_server_the_host_let_go_of(server: Server, host: str, adm
     assert ids(client, "d.public.users") == [1, 3]
     admin.execute("ALTER TABLE public.users ADD COLUMN age integer DEFAULT 30")
     postgres.sync()
-    assert_eventually_equals(lambda: len(run_within(client, "SELECT * FROM d.public.users LIMIT 1")[0]), 4)
+    catch_up(client)
+    assert len(run_within(client, "SELECT * FROM d.public.users LIMIT 1")[0]) == 4
     assert ids(client, "d.public.users") == [1, 3]
 
 
@@ -316,11 +322,12 @@ def test_servers_are_collected() -> None:
     inner, outer = Server(), Server()
     inner.add("a", items())
     outer.add("d", inner.provider("a"))
-    gone = weakref.ref(inner), weakref.ref(outer)
+    gone = threading.Semaphore(0)
+    refs = [weakref.ref(server, lambda _: gone.release()) for server in (inner, outer)]
     gc.disable()
     try:
         del inner, outer
-        assert_eventually_equals(lambda: [ref() for ref in gone], [None, None])
+        assert all(gone.acquire(timeout=HANGS_S) for _ in refs)
     finally:
         gc.enable()
 
@@ -331,9 +338,11 @@ def test_unknown_name() -> None:
 
 
 @pytest.mark.parametrize("kind", ["functions", "postgres"])
-def test_transaction(kind: str, server: Server, host: str, reset_postgres: None) -> None:
+def test_transaction(
+    kind: str, server: Server, host: str, reset_postgres: None, make_server: Callable[..., Server]
+) -> None:
     provider: Provider = PROVIDERS[kind]()
-    inner = Server()
+    inner = make_server()
     inner.add("a", provider.make(ROWS))
     server.add("d", granted(inner.provider("a"), {"main.items": {"select": True, "insert": True}}))
     client = connect(host, "ann/1")

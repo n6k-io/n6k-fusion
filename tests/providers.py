@@ -8,7 +8,7 @@ import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import EVERYTHING, ITEMS, PG, PG_DATABASE, free_port, start_web_server
+from helpers import EVERYTHING, ITEMS, PG, PG_DATABASE, listening, start_web_server
 from n6k_fusion import CustomProvider, N6kRemote, Postgres, PythonDatabase, Rows, Server
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
@@ -126,7 +126,7 @@ class InPostgres:
         with self.connect() as conn:
             conn.execute("""
                 SET client_min_messages = warning;
-                SET lock_timeout = '5s';
+                SET lock_timeout = '60s';
                 CREATE SCHEMA IF NOT EXISTS main;
                 DROP TABLE IF EXISTS main.items, main.hidden;
                 CREATE TABLE main.items (id bigint PRIMARY KEY, name text, price double precision, cat text);
@@ -142,6 +142,15 @@ class InPostgres:
             return conn.execute("SELECT * FROM main.items ORDER BY id").fetchall()
 
 
+inner_servers: list[Server] = []
+
+
+async def close_inner() -> None:
+    """Those that a provider made, which a test does not see."""
+    while inner_servers:
+        await inner_servers.pop().close()
+
+
 class OfServer:
     """What a server serves, served again by the test's."""
 
@@ -151,6 +160,7 @@ class OfServer:
 
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         inner = Server()
+        inner_servers.append(inner)
         inner.add("inner", self.held.make(rows))
         return inner.provider("inner")
 
@@ -173,14 +183,16 @@ class OfN6k:
         async def serve(websocket: WebSocket) -> None:
             await cls.remotes[websocket.path_params["n"]].handle(websocket)
 
-        port = free_port()
-        start_web_server([WebSocketRoute("/{n:int}/ws", serve)], port)
+        listener = listening()
+        start_web_server([WebSocketRoute("/{n:int}/ws", serve)], listener)
+        port: int = listener.getsockname()[1]
         return port
 
     def make(self, rows: list[Row]) -> n6k_fusion.Provider:
         remote, n = Server(), len(self.remotes)
         remote.add("remote", self.held.make(rows))
         self.remotes[n] = remote
+        inner_servers.append(remote)
         return N6kRemote(f"n6k://127.0.0.1:{self.start_server_once()}/{n}").provider("remote", grants=EVERYTHING)
 
     def stored(self) -> list[Row]:

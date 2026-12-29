@@ -1,7 +1,10 @@
+import asyncio
+from collections.abc import Callable
+
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import ITEMS, Recorder, Web, assert_eventually_equals, run_within
+from helpers import ITEMS, Cut, Recorder, Told, Web, run_within
 from n6k_fusion import Event, PythonDatabase, Rows, Server
 
 
@@ -111,37 +114,40 @@ def test_failed_statement_discards_transaction(
 
 
 def test_disconnect_mid_transaction_applies_nothing(
-    database: PythonDatabase, server_url: str, client: duckdb.DuckDBPyConnection, web: Web
+    database: PythonDatabase,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    web: Web,
+    through: Callable[[str], Cut],
 ) -> None:
     a = Recorder()
     database.table("main.a", lambda: ITEMS.empty_table(), on_insert=a)
-    client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
+    cut = through(f"n6k://{server_url}")
+    client.execute(f"ATTACH '{cut.url}' AS db (TYPE n6k)")
     client.execute("BEGIN")
     run_within(client, f"INSERT INTO db.main.a VALUES {ROW}")
-    client.close()
+    cut.leave()
     web.wait_until_clients_left(server_url)
     assert a.calls == []
 
 
-def test_idle_transaction_is_rolled_back_and_the_client_goes_on(
-    database: PythonDatabase, client: duckdb.DuckDBPyConnection, web: Web
-) -> None:
-    saved: list[pa.Table] = []
+async def test_idle_transaction_is_rolled_back_and_its_session_goes_on(database: PythonDatabase) -> None:
+    """A session's statement is not idle while it runs, however long that takes: only what waits for the next is."""
+    saved: list[Rows] = []
     schema = pa.schema([("id", pa.int64())])
     database.table("main.t", schema.empty_table, on_insert=saved.append)
-    events: list[Event] = []
-    server = Server(idle_timeout=1, on_event=events.append)
+    told = Told[Event]()
+    server = Server(idle_timeout=0.05, on_event=told)
     server.add("db", database)
-    web.servers[0] = server
-    client.execute(f"ATTACH 'n6k://127.0.0.1:{web.port}/0' AS db (TYPE n6k)")
-    client.execute("BEGIN")
-    run_within(client, "INSERT INTO db.main.t VALUES (1)")
-    assert_eventually_equals(lambda: [e.outcome for e in events if e.kind == "transaction"], ["idle"])
-    with pytest.raises(duckdb.Error, match="rolled back"):
-        client.execute("COMMIT")
-    assert saved == []
-    run_within(client, "INSERT INTO db.main.t VALUES (2)")
-    assert [rows.to_pylist() for rows in saved] == [[{"id": 2}]]
+    await server.wait_until_open()
+    async with server.session() as session:
+        await session.execute("INSERT INTO db.main.t VALUES (1)")
+        assert (await asyncio.to_thread(told.next, kind="transaction")).outcome == "idle"
+        with pytest.raises(ValueError, match="idle"):
+            await session.commit()
+        assert saved == []
+        await session.rollback()
+        assert len(await session.query("SELECT * FROM db.main.t")) == 0
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])

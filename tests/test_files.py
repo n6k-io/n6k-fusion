@@ -151,7 +151,7 @@ def test_table_over_the_memory_limit_streams(tmp_path: Path, web: Any) -> None:
     web.servers[n] = small
     try:
         client = connect(f"127.0.0.1:{web.port}/{n}", "ann/1")
-        found = run_within(client, "SELECT count(*), sum(length(reverse(name))) > 16000000 FROM d.main.events", 60)
+        found = run_within(client, "SELECT count(*), sum(length(reverse(name))) > 16000000 FROM d.main.events")
         assert found == [(16 * 1024, True)]
         client.close()
     finally:

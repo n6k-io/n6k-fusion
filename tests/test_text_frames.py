@@ -3,11 +3,13 @@
 import asyncio
 import json
 import logging
+import threading
+from queue import SimpleQueue
 from typing import Any
 
 import pytest
 import websockets
-from helpers import SCAN, Hosting, control_frame, hello_frame, recv
+from helpers import HANGS_S, SCAN, Hosting, Logs, control_frame, hello_frame, recv
 from n6k_fusion import PythonDatabase, RpcError, Server, TextSession
 from n6k_protocol import pack_frame
 from providers import table_of
@@ -25,7 +27,7 @@ async def greeted(ws: websockets.ClientConnection, *capabilities: str) -> list[s
 
 
 async def said(ws: websockets.ClientConnection) -> str | bytes:
-    return await asyncio.wait_for(ws.recv(), 5)
+    return await asyncio.wait_for(ws.recv(), HANGS_S)
 
 
 async def answer(ws: websockets.ClientConnection) -> dict[str, Any]:
@@ -39,14 +41,6 @@ def request(method: str, params: object = None, id: int | None = None) -> str:
     if id is not None:
         sent["id"] = id
     return json.dumps(sent)
-
-
-async def until(done: Any) -> None:
-    for _ in range(200):
-        if done():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("never")
 
 
 async def test_text_and_sql_at_once(hosting: Hosting, database: PythonDatabase) -> None:
@@ -75,16 +69,18 @@ async def test_text_and_sql_at_once(hosting: Hosting, database: PythonDatabase) 
 @pytest.mark.parametrize("offers", [[], ["jsonrpc"], ["mcp"], ["jsonrpc", "mcp"]], ids=lambda o: "+".join(o) or "none")
 async def test_on_session_once_for_every_client(hosting: Hosting, offers: list[str]) -> None:
     sessions: list[TextSession] = []
+    begun = threading.Event()
 
     async def on_session(session: TextSession) -> None:
         sessions.append(session)
+        begun.set()
 
     async with websockets.connect(f"ws://{hosting(context={'sub': 'ann'}, on_session=on_session)}/ws") as ws:
         granted = await greeted(ws, *offers)
         assert sorted(granted[1:]) == sorted(offers)
         await ws.send(PING)
         assert (await recv(ws))[0]["t"] == 10
-        await until(lambda: sessions)
+        assert await asyncio.to_thread(begun.wait, HANGS_S)
         await ws.send(PING)
         assert (await recv(ws))[0]["t"] == 10
     assert len(sessions) == 1
@@ -92,7 +88,7 @@ async def test_on_session_once_for_every_client(hosting: Hosting, offers: list[s
 
 
 async def test_client_that_did_not_offer_text_cannot_be_sent_to(hosting: Hosting) -> None:
-    outcome: list[str] = []
+    outcome: SimpleQueue[str] = SimpleQueue()
     frames: list[str] = []
 
     async def on_session(session: TextSession) -> None:
@@ -100,22 +96,23 @@ async def test_client_that_did_not_offer_text_cannot_be_sent_to(hosting: Hosting
             try:
                 await send
             except ConnectionError as exc:
-                outcome.append(str(exc))
+                outcome.put(str(exc))
 
     async def on_text(session: TextSession, frame: str) -> None:
         frames.append(frame)
 
     async with websockets.connect(f"ws://{hosting(on_session=on_session, on_text=on_text)}/ws") as ws:
         assert await greeted(ws) == ["crossing"]
-        await until(lambda: len(outcome) == 2)
+        for _ in range(2):
+            assert await asyncio.to_thread(outcome.get, timeout=HANGS_S) == "the client did not ask for text"
         await ws.send("hello?")
         await ws.send(PING)
         assert (await recv(ws))[0]["t"] == 10
-    assert outcome == ["the client did not ask for text"] * 2 and frames == []
+    assert frames == []
 
 
 async def test_on_session_is_cancelled_and_cannot_send_when_the_client_leaves(hosting: Hosting) -> None:
-    outcome: list[str] = []
+    outcome: SimpleQueue[str] = SimpleQueue()
 
     async def on_session(session: TextSession) -> None:
         try:
@@ -124,14 +121,13 @@ async def test_on_session_is_cancelled_and_cannot_send_when_the_client_leaves(ho
             try:
                 await session.notify("goodbye")
             except ConnectionError as exc:
-                outcome.append(str(exc))
+                outcome.put(str(exc))
 
     async with websockets.connect(f"ws://{hosting(on_session=on_session)}/ws") as ws:
         await greeted(ws, "jsonrpc")
         await ws.send(PING)
         assert (await recv(ws))[0]["t"] == 10
-    await until(lambda: outcome)
-    assert outcome == ["the client has left"]
+    assert await asyncio.to_thread(outcome.get, timeout=HANGS_S) == "the client has left"
 
 
 async def test_server_may_speak_first(hosting: Hosting) -> None:
@@ -166,7 +162,7 @@ async def test_methods_answer_requests_and_not_notifications(hosting: Hosting) -
 
 async def test_a_slow_method_does_not_hold_up_others(hosting: Hosting) -> None:
     async def slow(session: TextSession, params: Any) -> str:
-        await asyncio.sleep(60)
+        await asyncio.Event().wait()
         return "slow"
 
     async def fast(session: TextSession, params: Any) -> str:
@@ -195,7 +191,7 @@ async def test_method_that_raises_is_an_internal_error(hosting: Hosting, caplog:
 
 
 async def test_method_that_raises_rpc_error_is_answered_with_it(
-    hosting: Hosting, caplog: pytest.LogCaptureFixture
+    hosting: Hosting, caplog: pytest.LogCaptureFixture, logs: Logs
 ) -> None:
     async def refuses(session: TextSession, params: Any) -> None:
         if params == "data":
@@ -210,7 +206,7 @@ async def test_method_that_raises_rpc_error_is_answered_with_it(
         await ws.send(request("refuses", id=2))
         assert (await answer(ws))["error"] == {"code": -32000, "message": "refused"}
         await ws.send(request("refuses"))
-        await until(lambda: "refused" in caplog.text)
+        await asyncio.to_thread(logs.wait_for, "for a notification")
     assert all(record.levelno == logging.DEBUG for record in caplog.records if "refuse" in record.getMessage())
 
 
@@ -241,9 +237,7 @@ async def test_on_text_gets_every_frame_and_unknown_methods_are_its_own(hosting:
     assert frames == sent
 
 
-async def test_on_text_that_raises_is_logged_and_text_goes_on(
-    hosting: Hosting, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_on_text_that_raises_is_logged_and_text_goes_on(hosting: Hosting, logs: Logs) -> None:
     async def raises(session: TextSession, frame: str) -> None:
         raise RuntimeError(f"cannot answer {frame}")
 
@@ -253,19 +247,22 @@ async def test_on_text_that_raises_is_logged_and_text_goes_on(
             await ws.send(f"m{n}")
         await ws.send(PING)
         assert (await recv(ws))[0]["t"] == 10
-        await until(lambda: "cannot answer m2" in caplog.text)
-    assert "cannot answer m0" in caplog.text
+        for n in range(3):
+            await asyncio.to_thread(logs.wait_for, f"cannot answer m{n}")
 
 
 async def test_a_method_notifies_another_client(hosting: Hosting) -> None:
     peers: set[TextSession] = set()
+    joined, left = threading.Semaphore(0), threading.Semaphore(0)
 
     async def on_session(session: TextSession) -> None:
         peers.add(session)
+        joined.release()
         try:
             await asyncio.Future()
         finally:
             peers.discard(session)
+            left.release()
 
     async def submit(session: TextSession, params: Any) -> dict[str, bool]:
         for peer in peers - {session}:
@@ -278,11 +275,12 @@ async def test_a_method_notifies_another_client(hosting: Hosting) -> None:
     async with websockets.connect(f"ws://{host}/ws") as a, websockets.connect(f"ws://{host}/ws") as b:
         await greeted(a, "jsonrpc")
         await greeted(b, "jsonrpc")
-        await until(lambda: len(peers) == 2)
+        assert await asyncio.to_thread(lambda: all(joined.acquire(timeout=HANGS_S) for _ in range(2)))
         await a.send(request("collab.submit", {"x": 1}, id=1))
         assert await answer(a) == {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}
         assert await answer(b) == {"jsonrpc": "2.0", "method": "collab.update", "params": {"x": 1}}
-    await until(lambda: not peers)
+    assert await asyncio.to_thread(lambda: all(left.acquire(timeout=HANGS_S) for _ in range(2)))
+    assert not peers
 
 
 async def test_nothing_is_granted_without_callbacks(hosting: Hosting) -> None:
@@ -291,16 +289,16 @@ async def test_nothing_is_granted_without_callbacks(hosting: Hosting) -> None:
 
 
 async def test_too_many_frames_close_the_socket(hosting: Hosting) -> None:
-    taken: list[str] = []
+    taken = threading.Event()
 
     async def deaf(session: TextSession, frame: str) -> None:
-        taken.append(frame)
-        await asyncio.sleep(60)
+        taken.set()
+        await asyncio.Event().wait()
 
     async with websockets.connect(f"ws://{hosting(on_text=deaf)}/ws") as ws:
         await greeted(ws, "mcp")
         await ws.send("taken")
-        await until(lambda: taken)
+        assert await asyncio.to_thread(taken.wait, HANGS_S)
         for n in range(256):
             await ws.send(f"m{n}")
         await ws.send(PING)

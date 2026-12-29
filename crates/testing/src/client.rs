@@ -3,7 +3,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Duration;
 
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
@@ -20,9 +19,9 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::timeout;
 
+use crate::HANGS;
 use crate::plans::captured;
 
-const PATIENCE: Duration = Duration::from_secs(5);
 pub const CONTROL: i64 = 0;
 /// The first stream that carries rows to the server.
 pub const ROWS: i64 = 1 + (1 << 16);
@@ -35,7 +34,6 @@ pub struct Client {
     replies: VecDeque<Vec<u8>>,
     outbound: UnboundedReceiver<QueuedFrame>,
     links: i64,
-    patience: Duration,
 }
 
 impl Client {
@@ -43,7 +41,7 @@ impl Client {
     pub fn silent(served: &Arc<Served>, context: Context) -> Self {
         let (sender, outbound) = unbounded_channel();
         let connection = Connection::new(Arc::clone(served), context, Handle::current(), sender);
-        Self { connection, replies: VecDeque::new(), outbound, links: 0, patience: PATIENCE }
+        Self { connection, replies: VecDeque::new(), outbound, links: 0 }
     }
 
     /// Has each of `catalogs` open, on ns 1, 2, ….
@@ -73,12 +71,6 @@ impl Client {
         Self::with_context(served, Context::default(), catalogs).await
     }
 
-    /// From now on, waits `seconds` for an answer.
-    pub fn with_patience(&mut self, seconds: u64) -> &mut Self {
-        self.patience = Duration::from_secs(seconds);
-        self
-    }
-
     /// An error closes the socket, once the replies that came with it are sent.
     pub fn raw(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
         let (replies, closed) = match self.connection.receive(frame) {
@@ -104,7 +96,7 @@ impl Client {
         if let Some(answered) = self.answered() {
             return answered;
         }
-        let frame = timeout(self.patience, self.outbound.recv()).await.expect("the server does not answer");
+        let frame = timeout(HANGS, self.outbound.recv()).await.expect("the server does not answer");
         let frame = frame.expect("the connection is gone").bytes;
         let (header, body) = decode(&frame).unwrap();
         (header, body.to_vec())

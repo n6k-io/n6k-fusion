@@ -3,15 +3,15 @@
 import asyncio
 import contextvars
 import threading
-import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from queue import SimpleQueue
 from typing import Any
 
 import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import Web, connect, hello, recv, run_within
+from helpers import HANGS_S, Told, Web, connect, hello, recv, run_within
 from helpers import client as plain_client
 from n6k_fusion import Event, N6kRemote, PythonDatabase, Server, context
 from n6k_protocol import pack_frame
@@ -22,13 +22,6 @@ REQ, SCHEMA, CHUNK, END, ERR, CANCEL, CREDIT = 1, 2, 3, 4, 5, 6, 7
 
 def of(*values: int) -> pa.Table:
     return pa.table({"n": pa.array(values, pa.int64())}, schema=N)
-
-
-def until(what: Callable[[], object], seconds: float = 5) -> None:
-    deadline = time.monotonic() + seconds
-    while not what():
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
 
 
 def attached(host: str, tenant: int) -> duckdb.DuckDBPyConnection:
@@ -81,7 +74,18 @@ class Endless:
     def __init__(self) -> None:
         self.go = threading.Semaphore(0)
         self.given = 0
+        self.gave: SimpleQueue[int] = SimpleQueue()
+        self.wake: Callable[[], object] = bool
         self.begun, self.ended = threading.Event(), threading.Event()
+
+    def let(self, n: int = 1) -> None:
+        self.go.release(n)
+        self.wake()
+
+    def give(self) -> pa.Table:
+        self.given += 1
+        self.gave.put(self.given)
+        return of(self.given - 1)
 
     def sync(self) -> Iterator[pa.Table]:
         self.begun.set()
@@ -89,20 +93,21 @@ class Endless:
             while True:
                 while not self.go.acquire(timeout=0.02):
                     yield of()
-                self.given += 1
-                yield of(self.given - 1)
+                yield self.give()
         finally:
             assert context()["sub"] == "ann"
             self.ended.set()
 
     async def later(self) -> AsyncIterator[pa.Table]:
+        loop, may = asyncio.get_running_loop(), asyncio.Event()
+        self.wake = lambda: loop.call_soon_threadsafe(may.set)
         self.begun.set()
         try:
             while True:
                 while not self.go.acquire(blocking=False):
-                    await asyncio.sleep(0.01)
-                self.given += 1
-                yield of(self.given - 1)
+                    await may.wait()
+                    may.clear()
+                yield self.give()
         finally:
             assert context()["sub"] == "ann"
             await asyncio.sleep(0)
@@ -121,7 +126,7 @@ async def test_rows_come_as_they_are_given(endless: Endless, host: str) -> None:
     await call.start("f")
     assert await call.take() == SCHEMA
     for n in range(3):
-        endless.go.release()
+        endless.let()
         assert await call.take() == [n]
     assert not endless.ended.is_set()
     await call.ws.close()
@@ -134,25 +139,26 @@ async def test_it_is_stopped(endless: Endless, host: str, how: str, started: boo
     await call.start("f")
     assert await call.take() == SCHEMA
     if started:
-        endless.go.release()
+        endless.let()
         assert await call.take() == [0]
     else:
-        assert await asyncio.to_thread(endless.begun.wait, 5)
+        assert await asyncio.to_thread(endless.begun.wait, HANGS_S)
     if how == "cancel":
         await call.cancel()
         assert await call.take() == END
     else:
         await call.ws.close()
-    assert await asyncio.to_thread(endless.ended.wait, 5)
+    assert await asyncio.to_thread(endless.ended.wait, HANGS_S)
     await call.ws.close()
 
 
 async def test_slow_client_holds_it_back(endless: Endless, host: str) -> None:
-    endless.go.release(1000)
+    endless.let(1000)
     call = Call(await opened(host))
     await call.start("f")
     assert await call.take() == SCHEMA
-    await asyncio.to_thread(until, lambda: endless.given >= 9)
+    while await asyncio.to_thread(endless.gave.get, timeout=HANGS_S) < 9:
+        pass
     for n in range(8):
         assert await call.take() == [n]
     # Eight are sent on credit, and one waits for it.
@@ -163,10 +169,10 @@ async def test_slow_client_holds_it_back(endless: Endless, host: str) -> None:
 
 
 def test_limit_stops_it(endless: Endless, host: str) -> None:
-    endless.go.release(5000)
+    endless.let(5000)
     client = attached(host, 1)
     assert run_within(client, "SELECT * FROM c.f() LIMIT 3") == [(0,), (1,), (2,)]
-    assert endless.ended.wait(5)
+    assert endless.ended.wait(HANGS_S)
 
 
 async def one(n: int) -> pa.Table:
@@ -241,7 +247,7 @@ def test_failure(client: duckdb.DuckDBPyConnection, name: str, why: str) -> None
         run_within(client, f"SELECT * FROM c.{name}()")
     assert run_within(client, "SELECT count(*) FROM c.several(2)") == [(2,)]
     if name == "changes_midway":
-        assert closed.wait(5)
+        assert closed.wait(HANGS_S)
 
 
 async def test_rows_before_a_failure_are_sent(client: duckdb.DuckDBPyConnection, host: str) -> None:
@@ -294,9 +300,9 @@ async def test_timeout_is_held_across_steps(database: PythonDatabase, host: str)
     await call.start("f")
     assert await call.take() == SCHEMA
     # It ends while the function waits for a client that takes nothing.
-    assert await asyncio.to_thread(waits.wait, 5)
+    assert await asyncio.to_thread(waits.wait, HANGS_S)
     end[0]()
-    assert await asyncio.to_thread(caught.wait, 5)
+    assert await asyncio.to_thread(caught.wait, HANGS_S)
     assert [await call.take() for _ in range(8)] == [[n] for n in range(8)]
     await call.credit()
     await call.credit()
@@ -317,34 +323,33 @@ def test_more_in_all_than_the_client_may_hold(web: Web) -> None:
     n = next(web.numbers)
     web.servers[n] = small
     client = connect(f"127.0.0.1:{web.port}/{n}", "ann/1")
-    assert run_within(client, "SELECT count(*) FROM d.f()", 30) == [(64 * 1024,)]
+    assert run_within(client, "SELECT count(*) FROM d.f()") == [(64 * 1024,)]
 
 
 async def test_event_at_its_end(web: Web, endless: Endless, database: PythonDatabase) -> None:
-    events: list[Event] = []
-    server = Server(on_event=events.append)
+    told = Told[Event]()
+    server = Server(on_event=told)
     server.add("db", database)
     n = next(web.numbers)
     web.servers[n] = server
-    endless.go.release(2)
+    endless.let(2)
     call = Call(await opened(f"127.0.0.1:{web.port}/{n}"))
     await call.start("f")
     assert [await call.take() for _ in range(3)] == [SCHEMA, [0], [1]]
     await call.cancel()
     assert await call.take() == END
-    await asyncio.to_thread(until, lambda: events)
-    assert [(e.verb, e.outcome, e.rows) for e in events] == [("call", "cancelled", 2)]
+    event = await asyncio.to_thread(told.next)
+    assert (event.verb, event.outcome, event.rows) == ("call", "cancelled", 2)
     await call.ws.close()
 
 
 async def test_many_quiet_streams_hold_up_no_one(database: PythonDatabase, host: str) -> None:
     """More than there are threads for what blocks."""
-    started = 0
+    started = threading.Semaphore(0)
 
     async def quiet() -> AsyncIterator[pa.Table]:
-        nonlocal started
-        started += 1
-        await asyncio.sleep(3600)
+        started.release()
+        await asyncio.Event().wait()
         yield of(1)
 
     database.rpc("main.quiet", quiet, returns=N)
@@ -353,10 +358,7 @@ async def test_many_quiet_streams_hold_up_no_one(database: PythonDatabase, host:
     for ws in sockets:
         for id in range(1, 61):
             await Call(ws).start("quiet", id)
-    deadline = time.monotonic() + 10
-    while started < 600:
-        assert time.monotonic() < deadline, started
-        await asyncio.sleep(0.02)
+    assert await asyncio.to_thread(lambda: all(started.acquire(timeout=HANGS_S) for _ in range(600)))
     client = attached(host, 1)
     assert await asyncio.to_thread(run_within, client, "SELECT n FROM c.main.t") == [(1,)]
     for ws in sockets:
@@ -379,9 +381,9 @@ async def test_through_another_server(web: Web, endless: Endless, database: Pyth
     call = Call(await opened(address_of(numbers[1])))
     await call.start("f")
     assert await call.take() == SCHEMA
-    endless.go.release(1000)
+    endless.let(1000)
     assert [await call.take() for _ in range(8)] == [[n] for n in range(8)]
     await call.cancel()
     assert await call.take() == END
-    assert await asyncio.to_thread(endless.ended.wait, 5)
+    assert await asyncio.to_thread(endless.ended.wait, HANGS_S)
     await call.ws.close()

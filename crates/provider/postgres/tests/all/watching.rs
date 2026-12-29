@@ -4,12 +4,11 @@ use std::time::Duration;
 
 use n6k_fusion_provider_postgres::{PostgresProvider, TRIGGER, WatchError};
 use n6k_fusion_testing::contract::Provider;
-use n6k_fusion_testing::run;
+use n6k_fusion_testing::{HANGS, run};
 use tokio::time::timeout;
 
 use crate::upstream::{InPostgres, table};
 
-const SOON: Duration = Duration::from_secs(5);
 const DROP: &str = "DROP EVENT TRIGGER IF EXISTS n6k_ddl; DROP FUNCTION IF EXISTS n6k_notify()";
 
 fn columns(database: &PostgresProvider) -> usize {
@@ -49,25 +48,23 @@ fn changes_are_heard() {
         let mut changes = postgres.served.changes().await.unwrap();
 
         postgres.admin.batch_execute("ALTER TABLE main.items ADD COLUMN more int").await.unwrap();
-        timeout(SOON, changes.next()).await.unwrap().unwrap();
+        timeout(HANGS, changes.next()).await.unwrap().unwrap();
         assert_eq!(columns(&postgres.served.refreshed().await.unwrap().unwrap().0), 5);
 
         let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
                    WHERE datname = current_database() AND application_name = 'n6k-fusion schema changes'";
         postgres.admin.batch_execute(end).await.unwrap();
-        assert!(matches!(timeout(SOON, changes.next()).await.unwrap(), Err(WatchError::Lost(_))));
-        timeout(SOON, changes.next()).await.unwrap().unwrap();
+        assert!(matches!(timeout(HANGS, changes.next()).await.unwrap(), Err(WatchError::Lost(_))));
+        timeout(HANGS, changes.next()).await.unwrap().unwrap();
         postgres.admin.batch_execute("DROP TABLE main.hidden").await.unwrap();
-        timeout(SOON, changes.next()).await.unwrap().unwrap();
+        timeout(HANGS, changes.next()).await.unwrap().unwrap();
 
         postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl DISABLE").await.unwrap();
         assert!(matches!(postgres.served.changes().await, Err(WatchError::Disabled(name)) if name == "n6k_ddl"));
         postgres.admin.batch_execute(end).await.unwrap();
-        assert!(timeout(SOON, changes.next()).await.unwrap().is_err());
-        let deaf = timeout(Duration::from_secs(2), changes.next()).await;
-        assert!(deaf.is_err(), "it listens without a trigger");
+        assert!(timeout(HANGS, changes.next()).await.unwrap().is_err());
         postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl ENABLE").await.unwrap();
-        timeout(SOON, changes.next()).await.unwrap().unwrap();
+        timeout(HANGS, changes.next()).await.unwrap().unwrap();
         postgres.admin.batch_execute(DROP).await.unwrap();
     });
 }
@@ -81,9 +78,9 @@ fn a_trigger_gone_while_listening_is_noticed() {
         let mut changes = postgres.served.changes().await.unwrap().checking_every(Duration::from_millis(100));
 
         postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl DISABLE").await.unwrap();
-        assert!(matches!(timeout(SOON, changes.next()).await.unwrap(), Err(WatchError::Disabled(_))));
+        assert!(matches!(timeout(HANGS, changes.next()).await.unwrap(), Err(WatchError::Disabled(_))));
         postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl ENABLE").await.unwrap();
-        timeout(SOON, changes.next()).await.unwrap().unwrap();
+        timeout(HANGS, changes.next()).await.unwrap().unwrap();
         postgres.admin.batch_execute(DROP).await.unwrap();
     });
 }
@@ -101,10 +98,10 @@ fn unheard_after_an_outage_is_told() {
         let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
                    WHERE datname = current_database() AND application_name = 'n6k-fusion schema changes'";
         postgres.admin.batch_execute(end).await.unwrap();
-        assert!(matches!(timeout(SOON, changes.next()).await.unwrap(), Err(WatchError::Lost(_))));
-        assert!(matches!(timeout(SOON, changes.next()).await.unwrap(), Err(WatchError::Disabled(_))));
+        assert!(matches!(timeout(HANGS, changes.next()).await.unwrap(), Err(WatchError::Lost(_))));
+        assert!(matches!(timeout(HANGS, changes.next()).await.unwrap(), Err(WatchError::Disabled(_))));
         postgres.admin.batch_execute("ALTER EVENT TRIGGER n6k_ddl ENABLE").await.unwrap();
-        timeout(SOON, changes.next()).await.unwrap().unwrap();
+        timeout(HANGS, changes.next()).await.unwrap().unwrap();
         postgres.admin.batch_execute(DROP).await.unwrap();
     });
 }

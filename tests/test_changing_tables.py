@@ -5,7 +5,7 @@ from typing import Any
 
 import duckdb
 import pytest
-from helpers import assert_eventually_equals, connect, run_within, wait_until_open
+from helpers import catch_up, connect, run_within, wait_until_open
 from n6k_fusion import PythonDatabase, Rows, Server
 
 
@@ -37,13 +37,16 @@ ITEMS = [("items", "id", "BIGINT")]
 
 def test_remove(functions: PythonDatabase, con: duckdb.DuckDBPyConnection) -> None:
     functions.table("more", lambda: {"id": [2]})
-    assert_eventually_equals(lambda: columns(con), [*ITEMS, ("more", "id", "BIGINT")])
+    catch_up(con)
+    assert columns(con) == [*ITEMS, ("more", "id", "BIGINT")]
     functions.remove_table("main.more")
-    assert_eventually_equals(lambda: columns(con), ITEMS)
+    catch_up(con)
+    assert columns(con) == ITEMS
     with pytest.raises(ValueError, match="main.more is not a table"):
         functions.remove_table("more")
     functions.table("more", lambda: {"name": ["a"]})
-    assert_eventually_equals(lambda: columns(con), [*ITEMS, ("more", "name", "VARCHAR")])
+    catch_up(con)
+    assert columns(con) == [*ITEMS, ("more", "name", "VARCHAR")]
     assert rows(con, "more") == [("a",)]
 
 
@@ -52,10 +55,12 @@ def test_replace(functions: PythonDatabase, con: duckdb.DuckDBPyConnection) -> N
     with pytest.raises(ValueError, match="already registered"):
         functions.table("items", lambda: {"id": [2]})
     functions.table("items", lambda: {"id": ["a"], "price": [2.5]}, replace=True)
-    assert_eventually_equals(lambda: columns(con), [("items", "id", "VARCHAR"), ("items", "price", "DOUBLE")])
+    catch_up(con)
+    assert columns(con) == [("items", "id", "VARCHAR"), ("items", "price", "DOUBLE")]
     assert rows(con) == [("a", 2.5)]
     functions.table("new", lambda: {"id": [3]}, replace=True)
-    assert_eventually_equals(lambda: rows(con, "new"), [(3,)])
+    catch_up(con)
+    assert rows(con, "new") == [(3,)]
 
 
 def test_rpc_that_changes_tables(functions: PythonDatabase, con: duckdb.DuckDBPyConnection, host: str) -> None:
@@ -69,10 +74,15 @@ def test_rpc_that_changes_tables(functions: PythonDatabase, con: duckdb.DuckDBPy
             functions.remove_table("items")
         return {"done": [True]}
 
-    assert_eventually_equals(lambda: run_within(con, "SELECT * FROM d.main.change('items')"), [(True,)])
-    assert_eventually_equals(lambda: [columns(con), columns(other)], [[("items", "name", "VARCHAR")]] * 2)
+    catch_up(con)
+    assert run_within(con, "SELECT * FROM d.main.change('items')") == [(True,)]
+    catch_up(con)
+    catch_up(other)
+    assert [columns(con), columns(other)] == [[("items", "name", "VARCHAR")]] * 2
     assert run_within(con, "SELECT * FROM d.main.change('b')") == [(True,)]
-    assert_eventually_equals(lambda: [columns(con), columns(other)], [[("b", "name", "VARCHAR")]] * 2)
+    catch_up(con)
+    catch_up(other)
+    assert [columns(con), columns(other)] == [[("b", "name", "VARCHAR")]] * 2
 
 
 @pytest.mark.parametrize(
@@ -95,21 +105,25 @@ def test_bad_replacement_changes_nothing(
         replace(functions)
     assert (columns(con), rows(con)) == (ITEMS, [(1,)])
     functions.table("items", lambda: {"id": [2]}, replace=True)
-    assert_eventually_equals(lambda: rows(con), [(2,)])
+    catch_up(con)
+    assert rows(con) == [(2,)]
 
 
 def test_grants_of_a_replaced_table(functions: PythonDatabase, con: duckdb.DuckDBPyConnection) -> None:
     saved: list[Rows] = []
     functions.table("items", lambda: {"id": [1, 2]}, on_insert=saved.append, replace=True)
-    assert_eventually_equals(lambda: run_within(con, "INSERT INTO d.main.items VALUES (3)"), [(1,)])
+    catch_up(con)
+    assert run_within(con, "INSERT INTO d.main.items VALUES (3)") == [(1,)]
     functions.table("items", lambda: {"id": [1, 2]}, grants={"select": "id = $tenant"}, replace=True)
     functions.table("items", lambda: {"id": [1, 2, 3], "n": [4, 5, 6]}, replace=True)
-    assert_eventually_equals(lambda: rows(con), [(1, 4)])
+    catch_up(con)
+    assert rows(con) == [(1, 4)]
     with pytest.raises(ValueError, match="main.items"):
         functions.table("items", lambda: {"other": [1]}, replace=True)
     functions.set_grants({"*": {"select": "id > 2"}})
     functions.table("items", lambda: {"id": [2, 3]}, replace=True)
-    assert_eventually_equals(lambda: columns(con), ITEMS)
+    catch_up(con)
+    assert columns(con) == ITEMS
     assert rows(con) == [(3,)]
 
 
@@ -120,7 +134,8 @@ def test_removed_table_leaves_an_rpc_of_its_name_as_it_was(
     functions.rpc("shut", lambda: {"id": [7]}, returns={"id": int})
     functions.table("shut", lambda: {"id": [1]})
     functions.remove_table("items")
-    assert_eventually_equals(lambda: run_within(con, "SELECT * FROM d.main.items()"), [(7,)])
+    catch_up(con)
+    assert run_within(con, "SELECT * FROM d.main.items()") == [(7,)]
     functions.set_grants({"*": {"call": True}, "shut": {"select": True}})
     functions.remove_table("shut")
     with pytest.raises(duckdb.Error, match="shut"):
@@ -130,10 +145,12 @@ def test_removed_table_leaves_an_rpc_of_its_name_as_it_was(
 def test_derived_of_a_replaced_table(functions: PythonDatabase, con: duckdb.DuckDBPyConnection) -> None:
     first = functions.table("items", lambda: {"id": [1]}, replace=True)
     first.derive("twice")(lambda rows: {"id": [i * 2 for i in rows["id"]]})
-    assert_eventually_equals(lambda: rows(con, "twice"), [(2,)])
+    catch_up(con)
+    assert rows(con, "twice") == [(2,)]
     source = [5]
     second = functions.table("items", lambda: {"id": list(source)}, replace=True)
-    assert_eventually_equals(lambda: rows(con, "twice"), [(10,)])
+    catch_up(con)
+    assert rows(con, "twice") == [(10,)]
     assert first() == second() == {"id": [5]}
     source[0] = 6
     second.clear()
@@ -142,10 +159,12 @@ def test_derived_of_a_replaced_table(functions: PythonDatabase, con: duckdb.Duck
     with pytest.raises(duckdb.Error, match="KeyError.*id"):
         rows(con, "twice")
     twice = ("twice", "id", "BIGINT")
-    assert_eventually_equals(lambda: columns(con), [("items", "name", "VARCHAR"), twice])
+    catch_up(con)
+    assert columns(con) == [("items", "name", "VARCHAR"), twice]
     assert rows(con) == [("a",)]
     second.derive("twice", replace=True)(lambda rows: {"n": [len(rows["name"])]})
-    assert_eventually_equals(lambda: columns(con), [("items", "name", "VARCHAR"), ("twice", "n", "BIGINT")])
+    catch_up(con)
+    assert columns(con) == [("items", "name", "VARCHAR"), ("twice", "n", "BIGINT")]
     assert rows(con, "twice") == [(1,)]
 
 
@@ -163,7 +182,8 @@ def test_table_with_derived_is_not_removed(functions: PythonDatabase, con: duckd
     functions.remove_table("items")
     with pytest.raises(ValueError, match="main.items has been removed"):
         items.derive("more")(lambda rows: rows)
-    assert_eventually_equals(lambda: columns(con), [("twice", "id", "BIGINT")])
+    catch_up(con)
+    assert columns(con) == [("twice", "id", "BIGINT")]
 
 
 @pytest.mark.parametrize("returns", [None, {"id": int}], ids=["inferred", "declared"])

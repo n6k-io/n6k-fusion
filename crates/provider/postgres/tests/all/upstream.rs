@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use n6k_fusion_common::grants::VERBS;
 use n6k_fusion_common::net::BlockNetworks;
@@ -88,7 +87,7 @@ impl Provider for InPostgres {
         admin
             .batch_execute(
                 "SET client_min_messages = warning;
-                 SET lock_timeout = '5s';
+                 SET lock_timeout = '120s';
                  DROP SCHEMA IF EXISTS main CASCADE;
                  CREATE SCHEMA main;
                  CREATE TABLE main.items (id bigint PRIMARY KEY, name text, price double precision, cat text);
@@ -128,13 +127,10 @@ impl InPostgres {
         .await
     }
 
-    /// Every transaction ends, soon.
+    /// Once every transaction that has used `main.items` has ended: Postgres gives this lock after all others.
     pub async fn settles(&self) {
-        let since = Instant::now();
-        while self.count_open_transactions().await > 0 {
-            assert!(since.elapsed() < Duration::from_secs(5), "a transaction is left open");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let lock = "BEGIN; LOCK TABLE main.items IN ACCESS EXCLUSIVE MODE; COMMIT";
+        self.admin.batch_execute(lock).await.expect("a transaction is left open");
     }
 }
 

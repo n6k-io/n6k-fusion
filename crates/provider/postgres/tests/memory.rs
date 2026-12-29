@@ -106,7 +106,7 @@ async fn select_into_is_not_held() {
     let source = select(table(&["pg", "main", "items"]), WIDTH, &[id, field(1), field(2), field(3)]);
     let plan = functions.declared_in(inserting(source));
     let link = client.link(1, None);
-    let (done, grew) = grew(client.with_patience(120).run(link, &plan)).await;
+    let (done, grew) = grew(client.run(link, &plan)).await;
     done.unwrap();
     client.end(link, "COMMIT").await.unwrap();
     assert!(grew < 16, "{grew} MB were held");
@@ -121,7 +121,6 @@ async fn wide_rows_are_read_a_few_at_a_time() {
     let served = serving_within(ServerMemory::new(1024 * MB, 32 * MB), [("pg", postgres.provider())]);
     let mut client = Client::new(&served, &["pg"]).await;
     let all = all_of(&["pg", "main", "items"]);
-    client.with_patience(60);
     for ends_transaction in [0, 1] {
         let link = client.link(1, None);
         client.control(link, &format!("PLAN\n{ends_transaction}\n1\n0\n{all}"));

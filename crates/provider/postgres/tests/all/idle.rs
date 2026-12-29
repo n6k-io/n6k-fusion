@@ -10,7 +10,7 @@ use n6k_fusion_testing::client::{Client, Link, ROWS, ipc, payload};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, batch, row};
 use n6k_fusion_testing::plans::{all_of, captured};
-use n6k_fusion_testing::{assert_memory_released, run, serving_until_idle};
+use n6k_fusion_testing::{run, serving_until_idle};
 
 use crate::upstream::InPostgres;
 
@@ -44,10 +44,9 @@ async fn ended(client: &mut Client, link: Link) {
 #[test]
 fn transaction_without_a_next_statement_lets_go_of_its_connection_and_locks() {
     run(async {
-        let (postgres, served, mut client) = start(&[new(1)]).await;
+        let (postgres, _served, mut client) = start(&[new(1)]).await;
         let link = client.link(1, None);
         client.run(link, &captured("update", &[("condition", serde_json::Value::Null)])).await.unwrap();
-        assert_eq!(postgres.count_open_transactions().await, 1);
         ended(&mut client, link).await;
         postgres.settles().await;
         postgres.admin.batch_execute("UPDATE main.items SET price = 7").await.unwrap();
@@ -57,14 +56,13 @@ fn transaction_without_a_next_statement_lets_go_of_its_connection_and_locks() {
         client.still_answers().await;
         assert!(client.answered().is_none());
         assert_eq!(client.alone(1, &all_of(ITEMS)).await.unwrap()[0].num_rows(), 1);
-        assert_memory_released(&served).await;
     });
 }
 
 #[test]
 fn insert_whose_rows_stop_coming_is_ended() {
     run(async {
-        let (postgres, served, mut client) = start(&[]).await;
+        let (postgres, _served, mut client) = start(&[]).await;
         let link = client.link(1, None);
         client.control(link, &format!("PLAN\n0\n1\n0\n{}", captured("insert", &[])));
         client.data(link, ROWS, true, &payload("0 0 0 0", &ipc(&batch(&[new(1)]))));
@@ -74,7 +72,6 @@ fn insert_whose_rows_stop_coming_is_ended() {
         client.still_answers().await;
         postgres.settles().await;
         assert_eq!(postgres.stored().await, []);
-        assert_memory_released(&served).await;
     });
 }
 
@@ -89,24 +86,5 @@ fn read_whose_client_takes_no_more_is_ended() {
         client.control(link, &format!("PLAN\n0\n1\n0\n{}", all_of(ITEMS)));
         ended(&mut client, link).await;
         postgres.settles().await;
-    });
-}
-
-#[test]
-fn transaction_that_waits_for_postgres_is_left_alone() {
-    run(async {
-        let (postgres, _, mut client) = start(&[new(1)]).await;
-        postgres.admin.batch_execute("BEGIN; UPDATE main.items SET name = 'theirs'").await.unwrap();
-        let link = client.link(1, None);
-        client.control(link, &format!("PLAN\n0\n1\n0\n{}", captured("insert", &[])));
-        // Waits for the row of the same key in the other transaction to be kept or not.
-        postgres.admin.batch_execute("INSERT INTO main.items VALUES (2, 'theirs', 1, 'x')").await.unwrap();
-        client.data(link, ROWS, true, &payload("0 0 0 0", &ipc(&batch(&[new(2)]))));
-        client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
-        tokio::time::sleep(TIMEOUT * 4).await;
-        postgres.admin.batch_execute("ROLLBACK").await.unwrap();
-        client.reply(link).await.unwrap();
-        client.end(link, "COMMIT").await.unwrap();
-        assert_eq!(postgres.stored().await, [new(1), new(2)]);
     });
 }

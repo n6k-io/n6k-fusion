@@ -1,7 +1,6 @@
 """Tables whose rows are kept."""
 
 import threading
-import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -11,7 +10,7 @@ import n6k_fusion
 import numpy as np
 import pyarrow as pa
 import pytest
-from helpers import Web, run_within
+from helpers import HANGS_S, Web, run_within
 from helpers import client as plain_client
 from n6k_fusion import PythonDatabase, Rows, Server
 
@@ -61,20 +60,22 @@ def test_one_call_for_all(
     assert store.calls == 1
 
 
-def test_one_load_for_clients_at_once(
-    database: PythonDatabase, attached: Callable[[], duckdb.DuckDBPyConnection]
-) -> None:
+def test_one_load_for_those_who_ask_at_once(database: PythonDatabase) -> None:
     calls = []
+    loading, go = threading.Event(), threading.Event()
 
     def slow() -> Ids:
         calls.append(1)
-        time.sleep(0.3)
+        loading.set()
+        assert go.wait(HANGS_S)
         return {"id": [1]}
 
-    database.table("t", slow, returns={"id": int})
-    clients = [attached() for _ in range(6)]
+    table = database.table("t", slow, returns={"id": int})
     with ThreadPoolExecutor(6) as pool:
-        assert list(pool.map(ids, clients)) == [[1]] * 6
+        asked = [pool.submit(table) for _ in range(6)]
+        assert loading.wait(HANGS_S)
+        go.set()
+        assert [one.result(HANGS_S) for one in asked] == [{"id": [1]}] * 6
     assert calls == [1]
 
 
@@ -129,19 +130,19 @@ def test_load_begun_before_a_clear_is_not_kept(database: PythonDatabase) -> None
     def load() -> Ids:
         rows = store()
         loading.set()
-        assert go.wait(5)
+        assert go.wait(HANGS_S)
         return rows
 
     table = database.table("t", load, returns={"id": int})
     derived = table.derive("d", returns={"id": int})(lambda rows: rows)
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(derived)
-        assert loading.wait(5)
+        assert loading.wait(HANGS_S)
         store.ids = [2]
         table.clear()
         second = pool.submit(table)
         go.set()
-        assert (first.result(5), second.result(5)) == ({"id": [1]}, {"id": [2]})
+        assert (first.result(HANGS_S), second.result(HANGS_S)) == ({"id": [1]}, {"id": [2]})
     assert (table(), derived()) == ({"id": [2]}, {"id": [2]})
 
 

@@ -189,11 +189,13 @@ def test_hidden_rows_take_no_part(run: Run, database: PythonDatabase) -> None:
     assert rows == [(1, 4000)]
 
 
-async def test_over_every_kind_of_database(provider: Provider, client: duckdb.DuckDBPyConnection, web: Web) -> None:
+async def test_over_every_kind_of_database(
+    provider: Provider, client: duckdb.DuckDBPyConnection, web: Web, make_server: Callable[..., Server]
+) -> None:
     rows: list[Row] = [(1, "a", 1.0, "x"), (2, "b", 2.0, "y"), (3, "c", 3.0, "x")]
     served = provider.make(rows)
     served.set_grants({"main.items": {"select": True}})
-    server = Server()
+    server = make_server()
     server.add("db", served)
     await server.wait_until_open()
     n = next(web.numbers)

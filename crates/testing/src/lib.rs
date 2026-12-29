@@ -66,13 +66,16 @@ pub fn serving_by<const N: usize>(served: Served, databases: [(&str, Arc<dyn Pro
     Arc::new(served)
 }
 
-/// Soon, nothing is counted any more.
+/// How long a test waits for a signal before it fails as hung: no result depends on it.
+pub const HANGS: Duration = Duration::from_secs(120);
+
+/// Once there is nothing left to do but wait. Only within `run_paused`, whose clock does not move before that.
+pub async fn once_idle() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// Within `run_paused`.
 pub async fn assert_memory_released(served: &Served) {
-    for _ in 0..200 {
-        if served.memory.used() == 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{} bytes are still counted", served.memory.used());
+    once_idle().await;
+    assert_eq!(served.memory.used(), 0, "bytes are still counted");
 }

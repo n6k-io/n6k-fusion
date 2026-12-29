@@ -9,9 +9,8 @@ from uuid import UUID
 import duckdb
 import numpy as np
 import pytest
-from helpers import EVERYTHING, PG, run_within
+from helpers import EVERYTHING, PG, literal, run_within
 from n6k_fusion import CustomProvider, Postgres, PythonDatabase, Server, catalogs
-from n6k_fusion._arguments import sql_literal
 
 
 class Level(enum.IntEnum):
@@ -108,13 +107,13 @@ def test_ref_to_a_provider_that_is_not_served() -> None:
     ids=repr,
 )
 def test_literal(given: Any, expected: object, client: duckdb.DuckDBPyConnection) -> None:
-    assert run_within(client, f"SELECT {sql_literal(given)}") == [(expected,)]
+    assert run_within(client, f"SELECT {literal(given)}") == [(expected,)]
 
 
 @pytest.mark.parametrize("given", [object(), Decimal("nan"), np.datetime64(1, "ns")], ids=repr)
 def test_no_literal(given: Any) -> None:
     with pytest.raises(ValueError, match="no SQL literal"):
-        sql_literal(given)
+        literal(given)
 
 
 def nothing() -> dict[str, list[int]]:

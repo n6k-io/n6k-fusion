@@ -1,6 +1,7 @@
 """What tests share that is not a fixture."""
 
 import asyncio
+import contextlib
 import getpass
 import itertools
 import json
@@ -9,10 +10,10 @@ import os
 import socket
 import struct
 import threading
-import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, TypedDict
 from urllib.parse import quote
 
@@ -22,7 +23,7 @@ import pyarrow as pa
 import pytest
 import uvicorn
 import websockets
-from n6k_fusion import Postgres, Rows, Server
+from n6k_fusion import CustomProvider, Postgres, PythonDatabase, Rows, Server, catalogs
 from n6k_protocol import pack_frame, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from n6k_server.extension import load_n6k
@@ -48,7 +49,11 @@ ITEMS = pa.schema(
 )
 
 
-def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10) -> list[tuple[Any, ...]]:
+# How long a test waits for a signal before it fails as hung: no result depends on it.
+HANGS_S = 60.0
+
+
+def run_within(client: duckdb.DuckDBPyConnection, sql: str) -> list[tuple[Any, ...]]:
     """The query's rows; a hang fails the test instead of the run."""
     outcome: list[object] = []
 
@@ -60,11 +65,11 @@ def run_within(client: duckdb.DuckDBPyConnection, sql: str, seconds: float = 10)
 
     thread = threading.Thread(target=run)
     thread.start()
-    thread.join(timeout=seconds)
+    thread.join(timeout=HANGS_S)
     if thread.is_alive():
         client.interrupt()
-        thread.join(timeout=seconds)
-        pytest.fail(f"{sql!r} did not finish within {seconds}s")
+        thread.join(timeout=HANGS_S)
+        pytest.fail(f"{sql!r} hangs")
     if isinstance(outcome[0], BaseException):
         raise outcome[0]
     return outcome[0]  # type: ignore[return-value]
@@ -74,26 +79,84 @@ def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
-def assert_eventually_equals(what: Callable[[], object], expected: object) -> None:
-    """The client hears of a change just after it is made. Until then it may ask for a table that has gone."""
-    deadline = time.monotonic() + 5
-    while True:
-        found: object
-        try:
-            found = what()
-        except duckdb.CatalogException as exc:
-            found = exc
-        if found == expected:
-            return
-        assert time.monotonic() < deadline, found
-        time.sleep(0.02)
+def catch_up(client: duckdb.DuckDBPyConnection, database: str = "d") -> None:
+    """Once ``client`` has taken every notice it has been sent of changes to ``database``: this answer comes after them,
+    on the socket they come on, and it takes one after the other."""
+    run_within(client, f"SELECT * FROM n6k_catalog_query('{database}', 'SELECT 1')")
 
 
-RECV_TIMEOUT_S = 5
+class Told[T]:
+    """What a server tells its host: give it as ``on_event`` or ``on_change``."""
+
+    def __init__(self) -> None:
+        self.queue: SimpleQueue[T] = SimpleQueue()
+
+    def __call__(self, what: T) -> None:
+        self.queue.put(what)
+
+    def until(self, **so: object) -> list[T]:
+        """All up to the next whose fields are ``so``, that one last."""
+        told = []
+        while True:
+            told.append(self.queue.get(timeout=HANGS_S))
+            if all(getattr(told[-1], field) == value for field, value in so.items()):
+                return told
+
+    def next(self, **so: object) -> T:
+        """The next whose fields are ``so``."""
+        return self.until(**so)[-1]
+
+
+class Logs(logging.Handler):
+    """Each message, as it is logged."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queue: SimpleQueue[str] = SimpleQueue()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        text = record.getMessage()
+        self.queue.put(f"{text}\n{record.exc_info[1]}" if record.exc_info else text)
+
+    def wait_for(self, said: str) -> None:
+        while said not in self.queue.get(timeout=HANGS_S):
+            pass
+
+
+class Slow(CustomProvider):
+    """``main.items``, which opens once it is let go, unless ``fails``."""
+
+    def __init__(self, *, id: int = 1, fails: str | None = None, grants: Any = EVERYTHING) -> None:
+        super().__init__(grants=grants)
+        self.id, self.fails = id, fails
+        self.opened = 0
+        self.started, self.go = threading.Event(), threading.Event()
+
+    def tables(self) -> dict[str, Any]:
+        self.started.set()
+        assert self.go.wait(HANGS_S)
+        self.opened += 1
+        if self.fails is not None:
+            raise RuntimeError(self.fails)
+        return {"main.items": {"id": int}}
+
+    def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> Any:
+        return {"id": [self.id]}
+
+
+def literal(value: object) -> str:
+    """``value`` as SQL, as a reference to an RPC writes it."""
+    database = PythonDatabase()
+
+    def f(x: int) -> None: ...
+
+    member = database.rpc("f", f, returns={"n": int})
+    with catalogs({"db": database}):
+        return str(member.ref(x=value)).removeprefix('SELECT * FROM "db"."main"."f"(').removesuffix(")")
 
 
 async def recv(ws: Any) -> tuple[dict[str, Any], bytes]:
-    header, body = unpack_frame(await asyncio.wait_for(ws.recv(), RECV_TIMEOUT_S))
+    header, body = unpack_frame(await asyncio.wait_for(ws.recv(), HANGS_S))
     validate_header(header)
     return header, bytes(body)
 
@@ -143,20 +206,28 @@ async def run_plan(server_url: str, plan: dict[str, Any] | str, catalog: str = "
                 return header, seen
 
 
-def start_web_server(routes: list[WebSocketRoute], port: int) -> Callable[[], None]:
-    """Runs a web server on a thread of its own, and gives what stops it."""
-    uv = uvicorn.Server(uvicorn.Config(Starlette(routes=routes), host="127.0.0.1", port=port, log_level="warning"))
-    thread = threading.Thread(target=uv.run, daemon=True)
+def listening() -> socket.socket:
+    return socket.create_server(("127.0.0.1", 0))
+
+
+def start_web_server(routes: list[WebSocketRoute], listener: socket.socket) -> Callable[[], None]:
+    """Runs a web server on a thread of its own, and gives what stops it. ``listener`` takes connections already: one that
+    comes before the server is up waits for it."""
+    up = threading.Event()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        up.set()
+        yield
+
+    uv = uvicorn.Server(uvicorn.Config(Starlette(routes=routes, lifespan=lifespan), log_level="warning"))
+    thread = threading.Thread(target=uv.run, args=([listener],), daemon=True)
     thread.start()
-    deadline = time.monotonic() + 10
-    while not uv.started:
-        if time.monotonic() > deadline:
-            raise RuntimeError("uvicorn did not start")
-        time.sleep(0.01)
+    assert up.wait(HANGS_S)
 
     def stop() -> None:
         uv.should_exit = True
-        thread.join(timeout=10)
+        thread.join(timeout=HANGS_S)
 
     return stop
 
@@ -173,23 +244,26 @@ class Web:
     def __init__(self) -> None:
         self.servers: dict[int, Server | Hosted] = {}
         self.numbers = itertools.count(1)
-        self.port = free_port()
+        self.listener = listening()
+        self.port: int = self.listener.getsockname()[1]
         self.clients: Counter[int] = Counter()
+        self.left = threading.Condition()
 
     async def handle(self, websocket: WebSocket, **given: Any) -> None:
         n = websocket.path_params["n"]
-        self.clients[n] += 1
+        with self.left:
+            self.clients[n] += 1
         try:
             await self.servers[n].handle(websocket, **given)
         finally:
-            self.clients[n] -= 1
+            with self.left:
+                self.clients[n] -= 1
+                self.left.notify_all()
 
     def wait_until_clients_left(self, url: str) -> None:
         n = int(url.rpartition("/")[2])
-        deadline = time.monotonic() + 5
-        while self.clients[n]:
-            assert time.monotonic() < deadline, "the server still serves a client that has left"
-            time.sleep(0.01)
+        with self.left:
+            assert self.left.wait_for(lambda: not self.clients[n], HANGS_S), "the server still serves a client"
 
     async def plain(self, websocket: WebSocket) -> None:
         await self.handle(websocket)
@@ -208,6 +282,62 @@ class Hosted:
 
     async def handle(self, websocket: WebSocket, **given: Any) -> None:
         await self.server.handle(websocket, **self.options, **given)
+
+
+class Cut:
+    """Stands between a client and a server: the connections through it can be cut, or stalled. DuckDB closes a socket when
+    it likes, so a test of a client that leaves cuts it."""
+
+    def __init__(self, url: str) -> None:
+        self.to = url.removeprefix("n6k://").partition("/")
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.sockets: list[socket.socket] = []
+        self.flows = threading.Event()
+        self.flows.set()
+        self.held = threading.Event()
+        self.open = True
+        threading.Thread(target=self.accept, daemon=True).start()
+        self.url = f"n6k://127.0.0.1:{self.listener.getsockname()[1]}/{self.to[2]}"
+
+    def accept(self) -> None:
+        while True:
+            try:
+                near, _ = self.listener.accept()
+            except OSError:
+                return
+            if not self.open:
+                near.close()
+                continue
+            address, _, port = self.to[0].partition(":")
+            far = socket.create_connection((address, int(port)))
+            self.sockets += [near, far]
+            for one, other in ((near, far), (far, near)):
+                threading.Thread(target=self.forward, args=(one, other), daemon=True).start()
+
+    def forward(self, one: socket.socket, other: socket.socket) -> None:
+        try:
+            while data := one.recv(1 << 16):
+                if not self.flows.is_set():
+                    self.held.set()
+                self.flows.wait()
+                other.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for end in (one, other):
+                with contextlib.suppress(OSError):
+                    end.shutdown(socket.SHUT_RDWR)
+
+    def cut(self) -> None:
+        for end in self.sockets:
+            with contextlib.suppress(OSError):
+                end.shutdown(socket.SHUT_RDWR)
+        self.sockets.clear()
+
+    def leave(self) -> None:
+        """For good."""
+        self.open = False
+        self.cut()
 
 
 def explain(db: duckdb.DuckDBPyConnection, sql: str) -> str:
@@ -308,14 +438,11 @@ def count_open_transactions(admin: psycopg.Connection) -> int:
     return count
 
 
-def settles(admin: psycopg.Connection, seconds: float = 5) -> bool:
-    """Whether every transaction ends within `seconds`."""
-    deadline = time.monotonic() + seconds
-    while count_open_transactions(admin):
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.05)
-    return True
+def settles(admin: psycopg.Connection, table: str = "public.users") -> None:
+    """Once every transaction that has used ``table`` has ended: Postgres gives this lock after all others."""
+    with admin.transaction():
+        admin.execute(f"SET LOCAL lock_timeout = '{HANGS_S:.0f}s'".encode())
+        admin.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE".encode())
 
 
 def rows(admin: psycopg.Connection, sql: str) -> list[tuple[object, ...]]:

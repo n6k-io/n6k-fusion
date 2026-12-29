@@ -1,7 +1,6 @@
 //! The frames of a connection, one at a time.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::convert::try_schema_from_ipc_buffer;
@@ -12,7 +11,7 @@ use n6k_fusion_protocol::provider::Error;
 use n6k_fusion_scan::{Answer, Expr, RpcFunction, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, payload};
 use n6k_fusion_testing::memory::{Memory, holding, info, items, open_to_all};
-use n6k_fusion_testing::{plans, run, serving};
+use n6k_fusion_testing::{HANGS, plans, run, serving};
 use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -205,11 +204,11 @@ impl Unending {
     }
 
     async fn has_begun(&self) {
-        timeout(Duration::from_secs(5), self.begun.notified()).await.expect("it does not begin");
+        timeout(HANGS, self.begun.notified()).await.expect("it does not begin");
     }
 
     async fn is_stopped(&self) {
-        timeout(Duration::from_secs(5), self.stopped.notified()).await.expect("it goes on");
+        timeout(HANGS, self.stopped.notified()).await.expect("it goes on");
     }
 }
 

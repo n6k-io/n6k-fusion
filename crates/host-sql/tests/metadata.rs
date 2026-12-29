@@ -18,7 +18,7 @@ use n6k_fusion_scan::{Expr, Scanned, ScannedRows, Source, SourceTable};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{holding, row};
-use n6k_fusion_testing::{assert_memory_released, run, serving, serving_within};
+use n6k_fusion_testing::{assert_memory_released, run, run_paused, serving, serving_within};
 use tokio::runtime::Handle;
 
 use asking::{answer, ask, joined, query, refused};
@@ -367,10 +367,9 @@ fn what_is_not_metadata_is_refused() {
 
 #[test]
 fn survives_hostile_text() {
-    run(async {
+    run_paused(async {
         let served = serving_within(ServerMemory::new(8 << 20, 2 << 20), [("db", holding(&[row(1, "a", 1.0, "x")]))]);
         let mut client = joined(&served, &["db"]).await;
-        client.with_patience(60);
         for text in [
             format!("SELECT {}1{}", "(".repeat(10_000), ")".repeat(10_000)),
             format!("SELECT 1{}", " + 1".repeat(10_000)),

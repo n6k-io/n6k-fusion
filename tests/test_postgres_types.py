@@ -229,6 +229,7 @@ def test_column_not_supported_is_cast_from_its_own_type(
     client: duckdb.DuckDBPyConnection,
     statements: Callable[[], list[str]],
     through: str,
+    make_server: Callable[..., Server],
 ) -> None:
     """A money's text has its currency sign: only Postgres's cast of the money itself is a number. A remote that serves
     it sends the cast on."""
@@ -238,7 +239,7 @@ def test_column_not_supported_is_cast_from_its_own_type(
     add_postgres(server, "paid", public__paid={"select": True})
     url = server_url
     if through == "remote":
-        remote = Server()
+        remote = make_server()
         remote.add("paid", N6kRemote(f"n6k://{server_url}").provider("paid", grants=EVERYTHING))
         number = next(web.numbers)
         web.servers[number] = remote

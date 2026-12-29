@@ -9,7 +9,7 @@ from uuid import UUID
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import AWKWARD, run_within
+from helpers import AWKWARD, literal, run_within
 from n6k_fusion import PythonDatabase
 
 NOTHING = pa.schema([pa.field("x", pa.int64())])
@@ -170,9 +170,7 @@ def test_wrong_value_is_refused(serve: Callable[..., Ask], annotation: object, d
     ids=str,
 )
 def test_default(serve: Callable[..., Ask], annotation: object, default: object, listed: str) -> None:
-    from n6k_fusion._arguments import sql_literal
-
-    assert sql_literal(default) == listed
+    assert literal(default) == listed
     duckdb.connect().execute(f"SELECT {listed}")
     assert serve(annotation, default)("") == default
 

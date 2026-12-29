@@ -49,7 +49,7 @@ def test_listed_with_signature(db: duckdb.DuckDBPyConnection) -> None:
 
 def test_large_result_arrives_whole(db: duckdb.DuckDBPyConnection) -> None:
     n = 100_000
-    rows = run_within(db, f"SELECT i FROM db.scaled({n})", seconds=30)
+    rows = run_within(db, f"SELECT i FROM db.scaled({n})")
     assert sorted(rows) == [(i,) for i in range(n)]
 
 

@@ -8,7 +8,7 @@ import n6k_fusion
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from helpers import assert_eventually_equals, connect, run_within, wait_until_open
+from helpers import catch_up, connect, run_within, wait_until_open
 from n6k_fusion import Filter, PythonDatabase, Rows, Server
 
 PEOPLE = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
@@ -137,7 +137,8 @@ def test_replace(server: Server, host: str) -> None:
     assert run_within(con, "SELECT count(*) FROM d.main.people") == [(3,)]
     database.table("main.people", lambda columns, filters: {"id": ["a"]}, returns={"id": str}, scan=True, replace=True)
     sql = "SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 'd'"
-    assert_eventually_equals(lambda: run_within(con, sql), [("id", "VARCHAR")])
+    catch_up(con)
+    assert run_within(con, sql) == [("id", "VARCHAR")]
     assert run_within(con, "SELECT * FROM d.main.people") == [("a",)]
 
 

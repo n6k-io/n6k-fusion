@@ -5,7 +5,7 @@ from typing import Any
 
 import duckdb
 import pytest
-from helpers import EVERYTHING, connect, run_within
+from helpers import EVERYTHING, Told, connect, run_within
 from n6k_fusion import Event, N6kRemote, Server
 from n6k_fusion.grants import Grants
 from n6k_remotes import (
@@ -15,7 +15,6 @@ from n6k_remotes import (
     Kept,
     OfDuckDB,
     as_served,
-    assert_eventually_equals,
     nan_comparable,
 )
 
@@ -135,14 +134,14 @@ def test_what_may_fail_is_not_sent_beside_hidden_rows(
     server: Server, host: str, remote_hosts: Callable[[Server], str], condition: str, sent: bool
 ) -> None:
     """The remote may try it on a row before it hides it."""
-    events: list[Event] = []
-    remote = Server(on_event=events.append)
+    told = Told[Event]()
+    remote = Server(on_event=told)
     remote.add("src", Kept().functions)
     grants: dict[str, dict[str, Any]] = {"main.items": ALL_ROWS, "main.orders": {"select": "oid < 12"}}
     server.add("d", N6kRemote(remote_hosts(remote)).provider("src", grants=grants))
     sql = f"UPDATE d.items SET price = 1 FROM d.orders o WHERE o.item = d.items.id AND {condition}"
     assert run_within(connect(host, "ann/1"), sql) == [(1,)]
-    assert_eventually_equals(lambda: [("src.main.orders" in e.tables) for e in events if e.verb == "update"], [sent])
+    assert ("src.main.orders" in told.next(kind="statement", verb="update").tables) is sent
 
 
 def test_writes_of_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:

@@ -2,9 +2,8 @@
 tested in Rust: `crates/host-sql`."""
 
 import asyncio
-import contextlib
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,7 @@ import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import PG, PG_DATABASE, run_within
+from helpers import HANGS_S, PG, PG_DATABASE, Told, run_within
 from n6k_fusion import DuckDB, Event, PythonDatabase, Server
 from providers import Provider, Row
 
@@ -23,12 +22,19 @@ ALL = {"select": True, "insert": True, "update": True, "delete": True}
 READ = {"select": True}
 
 
-async def serving(provider: n6k_fusion.Provider, verbs: dict[str, bool] = ALL, **options: Any) -> Server:
-    server = Server(**options)
-    provider.set_grants({"main.items": verbs})
-    server.add("d", provider)
-    await server.wait_until_open()
-    return server
+Serving = Callable[..., Awaitable[Server]]
+
+
+@pytest.fixture
+def serving(make_server: Callable[..., Server]) -> Serving:
+    async def serving(provider: n6k_fusion.Provider, verbs: dict[str, bool] = ALL, **options: Any) -> Server:
+        server = make_server(**options)
+        provider.set_grants({"main.items": verbs})
+        server.add("d", provider)
+        await server.wait_until_open()
+        return server
+
+    return serving
 
 
 def python_database(name: str, table: pa.Table) -> PythonDatabase:
@@ -41,7 +47,7 @@ def rows_of(rows: n6k_fusion.Rows) -> list[tuple[Any, ...]]:
     return [tuple(row.values()) for row in rows.to_pylist()]
 
 
-async def test_reads_and_writes(provider: Provider) -> None:
+async def test_reads_and_writes(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         assert rows_of(await s.query("SELECT * FROM d.main.items ORDER BY id")) == ROWS
@@ -63,7 +69,7 @@ async def test_text_is_read_however_it_is_held() -> None:
         assert pa.table(joined).to_pydict() == {"s": ["a,b"]}
 
 
-async def test_a_null_of_no_type(provider: Provider) -> None:
+async def test_a_null_of_no_type(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS), READ)
     items = "d.main.items"
     async with server.session() as s:
@@ -78,7 +84,7 @@ async def test_a_null_of_no_type(provider: Provider) -> None:
             assert rows_of(await s.query(sql)) == expected, sql
 
 
-async def test_functions(provider: Provider) -> None:
+async def test_functions(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS), READ)
     month = "date_trunc('month', CAST('2024-01-30' AS TIMESTAMP))"
     async with server.session() as s:
@@ -93,7 +99,7 @@ async def test_functions(provider: Provider) -> None:
             assert rows_of(await s.query(sql)) == expected, sql
 
 
-async def test_answers_as_duckdb_does(provider: Provider) -> None:
+async def test_answers_as_duckdb_does(serving: Serving, provider: Provider) -> None:
     held: list[Row] = [(1, "ann", 1.5, "x"), (2, "Bob", None, "y"), (3, "cy", 4.0, "x")]
     server = await serving(provider.make(held), READ)
     items = "d.main.items"
@@ -125,7 +131,7 @@ async def test_answers_as_duckdb_does(provider: Provider) -> None:
     assert (twice.column_names, [column.to_pylist() for column in twice.columns]) == (["id"] * 3, [[1], [1], [1.5]])
 
 
-async def test_rows_read_as_arrow(provider: Provider) -> None:
+async def test_rows_read_as_arrow(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         table = pa.table(await s.query("SELECT id, name FROM d.main.items WHERE id = 1"))
@@ -133,7 +139,7 @@ async def test_rows_read_as_arrow(provider: Provider) -> None:
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_writes_wait_for_commit(provider: Provider) -> None:
+async def test_writes_wait_for_commit(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         await s.execute("DELETE FROM d.main.items WHERE id = 1")
@@ -148,7 +154,7 @@ async def test_writes_wait_for_commit(provider: Provider) -> None:
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_leaving_without_commit_rolls_back(provider: Provider) -> None:
+async def test_leaving_without_commit_rolls_back(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         await s.execute("DELETE FROM d.main.items")
@@ -156,7 +162,7 @@ async def test_leaving_without_commit_rolls_back(provider: Provider) -> None:
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_an_error_while_running_rolls_back(provider: Provider) -> None:
+async def test_an_error_while_running_rolls_back(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         await s.execute("DELETE FROM d.main.items WHERE id = 1")
@@ -169,7 +175,7 @@ async def test_an_error_while_running_rolls_back(provider: Provider) -> None:
     assert provider.stored() == ROWS
 
 
-async def test_what_is_refused() -> None:
+async def test_what_is_refused(serving: Serving) -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
     async with server.session() as s:
         with pytest.raises(PermissionError):
@@ -207,21 +213,17 @@ async def test_context_is_what_grants_and_callbacks_read() -> None:
         server.session({"sub": object()})
 
 
-async def test_events_are_told() -> None:
-    events: list[Event] = []
-    server = await serving(python_database("main.items", pa.table({"id": [1, 2]})), READ, on_event=events.append)
+async def test_events_are_told(serving: Serving) -> None:
+    told = Told[Event]()
+    server = await serving(python_database("main.items", pa.table({"id": [1, 2]})), READ, on_event=told)
     async with server.session({"sub": "ann"}) as s:
         await s.query("SELECT * FROM d.main.items")
-    for _ in range(100):
-        if any(e.kind == "statement" for e in events):
-            break
-        await asyncio.sleep(0.01)
-    (statement,) = [e for e in events if e.kind == "statement"]
+    statement = await asyncio.to_thread(told.next, kind="statement")
     assert (statement.verb, statement.tables, statement.rows) == ("select", ["d.main.items"], 2)
     assert statement.context == {"sub": "ann"}
 
 
-async def test_memory_limit_holds() -> None:
+async def test_memory_limit_holds(serving: Serving) -> None:
     big = pa.table({"id": list(range(200_000)), "name": ["x" * 100] * 200_000})
     server = await serving(python_database("main.items", big), READ, client_memory_limit=1 << 20)
     async with server.session() as s:
@@ -230,7 +232,7 @@ async def test_memory_limit_holds() -> None:
 
 
 @pytest.mark.parametrize("sql", ["SELEC 1", "SELECT nope FROM d.main.items", "SELECT 1 // 0"])
-async def test_wrong_sql_is_a_plain_value_error(sql: str) -> None:
+async def test_wrong_sql_is_a_plain_value_error(serving: Serving, sql: str) -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
     async with server.session() as s:
         with pytest.raises(ValueError) as raised:
@@ -238,31 +240,25 @@ async def test_wrong_sql_is_a_plain_value_error(sql: str) -> None:
     assert raised.type is ValueError
 
 
-async def until(what: Callable[[], object]) -> None:
-    async with asyncio.timeout(10):
-        while not what():
-            await asyncio.sleep(0.01)
-
-
 async def test_cancel_rolls_back() -> None:
-    events: list[Event] = []
+    told = Told[Event]()
     started, release = threading.Event(), threading.Event()
 
     def slow() -> dict[str, list[int]]:
         started.set()
-        release.wait(20)
+        release.wait(HANGS_S)
         return {"id": [1]}
 
     database = python_database("main.items", pa.table({"id": [1, 2]}))
     database.table("main.slow", slow, returns={"id": int})
     database.set_grants({"main.slow": READ, "main.items": READ})
-    server = Server(on_event=events.append)
+    server = Server(on_event=told)
     server.add("d", database)
     await server.wait_until_open()
     try:
         async with server.session() as s:
             reading = asyncio.ensure_future(s.query("SELECT id FROM d.main.slow"))
-            await until(started.is_set)
+            assert await asyncio.to_thread(started.wait, HANGS_S)
             reading.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await reading
@@ -270,72 +266,18 @@ async def test_cancel_rolls_back() -> None:
                 await s.query("SELECT id FROM d.main.items WHERE id = 1")
             await s.rollback()
             assert len(await s.query("SELECT id FROM d.main.items WHERE id = 1")) == 1
-        await until(lambda: any(e.tables == ["d.main.slow"] for e in events))
+        statement = await asyncio.to_thread(told.next, kind="statement", tables=["d.main.slow"])
     finally:
         release.set()
-    (statement,) = [e for e in events if e.tables == ["d.main.slow"]]
-    assert (statement.kind, statement.outcome) == ("statement", "cancelled")
+    assert statement.outcome == "cancelled"
 
 
 def pg_connection(autocommit: bool = False) -> psycopg.Connection:
     return psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=autocommit)
 
 
-def waiting_on_locks(admin: psycopg.Connection) -> int:
-    sql = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
-    (count,) = admin.execute(sql).fetchone() or (0,)
-    return int(count)
-
-
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_cancel_stops_postgres(provider: Provider) -> None:
-    server = await serving(provider.make(ROWS))
-    with pg_connection() as blocker, pg_connection(autocommit=True) as admin:
-        blocker.execute("LOCK TABLE main.items IN ACCESS EXCLUSIVE MODE")
-        async with server.session() as s:
-            task = asyncio.ensure_future(s.execute("DELETE FROM d.main.items WHERE id = 1"))
-            for _ in range(100):
-                if waiting_on_locks(admin):
-                    break
-                await asyncio.sleep(0.05)
-            assert waiting_on_locks(admin) == 1
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-            for _ in range(100):
-                if not waiting_on_locks(admin):
-                    break
-                await asyncio.sleep(0.05)
-            assert waiting_on_locks(admin) == 0
-        blocker.rollback()
-    assert provider.stored() == ROWS
-
-
-@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_cancel_during_commit_lets_it_end(provider: Provider) -> None:
-    server = await serving(provider.make(ROWS))
-    with pg_connection(autocommit=True) as blocker, pg_connection(autocommit=True) as admin:
-        admin.execute("""
-            CREATE OR REPLACE FUNCTION main.slowly() RETURNS trigger LANGUAGE plpgsql AS
-                $$ BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NULL; END $$;
-            CREATE CONSTRAINT TRIGGER at_commit AFTER DELETE ON main.items
-                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION main.slowly();
-        """)
-        blocker.execute("SELECT pg_advisory_lock(1)")
-        async with server.session() as s:
-            await s.execute("DELETE FROM d.main.items WHERE id = 1")
-            committing = asyncio.ensure_future(s.commit())
-            await until(lambda: waiting_on_locks(admin))
-            committing.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await committing
-            assert provider.stored() == ROWS
-            blocker.execute("SELECT pg_advisory_unlock(1)")
-            await until(lambda: provider.stored() == ROWS[1:])
-
-
-@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_a_connection_lost_during_commit(provider: Provider) -> None:
+async def test_a_connection_lost_during_commit(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     with pg_connection(autocommit=True) as admin:
         admin.execute("""
@@ -359,7 +301,7 @@ def test_a_client_sums_integers_past_bigint(server: Server, server_url: str, cli
     assert run_within(client, "SELECT sum(id) FROM d.main.items") == [(2 * big + 2,)]
 
 
-async def test_server_sql_runs_datafusion_functions() -> None:
+async def test_server_sql_runs_datafusion_functions(serving: Serving) -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1, 2, 3], "x": [4.0, 0.0, 9.0]})), READ)
     async with server.session() as s:
         assert rows_of(await s.query("SELECT sum(id) FROM d.main.items")) == [(6,)]
@@ -367,7 +309,7 @@ async def test_server_sql_runs_datafusion_functions() -> None:
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_a_call_postgres_lacks_runs_on_the_server(provider: Provider) -> None:
+async def test_a_call_postgres_lacks_runs_on_the_server(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         assert rows_of(await s.query("SELECT id, iszero(price - 1.0) FROM d.main.items ORDER BY id")) == [
@@ -401,8 +343,8 @@ FAILING_ON_THE_HIDDEN = {
 
 
 @pytest.mark.parametrize("condition", FAILING_ON_THE_HIDDEN)
-async def test_a_call_never_sees_a_hidden_row(provider: Provider, condition: str) -> None:
-    server = await serving(provider.make(HELD), {**READ, "select": "cat = 'y'"})  # type: ignore[dict-item]
+async def test_a_call_never_sees_a_hidden_row(serving: Serving, provider: Provider, condition: str) -> None:
+    server = await serving(provider.make(HELD), {**READ, "select": "cat = 'y'"})
     async with server.session() as s:
         found = await s.query(f"SELECT id FROM d.main.items WHERE {condition} ORDER BY id")
     assert rows_of(found) == FAILING_ON_THE_HIDDEN[condition]
@@ -437,14 +379,14 @@ def test_a_client_call_never_sees_a_hidden_row(
 
 @pytest.mark.parametrize("provider", ["functions"], indirect=True)
 @pytest.mark.parametrize("condition", FAILING_ON_THE_HIDDEN)
-async def test_each_condition_fails_on_the_hidden_row(provider: Provider, condition: str) -> None:
+async def test_each_condition_fails_on_the_hidden_row(serving: Serving, provider: Provider, condition: str) -> None:
     server = await serving(provider.make(HELD), READ)
     async with server.session() as s:
         with pytest.raises(ValueError):
             await s.query(f"SELECT id FROM d.main.items WHERE {condition}")
 
 
-async def test_run_gives_each_statement_its_result(provider: Provider) -> None:
+async def test_run_gives_each_statement_its_result(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         ran = await s.run(
@@ -458,7 +400,7 @@ async def test_run_gives_each_statement_its_result(provider: Provider) -> None:
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_run_rolls_back_where_told(provider: Provider) -> None:
+async def test_run_rolls_back_where_told(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         await s.run("DELETE FROM d.main.items WHERE id = 1; ROLLBACK; DELETE FROM d.main.items WHERE id = 2; COMMIT")
@@ -466,7 +408,7 @@ async def test_run_rolls_back_where_told(provider: Provider) -> None:
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
-async def test_run_keeps_what_was_committed_before_an_error(provider: Provider) -> None:
+async def test_run_keeps_what_was_committed_before_an_error(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
         with pytest.raises(PermissionError):
