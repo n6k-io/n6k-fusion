@@ -101,6 +101,8 @@ async def test_excluded_client_is_told_nothing(provider: Provider, server: Serve
     provided = provider.make(ROWS)
     provided.set_grants(GRANTED)
     server.add("d", provided, include="$sub = 'hr'")
+    # ``make`` drops the table that ``d`` opens.
+    await server.wait_until_open()
     provided = provider.make(ROWS)
     provided.set_grants(GRANTED)
     server.add("open", provided)

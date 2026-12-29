@@ -8,6 +8,7 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
+use n6k_fusion_common::grants;
 use n6k_fusion_common::memory::{self, Exhausted, Reservation};
 use n6k_fusion_protocol::provider::{Context, Error, ErrorKind};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -93,12 +94,9 @@ impl Sql {
     pub fn new(text: String, params: Params, context: &Context) -> Result<Self, Error> {
         let value = |param: Param<Encoded>| match param {
             Param::Given(encoded) => Ok(Value::Encoded(encoded)),
-            Param::Named(name) => match n6k_fusion_common::grants::text_of(context, &name) {
+            Param::Named(name) => match grants::text_of(context, &name) {
                 Some(text) => Ok(Value::Text(text)),
-                None => {
-                    let needs = n6k_fusion_common::grants::needs(&name);
-                    Err(Error::new(ErrorKind::Permission, format!("a grant {needs}")))
-                }
+                None => Err(grants::unmet(&name)),
             },
         };
         let values = params.into_inner().into_iter().map(value).collect::<Result<_, _>>()?;

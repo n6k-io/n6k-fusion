@@ -4,7 +4,6 @@ mod sql;
 mod transaction;
 mod types;
 
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use arrow::datatypes::{Field, Schema};
@@ -16,11 +15,11 @@ use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::types::{Type, UNSUPPORTED_NAME};
 use n6k_fusion_protocol::plan::RELATIONS;
 use n6k_fusion_protocol::provider::{
-    self, Change, Commits, Context, Error, ErrorKind, GrantSpec, Problems, Provider, Rows, RpcSignature, Supported,
-    Supports, Table, Unbound, Unservable, VerbSpec, Written,
+    self, Change, Commits, Context, Error, GrantSpec, Problems, Provider, Rows, RpcSignature, Supported, Supports,
+    Table, Unbound, Unservable, Written,
 };
 use n6k_fusion_protocol::substrait::proto::Plan;
-use n6k_fusion_sql::{Dialect, Filter, Granted, Granting, Grants, Param, ROW, quoted};
+use n6k_fusion_sql::{Dialect, Granting, Grants, Param, Tried, ensure_bound, fit, trials};
 
 use crate::sql::{My, Params};
 use crate::transaction::{Transaction, my_error, stream};
@@ -60,7 +59,7 @@ fn values(params: Params, context: &Context) -> Result<Vec<Value>, Error> {
                 Some(rmpv::Value::String(text)) => text.as_str().map(|text| Value::Bytes(text.as_bytes().to_vec())),
                 _ => None,
             };
-            value.ok_or_else(|| Error::new(ErrorKind::Permission, format!("a grant {}", grants::needs(&name))))
+            value.ok_or_else(|| grants::unmet(&name))
         }
         Param::Given(never) => match never {},
     };
@@ -130,46 +129,22 @@ impl MySqlProvider {
     }
 
     /// Whether MySQL takes each filter of `specs` for a condition over each table it is of.
-    async fn tried(
-        &self,
-        specs: &[GrantSpec],
-    ) -> Result<HashMap<(String, String, String), Result<Filter, String>>, Error> {
-        let mut tried = HashMap::new();
-        let mut conn = None;
-        for GrantSpec { on, verbs } in specs {
-            let texts: Vec<&String> = verbs.iter().flat_map(|spec| [&spec.filter, &spec.check]).flatten().collect();
-            for table in &self.listed.tables {
-                if on.as_ref().is_some_and(|(schema, name)| (schema, name) != (&table.schema, &table.name)) {
-                    continue;
+    async fn tried(&self, specs: &[GrantSpec]) -> Result<Tried, Error> {
+        let (trials, mut tried) = trials::<My>(specs, &self.listed.tables);
+        if trials.is_empty() {
+            return Ok(tried);
+        }
+        let mut conn = self.pool.get_conn().await.map_err(my_error)?;
+        for trial in trials {
+            let said = match conn.prep(&trial.sql).await {
+                Ok(statement) => {
+                    conn.close(statement).await.map_err(my_error)?;
+                    Ok(())
                 }
-                for text in &texts {
-                    let key = (table.schema.clone(), table.name.clone(), (*text).clone());
-                    if tried.contains_key(&key) {
-                        continue;
-                    }
-                    let filter = match Filter::read::<My>(text) {
-                        Ok(filter) => {
-                            if conn.is_none() {
-                                conn = Some(self.pool.get_conn().await.map_err(my_error)?);
-                            }
-                            let conn = conn.as_mut().expect("just connected");
-                            let trial = filter.write::<My, std::convert::Infallible>(&mut Params::default());
-                            let (schema, name) = (quoted(&table.schema), quoted(&table.name));
-                            let trial = format!("SELECT 1 FROM {schema}.{name} AS {ROW} WHERE {trial}");
-                            match conn.prep(trial).await {
-                                Ok(statement) => {
-                                    conn.close(statement).await.map_err(my_error)?;
-                                    Ok(filter)
-                                }
-                                Err(error @ mysql_async::Error::Server(_)) => Err(my_error(error).message),
-                                Err(error) => return Err(my_error(error)),
-                            }
-                        }
-                        Err(why) => Err(why),
-                    };
-                    tried.insert(key, filter);
-                }
-            }
+                Err(error @ mysql_async::Error::Server(_)) => Err(my_error(error).message),
+                Err(error) => return Err(my_error(error)),
+            };
+            trial.end(said, &mut tried);
         }
         Ok(tried)
     }
@@ -218,18 +193,7 @@ impl Provider for MySqlProvider {
     async fn set_grants(&self, specs: Vec<GrantSpec>) -> Result<Problems, Error> {
         let before = self.tables();
         let tried = self.tried(&specs).await?;
-        let reads = |table: &Table, spec: &VerbSpec| {
-            let read = |text: &Option<String>| {
-                let Some(text) = text else { return Ok(None) };
-                match tried.get(&(table.schema.clone(), table.name.clone(), text.clone())) {
-                    Some(Ok(filter)) => Ok(Some(filter.clone())),
-                    Some(Err(why)) => Err(format!("filter {text:?}: {why}")),
-                    None => Err(format!("filter {text:?}: it was not tried")),
-                }
-            };
-            Ok(Granted { filter: read(&spec.filter)?, check: read(&spec.check)? })
-        };
-        let (grants, problems) = grants::Grants::new(&self.listed.tables, &[], &[], specs, &before, reads);
+        let (grants, problems) = fit(&self.listed.tables, &[], specs, &before, &tried);
         *self.given.write().expect("grants lock poisoned") = Arc::new(grants);
         Ok(problems)
     }
@@ -255,16 +219,7 @@ impl Provider for MySqlProvider {
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
-        self.grants().each(|of, granted: &Granted| {
-            let names = [&granted.filter, &granted.check].into_iter().flatten().flat_map(Filter::names);
-            for name in names {
-                if grants::text_of(context, name).is_none() {
-                    let told = format!("{of} {}", grants::needs(name));
-                    return Err(Unbound { told, logged: format!("{of} {}", grants::lacks(name)) });
-                }
-            }
-            Ok(())
-        })?;
+        ensure_bound(&self.grants(), context)?;
         Ok(Some(Arc::new(self.with(Arc::clone(&self.listed), Arc::new(context.clone())))))
     }
 

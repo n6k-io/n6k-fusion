@@ -1,7 +1,6 @@
 //! One catalog of a DuckDB database: DuckDB runs what is read of it, and what is written, in a transaction of its own
 //! for each client's.
 
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use arrow::datatypes::{Field, Schema};
@@ -12,10 +11,10 @@ use n6k_fusion_common::types::{Type, UNSUPPORTED_NAME};
 use n6k_fusion_protocol::plan::RELATIONS;
 use n6k_fusion_protocol::provider::{
     self, Change, Commits, Context, Error, ErrorKind, GrantSpec, Problems, Provider, ROW_ID, Rows, RpcSignature,
-    Supported, Supports, Table, Unbound, Unservable, VerbSpec, Written,
+    Supported, Supports, Table, Unbound, Unservable, Written,
 };
 use n6k_fusion_protocol::substrait::proto::Plan;
-use n6k_fusion_sql::{Filter, Granted, Granting, Grants, Param, ROW, quoted};
+use n6k_fusion_sql::{Granting, Grants, Param, Tried, ensure_bound, fit, trials};
 
 use crate::DuckDb;
 use crate::sql::{Duck, Params};
@@ -53,7 +52,7 @@ pub fn values(params: Params, context: &Context) -> Result<Vec<duckdb::types::Va
                 Some(rmpv::Value::String(text)) => text.as_str().map(|text| Value::Text(text.to_owned())),
                 _ => None,
             };
-            value.ok_or_else(|| Error::new(ErrorKind::Permission, format!("a grant {}", grants::needs(&name))))
+            value.ok_or_else(|| grants::unmet(&name))
         }
         Param::Given(never) => match never {},
     };
@@ -110,35 +109,21 @@ impl DuckDbProvider {
     }
 
     /// Whether DuckDB takes each filter of `specs` for a condition over each table it is of.
-    async fn tried(
-        &self,
-        specs: &[GrantSpec],
-    ) -> Result<HashMap<(String, String, String), Result<Filter, String>>, Error> {
-        let mut asked = Vec::new();
-        for GrantSpec { on, verbs } in specs {
-            let texts: Vec<&String> = verbs.iter().flat_map(|spec| [&spec.filter, &spec.check]).flatten().collect();
-            for table in &self.tables {
-                if on.as_ref().is_some_and(|(schema, name)| (schema, name) != (&table.schema, &table.name)) {
-                    continue;
-                }
-                asked.extend(texts.iter().map(|text| (table.schema.clone(), table.name.clone(), (*text).clone())));
-            }
+    async fn tried(&self, specs: &[GrantSpec]) -> Result<Tried, Error> {
+        let (trials, mut tried) = trials::<Duck>(specs, &self.tables);
+        if trials.is_empty() {
+            return Ok(tried);
         }
         let (db, catalog) = (Arc::clone(&self.db), self.catalog.clone());
-        let tried = tokio::task::spawn_blocking(move || {
+        let done = tokio::task::spawn_blocking(move || {
             let connection = db.connection_in(&catalog).map_err(|why| Error::new(ErrorKind::Other, why))?;
-            let mut tried = HashMap::new();
-            for (schema, name, text) in asked {
-                let filter = Filter::read::<Duck>(&text).and_then(|filter| {
-                    let trial = filter.write::<Duck, std::convert::Infallible>(&mut Params::default());
-                    let trial = format!("SELECT 1 FROM {}.{} AS {ROW} WHERE {trial}", quoted(&schema), quoted(&name));
-                    connection.prepare(&trial).map(|_| filter).map_err(|e| duck_error(e).message)
-                });
-                tried.insert((schema, name, text), filter);
+            for trial in trials {
+                let said = connection.prepare(&trial.sql).map(drop).map_err(|e| duck_error(e).message);
+                trial.end(said, &mut tried);
             }
-            Ok::<_, Error>(tried)
+            Ok(tried)
         });
-        tried.await.map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
+        done.await.map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
     }
 }
 
@@ -155,18 +140,7 @@ impl Provider for DuckDbProvider {
     async fn set_grants(&self, specs: Vec<GrantSpec>) -> Result<Problems, Error> {
         let before = self.tables();
         let tried = self.tried(&specs).await?;
-        let reads = |table: &Table, spec: &VerbSpec| {
-            let read = |text: &Option<String>| {
-                let Some(text) = text else { return Ok(None) };
-                match tried.get(&(table.schema.clone(), table.name.clone(), text.clone())) {
-                    Some(Ok(filter)) => Ok(Some(filter.clone())),
-                    Some(Err(why)) => Err(format!("filter {text:?}: {why}")),
-                    None => Err(format!("filter {text:?}: it was not tried")),
-                }
-            };
-            Ok(Granted { filter: read(&spec.filter)?, check: read(&spec.check)? })
-        };
-        let (grants, problems) = grants::Grants::new(&self.tables, &[], &[], specs, &before, reads);
+        let (grants, problems) = fit(&self.tables, &[], specs, &before, &tried);
         *self.given.write().expect("grants lock poisoned") = Given { grants: Arc::new(grants) };
         Ok(problems)
     }
@@ -189,16 +163,7 @@ impl Provider for DuckDbProvider {
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
-        self.grants().each(|of, granted: &Granted| {
-            let names = [&granted.filter, &granted.check].into_iter().flatten().flat_map(Filter::names);
-            for name in names {
-                if grants::text_of(context, name).is_none() {
-                    let told = format!("{of} {}", grants::needs(name));
-                    return Err(Unbound { told, logged: format!("{of} {}", grants::lacks(name)) });
-                }
-            }
-            Ok(())
-        })?;
+        ensure_bound(&self.grants(), context)?;
         Ok(Some(Arc::new(Self {
             db: Arc::clone(&self.db),
             catalog: self.catalog.clone(),

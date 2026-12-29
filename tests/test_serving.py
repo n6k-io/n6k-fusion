@@ -207,6 +207,8 @@ def test_servers_with_providers_of_their_own_grants_see_their_own_rows(
 ) -> None:
     one, two = Server(), Server()
     one.add("d", granted(provider.make(ROWS), {"main.items": {"select": "id = 1"}}))
+    # ``make`` drops the table that ``one`` opens.
+    wait_until_open(one)
     two.add("d", granted(provider.make(ROWS), {"main.items": {"select": "id = 2"}}))
     assert [ids(connect(hosts(server), "ann/1")) for server in (one, two)] == [[1], [2]]
 

@@ -8,7 +8,7 @@ use n6k_fusion_common::types::{Columns, Float, Int, Type};
 use n6k_fusion_protocol::provider::Error;
 use n6k_fusion_sql::signatures::Signatures;
 use n6k_fusion_sql::sqlparser::dialect::{Dialect as Words, PostgreSqlDialect};
-use n6k_fusion_sql::{Called, Dialect, ROW, Served, quoted, unsupported};
+use n6k_fusion_sql::{Called, Dialect, Served, quoted, unsupported};
 
 use crate::types::{self, Column as PgColumn, Encoded};
 
@@ -242,11 +242,6 @@ fn exact_double(row: &str, column: &str) -> String {
 }
 
 /// What Postgres is asked to prepare, to say whether `filter` is a condition over the rows of a table.
-pub fn trial(schema: &str, table: &str, filter: &n6k_fusion_sql::Filter) -> String {
-    let filter = filter.write::<Postgres, Encoded>(&mut Params::default());
-    format!("SELECT 1 FROM {}.{} AS {ROW} WHERE {filter}", quoted(schema), quoted(table))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
