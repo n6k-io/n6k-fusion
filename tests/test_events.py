@@ -8,8 +8,7 @@ from datetime import UTC, datetime, timedelta
 import duckdb
 import n6k_fusion
 import pytest
-from conftest import Web
-from helpers import connect, run_within
+from helpers import Web, connect, run_within
 from n6k_fusion import Event, Server
 from providers import PROVIDERS, Grants, Row
 

@@ -8,8 +8,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from conftest import Web
-from helpers import run_within
+from helpers import Web, run_within
 from n6k_fusion import PythonDatabase, Server
 from providers import Provider, Row
 from starlette.websockets import WebSocket

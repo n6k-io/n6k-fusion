@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from helpers import EVERYTHING, PG, PG_DATABASE, add_postgres, connect, run_within
-from n6k_fusion import CustomProvider, PythonDatabase, Server, _core
+from n6k_fusion import CustomProvider, PythonDatabase, Server
 from n6k_fusion.grants import Grants
 
 DOCS = pa.table(
@@ -99,4 +99,4 @@ def test_context_outside_a_callback_is_an_error() -> None:
 @pytest.mark.parametrize("value", [2**63, Decimal(1)], ids=["large", "decimal"])
 def test_context_value_that_does_not_fit(value: object) -> None:
     with pytest.raises(ValueError, match='context value "id"'):
-        _core.Connection(_core.Server(1 << 20, 1 << 20, None, False), {"id": value}, [], {})
+        Server().session({"id": value})

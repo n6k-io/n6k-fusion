@@ -8,11 +8,9 @@ from typing import Any
 import duckdb
 import pytest
 import websockets
-from conftest import Web
-from helpers import EVERYTHING, hello_frame, recv, run_within
+from helpers import EVERYTHING, Hosting, Web, hello_frame, recv, run_within
 from helpers import client as plain_client
 from n6k_fusion import CustomProvider, Event, PythonDatabase, Rows, Server, TextSession, context, session
-from test_authenticate import Hosting
 
 
 def attached(url: str, *catalogs: str) -> duckdb.DuckDBPyConnection:

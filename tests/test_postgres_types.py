@@ -6,8 +6,7 @@ from decimal import Decimal
 import duckdb
 import psycopg
 import pytest
-from conftest import Web
-from helpers import EVERYTHING, TYPES, PgAttach, Verbs, add_postgres, quote_identifier, rows, run_within
+from helpers import EVERYTHING, TYPES, PgAttach, Verbs, Web, add_postgres, quote_identifier, rows, run_within
 from n6k_fusion import N6kRemote, Server
 
 

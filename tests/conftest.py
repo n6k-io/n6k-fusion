@@ -1,9 +1,6 @@
 import gc
-import itertools
 import os
 import re
-import time
-from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -19,15 +16,17 @@ from helpers import (
     TABLES,
     TASKS,
     TYPES,
+    Hosted,
     PgAttach,
     Verbs,
+    Web,
     add_postgres,
     quote_identifier,
 )
 from n6k_fusion import PythonDatabase, Server
+from n6k_remotes import DATA, Kept, OfDuckDB
 from providers import PROVIDERS, Provider
 from starlette.routing import WebSocketRoute
-from starlette.websockets import WebSocket
 
 os.environ.setdefault(
     "N6K_EXTENSION_DIR",
@@ -41,10 +40,11 @@ def database() -> PythonDatabase:
 
 
 @pytest.fixture(autouse=True)
-def collect_servers_after_postgres_test(request: pytest.FixtureRequest) -> Iterator[None]:
-    """A server keeps its Postgres connections until collected; the tests together would use them all."""
+def collect_servers_after_test(request: pytest.FixtureRequest) -> Iterator[None]:
+    """A server keeps its connections to Postgres, or to a remote, until collected; the tests together would use them
+    all."""
     yield
-    if "reset_postgres" in request.fixturenames:
+    if not {"reset_postgres", "remote_hosts", "duckdb_server"}.isdisjoint(request.fixturenames):
         gc.collect()
 
 
@@ -54,49 +54,6 @@ def server(database: PythonDatabase) -> Server:
     server = Server()
     server.add("db", database)
     return server
-
-
-class Web:
-    """One web server for every test's `Server`, each under a path of its own."""
-
-    def __init__(self) -> None:
-        self.servers: dict[int, Server | Hosted] = {}
-        self.numbers = itertools.count(1)
-        self.port = helpers.free_port()
-        self.clients: Counter[int] = Counter()
-
-    async def handle(self, websocket: WebSocket, **given: Any) -> None:
-        n = websocket.path_params["n"]
-        self.clients[n] += 1
-        try:
-            await self.servers[n].handle(websocket, **given)
-        finally:
-            self.clients[n] -= 1
-
-    def wait_until_clients_left(self, url: str) -> None:
-        n = int(url.rpartition("/")[2])
-        deadline = time.monotonic() + 5
-        while self.clients[n]:
-            assert time.monotonic() < deadline, "the server still serves a client that has left"
-            time.sleep(0.01)
-
-    async def plain(self, websocket: WebSocket) -> None:
-        await self.handle(websocket)
-
-    async def authenticated(self, websocket: WebSocket) -> None:
-        params = websocket.path_params
-        await self.handle(websocket, context={"sub": params["sub"], "tenant": int(params["tenant"])})
-
-
-class Hosted:
-    """A server whose host calls ``handle`` with ``options``."""
-
-    def __init__(self, server: Server, **options: Any) -> None:
-        self.server = server
-        self.options = options
-
-    async def handle(self, websocket: WebSocket, **given: Any) -> None:
-        await self.server.handle(websocket, **self.options, **given)
 
 
 @pytest.fixture
@@ -258,3 +215,50 @@ def provider(request: pytest.FixtureRequest) -> Provider:
     if "postgres" in request.param:
         request.getfixturevalue("reset_postgres")
     return PROVIDERS[request.param]()
+
+
+@pytest.fixture(scope="module")
+def duckdb_server() -> Iterator[OfDuckDB]:
+    remote = OfDuckDB()
+    yield remote
+    remote.stop()
+
+
+@pytest.fixture
+def of_duckdb(duckdb_server: OfDuckDB) -> OfDuckDB:
+    duckdb_server.reset()
+    return duckdb_server
+
+
+@pytest.fixture
+def remote_hosts(web: Web) -> Iterator[Callable[[Server], str]]:
+    numbers: list[int] = []
+
+    def serve(server: Server) -> str:
+        numbers.append(next(web.numbers))
+        web.servers[numbers[-1]] = server
+        return f"n6k://127.0.0.1:{web.port}/{numbers[-1]}"
+
+    yield serve
+    for number in numbers:
+        web.servers.pop(number, None)
+
+
+@pytest.fixture(params=["fusion", pytest.param("duckdb", marks=pytest.mark.integration)])
+def url(request: pytest.FixtureRequest, remote_hosts: Callable[[Server], str]) -> str:
+    if request.param == "duckdb":
+        remote: OfDuckDB = request.getfixturevalue("of_duckdb")
+        return remote.serve()
+    server = Server()
+    server.add("src", Kept().functions)
+    return remote_hosts(server)
+
+
+@pytest.fixture
+def local() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect()
+    con.execute("ATTACH ':memory:' AS d")
+    for name, rows in DATA.items():
+        con.register("given", rows)
+        con.execute(f"CREATE TABLE d.{name} AS FROM given")
+    return con

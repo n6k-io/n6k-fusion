@@ -11,9 +11,8 @@ import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from conftest import Web
+from helpers import Web, connect, hello, recv, run_within
 from helpers import client as plain_client
-from helpers import connect, hello, recv, run_within
 from n6k_fusion import Event, N6kRemote, PythonDatabase, Server, context
 from n6k_protocol import pack_frame
 

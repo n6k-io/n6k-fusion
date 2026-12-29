@@ -1,10 +1,8 @@
 import duckdb
 import pyarrow as pa
 import pytest
-from conftest import Web
-from helpers import ITEMS, assert_eventually_equals, run_within
+from helpers import ITEMS, Recorder, Web, assert_eventually_equals, run_within
 from n6k_fusion import Event, PythonDatabase, Rows, Server
-from test_writes import Recorder
 
 
 @pytest.fixture

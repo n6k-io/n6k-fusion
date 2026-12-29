@@ -11,9 +11,8 @@ import n6k_fusion
 import numpy as np
 import pyarrow as pa
 import pytest
-from conftest import Web
+from helpers import Web, run_within
 from helpers import client as plain_client
-from helpers import run_within
 from n6k_fusion import PythonDatabase, Rows, Server
 
 Ids = dict[str, list[int]]

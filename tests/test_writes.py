@@ -1,19 +1,7 @@
-from typing import Any
-
 import duckdb
-import pyarrow as pa
 import pytest
-from helpers import ITEMS, run_within
+from helpers import ITEMS, Recorder, run_within
 from n6k_fusion import PythonDatabase, Rows
-
-
-class Recorder:
-    def __init__(self) -> None:
-        self.calls: list[list[dict[str, Any]]] = []
-
-    def __call__(self, rows: Rows) -> None:
-        assert pa.table(rows).schema.equals(ITEMS), rows
-        self.calls.append(rows.to_pylist())
 
 
 @pytest.fixture
