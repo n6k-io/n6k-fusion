@@ -10,7 +10,6 @@ arrow.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 n6k-fusion-common.workspace = true
-n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
 n6k-fusion-protocol.workspace = true
 n6k-fusion-scan.workspace = true
