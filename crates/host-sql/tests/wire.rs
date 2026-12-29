@@ -604,7 +604,6 @@ fn a_row_of_defaults_is_inserted() {
 async fn survives(sql: &str) {
     let served = serving([("db", holding(&three()))]);
     let mut client = joined(&served, &["db"]).await;
-    client.with_patience(60);
     ask(&mut client, (1, 1), OP_QUERY, sql);
     let answered = answer(&mut client, (1, 1)).await;
     if let Err((_, message)) = answered {
@@ -671,7 +670,6 @@ fn long_sql_runs() {
         let memory = Arc::new(Memory::new(&three()));
         let served = serving([("db", granted(&memory, everything()).await)]);
         let mut client = joined(&served, &["db"]).await;
-        client.with_patience(60);
         for sql in [
             format!("SELECT 1{}", " + 1".repeat(100)),
             format!("SELECT id FROM items WHERE id = 1{}", " OR id = 2".repeat(100)),

@@ -15,7 +15,7 @@ use n6k_fusion_testing::client::{CONTROL, Client, Link, payload};
 use n6k_fusion_testing::memory::holding;
 use n6k_fusion_testing::plans::{all_of, captured};
 use n6k_fusion_testing::wrapped::Wrapped;
-use n6k_fusion_testing::{run, run_paused, serving_by};
+use n6k_fusion_testing::{HANGS, run, run_paused, serving_by};
 use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Receiver;
@@ -84,7 +84,7 @@ impl Host {
     /// How the next transaction to end did.
     async fn transaction(&mut self) -> (Option<&'static str>, Outcome) {
         loop {
-            let event = timeout(Duration::from_secs(5), self.events.recv()).await.expect("no event").unwrap();
+            let event = timeout(HANGS, self.events.recv()).await.expect("no event").unwrap();
             if event.kind == Kind::Transaction {
                 return (event.verb, event.outcome);
             }
@@ -96,7 +96,7 @@ impl Host {
         let link = client.link(1, Some("a"));
         client.run(link, &captured("update", &[])).await.unwrap();
         client.control(link, "COMMIT");
-        timeout(Duration::from_secs(5), self.commit.begun.notified()).await.expect("no commit");
+        timeout(HANGS, self.commit.begun.notified()).await.expect("no commit");
         link
     }
 }
@@ -279,7 +279,7 @@ fn commit_of_a_statement_alone_goes_on_when_its_link_is_cancelled() {
         let (mut host, mut client) = Host::start(None).await;
         let link = client.link(1, None);
         client.control(link, &format!("PLAN\n1\n1\n0\n{}", captured("update", &[])));
-        timeout(Duration::from_secs(5), host.commit.begun.notified()).await.expect("no commit");
+        timeout(HANGS, host.commit.begun.notified()).await.expect("no commit");
         client.on(FT_LINK_CANCEL, link, Vec::new());
         host.commit.may_end.notify_one();
         client.reply(link).await.unwrap();

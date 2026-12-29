@@ -84,9 +84,9 @@ def test_insert_over_the_limit_saves_nothing(
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
     sql = "INSERT INTO db.main.t SELECT i, repeat('n', 1000) FROM range({}) t(i)"
     with pytest.raises(duckdb.Error, match="16 MB"):
-        run_within(client, sql.format(64_000), 60)
+        run_within(client, sql.format(64_000))
     assert saved == []
-    assert run_within(client, sql.format(4_000), 60) == [(4_000,)]
+    assert run_within(client, sql.format(4_000)) == [(4_000,)]
     assert [len(rows) for rows in saved] == [4_000]
 
 

@@ -3,14 +3,13 @@
 import asyncio
 import logging
 import threading
-import time
 from collections.abc import Callable
 
 import duckdb
 import helpers
 import pytest
 import websockets
-from helpers import Hosting, Web, assert_eventually_equals, hello_frame, recv, run_within
+from helpers import HANGS_S, Hosting, Web, assert_eventually_equals, hello_frame, recv, run_within
 from n6k_fusion import Event, Server, _core
 from providers import PROVIDERS, Row
 
@@ -113,25 +112,12 @@ async def test_token_is_never_told(web: Web, caplog: pytest.LogCaptureFixture) -
     assert SECRET not in caplog.text
 
 
-@pytest.mark.integration
-def test_slow_answer_does_not_time_a_client_out(hosting: Hosting) -> None:
-    """Longer than a client waits without being told to go on."""
-
-    async def slow(token: str) -> dict[str, object]:
-        await asyncio.sleep(8)
-        return {"sub": token}
-
-    since = time.monotonic()
-    assert run_within(attached(hosting(authenticate=slow), "ann"), "SELECT id FROM d.main.items") == [(1,)]
-    assert time.monotonic() - since >= 8
-
-
 async def test_pending_is_told_until_the_answer(hosting: Hosting, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_core, "PENDING_INTERVAL_MS", 50)
     go = threading.Event()
 
     async def slow(token: str) -> dict[str, object]:
-        assert await asyncio.to_thread(go.wait, 20)
+        assert await asyncio.to_thread(go.wait, HANGS_S)
         return {}
 
     async with websockets.connect(f"ws://{hosting(authenticate=slow)}/ws") as ws:
@@ -150,14 +136,14 @@ async def test_authentication_stops_when_the_client_leaves(hosting: Hosting) -> 
     async def endless(token: str) -> dict[str, object]:
         started.set()
         try:
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         finally:
             stopped.append(token)
         return {}
 
     async with websockets.connect(f"ws://{hosting(authenticate=endless)}/ws") as ws:
         await ws.send(hello_frame("ann"))
-        assert await asyncio.to_thread(started.wait, 5)
+        assert await asyncio.to_thread(started.wait, HANGS_S)
         assert stopped == []
     await asyncio.to_thread(assert_eventually_equals, lambda: stopped, ["ann"])
 

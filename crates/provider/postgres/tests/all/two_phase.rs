@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_testing::client::{Client, ipc};
 use n6k_fusion_testing::memory::{batch, row};
 use n6k_fusion_testing::plans::captured;
-use n6k_fusion_testing::{run, serving};
+use n6k_fusion_testing::{HANGS, run, serving};
 
 use crate::upstream::{connect, open};
 
@@ -51,12 +51,11 @@ impl Temporary {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut attempts = 0;
+        let since = Instant::now();
         let admin = loop {
             match connect("postgres", port).await {
                 Ok(admin) => break admin,
-                Err(e) if attempts == 200 => panic!("the temporary Postgres did not start: {e}"),
-                Err(_) => attempts += 1,
+                Err(e) => assert!(since.elapsed() < HANGS, "the temporary Postgres did not start: {e}"),
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };

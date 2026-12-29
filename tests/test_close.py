@@ -12,6 +12,7 @@ import pytest
 import websockets
 from helpers import (
     EVERYTHING,
+    HANGS_S,
     PG,
     Web,
     add_postgres,
@@ -22,6 +23,7 @@ from helpers import (
     recv,
     run_within,
     settles,
+    wait_until,
 )
 from n6k_fusion import N6kRemote, Postgres, PythonDatabase, Rows, Server
 from starlette.websockets import WebSocket
@@ -93,7 +95,7 @@ async def test_client_on_the_loop_that_closes(is_greeted: bool) -> None:
     handling = asyncio.create_task(server.handle(WebSocket({"type": "websocket"}, receive, send)))
     await waits.wait()
     await server.close()
-    await asyncio.wait_for(handling, 5)
+    await asyncio.wait_for(handling, HANGS_S)
     assert (sent[-1]["type"], sent[-1]["code"]) == ("websocket.close", 1001)
 
 
@@ -131,7 +133,7 @@ def test_commit_under_way_is_saved(server: Server, host: str) -> None:
 
     def insert(rows: Rows) -> None:
         begun.set()
-        assert go.wait(20)
+        assert go.wait(HANGS_S)
         saved.set()
 
     server.add("d", items(on_insert=insert))
@@ -145,11 +147,11 @@ def test_commit_under_way_is_saved(server: Server, host: str) -> None:
 
     writing = threading.Thread(target=write)
     writing.start()
-    assert begun.wait(10)
+    assert begun.wait(HANGS_S)
     asyncio.run(server.close())
     go.set()
-    assert saved.wait(10)
-    writing.join(10)
+    assert saved.wait(HANGS_S)
+    writing.join(timeout=HANGS_S)
     assert not writing.is_alive()
 
 
@@ -177,12 +179,11 @@ async def test_statement_of_a_host_session_is_stopped(admin: psycopg.Connection,
     admin.execute("UPDATE public.users SET tenant = 5")
     session = server.session()
     waiting = asyncio.create_task(session.execute("UPDATE d.public.users SET tenant = 6"))
-    async with asyncio.timeout(10):
-        while admin.execute("SELECT count(*) FROM pg_locks WHERE NOT granted").fetchone() == (0,):
-            await asyncio.sleep(0.02)
-        await server.close()
-        with pytest.raises(RuntimeError, match=CLOSED):
-            await waiting
+    waits = "SELECT count(*) > 0 FROM pg_locks WHERE NOT granted"
+    await asyncio.to_thread(assert_eventually_equals, lambda: admin.execute(waits).fetchone(), (True,))
+    await server.close()
+    with pytest.raises(RuntimeError, match=CLOSED):
+        await waiting
     admin.execute("COMMIT")
     assert settles(admin)
     assert admin.execute("SELECT DISTINCT tenant FROM public.users").fetchall() == [(5,)]
@@ -235,14 +236,14 @@ async def test_closed_while_it_opens(server: Server) -> None:
 
     def slow() -> dict[str, list[int]]:
         started.set()
-        assert go.wait(20)
+        assert go.wait(HANGS_S)
         return {"id": [1]}
 
     database = PythonDatabase()
     database.table("items", slow)
     server.add("d", database)
-    assert await asyncio.to_thread(started.wait, 5)
-    await asyncio.wait_for(server.close(), 5)
+    assert await asyncio.to_thread(started.wait, HANGS_S)
+    await asyncio.wait_for(server.close(), HANGS_S)
     go.set()
     await asyncio.to_thread(database.set_grants, EVERYTHING)
     assert database._backend.provided.database() is None
@@ -255,9 +256,7 @@ async def test_each_removal_is_told_once() -> None:
     await server.wait_until_open()
     await server.close()
     await server.close()
-    async with asyncio.timeout(5):
-        while len(told) < 2:
-            await asyncio.sleep(0.01)
+    await asyncio.to_thread(wait_until, lambda: len(told) == 2)
     assert told == [("opened", "d"), ("removed", "d")]
 
 
@@ -314,10 +313,8 @@ async def test_closed_remote_is_not_tried_again(
     server.add("d", remote.provider("src", grants=EVERYTHING))
     await server.wait_until_open()
     far.remove("src")
-    async with asyncio.timeout(5):
-        while not (retrying := [t for t in threading.enumerate() if t.name == "n6k-retry"]):
-            await asyncio.sleep(0.01)
+    retrying = await asyncio.to_thread(wait_until, lambda: [t for t in threading.enumerate() if t.name == "n6k-retry"])
     remote.close()
     for thread in retrying:
-        await asyncio.to_thread(thread.join, 5)
+        await asyncio.to_thread(thread.join, HANGS_S)
         assert not thread.is_alive()

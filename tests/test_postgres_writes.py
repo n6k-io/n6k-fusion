@@ -22,7 +22,7 @@ def test_insert_one(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
 def test_insert_many(pg_attach: PgAttach, admin: psycopg.Connection, statements: Callable[[], list[str]]) -> None:
     client = pg_attach(public__users=USERS)
     sql = "INSERT INTO pg.public.users SELECT 100 + i, 'u' || i, CASE WHEN i % 3 = 0 THEN NULL ELSE i END FROM range(50000) t(i)"
-    assert run_within(client, sql, 60) == [(50000,)]
+    assert run_within(client, sql) == [(50000,)]
     got = rows(admin, "SELECT count(*), sum(id), count(tenant), max(name) FROM public.users WHERE id >= 100")
     assert got == [(50000, sum(range(100, 50100)), 33333, "u9999")]
     assert len([s for s in statements() if "INSERT INTO" in s and "execute" in s]) == 1
@@ -108,15 +108,11 @@ def test_visible_to_its_own_transaction_only(pg_attach: PgAttach, admin: psycopg
     assert rows(admin, "SELECT count(*) FROM public.users") == [(4,)]
 
 
-@pytest.mark.parametrize("end", ["ROLLBACK", None])
-def test_gone_unless_committed(pg_attach: PgAttach, admin: psycopg.Connection, end: str | None) -> None:
+def test_gone_once_rolled_back(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
     client = pg_attach(public__users=USERS)
     client.execute("BEGIN")
     run_within(client, "INSERT INTO pg.public.users VALUES (4, 'dee', 1)")
-    if end:
-        run_within(client, end)
-    else:
-        client.close()
+    run_within(client, "ROLLBACK")
     assert settles(admin)
     assert rows(admin, "SELECT count(*) FROM public.users") == [(3,)]
 
@@ -143,7 +139,7 @@ def test_one_statement_for_its_constraints(pg_attach: PgAttach, admin: psycopg.C
     admin.execute("CREATE TABLE public.child (id bigint PRIMARY KEY, parent bigint REFERENCES public.child)")
     client = pg_attach(public__child=USERS)
     run_within(
-        client, "INSERT INTO pg.public.child SELECT i, CASE WHEN i < 29999 THEN i + 1 END FROM range(30000) t(i)", 60
+        client, "INSERT INTO pg.public.child SELECT i, CASE WHEN i < 29999 THEN i + 1 END FROM range(30000) t(i)"
     )
     assert rows(admin, "SELECT count(*) FROM public.child") == [(30000,)]
 

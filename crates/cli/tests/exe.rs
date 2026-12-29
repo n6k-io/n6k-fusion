@@ -21,7 +21,7 @@ use n6k_fusion_provider_n6k::{N6kProvider, Remote, WebSocket};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{batch, everything, row, rows};
 use n6k_fusion_testing::plans::all_of;
-use n6k_fusion_testing::{run, serving};
+use n6k_fusion_testing::{HANGS, run, serving};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -33,7 +33,6 @@ const FILES: &str = "catalogs: { lake: { files: { items: items.parquet, hidden: 
 const ALL: &str = "catalogs: { lake: { tables: { items: { select: true } } } }";
 const MISDOCUMENTED: &str =
     "catalogs: { lake: { tables: { items: { select: true, columns: { id: key, nmae: who } } } } }";
-const SOON: Duration = Duration::from_secs(15);
 
 /// Where the exe finds what it serves: three rows, the first two of the category `x`.
 struct Folder(TempDir);
@@ -89,7 +88,7 @@ impl Folder {
     /// Of one that ends by itself: whether it was fine, and what it said.
     fn ended(&self, flags: &[&str]) -> (bool, String) {
         let mut child = self.command(flags).args(["--addr", "127.0.0.1:0"]).spawn().unwrap();
-        let until = Instant::now() + SOON;
+        let until = Instant::now() + HANGS;
         while child.try_wait().unwrap().is_none() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -123,7 +122,7 @@ impl Drop for Exe {
 
 impl Exe {
     fn says(&mut self, what: &str) -> String {
-        let until = Instant::now() + SOON;
+        let until = Instant::now() + HANGS;
         loop {
             let left = until.saturating_duration_since(Instant::now());
             let line = self
@@ -186,7 +185,7 @@ async fn heard(socket: &mut Raw) -> frame::Header {
 
 async fn next(socket: &mut Raw) -> Message {
     loop {
-        let message = tokio::time::timeout(SOON, socket.next()).await.unwrap().unwrap().unwrap();
+        let message = tokio::time::timeout(HANGS, socket.next()).await.unwrap().unwrap().unwrap();
         if !message.is_ping() {
             return message;
         }
@@ -254,7 +253,7 @@ fn upstream_that_is_down_or_refuses() {
         upstream.write("perms.yml", "catalogs: { pond: { tables: { items: { select: true } } } }");
         first = upstream.start_at(&at, &["--no-auth"]);
         let expected = "\"up\" is unavailable: its remote n6k server says: this server has no database named lake";
-        let until = Instant::now() + SOON;
+        let until = Instant::now() + HANGS;
         loop {
             let error = client.alone(1, &items).await.unwrap_err();
             if error.contains(expected) {
@@ -340,7 +339,7 @@ fn stops_when_told_to() {
         }
         drop(socket);
     });
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + HANGS;
     while exe.child.try_wait().unwrap().is_none() {
         assert!(Instant::now() < until, "it goes on");
         std::thread::sleep(Duration::from_millis(20));

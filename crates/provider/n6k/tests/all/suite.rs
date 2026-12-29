@@ -8,7 +8,7 @@ use n6k_fusion_scan::Scanned;
 use n6k_fusion_testing::memory::{Memory, Row, everything, granted, row};
 use n6k_fusion_testing::plans::{Functions, WIDTH, field, literal, table};
 use n6k_fusion_testing::suite::{Makes, plan, read};
-use n6k_fusion_testing::{provider_suite, run, serving};
+use n6k_fusion_testing::{HANGS, provider_suite, run, serving};
 use serde_json::json;
 
 use crate::remote::{open_to_all, opened};
@@ -151,7 +151,7 @@ fn rows_a_grant_here_shows_are_the_source_of_a_write_there() {
             more: false,
         };
         let mut transaction = catalog.begin(false).await.unwrap();
-        let written = tokio::time::timeout(std::time::Duration::from_secs(5), transaction.write(change)).await;
+        let written = tokio::time::timeout(HANGS, transaction.write(change)).await;
         assert!(matches!(
             written.expect("it does not wait on itself"),
             Ok(n6k_fusion_protocol::provider::Written::Count(1))
@@ -184,7 +184,7 @@ fn update_from_rows_a_grant_here_shows() {
         let change =
             Change { write, declared, source: Some(Source::Plan(Box::new(source))), continues: false, more: false };
         let mut transaction = catalog.begin(false).await.unwrap();
-        let written = tokio::time::timeout(std::time::Duration::from_secs(5), transaction.write(change)).await;
+        let written = tokio::time::timeout(HANGS, transaction.write(change)).await;
         let written = written.expect("it does not wait on itself");
         assert!(matches!(written, Ok(n6k_fusion_protocol::provider::Written::Count(1))), "{:?}", written.err());
         transaction.commit().await.unwrap();

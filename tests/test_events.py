@@ -1,14 +1,13 @@
 """`Server(on_event=...)`. What is told of each thing that ends is tested in Rust."""
 
 import asyncio
-import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 
 import duckdb
 import n6k_fusion
 import pytest
-from helpers import Web, connect, run_within
+from helpers import Cut, Web, connect, run_within, wait_until
 from n6k_fusion import Event, Server
 from providers import PROVIDERS, Grants, Row
 
@@ -36,15 +35,16 @@ def hosted(web: Web) -> Iterator[Callable[..., str]]:
 
 def wait_for_events(events: list[Event], kind: str, count: int = 1) -> list[Event]:
     """Those of ``kind``, once there are ``count``."""
-    deadline = time.monotonic() + 5
-    while len(found := [e for e in events if e.kind == kind]) < count:
-        assert time.monotonic() < deadline, events
-        time.sleep(0.01)
-    return found
+
+    def found() -> list[Event]:
+        return [e for e in events if e.kind == kind]
+
+    wait_until(lambda: len(found()) >= count, lambda: events)
+    return found()
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-def test_statement_is_told_of(hosted: Callable[..., str], is_async: bool) -> None:
+def test_statement_is_told_of(hosted: Callable[..., str], through: Callable[[str], Cut], is_async: bool) -> None:
     events: list[Event] = []
 
     async def later(event: Event) -> None:
@@ -52,15 +52,16 @@ def test_statement_is_told_of(hosted: Callable[..., str], is_async: bool) -> Non
         events.append(event)
 
     host = hosted(later if is_async else events.append, PROVIDERS["functions"]().make(ROWS), {"main.items": ALL})
-    client = connect(host, "ann/7")
+    cut = through(f"n6k://{host}")
+    client = connect(cut.url.removeprefix("n6k://"), "ann/7")
     before = datetime.now(UTC)
     run_within(client, "SELECT * FROM d.main.items")
     [event] = wait_for_events(events, "statement")
     assert event.context == {"sub": "ann", "tenant": 7}
     assert (event.catalog, event.verb, event.tables, event.rows) == ("d", "select", ["d.main.items"], 2)
     assert (event.outcome, event.error, event.dropped) == ("ok", None, 0)
-    assert before - timedelta(seconds=1) < event.started < datetime.now(UTC) and 0 < event.duration < 10
-    client.close()
+    assert before - timedelta(seconds=1) < event.started < datetime.now(UTC) and event.duration > 0
+    cut.leave()
     assert wait_for_events(events, "connection")[0].outcome == "ok"
 
 
@@ -94,7 +95,7 @@ def test_hook_that_raises_is_logged_and_called_again(
 
 def test_slow_hook_does_not_hold_up_a_client(hosted: Callable[..., str]) -> None:
     async def slow(_: Event) -> None:
-        await asyncio.sleep(30)
+        await asyncio.Event().wait()
 
     client = connect(hosted(slow, PROVIDERS["functions"]().make(ROWS), {"main.items": ALL}), "ann/7")
     for _ in range(5):

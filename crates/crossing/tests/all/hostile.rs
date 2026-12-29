@@ -411,7 +411,7 @@ fn frame_of_wide_rows_is_taken() {
             client.data(link, ROWS, i + 1 == pieces.len(), piece);
         }
         client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
-        client.with_patience(60).reply(link).await.unwrap();
+        client.reply(link).await.unwrap();
         client.end(link, "COMMIT").await.unwrap();
         assert_eq!(memory.stored().len(), 2048);
     });

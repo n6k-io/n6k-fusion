@@ -5,7 +5,7 @@ from typing import Any
 
 import duckdb
 import pytest
-from helpers import EVERYTHING, connect, run_within
+from helpers import EVERYTHING, assert_eventually_equals, connect, run_within
 from n6k_fusion import Event, N6kRemote, Server
 from n6k_fusion.grants import Grants
 from n6k_remotes import (
@@ -15,7 +15,6 @@ from n6k_remotes import (
     Kept,
     OfDuckDB,
     as_served,
-    assert_eventually_equals,
     nan_comparable,
 )
 

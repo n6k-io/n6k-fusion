@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from helpers import (
     EVERYTHING,
+    HANGS_S,
     PG,
     Web,
     assert_eventually_equals,
@@ -424,7 +425,7 @@ async def serve_until_a_send_raises(error: Exception) -> None:
     handling = asyncio.create_task(server.handle(WebSocket({"type": "websocket"}, receive, send)))
     await greeted.wait()
     server.add("db", granted(PythonDatabase(), READ))
-    await asyncio.wait_for(handling, 5)
+    await asyncio.wait_for(handling, HANGS_S)
 
 
 async def test_crash_while_sending_ends_the_client() -> None:

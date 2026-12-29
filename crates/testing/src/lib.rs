@@ -66,13 +66,28 @@ pub fn serving_by<const N: usize>(served: Served, databases: [(&str, Arc<dyn Pro
     Arc::new(served)
 }
 
-/// Soon, nothing is counted any more.
-pub async fn assert_memory_released(served: &Served) {
-    for _ in 0..200 {
-        if served.memory.used() == 0 {
-            return;
-        }
+/// Only what hangs takes this long. No test may pass or fail by how fast it runs.
+pub const HANGS: Duration = Duration::from_secs(120);
+
+/// For what the test has already caused: `while !is_so { waiting.on("why it is not").await }`.
+pub struct Waiting(tokio::time::Instant);
+
+impl Waiting {
+    pub fn begin() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+
+    /// `why` is what is wrong if it hangs.
+    pub async fn on(&self, why: &str) {
+        assert!(self.0.elapsed() < HANGS, "{why}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("{} bytes are still counted", served.memory.used());
+}
+
+/// Once nothing is counted any more.
+pub async fn assert_memory_released(served: &Served) {
+    let waiting = Waiting::begin();
+    while served.memory.used() > 0 {
+        waiting.on("bytes are still counted").await;
+    }
 }

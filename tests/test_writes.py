@@ -38,7 +38,7 @@ def test_insert_select(client: duckdb.DuckDBPyConnection, inserted: Recorder) ->
 def test_large_insert_respects_credits(client: duckdb.DuckDBPyConnection, inserted: Recorder) -> None:
     n = 50_000
     sql = f"INSERT INTO db.main.items SELECT range, 'n', 1.0, 'x' FROM range({n})"
-    assert run_within(client, sql, seconds=30) == [(n,)]
+    assert run_within(client, sql) == [(n,)]
     assert sorted(row["id"] for call in inserted.calls for row in call) == list(range(n))
     assert len(inserted.calls) == 1
 

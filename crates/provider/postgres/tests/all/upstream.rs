@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use n6k_fusion_common::grants::VERBS;
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_protocol::provider::{self, Commits, GrantSpec, Provider as _, Table};
 use n6k_fusion_provider_postgres::PostgresProvider;
+use n6k_fusion_testing::Waiting;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, everything};
 use n6k_fusion_testing::suite::Makes;
@@ -128,12 +128,23 @@ impl InPostgres {
         .await
     }
 
-    /// Every transaction ends, soon.
+    /// Once every transaction has ended.
     pub async fn settles(&self) {
-        let since = Instant::now();
+        let waiting = Waiting::begin();
         while self.count_open_transactions().await > 0 {
-            assert!(since.elapsed() < Duration::from_secs(5), "a transaction is left open");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            waiting.on("a transaction is left open").await;
+        }
+    }
+
+    /// Once a connection waits for a lock that another has.
+    pub async fn is_waited_for(&self) {
+        let waits =
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let waiting = Waiting::begin();
+        while self.count(waits).await == 0 {
+            waiting.on("nothing waits for a lock").await;
+            // Within a transaction it is not looked at again otherwise.
+            self.admin.batch_execute("SELECT pg_stat_clear_snapshot()").await.unwrap();
         }
     }
 }

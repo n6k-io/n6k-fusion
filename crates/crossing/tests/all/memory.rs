@@ -63,7 +63,7 @@ fn large() -> Arc<Served> {
 async fn is_refused(plan: &Json) {
     let served = large();
     let mut client = Client::new(&served, &["db"]).await;
-    let error = client.with_patience(60).alone(1, plan).await.map(drop).unwrap_err();
+    let error = client.alone(1, plan).await.map(drop).unwrap_err();
     assert!(error.contains("16 MB") || error.contains("out of memory"), "{error}");
     assert_memory_released(&served).await;
     client.still_answers().await;
@@ -75,7 +75,7 @@ fn read_larger_than_the_limit_is_served() {
     run(async {
         let served = large();
         let mut client = Client::new(&served, &["db"]).await;
-        let rows = client.with_patience(60).alone(1, &plans::all_of(ITEMS)).await.unwrap();
+        let rows = client.alone(1, &plans::all_of(ITEMS)).await.unwrap();
         assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), (BATCHES * ROWS) as usize);
         assert_memory_released(&served).await;
     });
@@ -151,7 +151,7 @@ fn rows_made_for_a_client_are_counted() {
         let held: Vec<Row> = (0..32 * ROWS).map(wide).collect();
         let served = serving_within(ServerMemory::new(1024 * MB, 16 * MB), [("db", open_to_all(Memory::new(&held)))]);
         let mut client = Client::new(&served, &["db"]).await;
-        let error = client.with_patience(60).alone(1, &plans::all_of(ITEMS)).await.unwrap_err();
+        let error = client.alone(1, &plans::all_of(ITEMS)).await.unwrap_err();
         assert!(error.contains("16 MB"), "{error}");
         assert_memory_released(&served).await;
     });
@@ -334,7 +334,7 @@ fn rows_held_for_a_write_to_their_own_provider_are_counted() {
         let link = client.link(1, None);
         let both = [plans::table(&["db", "main", "items"]), plans::table(&["other", "main", "items"])];
         let plan = plans::inserting(json!({ "set": { "inputs": both, "op": "SET_OP_UNION_ALL" } }));
-        let error = client.with_patience(60).run(link, &plan).await.unwrap_err();
+        let error = client.run(link, &plan).await.unwrap_err();
         assert!(error.contains("16 MB"), "{error}");
         assert_memory_released(&served).await;
     });

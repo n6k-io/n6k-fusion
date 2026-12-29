@@ -1,13 +1,21 @@
 """``sync``: changes to Postgres tables, without a restart or a new ATTACH."""
 
 import logging
-import time
 
 import duckdb
 import psycopg
 import pytest
 import websockets
-from helpers import add_postgres, connect, count_open_transactions, hello, recv, run_within, settles
+from helpers import (
+    add_postgres,
+    assert_eventually_equals,
+    connect,
+    count_open_transactions,
+    hello,
+    recv,
+    run_within,
+    settles,
+)
 from n6k_fusion import Postgres, Server
 from n6k_protocol import pack_frame
 
@@ -35,10 +43,7 @@ def wait_for_columns(
     client: duckdb.DuckDBPyConnection, expected: list[tuple[object, object]], table: str = "pg.public.users"
 ) -> None:
     """The client drops what it knew when the server's notice reaches it, just after `sync` returns."""
-    deadline = time.monotonic() + 5
-    while columns(client, table) != expected:
-        assert time.monotonic() < deadline, columns(client, table)
-        time.sleep(0.02)
+    assert_eventually_equals(lambda: columns(client, table), expected)
 
 
 USER_COLUMNS: list[tuple[object, object]] = [("id", "BIGINT"), ("name", "VARCHAR"), ("tenant", "BIGINT")]

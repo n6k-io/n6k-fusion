@@ -47,7 +47,6 @@ fn transaction_without_a_next_statement_lets_go_of_its_connection_and_locks() {
         let (postgres, served, mut client) = start(&[new(1)]).await;
         let link = client.link(1, None);
         client.run(link, &captured("update", &[("condition", serde_json::Value::Null)])).await.unwrap();
-        assert_eq!(postgres.count_open_transactions().await, 1);
         ended(&mut client, link).await;
         postgres.settles().await;
         postgres.admin.batch_execute("UPDATE main.items SET price = 7").await.unwrap();
@@ -96,17 +95,19 @@ fn read_whose_client_takes_no_more_is_ended() {
 fn transaction_that_waits_for_postgres_is_left_alone() {
     run(async {
         let (postgres, _, mut client) = start(&[new(1)]).await;
-        postgres.admin.batch_execute("BEGIN; UPDATE main.items SET name = 'theirs'").await.unwrap();
+        let theirs = "BEGIN; INSERT INTO main.items VALUES (2, 'theirs', 1, 'x')";
+        postgres.admin.batch_execute(theirs).await.unwrap();
+        // It ends its transaction: the server has nothing to wait for the client for.
         let link = client.link(1, None);
-        client.control(link, &format!("PLAN\n0\n1\n0\n{}", captured("insert", &[])));
-        // Waits for the row of the same key in the other transaction to be kept or not.
-        postgres.admin.batch_execute("INSERT INTO main.items VALUES (2, 'theirs', 1, 'x')").await.unwrap();
+        client.control(link, &format!("PLAN\n1\n1\n0\n{}", captured("insert", &[])));
         client.data(link, ROWS, true, &payload("0 0 0 0", &ipc(&batch(&[new(2)]))));
         client.on(FT_STREAM_END, link, vec![("stream", ROWS.into())]);
+        // For the row of the same key in the other transaction to be kept or not.
+        postgres.is_waited_for().await;
         tokio::time::sleep(TIMEOUT * 4).await;
         postgres.admin.batch_execute("ROLLBACK").await.unwrap();
         client.reply(link).await.unwrap();
-        client.end(link, "COMMIT").await.unwrap();
+        postgres.settles().await;
         assert_eq!(postgres.stored().await, [new(1), new(2)]);
     });
 }

@@ -10,6 +10,7 @@ import pytest
 from helpers import (
     PG,
     PG_DATABASE,
+    Cut,
     add_postgres,
     assert_eventually_equals,
     count_open_transactions,
@@ -65,9 +66,9 @@ def test_two_scans_in_one_statement_agree(
     admin.execute("INSERT INTO public.users SELECT g, 'u' || g, 1 FROM generate_series(10, 30000) g")
     pg.execute("BEGIN")
     sql = "SELECT count(*) FROM pg.public.users a JOIN again.public.users b ON a.id = b.id"
-    assert run_within(pg, sql, 30) == [(29994,)]
+    assert run_within(pg, sql) == [(29994,)]
     both = "SELECT (SELECT count(*) FROM pg.public.users), x.name FROM pg.public.users x WHERE x.id < 3 ORDER BY x.id"
-    assert run_within(pg, both, 30) == [(29994, "ann"), (29994, "bob")]
+    assert run_within(pg, both) == [(29994, "ann"), (29994, "bob")]
     run_within(pg, "COMMIT")
     assert settles(admin)
 
@@ -77,9 +78,7 @@ def test_large_read_in_a_transaction(pg: duckdb.DuckDBPyConnection, admin: psyco
     admin.execute("TRUNCATE public.users")
     admin.execute("INSERT INTO public.users SELECT g, 'user ' || g, g % 7 FROM generate_series(1, 1000000) g")
     pg.execute("BEGIN")
-    got = run_within(
-        pg, "SELECT count(*), sum(id)::BIGINT, count(DISTINCT name) FROM (FROM pg.public.users OFFSET 0)", 120
-    )
+    got = run_within(pg, "SELECT count(*), sum(id)::BIGINT, count(DISTINCT name) FROM (FROM pg.public.users OFFSET 0)")
     assert got == [(1000000, 500000500000, 1000000)]
     run_within(pg, "COMMIT")
 
@@ -110,11 +109,20 @@ def test_error_rolls_back(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connecti
         admin.execute("ALTER TABLE public.orders_gone RENAME TO orders")
 
 
-def test_disconnect_rolls_back(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
-    pg.execute("BEGIN")
-    run_within(pg, COUNT)
+def test_disconnect_rolls_back(
+    admin: psycopg.Connection,
+    server: Server,
+    server_url: str,
+    client: duckdb.DuckDBPyConnection,
+    through: Callable[[str], Cut],
+) -> None:
+    add_postgres(server, "pg", **GRANTS)
+    cut = through(f"n6k://{server_url}")
+    client.execute(f"ATTACH '{cut.url}' AS pg (TYPE n6k)")
+    client.execute("BEGIN")
+    run_within(client, COUNT)
     assert count_open_transactions(admin) == 1
-    pg.close()
+    cut.leave()
     assert settles(admin)
 
 

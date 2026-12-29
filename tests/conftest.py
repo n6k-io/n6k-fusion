@@ -16,6 +16,7 @@ from helpers import (
     TABLES,
     TASKS,
     TYPES,
+    Cut,
     Hosted,
     PgAttach,
     Verbs,
@@ -267,3 +268,18 @@ def local() -> duckdb.DuckDBPyConnection:
         con.register("given", rows)
         con.execute(f"CREATE TABLE d.{name} AS FROM given")
     return con
+
+
+@pytest.fixture
+def through() -> Iterator[Callable[[str], Cut]]:
+    made: list[Cut] = []
+
+    def through(url: str) -> Cut:
+        made.append(Cut(url))
+        return made[-1]
+
+    yield through
+    for cut in made:
+        cut.flows.set()
+        cut.listener.close()
+        cut.cut()

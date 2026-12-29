@@ -4,7 +4,6 @@ tested in Rust: `crates/host-sql`."""
 import asyncio
 import contextlib
 import threading
-from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,7 @@ import n6k_fusion
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import PG, PG_DATABASE, run_within
+from helpers import HANGS_S, PG, PG_DATABASE, assert_eventually_equals, run_within, wait_until
 from n6k_fusion import DuckDB, Event, PythonDatabase, Server
 from providers import Provider, Row
 
@@ -212,10 +211,7 @@ async def test_events_are_told() -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1, 2]})), READ, on_event=events.append)
     async with server.session({"sub": "ann"}) as s:
         await s.query("SELECT * FROM d.main.items")
-    for _ in range(100):
-        if any(e.kind == "statement" for e in events):
-            break
-        await asyncio.sleep(0.01)
+    await asyncio.to_thread(wait_until, lambda: any(e.kind == "statement" for e in events))
     (statement,) = [e for e in events if e.kind == "statement"]
     assert (statement.verb, statement.tables, statement.rows) == ("select", ["d.main.items"], 2)
     assert statement.context == {"sub": "ann"}
@@ -238,19 +234,13 @@ async def test_wrong_sql_is_a_plain_value_error(sql: str) -> None:
     assert raised.type is ValueError
 
 
-async def until(what: Callable[[], object]) -> None:
-    async with asyncio.timeout(10):
-        while not what():
-            await asyncio.sleep(0.01)
-
-
 async def test_cancel_rolls_back() -> None:
     events: list[Event] = []
     started, release = threading.Event(), threading.Event()
 
     def slow() -> dict[str, list[int]]:
         started.set()
-        release.wait(20)
+        release.wait(HANGS_S)
         return {"id": [1]}
 
     database = python_database("main.items", pa.table({"id": [1, 2]}))
@@ -262,7 +252,7 @@ async def test_cancel_rolls_back() -> None:
     try:
         async with server.session() as s:
             reading = asyncio.ensure_future(s.query("SELECT id FROM d.main.slow"))
-            await until(started.is_set)
+            await asyncio.to_thread(wait_until, started.is_set)
             reading.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await reading
@@ -270,7 +260,7 @@ async def test_cancel_rolls_back() -> None:
                 await s.query("SELECT id FROM d.main.items WHERE id = 1")
             await s.rollback()
             assert len(await s.query("SELECT id FROM d.main.items WHERE id = 1")) == 1
-        await until(lambda: any(e.tables == ["d.main.slow"] for e in events))
+        await asyncio.to_thread(wait_until, lambda: any(e.tables == ["d.main.slow"] for e in events))
     finally:
         release.set()
     (statement,) = [e for e in events if e.tables == ["d.main.slow"]]
@@ -294,19 +284,11 @@ async def test_cancel_stops_postgres(provider: Provider) -> None:
         blocker.execute("LOCK TABLE main.items IN ACCESS EXCLUSIVE MODE")
         async with server.session() as s:
             task = asyncio.ensure_future(s.execute("DELETE FROM d.main.items WHERE id = 1"))
-            for _ in range(100):
-                if waiting_on_locks(admin):
-                    break
-                await asyncio.sleep(0.05)
-            assert waiting_on_locks(admin) == 1
+            await asyncio.to_thread(assert_eventually_equals, lambda: waiting_on_locks(admin), 1)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-            for _ in range(100):
-                if not waiting_on_locks(admin):
-                    break
-                await asyncio.sleep(0.05)
-            assert waiting_on_locks(admin) == 0
+            await asyncio.to_thread(assert_eventually_equals, lambda: waiting_on_locks(admin), 0)
         blocker.rollback()
     assert provider.stored() == ROWS
 
@@ -325,13 +307,13 @@ async def test_cancel_during_commit_lets_it_end(provider: Provider) -> None:
         async with server.session() as s:
             await s.execute("DELETE FROM d.main.items WHERE id = 1")
             committing = asyncio.ensure_future(s.commit())
-            await until(lambda: waiting_on_locks(admin))
+            await asyncio.to_thread(wait_until, lambda: waiting_on_locks(admin))
             committing.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await committing
             assert provider.stored() == ROWS
             blocker.execute("SELECT pg_advisory_unlock(1)")
-            await until(lambda: provider.stored() == ROWS[1:])
+            await asyncio.to_thread(wait_until, lambda: provider.stored() == ROWS[1:])
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)

@@ -1,86 +1,29 @@
 """``N6kRemote``: its connections, and what it hears of changes."""
 
 import asyncio
-import contextlib
 import gc
 import logging
 import re
-import socket
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import duckdb
 import psycopg
 import pytest
-from helpers import EVERYTHING, Hosted, add_postgres, connect, run_within, wait_until_open
+from helpers import (
+    EVERYTHING,
+    HANGS_S,
+    Cut,
+    Hosted,
+    add_postgres,
+    assert_eventually_equals,
+    connect,
+    run_within,
+    wait_until_open,
+)
 from n6k_fusion import N6kRemote, Server, Unavailable
 from n6k_fusion.n6k import _listen
-from n6k_remotes import ALL_ROWS, DATA, Kept, assert_eventually_equals, functions
-
-
-class Cut:
-    """Stands between this server and a remote: the connections through it can be cut, or stalled."""
-
-    def __init__(self, url: str) -> None:
-        self.to = url.removeprefix("n6k://").partition("/")
-        self.listener = socket.create_server(("127.0.0.1", 0))
-        self.sockets: list[socket.socket] = []
-        self.flows = threading.Event()
-        self.flows.set()
-        self.held = threading.Event()
-        self.open = True
-        threading.Thread(target=self.accept, daemon=True).start()
-        self.url = f"n6k://127.0.0.1:{self.listener.getsockname()[1]}/{self.to[2]}"
-
-    def accept(self) -> None:
-        while True:
-            try:
-                near, _ = self.listener.accept()
-            except OSError:
-                return
-            if not self.open:
-                near.close()
-                continue
-            address, _, port = self.to[0].partition(":")
-            far = socket.create_connection((address, int(port)))
-            self.sockets += [near, far]
-            for one, other in ((near, far), (far, near)):
-                threading.Thread(target=self.forward, args=(one, other), daemon=True).start()
-
-    def forward(self, one: socket.socket, other: socket.socket) -> None:
-        try:
-            while data := one.recv(1 << 16):
-                if not self.flows.is_set():
-                    self.held.set()
-                self.flows.wait()
-                other.sendall(data)
-        except OSError:
-            pass
-        finally:
-            for end in (one, other):
-                with contextlib.suppress(OSError):
-                    end.shutdown(socket.SHUT_RDWR)
-
-    def cut(self) -> None:
-        for end in self.sockets:
-            with contextlib.suppress(OSError):
-                end.shutdown(socket.SHUT_RDWR)
-        self.sockets.clear()
-
-
-@pytest.fixture
-def through() -> Iterator[Callable[[str], Cut]]:
-    made: list[Cut] = []
-
-    def through(url: str) -> Cut:
-        made.append(Cut(url))
-        return made[-1]
-
-    yield through
-    for cut in made:
-        cut.flows.set()
-        cut.listener.close()
-        cut.cut()
+from n6k_remotes import ALL_ROWS, DATA, Kept, functions
 
 
 def tables(client: duckdb.DuckDBPyConnection) -> list[object]:
@@ -229,7 +172,7 @@ async def test_a_remote_lost_during_commit(
         cut.held.clear()
         cut.flows.clear()
         committing = asyncio.ensure_future(s.commit())
-        assert await asyncio.to_thread(cut.held.wait, 10)
+        assert await asyncio.to_thread(cut.held.wait, HANGS_S)
         cut.cut()
         with pytest.raises(Unavailable, match="lost during COMMIT.*may or may not be saved"):
             await committing
@@ -255,7 +198,7 @@ def test_changes_while_the_remote_is_not_there(
     with pytest.raises(duckdb.Error, match='IO Error: "d" is unavailable: its remote n6k server cannot be reached'):
         run_within(client, "SELECT count(*) FROM d.items")
     cut.open = True
-    assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"], 15)
+    assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
     cut.open = False
     cut.cut()
     remote.remove("src")
@@ -266,7 +209,7 @@ def test_changes_while_the_remote_is_not_there(
             run_within(client, "SELECT count(*) FROM d.items")
         return str(refused.value)
 
-    assert_eventually_equals(lambda: "no database named src" in why_not(), True, 15)
+    assert_eventually_equals(lambda: "no database named src" in why_not(), True)
     assert tables(client) == ["items", "more", "orders"]
 
 
@@ -317,5 +260,5 @@ def test_connections_end_with_it(server: Server, remote_hosts: Callable[[Server]
     del n6k
     gc.collect()
     for thread in listening:
-        thread.join(timeout=5)
+        thread.join(timeout=HANGS_S)
         assert not thread.is_alive()

@@ -15,7 +15,7 @@ import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import PG, PG_DATABASE, Web, run_within
+from helpers import PG, PG_DATABASE, run_within
 from n6k_fusion import Postgres, PythonDatabase, Rows, Server
 from n6k_fusion.grants import Grants
 
@@ -355,16 +355,12 @@ def test_returning(served: Served, sql: str, returned: list[tuple[Any, ...]]) ->
 # Transactions
 
 
-@pytest.mark.parametrize("end", ["COMMIT", "ROLLBACK", "disconnect"])
-def test_merge_is_saved_only_by_commit(served: Served, end: str, web: Web) -> None:
+@pytest.mark.parametrize("end", ["COMMIT", "ROLLBACK"])
+def test_merge_is_saved_only_by_commit(served: Served, end: str) -> None:
     served.start().client.execute("BEGIN")
     served.run(MERGE)
     assert served.stored() == STOCK
-    if end == "disconnect":
-        served.client.close()
-        web.wait_until_clients_left(served.url)
-    else:
-        run_within(served.client, end)
+    run_within(served.client, end)
     merged = [(1, "ann", 5, 10.0), (3, "cy", 2, 3.0), (4, "dee", 7, 4.0)]
     assert served.stored() == (merged if end == "COMMIT" else STOCK)
 

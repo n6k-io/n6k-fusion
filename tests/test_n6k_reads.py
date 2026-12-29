@@ -1,13 +1,12 @@
 """What a remote n6k server serves, served again: reads and RPCs. Against this server, and DuckDB's."""
 
-import time
 from collections.abc import Callable
 from typing import Any
 
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import EVERYTHING, connect, run_within
+from helpers import EVERYTHING, connect, run_within, wait_until
 from n6k_fusion import Event, N6kRemote, PythonDatabase, Server
 from n6k_remotes import NO_CONSTANTS, TYPES, OfDuckDB, as_served, functions, nan_comparable
 
@@ -114,11 +113,7 @@ def test_work_goes_to_the_remote(server: Server, host: str, remote_hosts: Callab
     ):
         events.clear()
         run_within(client, sql)
-        deadline = time.monotonic() + 5
-        while not (sent := [e.rows for e in events if e.kind == "statement"]):
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
-        assert sent == [rows], sql
+        assert wait_until(lambda: [e.rows for e in events if e.kind == "statement"]) == [rows], sql
 
 
 def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
@@ -156,7 +151,7 @@ def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Se
 
 def read_many(url: str, server: Server, host: str, n: int) -> None:
     server.add("d", N6kRemote(url).provider("src", grants=EVERYTHING))
-    rows = run_within(connect(host, "ann/1"), "SELECT id, name FROM d.many", 60)
+    rows = run_within(connect(host, "ann/1"), "SELECT id, name FROM d.many")
     assert sorted(rows) == [(i, "x" * 50) for i in range(n)]
 
 
@@ -187,7 +182,7 @@ def test_reads_side_by_side_in_a_transaction(of_duckdb: OfDuckDB, server: Server
     joined = "SELECT count(*) FROM d.many a JOIN d.many b USING (id) JOIN d.many c USING (id)"
     union = "SELECT count(*) FROM (SELECT id FROM d.many UNION ALL SELECT id FROM d.many)"
     for sql, count in ((joined, 100_000), (union, 200_000)):
-        assert run_within(client, sql, 60) == [(count,)]
+        assert run_within(client, sql) == [(count,)]
     assert len(run_within(client, "SELECT id FROM d.many LIMIT 3")) == 3
     client.execute("COMMIT")
 

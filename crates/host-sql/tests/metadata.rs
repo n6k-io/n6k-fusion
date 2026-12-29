@@ -370,7 +370,6 @@ fn survives_hostile_text() {
     run(async {
         let served = serving_within(ServerMemory::new(8 << 20, 2 << 20), [("db", holding(&[row(1, "a", 1.0, "x")]))]);
         let mut client = joined(&served, &["db"]).await;
-        client.with_patience(60);
         for text in [
             format!("SELECT {}1{}", "(".repeat(10_000), ")".repeat(10_000)),
             format!("SELECT 1{}", " + 1".repeat(10_000)),

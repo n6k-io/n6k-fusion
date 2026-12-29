@@ -1,7 +1,6 @@
 //! Databases that a server serves before it has opened them.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use n6k_fusion_common::context::{self, Context};
 use n6k_fusion_crossing::frame::*;
@@ -10,7 +9,7 @@ use n6k_fusion_scan::grants::Include;
 use n6k_fusion_serving::served::{Served, ServedDatabase};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, batch, granted, holding, row};
-use n6k_fusion_testing::plans;
+use n6k_fusion_testing::{Waiting, plans};
 use n6k_fusion_testing::{run, serving};
 
 fn database() -> Arc<dyn Provider> {
@@ -24,15 +23,12 @@ fn served() -> (Arc<Served>, Arc<ServedDatabase>) {
     (served, late)
 }
 
-/// Soon, no more than `held` have it: nothing waits for a database any more.
+/// Once no more than `held` have it: nothing waits for a database any more.
 async fn assert_let_go_of(served: &Arc<Served>, held: usize) {
-    for _ in 0..500 {
-        if Arc::strong_count(served) == held {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let waiting = Waiting::begin();
+    while Arc::strong_count(served) != held {
+        waiting.on("the server still waits for it").await;
     }
-    panic!("the server still waits for it");
 }
 
 async fn reads(client: &mut Client, ns: i64) -> Result<usize, String> {

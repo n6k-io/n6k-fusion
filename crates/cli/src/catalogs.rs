@@ -636,7 +636,6 @@ mod tests {
             assert!(error.contains(told), "{error}");
 
             refuses.store(false, Ordering::SeqCst);
-            client.with_patience(10);
             assert_eq!(client.recv().await.0.int("op"), Some(OP_CATALOG_INVALIDATED));
             assert!(client.alone(1, &items).await.is_ok());
         });

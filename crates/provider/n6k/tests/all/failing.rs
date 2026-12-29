@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -19,7 +18,7 @@ use n6k_fusion_testing::memory::{Memory, batch, everything, holding, items, open
 use n6k_fusion_testing::plans::{Functions, WIDTH, all_of, table};
 use n6k_fusion_testing::suite::plan;
 use n6k_fusion_testing::wrapped::Wrapped;
-use n6k_fusion_testing::{run, serving};
+use n6k_fusion_testing::{HANGS, run, serving};
 use rmpv::Value;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -120,7 +119,7 @@ fn statement_after_an_unheard_failure_is_an_error() {
             let rows = transaction.read(all()).await?;
             rows.batches.try_collect::<Vec<RecordBatch>>().await
         };
-        let error = timeout(Duration::from_secs(5), next).await.expect("it hangs").unwrap_err();
+        let error = timeout(HANGS, next).await.expect("it hangs").unwrap_err();
         assert!(error.message.contains("the disk is gone"), "{error}");
     });
 }
@@ -136,7 +135,7 @@ fn commit_after_an_unheard_failure_is_an_error() {
         rows.next().await.unwrap().unwrap();
         drop(rows);
         fail.notify_one();
-        let commit = timeout(Duration::from_secs(5), transaction.commit()).await.expect("it hangs");
+        let commit = timeout(HANGS, transaction.commit()).await.expect("it hangs");
         assert!(commit.unwrap_err().message.contains("the disk is gone"));
     });
 }

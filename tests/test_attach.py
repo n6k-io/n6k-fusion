@@ -3,7 +3,7 @@ import threading
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import run_within
+from helpers import HANGS_S, run_within
 from n6k_fusion import PythonDatabase
 
 ITEMS = pa.table({"id": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
@@ -63,7 +63,7 @@ def test_interrupted_query_leaves_connection_usable(
 
     def slow() -> pa.Table:
         started.set()
-        release.wait(20)
+        release.wait(HANGS_S)
         return ITEMS
 
     database.table("main.slow", slow, returns=ITEMS.schema)
@@ -80,14 +80,14 @@ def test_interrupted_query_leaves_connection_usable(
     thread = threading.Thread(target=run)
     thread.start()
     try:
-        assert started.wait(10)
+        assert started.wait(HANGS_S)
         client.interrupt()
-        thread.join(timeout=5)
+        thread.join(timeout=HANGS_S)
         assert not thread.is_alive(), "interrupt did not stop the query"
         assert len(failure) == 1 and isinstance(failure[0], duckdb.InterruptException)
     finally:
         release.set()
-        thread.join(timeout=20)
+        thread.join(timeout=HANGS_S)
     assert run_within(client, "SELECT * FROM db.main.items") == [(1, "a"), (2, "b")]
 
 
@@ -98,5 +98,5 @@ def test_large_result_arrives_whole(
     big = pa.table({"id": pa.array(range(n), pa.int64()), "name": [f"n{i}" for i in range(n)]})
     database.table("main.big", lambda: big)
     client.execute(f"ATTACH 'n6k://{server_url}' AS db (TYPE n6k)")
-    rows = run_within(client, "SELECT id, name FROM db.main.big", seconds=30)
+    rows = run_within(client, "SELECT id, name FROM db.main.big")
     assert sorted(rows) == [(i, f"n{i}") for i in range(n)]

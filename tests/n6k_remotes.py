@@ -1,15 +1,14 @@
 """What the tests of ``N6kRemote`` share: the remotes, and what they serve."""
 
+import contextlib
 import math
 import socket
 import threading
-import time
-from collections.abc import Callable
 from contextlib import closing
 
 import duckdb
 import pyarrow as pa
-from helpers import ITEMS, free_port
+from helpers import HANGS_S, ITEMS, free_port, wait_until
 from n6k_fusion import PythonDatabase, Rows
 from n6k_server.extension import load_n6k_server
 
@@ -123,20 +122,20 @@ class OfDuckDB:
         self.interrupt = serving.interrupt
         self.serving = threading.Thread(target=run, daemon=True)
         self.serving.start()
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                with closing(socket.create_connection(("127.0.0.1", port), timeout=0.5)):
-                    self.url = f"n6k://127.0.0.1:{port}"
-                    return self.url
-            except OSError:
-                assert time.monotonic() < deadline
-                time.sleep(0.02)
+
+        def is_up() -> bool:
+            with contextlib.suppress(OSError), closing(socket.create_connection(("127.0.0.1", port), timeout=0.5)):
+                return True
+            return False
+
+        wait_until(is_up)
+        self.url = f"n6k://127.0.0.1:{port}"
+        return self.url
 
     def stop(self) -> None:
         if self.serving is not None:
             self.interrupt()
-            self.serving.join(timeout=10)
+            self.serving.join(timeout=HANGS_S)
 
 
 class Kept:
@@ -199,10 +198,3 @@ def functions() -> PythonDatabase:
 def nan_comparable(rows: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
     """NaN is not equal to itself."""
     return [tuple("nan" if isinstance(v, float) and math.isnan(v) else v for v in row) for row in rows]
-
-
-def assert_eventually_equals(what: Callable[[], object], expected: object, seconds: float = 10) -> None:
-    deadline = time.monotonic() + seconds
-    while (found := what()) != expected:
-        assert time.monotonic() < deadline, found
-        time.sleep(0.05)

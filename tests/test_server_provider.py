@@ -3,9 +3,7 @@
 import asyncio
 import gc
 import logging
-import time
 import weakref
-from collections.abc import Callable
 from typing import Any
 
 import duckdb
@@ -13,7 +11,17 @@ import psycopg
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import EVERYTHING, ITEMS, add_postgres, connect, hello, recv, run_within, wait_until_open
+from helpers import (
+    EVERYTHING,
+    ITEMS,
+    add_postgres,
+    assert_eventually_equals,
+    connect,
+    hello,
+    recv,
+    run_within,
+    wait_until_open,
+)
 from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
 from n6k_fusion import Provider as Served
 from n6k_protocol import pack_frame
@@ -30,14 +38,6 @@ def ids(client: duckdb.DuckDBPyConnection, table: str = "d.main.items") -> list[
 def tables(client: duckdb.DuckDBPyConnection) -> list[object]:
     found = run_within(client, "SELECT table_name FROM duckdb_tables() WHERE database_name = 'd' ORDER BY 1")
     return [row[0] for row in found]
-
-
-def assert_eventually_equals(value: Callable[[], object], expected: object) -> None:
-    """The client drops what it knew when the server's notice reaches it."""
-    deadline = time.monotonic() + 5
-    while value() != expected:
-        assert time.monotonic() < deadline, value()
-        time.sleep(0.02)
 
 
 def items(rows: list[Row] = ROWS) -> PythonDatabase:
@@ -320,7 +320,7 @@ def test_servers_are_collected() -> None:
     gc.disable()
     try:
         del inner, outer
-        assert_eventually_equals(lambda: [ref() for ref in gone], [None, None])
+        assert_eventually_equals(lambda: [ref() is None for ref in gone], [True, True])
     finally:
         gc.enable()
 
