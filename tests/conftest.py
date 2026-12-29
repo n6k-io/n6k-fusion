@@ -1,4 +1,4 @@
-import gc
+import asyncio
 import os
 import re
 from collections.abc import Callable, Iterator
@@ -24,6 +24,7 @@ from helpers import (
     quote_identifier,
 )
 from n6k_fusion import PythonDatabase, Server
+from n6k_fusion.server import _servers
 from n6k_remotes import DATA, Kept, OfDuckDB
 from providers import PROVIDERS, Provider
 from starlette.routing import WebSocketRoute
@@ -40,12 +41,16 @@ def database() -> PythonDatabase:
 
 
 @pytest.fixture(autouse=True)
-def collect_servers_after_test(request: pytest.FixtureRequest) -> Iterator[None]:
-    """A server keeps its connections to Postgres, or to a remote, until collected; the tests together would use them
-    all."""
+def close_servers_after_test() -> Iterator[None]:
+    """Those that hold connections to Postgres would together use them all."""
+    before = set(_servers)
+
+    async def close() -> None:
+        await asyncio.gather(*(server.close() for id, server in list(_servers.items()) if id not in before))
+
     yield
-    if not {"reset_postgres", "remote_hosts", "duckdb_server"}.isdisjoint(request.fixturenames):
-        gc.collect()
+    if set(_servers) - before:
+        asyncio.run(close())
 
 
 @pytest.fixture

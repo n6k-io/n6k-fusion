@@ -354,6 +354,7 @@ impl PyRemote {
 
     fn close(&self) {
         self.listener.close();
+        self.remote.close();
     }
 }
 

@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
@@ -25,28 +27,49 @@ class HostSession:
         self._server = server
         self._kept: dict[str, Any] = {}
         self._core = _core.Local(server._core, context, self._kept)
+        # But those that commit: they are not stopped.
+        self._running: set[asyncio.Future[Any]] = set()
+
+    async def _run(self, start: Callable[[], Awaitable[Any]]) -> Any:
+        self._server._ensure_open()
+        self._server._serve_here()
+        running = asyncio.ensure_future(start())
+        self._running.add(running)
+        try:
+            return await running
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if self._server._is_closed and not (task is not None and task.cancelling()):
+                self._server._ensure_open()
+            raise
+        finally:
+            self._running.discard(running)
+
+    async def _stop(self) -> None:
+        """Once its server is closed."""
+        for running in list(self._running):
+            running.get_loop().call_soon_threadsafe(running.cancel)
+        await self._core.rollback()
 
     async def query(self, sql: str) -> Rows:
         """The rows of a statement that writes nothing."""
-        self._server._serve_here()
-        rows: Rows = await self._core.query(sql)
+        rows: Rows = await self._run(lambda: self._core.query(sql))
         return rows
 
     async def execute(self, sql: str) -> int:
         """How many rows an ``INSERT``, ``UPDATE`` or ``DELETE`` wrote."""
-        self._server._serve_here()
-        count: int = await self._core.execute(sql)
+        count: int = await self._run(lambda: self._core.execute(sql))
         return count
 
     async def run(self, sql: str) -> list[Rows | int | None]:
         """Each statement of ``sql`` in turn, as Postgres runs them: ``Rows`` for a read, how many rows a write wrote, and
         ``None`` for ``BEGIN``, ``COMMIT`` and ``ROLLBACK``. ``BEGIN`` changes nothing; the first error is raised, and
         what is not committed is rolled back, so that what follows fails until ``ROLLBACK``."""
-        self._server._serve_here()
-        ran: list[Rows | int | None] = await self._core.run(sql)
+        ran: list[Rows | int | None] = await self._run(lambda: self._core.run(sql))
         return ran
 
     async def commit(self) -> None:
+        self._server._ensure_open()
         self._server._serve_here()
         await self._core.commit()
 

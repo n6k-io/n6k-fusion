@@ -22,7 +22,9 @@ class N6kRemote:
     ``token`` is what this server says it is there, as a client's ``TOKEN`` is. All clients are the same to the remote:
     what each may do is for the grants of ``provider``, which can only narrow those the remote has for the token.
 
-    ``block_networks`` are CIDRs not to connect to, checked on each address the host resolves to."""
+    ``block_networks`` are CIDRs not to connect to, checked on each address the host resolves to.
+
+    ``close`` lets go of its connections. Otherwise that is once it is collected."""
 
     def __init__(self, url: str, *, token: str = "", block_networks: Sequence[str] = ()) -> None:
         self._core = _core.Remote(url, token, list(block_networks))
@@ -30,6 +32,7 @@ class N6kRemote:
         self._backends: weakref.WeakSet[_N6kBackend] = weakref.WeakSet()
         self._lock = threading.Lock()
         self._listening = False
+        self._closed = threading.Event()
         weakref.finalize(self, _close_remote, self._core)
 
     def provider(self, catalog: str, *, grants: Grants) -> Provider:
@@ -47,6 +50,12 @@ class N6kRemote:
         with self._lock:
             self._backends.add(backend)
         return N6k(backend)
+
+    def close(self) -> None:
+        """Closes its connections, each once what uses it has ended, and hears of no more changes. What it serves cannot be
+        reached from now on: remove that from its servers, or close them, first. To close it again does nothing."""
+        self._closed.set()
+        self._core.close()
 
     def _open(self, catalog: str) -> _core.Provider:
         _log.debug("remote %d: opening %s", self._core.id, catalog)
@@ -114,8 +123,10 @@ class _N6kBackend(Backend):
 
     def sync_until_done(self) -> None:
         """Once, here, and if that fails on a thread, for as long as anyone has this."""
-        if not self.is_synced() and self.retrying.acquire(blocking=False):
-            threading.Thread(target=_retry, args=(weakref.ref(self),), name="n6k-retry", daemon=True).start()
+        if self.remote._closed.is_set() or self.is_synced() or not self.retrying.acquire(blocking=False):
+            return
+        args = (weakref.ref(self), self.remote._closed)
+        threading.Thread(target=_retry, args=args, name="n6k-retry", daemon=True).start()
 
     def is_synced(self) -> bool:
         try:
@@ -166,10 +177,9 @@ class _N6kBackend(Backend):
             at("done")
 
 
-def _retry(of: weakref.ref[_N6kBackend]) -> None:
+def _retry(of: weakref.ref[_N6kBackend], closed: threading.Event) -> None:
     wait = FIRST_WAIT_S
-    while True:
-        time.sleep(wait)
+    while not closed.wait(wait):
         wait = min(wait * 2, LONGEST_WAIT_S)
         if (backend := of()) is None:
             return

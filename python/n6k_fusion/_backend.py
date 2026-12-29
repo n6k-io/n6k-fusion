@@ -261,7 +261,10 @@ class Provision:
                 if dependent.again is not None and dependent.again[1] is at.entry:
                     for again, serving in dependent._alive():
                         dependent.remove(again, serving.name, stop)
+                    dependent.reads = None
         stop(server, name)
+        # Lets go of what it opened, once nothing serves it.
+        self.database()
 
     def _change(self, change: Any, database: _core.Provider | None, names: set[str]) -> ProblemsByServedName:
         before = (list(self.specs), self.passes)

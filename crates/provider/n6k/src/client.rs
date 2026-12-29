@@ -549,7 +549,8 @@ pub struct Remote {
     id: u64,
     dial: Box<dyn Dial>,
     token: String,
-    idle: Mutex<Vec<Socket>>,
+    /// `None` once it is closed.
+    idle: Mutex<Option<Vec<Socket>>>,
     /// By catalog.
     outages: Mutex<HashMap<String, Arc<Outage>>>,
 }
@@ -562,13 +563,19 @@ impl Remote {
             id,
             dial: Box::new(dial),
             token: token.to_owned(),
-            idle: Mutex::default(),
+            idle: Mutex::new(Some(Vec::new())),
             outages: Mutex::default(),
         })
     }
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Those that are lent close once they are given back. No other is made.
+    pub fn close(&self) {
+        let idle = self.idle.lock().expect("idle lock poisoned").take();
+        debug!(target: LOG, "remote {}: closed, with {} idle sockets", self.id, idle.map_or(0, |idle| idle.len()));
     }
 
     /// Whether `catalog` can be opened.
@@ -594,6 +601,9 @@ impl Remote {
 
     /// A socket of its own, which is not shared.
     pub async fn connect(&self) -> Result<Socket, RemoteError> {
+        if self.idle.lock().expect("idle lock poisoned").is_none() {
+            return Err(RemoteError::Lost("it is closed".to_owned()));
+        }
         static IDS: AtomicU64 = AtomicU64::new(1);
         let (id, began) = (IDS.fetch_add(1, Ordering::Relaxed), Instant::now());
         debug!(target: LOG, "remote {}: socket {id}: connecting", self.id);
@@ -604,6 +614,7 @@ impl Remote {
 
     fn take_idle(&self) -> Option<Socket> {
         let mut idle = self.idle.lock().expect("idle lock poisoned");
+        let idle = idle.as_mut()?;
         idle.retain(|socket| !socket.is_lost());
         idle.pop()
     }
@@ -665,7 +676,7 @@ impl Drop for Lent {
     fn drop(&mut self) {
         let mut idle = self.remote.idle.lock().expect("idle lock poisoned");
         let socket = self.socket.take().filter(|socket| !socket.is_lost());
-        if idle.len() < IDLE_SOCKETS {
+        if let Some(idle) = idle.as_mut().filter(|idle| idle.len() < IDLE_SOCKETS) {
             idle.extend(socket);
         }
     }
