@@ -13,7 +13,7 @@ use datafusion::sql::sqlparser::ast::{
     WildcardAdditionalOptions, With,
 };
 use futures::FutureExt;
-use n6k_fusion_crossing::error::LinkError;
+use n6k_fusion_serving::error::LinkError;
 
 use crate::plan::failed;
 use crate::syntax::sampled;

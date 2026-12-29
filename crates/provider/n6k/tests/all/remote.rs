@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use n6k_fusion_crossing::connection::Connection;
-use n6k_fusion_crossing::served::Served;
 use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_provider_n6k::{Dial, N6kProvider, Remote, Wire};
 use n6k_fusion_scan::Scanned;
+use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::contract;
 use n6k_fusion_testing::memory::{Memory, Row, everything};
 use n6k_fusion_testing::serving;

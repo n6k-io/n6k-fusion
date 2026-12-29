@@ -13,8 +13,8 @@ use datafusion::sql::sqlparser::ast::{
     self, BinaryOperator, Join, JoinConstraint, JoinOperator, Select, SelectFlavor, TableFactor, TableWithJoins,
     VisitMut, VisitorMut,
 };
-use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_scan::{AsOf, Does, Own, Sample};
+use n6k_fusion_serving::error::LinkError;
 
 use crate::arithmetic;
 use crate::syntax::{nested, sampled};

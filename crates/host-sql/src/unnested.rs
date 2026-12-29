@@ -10,7 +10,7 @@ use datafusion::sql::sqlparser::ast::{
     OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, TableAlias, TableFactor, TableFunctionArgs, VisitMut,
     VisitorMut,
 };
-use n6k_fusion_crossing::error::LinkError;
+use n6k_fusion_serving::error::LinkError;
 
 use crate::plan::statements;
 use crate::using::normal;

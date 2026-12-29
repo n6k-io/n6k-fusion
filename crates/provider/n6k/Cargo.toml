@@ -20,5 +20,6 @@ tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 [dev-dependencies]
 n6k-fusion-provider-narrowed.workspace = true
 n6k-fusion-crossing.workspace = true
+n6k-fusion-serving.workspace = true
 n6k-fusion-scan.workspace = true
 n6k-fusion-testing.workspace = true

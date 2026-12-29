@@ -7,10 +7,8 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::connection::warn_aside;
+use crate::error::warn_aside;
 use crate::event::Events;
-use crate::frame::{FT_PUSH, OP_CATALOG_INVALIDATED, OP_CATALOGS_CHANGED, encode, strings};
-use crate::stream::Outbound;
 use n6k_fusion_common::context::{Context, Include};
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_protocol::provider::Provider;
@@ -37,15 +35,16 @@ pub fn schemas_of(provider: &dyn Provider) -> Vec<String> {
     schemas
 }
 
-/// The names of the databases a connection has open, by `ns`.
-pub type Attached = Arc<Mutex<BTreeMap<i64, String>>>;
+/// A client that is told of changes to what is served, for as long as it is there.
+pub trait Watcher: Send + Sync {
+    fn context(&self) -> &Context;
 
-struct Client {
-    attached: Weak<Mutex<BTreeMap<i64, String>>>,
-    context: Context,
-    outbound: Outbound,
-    /// Told of every database that is for it, open or not.
-    attached_invalidations: bool,
+    /// Those that are there for it are `names` now.
+    fn catalogs_changed(&self, names: &[String]);
+
+    /// It is to look again at `schemas` of `name`, if it has that open; none stands for all of them. `is_for_it` says
+    /// whether `name` is there for it.
+    fn invalidated(&self, name: &str, schemas: &[String], is_for_it: &dyn Fn() -> bool);
 }
 
 /// A provider, by the name it is served as.
@@ -82,7 +81,7 @@ pub struct Served {
     databases: RwLock<BTreeMap<String, Arc<ServedDatabase>>>,
     /// One of them has been opened, has failed, or is gone.
     settled: watch::Sender<()>,
-    clients: Mutex<Vec<Client>>,
+    clients: Mutex<Vec<Weak<dyn Watcher>>>,
 }
 
 impl Served {
@@ -185,22 +184,19 @@ impl Served {
 
     /// Each client `has_another` holds for has another list now.
     fn tell_of_change(&self, has_another: impl Fn(&Context) -> bool) {
-        self.each_client(|client, _| {
-            if has_another(&client.context) {
-                let names = self.names(&client.context);
-                let push =
-                    vec![("t", FT_PUSH.into()), ("op", OP_CATALOGS_CHANGED.into()), ("catalogs", strings(&names))];
-                let _ = client.outbound.send(encode(push, &[]));
+        self.each_client(|client| {
+            if has_another(client.context()) {
+                client.catalogs_changed(&self.names(client.context()));
             }
         });
     }
 
-    fn each_client(&self, tell: impl Fn(&Client, &BTreeMap<i64, String>)) {
+    fn each_client(&self, tell: impl Fn(&dyn Watcher)) {
         self.clients.lock().expect("clients lock poisoned").retain(|client| {
-            let Some(attached) = client.attached.upgrade() else {
+            let Some(client) = client.upgrade() else {
                 return false;
             };
-            tell(client, &attached.lock().expect("attached lock poisoned"));
+            tell(&*client);
             true
         });
     }
@@ -268,27 +264,13 @@ impl Served {
 
     /// No `schemas` stands for all of them.
     fn tell_to_look_again(&self, name: &str, schemas: &[String]) {
-        let push = |ns: Option<i64>| {
-            let mut push = vec![("t", FT_PUSH.into()), ("op", OP_CATALOG_INVALIDATED.into())];
-            push.extend(ns.map(|ns| ("ns", ns.into())));
-            push.push(("schemas", strings(schemas)));
-            push
-        };
-        self.each_client(|client, attached| {
-            for (ns, _) in attached.iter().filter(|(_, open)| *open == name) {
-                let _ = client.outbound.send(encode(push(Some(*ns)), &[]));
-            }
-            if client.attached_invalidations && self.get(name, &client.context).is_some() {
-                let lowest = attached.keys().next().copied();
-                let _ = client.outbound.send(encode([push(lowest), vec![("catalog", name.into())]].concat(), &[]));
-            }
-        });
+        self.each_client(|client| client.invalidated(name, schemas, &|| self.get(name, client.context()).is_some()));
     }
 
     /// Once it has been greeted: nothing may reach a client before that.
-    pub fn add_client(&self, attached: &Attached, context: Context, outbound: Outbound, attached_invalidations: bool) {
+    pub fn add_client(&self, client: Weak<dyn Watcher>) {
         let mut clients = self.clients.lock().expect("clients lock poisoned");
-        clients.retain(|client| client.attached.strong_count() > 0);
-        clients.push(Client { attached: Arc::downgrade(attached), context, outbound, attached_invalidations });
+        clients.retain(|client| client.strong_count() > 0);
+        clients.push(client);
     }
 }

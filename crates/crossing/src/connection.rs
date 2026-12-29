@@ -1,6 +1,7 @@
 mod link;
 mod open;
 mod request;
+mod watching;
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -16,15 +17,11 @@ use tokio::time::{Instant, timeout_at};
 
 use self::link::Link;
 use self::open::{Answer, Opening, bound, not_served};
-use crate::error::LinkError;
-use crate::event::{self, Ending, Facts, Kind, Outcome};
+use self::watching::{Attached, Watching};
 use crate::extension::{COMPAT_ESCAPE, COMPAT_SINGLE_ROWS};
 use crate::frame::*;
-use crate::idle::{Busy, ClientTransaction, IdleWatcher, OpenLink, Partial};
 use crate::rpc::{Answering, Call, bind_arguments};
-use crate::run::{Logged, commit};
-use crate::served::{Attached, Served, ServedDatabase, State};
-use crate::sql::{Asked, Decided, Sql};
+use crate::sql::{Asked, Decided};
 use crate::statement::Statement;
 use crate::stream::{
     CONTROL_STREAM, CROSSING_COMMIT, CROSSING_DONE, CROSSING_ROLLBACK, Incoming, LinkOut, Outbound, QueuedFrame, Stage,
@@ -35,6 +32,12 @@ use n6k_fusion_common::context::{self, Context, Scope};
 use n6k_fusion_common::memory::{ClientMemory, Reservation};
 use n6k_fusion_core::Core;
 use n6k_fusion_protocol::provider::Provider;
+use n6k_fusion_serving::error::{LinkError, warn_aside};
+use n6k_fusion_serving::event::{self, Ending, Facts, Kind, Outcome};
+use n6k_fusion_serving::idle::{Busy, ClientTransaction, IdleWatcher};
+use n6k_fusion_serving::run::{Logged, commit};
+use n6k_fusion_serving::served::{Served, ServedDatabase, State, Watcher};
+use n6k_fusion_serving::sql::Sql;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// The most one frame of a plan may hold, however many pieces it comes in. One of rows may hold half of what its
@@ -87,6 +90,8 @@ pub struct Connection {
     served: Arc<Served>,
     /// What `served` tells the client of changes to.
     attached: Attached,
+    /// Once greeted, what it is told by.
+    watching: Option<Arc<dyn Watcher>>,
     /// From the host that accepted the socket: who the client is.
     context: Context,
     /// What the host keeps for it.
@@ -151,12 +156,6 @@ impl Drop for Connection {
     }
 }
 
-/// The host's logging may wait for a lock, and who has that may wait for one the caller has: it is done on a thread of
-/// its own.
-pub fn warn_aside(said: String) {
-    std::thread::spawn(move || log::warn!(target: "n6k_fusion", "{said}"));
-}
-
 /// Never past what a stream starts with, whatever the client says it took.
 fn top_up(credits: &Semaphore, n: i64) {
     let room = (DEFAULT_BATCH_CREDITS as usize).saturating_sub(credits.available_permits());
@@ -210,6 +209,7 @@ impl Connection {
         Self {
             served,
             attached,
+            watching: None,
             context,
             kept: None,
             memory,
@@ -346,8 +346,14 @@ impl Connection {
         let offered = header.strings("capabilities");
         let mut caps = intersect(&offered, SERVER_HELLO_CAPS);
         let attached_invalidations = caps.iter().any(|cap| cap == CAP_ATTACHED_INVALIDATIONS);
-        let context = Arc::clone(&self.context);
-        self.served.add_client(&self.attached, context, self.outbound.clone(), attached_invalidations);
+        let watching: Arc<dyn Watcher> = Arc::new(Watching {
+            attached: Arc::clone(&self.attached),
+            context: Arc::clone(&self.context),
+            outbound: self.outbound.clone(),
+            attached_invalidations,
+        });
+        self.served.add_client(Arc::downgrade(&watching));
+        self.watching = Some(watching);
         self.greeted = true;
         self.text.retain(|name| offered.contains(name));
         caps.extend(self.text.iter().cloned());

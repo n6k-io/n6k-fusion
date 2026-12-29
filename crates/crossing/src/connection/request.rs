@@ -10,7 +10,7 @@ use n6k_fusion_scan::calls::runs_for_duckdb;
 use super::*;
 use crate::extension::{Relation, Slice};
 use crate::rpc::{err_frame as err, response};
-use crate::served::schemas_of;
+use n6k_fusion_serving::served::schemas_of;
 
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
 fn function_row(rpc: &RpcSignature) -> Value {

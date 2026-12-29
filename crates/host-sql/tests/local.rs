@@ -5,10 +5,10 @@ use std::sync::Arc;
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::FutureExt;
 use n6k_fusion_common::context::Context;
-use n6k_fusion_crossing::served::Served;
 use n6k_fusion_host_sql::{Local, Ran, Rows};
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
 use n6k_fusion_scan::Scanned;
+use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::memory::{self, Memory, Row, everything, row};
 use n6k_fusion_testing::{run, serving};
 use tokio::runtime::Handle;
@@ -43,7 +43,7 @@ async fn count(local: &Local, sql: &str) -> u64 {
     local.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message))
 }
 
-fn said(e: &n6k_fusion_crossing::error::LinkError) -> String {
+fn said(e: &n6k_fusion_serving::error::LinkError) -> String {
     format!("{}: {}", e.exception_type, e.message)
 }
 

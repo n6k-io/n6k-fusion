@@ -22,8 +22,8 @@ use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_common::types::{Columns, UNSUPPORTED_NAME};
 use n6k_fusion_common::wire::types::to_client;
 use n6k_fusion_core::{Core, Lent};
-use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_protocol::provider::Table;
+use n6k_fusion_serving::error::LinkError;
 
 use crate::plan::{SCHEMA, found, statements, visible};
 use crate::text;

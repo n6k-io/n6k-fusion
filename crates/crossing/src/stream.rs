@@ -10,9 +10,9 @@ use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::error::LinkError;
 use crate::frame::*;
 pub use n6k_fusion_protocol::stream::*;
+use n6k_fusion_serving::error::LinkError;
 
 /// What waits to be sent to the client.
 #[derive(Default)]

@@ -27,6 +27,7 @@ n6k-fusion-provider-n6k.workspace = true
 n6k-fusion-provider-narrowed.workspace = true
 n6k-fusion-provider-postgres.workspace = true
 n6k-fusion-protocol.workspace = true
+n6k-fusion-serving.workspace = true
 n6k-fusion-sql.workspace = true
 rmpv.workspace = true
 percent-encoding = "2"

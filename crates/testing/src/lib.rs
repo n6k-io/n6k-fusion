@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use n6k_fusion_common::memory::ServerMemory;
-use n6k_fusion_crossing::event::Events;
-use n6k_fusion_crossing::served::Served;
 use n6k_fusion_protocol::provider::Provider;
+use n6k_fusion_serving::event::Events;
+use n6k_fusion_serving::served::Served;
 
 /// `crates/py` gives its workers as much.
 const WORKER_STACK: usize = 64 * 1024 * 1024;

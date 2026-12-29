@@ -23,6 +23,7 @@ tokio-postgres = "0.7.19"
 n6k-fusion-provider-narrowed.workspace = true
 n6k-fusion-core.workspace = true
 n6k-fusion-crossing.workspace = true
+n6k-fusion-serving.workspace = true
 n6k-fusion-host-sql.workspace = true
 n6k-fusion-scan.workspace = true
 n6k-fusion-testing.workspace = true

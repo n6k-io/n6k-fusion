@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use n6k_fusion_common::context::{self, Context};
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_crossing::served::{Served, ServedDatabase};
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
 use n6k_fusion_scan::grants::Include;
+use n6k_fusion_serving::served::{Served, ServedDatabase};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, batch, granted, holding, row};
 use n6k_fusion_testing::plans;

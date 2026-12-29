@@ -3402,6 +3402,7 @@ dependencies = [
  "n6k-fusion-provider-narrowed",
  "n6k-fusion-provider-postgres",
  "n6k-fusion-scan",
+ "n6k-fusion-serving",
  "n6k-fusion-sql",
  "n6k-fusion-testing",
  "openssl",
@@ -3469,6 +3470,7 @@ dependencies = [
  "n6k-fusion-core",
  "n6k-fusion-protocol",
  "n6k-fusion-scan",
+ "n6k-fusion-serving",
  "n6k-fusion-testing",
  "rmpv",
  "serde",
@@ -3492,6 +3494,7 @@ dependencies = [
  "n6k-fusion-protocol",
  "n6k-fusion-provider-duckdb",
  "n6k-fusion-scan",
+ "n6k-fusion-serving",
  "n6k-fusion-testing",
  "rmpv",
  "serde_json",
@@ -3571,9 +3574,9 @@ dependencies = [
  "mysql_async",
  "n6k-fusion-common",
  "n6k-fusion-core",
- "n6k-fusion-crossing",
  "n6k-fusion-host-sql",
  "n6k-fusion-protocol",
+ "n6k-fusion-serving",
  "n6k-fusion-sql",
  "n6k-fusion-testing",
  "rmpv",
@@ -3594,6 +3597,7 @@ dependencies = [
  "n6k-fusion-protocol",
  "n6k-fusion-provider-narrowed",
  "n6k-fusion-scan",
+ "n6k-fusion-serving",
  "n6k-fusion-testing",
  "rmpv",
  "serde_json",
@@ -3633,6 +3637,7 @@ dependencies = [
  "n6k-fusion-protocol",
  "n6k-fusion-provider-narrowed",
  "n6k-fusion-scan",
+ "n6k-fusion-serving",
  "n6k-fusion-sql",
  "n6k-fusion-testing",
  "native-tls",
@@ -3676,6 +3681,7 @@ dependencies = [
  "n6k-fusion-provider-postgres",
  "n6k-fusion-provider-python",
  "n6k-fusion-scan",
+ "n6k-fusion-serving",
  "pyo3",
  "pyo3-async-runtimes",
  "pyo3-log",
@@ -3702,6 +3708,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "n6k-fusion-serving"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "futures",
+ "log",
+ "n6k-fusion-common",
+ "n6k-fusion-core",
+ "n6k-fusion-protocol",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "n6k-fusion-sql"
 version = "0.4.2"
 dependencies = [
@@ -3723,6 +3744,7 @@ dependencies = [
  "n6k-fusion-crossing",
  "n6k-fusion-protocol",
  "n6k-fusion-scan",
+ "n6k-fusion-serving",
  "rmpv",
  "serde_json",
  "tokio",

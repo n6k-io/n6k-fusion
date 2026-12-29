@@ -6,27 +6,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use n6k_fusion_common::memory::Reservation;
 use n6k_fusion_core::Core;
 use n6k_fusion_protocol::provider::{Change, Error, Provider, Rows, Transaction, Written};
 use n6k_fusion_protocol::substrait::proto;
 use tokio::runtime::Handle;
-use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::error::LinkError;
 use crate::event::{Ending, Outcome, TransactionLog};
-use crate::stream::{LinkOut, link_end};
 
-/// Frames a client has sent part of, by stream.
-pub type Partial = Arc<Mutex<HashMap<i64, (Vec<u8>, Reservation)>>>;
-
-/// What ending a link takes.
-pub struct OpenLink {
-    pub outbound: LinkOut,
-    pub partial: Partial,
-    pub running: Option<AbortHandle>,
+/// What a client transaction is run on.
+pub trait OpenLink: Send {
+    /// Stops what it runs, and tells the client `why`.
+    fn end_idle(&self, why: &LinkError);
 }
+
+type Links = HashMap<(i64, i64), Box<dyn OpenLink>>;
 
 struct Activity {
     /// How many things the server does for it. With none, the next move is the client's.
@@ -128,7 +123,8 @@ pub struct ClientTransaction {
     activity: Mutex<Activity>,
     /// How many of its links commit.
     commits: Mutex<usize>,
-    links: Mutex<HashMap<(i64, i64), OpenLink>>,
+    /// By `(ns, link)`.
+    links: Mutex<Links>,
 }
 
 impl ClientTransaction {
@@ -174,7 +170,7 @@ impl ClientTransaction {
         self.activity.lock().expect("activity lock poisoned")
     }
 
-    pub fn links(&self) -> MutexGuard<'_, HashMap<(i64, i64), OpenLink>> {
+    pub fn links(&self) -> MutexGuard<'_, Links> {
         self.links.lock().expect("links lock poisoned")
     }
 
@@ -229,13 +225,7 @@ impl ClientTransaction {
         self.open.roll_back();
         let error = LinkError::idle(timeout);
         self.log.end(Ending::rolled_back(Outcome::Idle, Some(error.message.clone())));
-        for ((ns, link), open) in self.links().iter() {
-            if let Some(running) = &open.running {
-                running.abort();
-            }
-            open.outbound.end(link_end(*ns, *link, Some(&error)));
-            open.partial.lock().expect("partial lock poisoned").clear();
-        }
+        self.links().values().for_each(|link| link.end_idle(&error));
     }
 }
 

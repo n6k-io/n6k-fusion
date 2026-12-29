@@ -16,8 +16,8 @@ use datafusion::sql::sqlparser::ast::{
     TableWithJoins, Value, VisitMut, VisitorMut,
 };
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
-use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_protocol::extension;
+use n6k_fusion_serving::error::LinkError;
 
 use crate::plan::is_said;
 use crate::using::normal;
