@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use n6k_fusion_common::context::Context;
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_crossing::served::Served;
 use n6k_fusion_protocol::provider::{self, GrantSpec};
+use n6k_fusion_serving::served::Served;
 use serde_json::{Value as Json, json};
 
 use crate::client::{Client, Link};

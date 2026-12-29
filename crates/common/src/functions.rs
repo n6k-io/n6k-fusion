@@ -382,17 +382,6 @@ pub fn has_substrait(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| substrait_name(f).eq_ignore_ascii_case(bare))
 }
 
-/// Each once: those a client sends without asking, then those of `functions`.
-pub fn substrait_names() -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = ALWAYS.into_iter().chain(WINDOWS).collect();
-    for function in FUNCTIONS.iter() {
-        if !names.contains(&substrait_name(function)) {
-            names.push(substrait_name(function));
-        }
-    }
-    names
-}
-
 /// Each call a DuckDB client may ask for, as `(DuckDB's name, Substrait's, argument types)`. One of any type is asked
 /// as BIGINT.
 pub fn calls() -> Vec<(&'static str, &'static str, Vec<Type>)> {

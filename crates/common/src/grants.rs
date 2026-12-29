@@ -62,6 +62,11 @@ pub fn needs(name: &str) -> String {
     format!("needs a {name:?} in the connection's context that is text, a number or a boolean")
 }
 
+/// Of a statement whose grant needs a `$name` the context lacks.
+pub fn unmet(name: &str) -> Error {
+    Error::new(ErrorKind::Permission, format!("a grant {}", needs(name)))
+}
+
 /// What `$name` is in `context`, as the text of a value, or of a NULL; `None` where `lacks` is so.
 pub fn text_of(context: &Context, name: &str) -> Option<Option<String>> {
     Some(Some(match context.get(name)? {

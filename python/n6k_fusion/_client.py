@@ -17,6 +17,8 @@ log = logging.getLogger(__name__)
 Authenticate = Callable[[str], Awaitable[dict[str, object]] | dict[str, object]]
 
 MAX_WAITING_MESSAGES = 256
+# How long a client may take to answer that its socket is closed.
+CLOSES_S = 5.0
 
 
 class RefusedError(Exception):
@@ -56,8 +58,43 @@ class Client:
         self.has_left = False
         self.tasks: list[asyncio.Task[Any]] = []
         self.sending = asyncio.Lock()
+        self.loop = asyncio.get_running_loop()
+        self.exchanging: asyncio.Task[None] | None = None
+        self.is_shut = False
+        self.done = asyncio.Event()
 
     async def run(self) -> None:
+        """Until it leaves, or ``shut``."""
+        try:
+            if not self.is_shut:
+                self.exchanging = asyncio.create_task(self.take_client())
+                await self.exchanging
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if not self.is_shut or (task is not None and task.cancelling()):
+                raise
+        finally:
+            self.exchanging = None
+            try:
+                if self.is_shut:
+                    await self.close_socket()
+            finally:
+                self.done.set()
+
+    async def shut(self) -> None:
+        """Ends it, and waits until it has. On its own loop."""
+        self.is_shut = True
+        if self.exchanging is not None:
+            self.exchanging.cancel()
+        await self.done.wait()
+
+    async def close_socket(self) -> None:
+        try:
+            await asyncio.wait_for(self.websocket.close(code=1001), CLOSES_S)
+        except Exception as exc:
+            log.debug("%s: its socket was not closed: %r", self.name, exc)
+
+    async def take_client(self) -> None:
         log.debug("%s: accepting", self.name)
         await self.websocket.accept()
         try:

@@ -2,6 +2,7 @@
 
 import asyncio
 import getpass
+import itertools
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import socket
 import struct
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, TypedDict
@@ -20,18 +22,21 @@ import pyarrow as pa
 import pytest
 import uvicorn
 import websockets
-from n6k_fusion import Postgres, Server
+from n6k_fusion import Postgres, Rows, Server
 from n6k_protocol import pack_frame, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from n6k_server.extension import load_n6k
 from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
+from starlette.websockets import WebSocket
 
 EVERYTHING = {"*": dict.fromkeys(["select", "insert", "update", "delete", "call"], True)}
 
 Verbs = Mapping[str, bool | str | Mapping[str, bool | str]]
 
 PgAttach = Callable[..., duckdb.DuckDBPyConnection]
+
+Hosting = Callable[..., str]
 
 ITEMS = pa.schema(
     [
@@ -160,6 +165,62 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+class Web:
+    """One web server for every test's `Server`, each under a path of its own."""
+
+    def __init__(self) -> None:
+        self.servers: dict[int, Server | Hosted] = {}
+        self.numbers = itertools.count(1)
+        self.port = free_port()
+        self.clients: Counter[int] = Counter()
+
+    async def handle(self, websocket: WebSocket, **given: Any) -> None:
+        n = websocket.path_params["n"]
+        self.clients[n] += 1
+        try:
+            await self.servers[n].handle(websocket, **given)
+        finally:
+            self.clients[n] -= 1
+
+    def wait_until_clients_left(self, url: str) -> None:
+        n = int(url.rpartition("/")[2])
+        deadline = time.monotonic() + 5
+        while self.clients[n]:
+            assert time.monotonic() < deadline, "the server still serves a client that has left"
+            time.sleep(0.01)
+
+    async def plain(self, websocket: WebSocket) -> None:
+        await self.handle(websocket)
+
+    async def authenticated(self, websocket: WebSocket) -> None:
+        params = websocket.path_params
+        await self.handle(websocket, context={"sub": params["sub"], "tenant": int(params["tenant"])})
+
+
+class Hosted:
+    """A server whose host calls ``handle`` with ``options``."""
+
+    def __init__(self, server: Server, **options: Any) -> None:
+        self.server = server
+        self.options = options
+
+    async def handle(self, websocket: WebSocket, **given: Any) -> None:
+        await self.server.handle(websocket, **self.options, **given)
+
+
+def explain(db: duckdb.DuckDBPyConnection, sql: str) -> str:
+    return "\n".join(row[1] for row in db.execute("EXPLAIN " + sql).fetchall()).strip()
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.calls: list[list[dict[str, Any]]] = []
+
+    def __call__(self, rows: Rows) -> None:
+        assert pa.table(rows).schema.equals(ITEMS), rows
+        self.calls.append(rows.to_pylist())
 
 
 def client() -> duckdb.DuckDBPyConnection:

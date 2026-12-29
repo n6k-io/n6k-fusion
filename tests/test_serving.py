@@ -11,8 +11,17 @@ import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from conftest import Web
-from helpers import EVERYTHING, PG, assert_eventually_equals, connect, hello_frame, run_within, wait_until_open, warned
+from helpers import (
+    EVERYTHING,
+    PG,
+    Web,
+    assert_eventually_equals,
+    connect,
+    hello_frame,
+    run_within,
+    wait_until_open,
+    warned,
+)
 from n6k_fusion import CustomProvider, Files, N6kRemote, Postgres, PythonDatabase, Server
 from n6k_fusion import Provider as Served
 from n6k_fusion._client import Authenticate
@@ -207,6 +216,8 @@ def test_servers_with_providers_of_their_own_grants_see_their_own_rows(
 ) -> None:
     one, two = Server(), Server()
     one.add("d", granted(provider.make(ROWS), {"main.items": {"select": "id = 1"}}))
+    # ``make`` drops the table that ``one`` opens.
+    wait_until_open(one)
     two.add("d", granted(provider.make(ROWS), {"main.items": {"select": "id = 2"}}))
     assert [ids(connect(hosts(server), "ann/1")) for server in (one, two)] == [[1], [2]]
 

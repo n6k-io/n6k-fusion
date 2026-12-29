@@ -23,13 +23,13 @@ use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use datafusion_substrait::logical_plan::producer::{SubstraitProducer, to_substrait_rex};
 use n6k_fusion_common::types::{Columns, to_substrait};
 use n6k_fusion_core::{Core, Lent};
-use n6k_fusion_crossing::error::LinkError;
-use n6k_fusion_crossing::sql::{Planned, Sql};
 use n6k_fusion_protocol::extension::Verb;
 use n6k_fusion_protocol::plan;
 use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, Table, Write};
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
+use n6k_fusion_serving::error::LinkError;
+use n6k_fusion_serving::sql::{Planned, Sql};
 
 use crate::names::{Hidden, Told};
 use crate::writer::Writer;

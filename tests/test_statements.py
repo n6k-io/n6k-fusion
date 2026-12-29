@@ -15,8 +15,7 @@ import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-from conftest import Web
-from helpers import PG, PG_DATABASE, run_within
+from helpers import PG, PG_DATABASE, Web, run_within
 from n6k_fusion import Postgres, PythonDatabase, Rows, Server
 from n6k_fusion.grants import Grants
 

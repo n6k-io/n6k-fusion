@@ -10,10 +10,7 @@ use n6k_fusion_common::probe::{Failed, Found};
 use n6k_fusion_common::types::{ColumnError, Columns};
 use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
-use n6k_fusion_crossing::error::LinkError;
-use n6k_fusion_crossing::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
-use n6k_fusion_crossing::served::{Served, ServedDatabase};
 use n6k_fusion_host_sql::{Local, Planner, Ran, Rows};
 use n6k_fusion_protocol::provider::{GrantSpec, Problems, Provider, VerbSpec};
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbProvider, Settings as DuckDbSettings};
@@ -27,6 +24,9 @@ use n6k_fusion_provider_postgres::probe as postgres_probe;
 use n6k_fusion_provider_python::{PyFunctionDatabase, PyLoaded, PyRows, PySchema, Session, scan_database, to_python};
 use n6k_fusion_scan::Scanned;
 use n6k_fusion_scan::grants::Include as Condition;
+use n6k_fusion_serving::error::LinkError;
+use n6k_fusion_serving::event::{Event, Events, Kind, Outcome};
+use n6k_fusion_serving::served::{Served, ServedDatabase};
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
@@ -354,6 +354,7 @@ impl PyRemote {
 
     fn close(&self) {
         self.listener.close();
+        self.remote.close();
     }
 }
 

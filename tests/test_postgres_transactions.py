@@ -1,7 +1,6 @@
 """A client's transaction is one Postgres transaction: one snapshot, and nothing left behind."""
 
 import threading
-import time
 from collections.abc import Callable
 
 import duckdb
@@ -158,18 +157,15 @@ def test_open_transactions_do_not_hold_up_reads(pg: duckdb.DuckDBPyConnection, a
 
 def test_connection_closes_with_its_transaction(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
     def connections() -> object:
-        return admin.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = %s", [PG_DATABASE]).fetchone()
+        sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND application_name = 'n6k-fusion transaction'"
+        return admin.execute(sql, [PG_DATABASE]).fetchone()
 
-    run_within(pg, COUNT)
-    before = connections()
     for end in ["COMMIT", "ROLLBACK"] * 3:
         pg.execute("BEGIN")
         run_within(pg, COUNT)
+        assert connections() != (0,)
         run_within(pg, end)
-    deadline = time.monotonic() + 5
-    while connections() != before:
-        assert time.monotonic() < deadline, (before, connections())
-        time.sleep(0.05)
+    assert_eventually_equals(connections, (0,))
 
 
 def test_python_only_transaction_opens_none(

@@ -11,9 +11,8 @@ import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from conftest import Web
+from helpers import Web, connect, hello, recv, run_within
 from helpers import client as plain_client
-from helpers import connect, hello, recv, run_within
 from n6k_fusion import Event, N6kRemote, PythonDatabase, Server, context
 from n6k_protocol import pack_frame
 
@@ -154,11 +153,10 @@ async def test_slow_client_holds_it_back(endless: Endless, host: str) -> None:
     await call.start("f")
     assert await call.take() == SCHEMA
     await asyncio.to_thread(until, lambda: endless.given >= 9)
-    await asyncio.sleep(0.1)
-    # Eight are sent on credit, and one waits for it.
-    assert endless.given == 9
     for n in range(8):
         assert await call.take() == [n]
+    # Eight are sent on credit, and one waits for it.
+    assert endless.given == 9
     await call.credit()
     assert await call.take() == [8]
     await call.ws.close()
@@ -275,12 +273,17 @@ async def test_contextvar_is_held_across_steps(database: PythonDatabase, host: s
 
 
 async def test_timeout_is_held_across_steps(database: PythonDatabase, host: str) -> None:
-    caught = asyncio.Event()
+    waits, caught = threading.Event(), threading.Event()
+    end: list[Callable[[], object]] = []
 
     async def f() -> AsyncIterator[pa.Table]:
+        loop = asyncio.get_running_loop()
         try:
-            async with asyncio.timeout(0.3):
+            async with asyncio.timeout(None) as timer:
+                end.append(lambda: loop.call_soon_threadsafe(timer.reschedule, loop.time()))
                 for n in range(1000):
+                    if n == 8:
+                        waits.set()
                     yield of(n)
         except TimeoutError:
             caught.set()
@@ -291,12 +294,13 @@ async def test_timeout_is_held_across_steps(database: PythonDatabase, host: str)
     await call.start("f")
     assert await call.take() == SCHEMA
     # It ends while the function waits for a client that takes nothing.
-    await asyncio.sleep(0.5)
+    assert await asyncio.to_thread(waits.wait, 5)
+    end[0]()
+    assert await asyncio.to_thread(caught.wait, 5)
     assert [await call.take() for _ in range(8)] == [[n] for n in range(8)]
     await call.credit()
     await call.credit()
     assert [await call.take(), await call.take()] == [[8], [-1]]
-    assert caught.is_set()
     await call.ws.close()
 
 

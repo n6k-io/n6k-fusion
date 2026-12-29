@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import inspect
 import logging
 import threading
@@ -6,9 +7,10 @@ import time
 import weakref
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, wait
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from types import TracebackType
+from typing import Self
 
 from starlette.websockets import WebSocket
 
@@ -118,7 +120,10 @@ class Server:
     async. It runs on the host's event loop, one change at a time and in order, and one that raises is logged. That is the
     loop that ``Server``, or ``add``, ``replace``, ``wait_until_open`` or ``handle``, is first called on; until then
     changes wait. There is none for what a later ``replace`` superseded, a ``replace`` that was cancelled, or anything
-    that ends after ``remove``."""
+    that ends after ``remove``.
+
+    ``async with`` it, or await ``close``, to let go of what it holds: its clients, and the connections of what it
+    serves. Otherwise that is once it is collected."""
 
     def __init__(
         self,
@@ -138,6 +143,9 @@ class Server:
         _servers[self._id] = self
         weakref.finalize(self, _log.debug, "server %d: collected", self._id).atexit = False
         self._databases: dict[str, _Served] = {}
+        self._clients: set[Client] = set()
+        self._sessions: weakref.WeakSet[HostSession] = weakref.WeakSet()
+        self._is_closed = False
         # Held while one of them is added or removed, and never for long.
         self._lock = threading.Lock()
         self._on_event = on_event
@@ -162,6 +170,7 @@ class Server:
         backend = provider._backend
         own = [] if include is None else [include]
         with self._lock:
+            self._ensure_open()
             served = _Served(provider, backend, own, self._core.add(name, [*backend.context_conditions(), *own]))
             self._databases[name] = served
         # It cannot be cancelled, by way of ``wait_until_open``.
@@ -207,7 +216,7 @@ class Server:
             if self._databases.get(name) is served:
                 self._changes.tell(Change(kind, name, provider, error, time.monotonic() - began))
 
-    @contextmanager
+    @contextlib.contextmanager
     def _opened(self, name: str, backend: Backend) -> Iterator[_core.Provider]:
         """With its lock."""
         backend.wait_until_ready()
@@ -237,6 +246,7 @@ class Server:
         ``provider`` is open those are superseded: they are not served, and that ``replace`` raises ``ValueError``. If it
         cannot be opened they go on."""
         began = time.monotonic()
+        self._ensure_open()
         self._offer_running_loop()
         served = self._entry(name)
         given = include if isinstance(include, _Kept) else [] if include is None else [include]
@@ -385,7 +395,52 @@ class Server:
     def session(self, context: dict[str, object] | None = None) -> HostSession:
         """SQL from the host, run as a client with ``context`` (as ``handle`` takes it) would run it. See
         ``HostSession``."""
-        return HostSession(self, context or {})
+        session = HostSession(self, context or {})
+        with self._lock:
+            self._ensure_open()
+            self._sessions.add(session)
+        return session
+
+    async def close(self) -> None:
+        """Ends what it does, and lets go of what it holds. Each client's socket is closed, what it runs is stopped, and
+        its transaction rolls back; so does that of each ``session``. A COMMIT that has begun ends by itself. Then all
+        that is served is removed, as by ``remove``: also from servers that serve it by way of ``provider``.
+
+        A provider's connections are closed once no server serves it, and what still uses them has ended. Those of an
+        ``N6kRemote`` are its own: close that too.
+
+        From now on ``add``, ``replace``, ``session`` and ``handle`` raise ``RuntimeError``, and so do the statements of
+        its sessions. To close it again does nothing. Do not await this from a callback of a client, which it stops."""
+        with self._lock:
+            self._is_closed = True
+            clients, sessions = list(self._clients), list(self._sessions)
+        _log.debug("server %d: closing, with %d clients", self._id, len(clients))
+        ending = [
+            asyncio.wrap_future(asyncio.run_coroutine_threadsafe(client.shut(), client.loop))
+            for client in clients
+            if client.loop.is_running()
+        ]
+        for client in clients:
+            if not client.loop.is_running() and client.connection is not None:
+                client.connection.close()
+        await asyncio.gather(*ending, *(session._stop() for session in sessions), return_exceptions=True)
+        for name in list(self._databases):
+            # Another may have removed it meanwhile.
+            with contextlib.suppress(ValueError):
+                self.remove(name)
+        _log.debug("server %d: closed", self._id)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self, kind: type[BaseException] | None, error: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        await self.close()
+
+    def _ensure_open(self) -> None:
+        if self._is_closed:
+            raise RuntimeError("the server is closed")
 
     def _offer_running_loop(self) -> None:
         if self._changes is not None:
@@ -450,6 +505,7 @@ class Server:
                 raise TypeError(f"on_method is named by str, not {type(name).__name__}")
             if not callable(method):
                 raise TypeError(f"on_method {name!r} is not callable")
+        self._ensure_open()
         self._serve_here()
         address = "{}:{}".format(*(websocket.client or ("?", "?")))
         client = Client(
@@ -463,7 +519,14 @@ class Server:
             methods=on_method,
             capabilities=granted,
         )
-        await client.run()
+        with self._lock:
+            self._ensure_open()
+            self._clients.add(client)
+        try:
+            await client.run()
+        finally:
+            with self._lock:
+                self._clients.discard(client)
 
 
 def _stop_serving(core: _core.Server, name: str) -> None:

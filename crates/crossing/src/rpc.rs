@@ -12,12 +12,12 @@ use rmpv::Value;
 use tokio::sync::Semaphore;
 
 use crate::connection::NO_SESSION;
-use crate::error::{LinkError, log_panic};
-use crate::event::{Outcome, PendingEvent};
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
 use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_protocol::provider::{Error, Provider, RpcSignature};
+use n6k_fusion_serving::error::{LinkError, log_panic};
+use n6k_fusion_serving::event::{Outcome, PendingEvent};
 
 pub struct RpcError {
     pub exception_type: &'static str,

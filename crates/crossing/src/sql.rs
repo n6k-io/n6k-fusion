@@ -5,61 +5,24 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::Int64Array;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use async_trait::async_trait;
 use futures::{FutureExt, StreamExt, stream};
 use n6k_fusion_common::context::{self, Scope};
 use n6k_fusion_common::memory;
 use n6k_fusion_common::wire::types;
-use n6k_fusion_core::{Core, Lent};
-use n6k_fusion_protocol::provider::{Change, Provider, Rows, Transaction, Written};
-use n6k_fusion_protocol::substrait::proto::{Plan, plan_rel};
+use n6k_fusion_core::Core;
+use n6k_fusion_protocol::provider::{Provider, Rows, Transaction, Written};
+use n6k_fusion_protocol::substrait::proto::Plan;
 
-use crate::error::{LinkError, log_panic};
-use crate::event::{Ending, Facts, Kind, Outcome, PendingEvent, TransactionLog};
 use crate::rpc::{Answering, RpcError};
-use crate::served::Served;
+use n6k_fusion_serving::error::{LinkError, log_panic};
+use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome, PendingEvent, TransactionLog};
+use n6k_fusion_serving::served::Served;
+use n6k_fusion_serving::sql::{Planned, Sql, called, names_of};
 
 /// The memory a statement takes once read, for each byte of its text.
 const SQL_BYTES: usize = 32;
-
-pub enum Planned {
-    /// Of these rows too, if any: they are to live until it is read.
-    Read(Box<Plan>, Vec<Lent>),
-    Write(Box<Change>),
-}
-
-/// Reads SQL.
-#[async_trait]
-pub trait Sql: Send + Sync {
-    /// The one statement `sql` is, over the tables of `core`, and those it names, as `catalog.schema.name`. `gone` are the catalogs
-    /// that cannot be used, and why, and `default` is that of a name without one, if there is one.
-    async fn plan(
-        &self,
-        sql: &str,
-        core: &Core,
-        gone: &[(String, String)],
-        default: Option<&str>,
-    ) -> Result<(Planned, Vec<String>), LinkError>;
-}
-
-/// What a plan's columns are called.
-pub fn names_of(plan: &Plan) -> Vec<String> {
-    match plan.relations.first().and_then(|of| of.rel_type.as_ref()) {
-        Some(plan_rel::RelType::Root(root)) => root.names.clone(),
-        _ => Vec::new(),
-    }
-}
-
-/// `schema`, its columns called `names` where there are as many.
-pub fn called(schema: &SchemaRef, names: &[String]) -> SchemaRef {
-    if names.len() != schema.fields().len() {
-        return Arc::clone(schema);
-    }
-    let fields = schema.fields().iter().zip(names).map(|(field, name)| field.as_ref().clone().with_name(name));
-    Arc::new(Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone()))
-}
 
 /// Whichever is first holds: a statement that commits is not cancelled any more.
 #[derive(Debug)]

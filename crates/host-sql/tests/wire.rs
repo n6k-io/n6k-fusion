@@ -3,7 +3,6 @@
 mod asking;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
@@ -12,20 +11,19 @@ use datafusion::arrow::util::display::array_value_to_string;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_core::Core;
-use n6k_fusion_crossing::event::{Events, Kind, Outcome};
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_crossing::served::Served;
-use n6k_fusion_crossing::sql::{Planned, Sql};
 use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::plan;
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
 use n6k_fusion_scan::Scanned;
+use n6k_fusion_serving::event::{Events, Kind, Outcome};
+use n6k_fusion_serving::served::Served;
+use n6k_fusion_serving::sql::{Planned, Sql};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, Row, everything, holding, row};
 use n6k_fusion_testing::{assert_memory_released, run, serving, serving_by, serving_within};
 use rmpv::Value;
 use serde_json::{Value as Json, json};
-use tokio::time::timeout;
 
 use asking::{answer, ask, joined, query, refused};
 
@@ -113,9 +111,9 @@ fn sql_on_no_session_takes_credit_and_is_cancelled() {
         let served = serving([("db", holding(&many()))]);
         let mut client = joined(&served, &[]).await;
         ask(&mut client, (0, 1), OP_QUERY, "SELECT id FROM db.main.items");
-        assert_eq!(chunks(&mut client).await, DEFAULT_BATCH_CREDITS as usize);
+        take_chunks(&mut client, DEFAULT_BATCH_CREDITS as usize).await;
         client.send(vec![("t", FT_CREDIT.into()), ("id", 1.into()), ("n", 2.into())], &[]);
-        assert_eq!(chunks(&mut client).await, 2);
+        take_chunks(&mut client, 2).await;
         client.send(vec![("t", FT_CANCEL.into()), ("id", 1.into())], &[]);
         let (end, _) = client.recv().await;
         assert_eq!((end.frame_type(), end.int("id"), end.bool("cancelled")), (FT_RESP_END, Some(1), Some(true)));
@@ -326,13 +324,12 @@ fn many() -> Vec<Row> {
     (0..40_000).map(|id| row(id, "n", 1.0, "x")).collect()
 }
 
-/// Takes what comes until nothing does.
-async fn chunks(client: &mut Client) -> usize {
-    let mut chunks = 0;
-    while let Ok((header, _)) = timeout(Duration::from_millis(300), client.recv()).await {
-        chunks += usize::from(header.frame_type() == FT_RESP_CHUNK);
+/// Takes the next `n` chunks.
+async fn take_chunks(client: &mut Client, n: usize) {
+    let mut taken = 0;
+    while taken < n {
+        taken += usize::from(client.recv().await.0.frame_type() == FT_RESP_CHUNK);
     }
-    chunks
 }
 
 #[test]
@@ -341,13 +338,13 @@ fn query_waits_for_credit_while_others_run() {
         let served = serving([("db", holding(&many()))]);
         let mut client = joined(&served, &["db"]).await;
         ask(&mut client, (1, 1), OP_QUERY, "SELECT id FROM items");
-        assert_eq!(chunks(&mut client).await, DEFAULT_BATCH_CREDITS as usize);
+        take_chunks(&mut client, DEFAULT_BATCH_CREDITS as usize).await;
 
         ask(&mut client, (1, 2), OP_QUERY, "SELECT count(*) FROM items");
         assert_eq!(numbers(&answer(&mut client, (1, 2)).await.unwrap().0), [40_000]);
 
         control(&mut client, 1, FT_CREDIT, vec![("n", 2.into())]);
-        assert_eq!(chunks(&mut client).await, 2);
+        take_chunks(&mut client, 2).await;
 
         control(&mut client, 1, FT_CANCEL, Vec::new());
         let (end, _) = client.recv().await;

@@ -10,14 +10,12 @@ import duckdb
 import helpers
 import pytest
 import websockets
-from conftest import Web
-from helpers import assert_eventually_equals, hello_frame, recv, run_within
+from helpers import Hosting, Web, assert_eventually_equals, hello_frame, recv, run_within
 from n6k_fusion import Event, Server, _core
 from providers import PROVIDERS, Row
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y")]
 OWN = {"main.items": {"select": "name = $sub"}}
-Hosting = Callable[..., str]
 SECRET = "tok-8c1f'5e\\2a"
 
 

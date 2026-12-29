@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use n6k_fusion_common::context::{self, Context};
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_crossing::served::{Served, ServedDatabase};
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
 use n6k_fusion_scan::grants::Include;
+use n6k_fusion_serving::served::{Served, ServedDatabase};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, batch, granted, holding, row};
 use n6k_fusion_testing::plans;
@@ -22,6 +22,17 @@ fn served() -> (Arc<Served>, Arc<ServedDatabase>) {
     let served = serving([("db", database())]);
     let late = served.add("late", Vec::new()).unwrap();
     (served, late)
+}
+
+/// Soon, no more than `held` have it: nothing waits for a database any more.
+async fn assert_let_go_of(served: &Arc<Served>, held: usize) {
+    for _ in 0..500 {
+        if Arc::strong_count(served) == held {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the server still waits for it");
 }
 
 async fn reads(client: &mut Client, ns: i64) -> Result<usize, String> {
@@ -95,12 +106,13 @@ fn client_that_stops_waiting_hears_no_more() {
     run(async {
         let (served, late) = served();
         let mut client = Client::new(&served, &["db"]).await;
+        let held = Arc::strong_count(&served);
         client.open(2, "late").await;
         let twice = client.open(2, "late").await;
         assert_eq!(twice.str("exception_message"), Some("ns is already open"));
         client.send(vec![("t", FT_CANCEL.into()), ("ns", 2.into()), ("id", 0.into())], &[]);
         served.finish_opening("late", &late, database());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_let_go_of(&served, held).await;
         assert!(client.answered().is_none());
         assert_eq!(client.open(2, "late").await.frame_type(), FT_OPEN_ACK);
     });
@@ -114,13 +126,7 @@ fn client_that_leaves_is_let_go_of() {
         let mut client = Client::new(&served, &[]).await;
         client.open(1, "late").await;
         drop(client);
-        for _ in 0..200 {
-            if Arc::strong_count(&served) == held {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the server still waits for it");
+        assert_let_go_of(&served, held).await;
     });
 }
 

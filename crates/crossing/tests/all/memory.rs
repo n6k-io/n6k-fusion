@@ -2,16 +2,15 @@
 
 use futures::FutureExt;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::ipc::writer::StreamWriter;
 use async_trait::async_trait;
 use n6k_fusion_common::memory::ServerMemory;
-use n6k_fusion_crossing::frame::FT_LINK_CLOSE;
-use n6k_fusion_crossing::served::Served;
+use n6k_fusion_crossing::frame::{FT_LINK_CLOSE, FT_STREAM_CREDIT};
 use n6k_fusion_protocol::provider::{Error, Provider};
 use n6k_fusion_scan::{Expr, Scanned, ScannedRows, Source, SourceTable};
+use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::client::{self, Client};
 use n6k_fusion_testing::memory::{Memory, Row, batch, everything, info, items, open_to_all, row};
 use n6k_fusion_testing::plans::{self, Functions, WIDTH, captured, field, nullable_type};
@@ -187,11 +186,10 @@ fn insert_over_the_limit_saves_nothing() {
             let arrow = std::mem::take(writer.get_mut());
             client.data(link, client::ROWS, true, &client::payload("0 0 0 0", &arrow));
             sent += 1;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            if let Some((header, _)) = client.answered()
-                && let Some(error) = header.str("exception_message")
-            {
-                break error.to_owned();
+            let (header, _) = client.recv().await;
+            match header.str("exception_message") {
+                Some(error) => break error.to_owned(),
+                None => assert_eq!(header.frame_type(), FT_STREAM_CREDIT),
             }
         };
         assert!(error.contains("16 MB") && error.contains("fewer rows"), "{error}");

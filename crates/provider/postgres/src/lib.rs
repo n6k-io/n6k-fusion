@@ -15,20 +15,20 @@ use arrow::datatypes::{Field, Schema};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::functions;
-use n6k_fusion_common::grants::{self, VERBS};
+use n6k_fusion_common::grants::VERBS;
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::outage::Outage;
 use n6k_fusion_common::types::{Type, UNSUPPORTED_NAME};
 use n6k_fusion_protocol::plan::RELATIONS;
 use n6k_fusion_protocol::provider::{
     self, Change, Commits, Context, Error, GrantSpec, Problems, Provider, ROW_ID, Rows, RpcSignature, Supported,
-    Supports, Table, Unbound, Unservable, VerbSpec, Written,
+    Supports, Table, Unbound, Unservable, Written,
 };
 use n6k_fusion_protocol::substrait::proto::Plan;
-use n6k_fusion_sql::{Dialect, Filter, Granted, Granting, Grants};
+use n6k_fusion_sql::{Dialect, Granting, Grants, Tried, ensure_bound, fit, trials};
 
 use crate::connector::{Connector, postgres_error};
-use crate::sql::{Postgres, trial};
+use crate::sql::Postgres;
 use crate::transaction::{Shape, Sql, Transaction, stream};
 pub use crate::types::pg_type;
 use crate::types::{Described, PRIVILEGES, Tables, describe};
@@ -113,40 +113,19 @@ impl PostgresProvider {
     }
 
     /// Whether Postgres takes each filter of `specs` for a condition over each table it is of.
-    async fn tried(
-        &self,
-        specs: &[GrantSpec],
-    ) -> Result<HashMap<(String, String, String), Result<Filter, String>>, Error> {
-        let mut tried = HashMap::new();
-        let mut client = None;
-        for GrantSpec { on, verbs } in specs {
-            let texts: Vec<&String> = verbs.iter().flat_map(|spec| [&spec.filter, &spec.check]).flatten().collect();
-            for table in &self.listed.tables {
-                if on.as_ref().is_some_and(|(schema, name)| (schema, name) != (&table.schema, &table.name)) {
-                    continue;
-                }
-                for text in &texts {
-                    let key = (table.schema.clone(), table.name.clone(), (*text).clone());
-                    if tried.contains_key(&key) {
-                        continue;
-                    }
-                    let filter = match Filter::read::<Postgres>(text) {
-                        Ok(filter) => {
-                            if client.is_none() {
-                                client = Some(self.connector.connect_pooled().await?);
-                            }
-                            let client = client.as_ref().expect("just connected");
-                            match client.prepare(&trial(&table.schema, &table.name, &filter)).await {
-                                Ok(_) => Ok(filter),
-                                Err(error) if error.as_db_error().is_some() => Err(postgres_error(error).message),
-                                Err(error) => return Err(postgres_error(error)),
-                            }
-                        }
-                        Err(why) => Err(why),
-                    };
-                    tried.insert(key, filter);
-                }
-            }
+    async fn tried(&self, specs: &[GrantSpec]) -> Result<Tried, Error> {
+        let (trials, mut tried) = trials::<Postgres>(specs, &self.listed.tables);
+        if trials.is_empty() {
+            return Ok(tried);
+        }
+        let client = self.connector.connect_pooled().await?;
+        for trial in trials {
+            let said = match client.prepare(&trial.sql).await {
+                Ok(_) => Ok(()),
+                Err(error) if error.as_db_error().is_some() => Err(postgres_error(error).message),
+                Err(error) => return Err(postgres_error(error)),
+            };
+            trial.end(said, &mut tried);
         }
         Ok(tried)
     }
@@ -154,20 +133,8 @@ impl PostgresProvider {
     /// Its grants, over what is listed now; `before` is what clients knew.
     async fn fit(&self, specs: Vec<GrantSpec>, before: &[Table]) -> Result<Problems, Error> {
         let tried = self.tried(&specs).await?;
-        let reads = |table: &Table, spec: &VerbSpec| {
-            let read = |text: &Option<String>| {
-                let Some(text) = text else { return Ok(None) };
-                let key = (table.schema.clone(), table.name.clone(), text.clone());
-                match tried.get(&key) {
-                    Some(Ok(filter)) => Ok(Some(filter.clone())),
-                    Some(Err(why)) => Err(format!("filter {text:?}: {why}")),
-                    None => Err(format!("filter {text:?}: it was not tried")),
-                }
-            };
-            Ok(Granted { filter: read(&spec.filter)?, check: read(&spec.check)? })
-        };
         let Listed { tables, unservable, .. } = &*self.listed;
-        let (grants, problems) = grants::Grants::new(tables, &[], unservable, specs.clone(), before, reads);
+        let (grants, problems) = fit(tables, unservable, specs.clone(), before, &tried);
         *self.given.write().expect("grants lock poisoned") = Given { grants: Arc::new(grants), specs };
         Ok(problems)
     }
@@ -286,16 +253,7 @@ impl Provider for PostgresProvider {
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
-        self.grants().each(|of, granted: &Granted| {
-            let names = [&granted.filter, &granted.check].into_iter().flatten().flat_map(Filter::names);
-            for name in names {
-                if grants::text_of(context, name).is_none() {
-                    let told = format!("{of} {}", grants::needs(name));
-                    return Err(Unbound { told, logged: format!("{of} {}", grants::lacks(name)) });
-                }
-            }
-            Ok(())
-        })?;
+        ensure_bound(&self.grants(), context)?;
         Ok(Some(Arc::new(Self {
             connector: Arc::clone(&self.connector),
             listed: Arc::clone(&self.listed),

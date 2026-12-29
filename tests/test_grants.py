@@ -6,9 +6,8 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import ITEMS, run_within, wait_until_open
+from helpers import ITEMS, Recorder, run_within, wait_until_open
 from n6k_fusion import PythonDatabase, Server
-from test_writes import Recorder
 
 ROWS = pa.table(
     {

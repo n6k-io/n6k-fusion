@@ -2,10 +2,34 @@
 
 use std::sync::atomic::AtomicBool;
 
+use n6k_fusion_serving::idle;
+use tokio::task::AbortHandle;
+
 use super::*;
 
 /// `(ns, link)`
 pub(super) type Key = (i64, i64);
+
+/// Frames a client has sent part of, by stream.
+type Partial = Arc<Mutex<HashMap<i64, (Vec<u8>, Reservation)>>>;
+
+/// What ending a link takes.
+struct OpenLink {
+    key: Key,
+    out: LinkOut,
+    partial: Partial,
+    running: Option<AbortHandle>,
+}
+
+impl idle::OpenLink for OpenLink {
+    fn end_idle(&self, why: &LinkError) {
+        if let Some(running) = &self.running {
+            running.abort();
+        }
+        self.out.end(link_end(self.key.0, self.key.1, Some(why)));
+        self.partial.lock().expect("partial lock poisoned").clear();
+    }
+}
 
 pub(super) struct Link {
     key: Key,
@@ -35,6 +59,11 @@ impl Link {
             transaction,
             used: false,
         }
+    }
+
+    /// As its transaction ends it, while `running` is what it runs.
+    fn opened(&self, running: Option<AbortHandle>) -> Box<dyn idle::OpenLink> {
+        Box::new(OpenLink { key: self.key, out: self.out.clone(), partial: Arc::clone(&self.partial), running })
     }
 
     /// Lets go of a statement that is done, so that it is not aborted: it may still have to tell the host so.
@@ -218,8 +247,7 @@ impl Connection {
             None => self.new_transaction(),
         };
         let link = Link::new(key, &self.outbound, transaction);
-        let open = OpenLink { outbound: link.out.clone(), partial: Arc::clone(&link.partial), running: None };
-        link.transaction.links().insert(key, open);
+        link.transaction.links().insert(key, link.opened(None));
         self.links.insert(key, link);
         Ok(())
     }
@@ -311,7 +339,7 @@ impl Connection {
         state.out.enter(Stage::Running);
         let task = self.runtime.spawn(context::scope(scope, statement.run(logged)));
         if let Some(open) = state.transaction.links().get_mut(&key) {
-            open.running = Some(task.abort_handle());
+            *open = state.opened(Some(task.abort_handle()));
         }
         state.task = Some(task);
         Ok(())

@@ -1,0 +1,16 @@
+[package]
+name = "n6k-fusion-serving"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+log.workspace = true
+n6k-fusion-common.workspace = true
+n6k-fusion-core.workspace = true
+n6k-fusion-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

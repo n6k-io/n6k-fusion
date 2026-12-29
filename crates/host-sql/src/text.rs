@@ -11,7 +11,7 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::DuckDbDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
-use n6k_fusion_crossing::error::LinkError;
+use n6k_fusion_serving::error::LinkError;
 
 use crate::metadata::{Shown, wrong};
 use crate::plan::{SCHEMA, is_said, may_hold_a_secret, refuse_deep};

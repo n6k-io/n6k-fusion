@@ -5,7 +5,7 @@ import math
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import run_within
+from helpers import explain, run_within
 from n6k_fusion import PythonDatabase
 
 ITEMS = pa.table(
@@ -137,10 +137,6 @@ def normalized(rows: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
     """NaN compares unequal to itself; spell it so equal results compare equal."""
     spelled = [tuple("NaN" if isinstance(v, float) and math.isnan(v) else v for v in row) for row in rows]
     return sorted(spelled, key=repr)
-
-
-def explain(db: duckdb.DuckDBPyConnection, sql: str) -> str:
-    return "\n".join(row[1] for row in db.execute("EXPLAIN " + sql).fetchall()).strip()
 
 
 @pytest.mark.parametrize("name", list(QUERIES))

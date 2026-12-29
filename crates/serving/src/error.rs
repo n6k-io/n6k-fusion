@@ -17,6 +17,12 @@ pub fn log_panic(what: &str, panic: &(dyn Any + Send)) {
     log::error!(target: "n6k_fusion", "{what} panicked: {}", said.unwrap_or("with no message"));
 }
 
+/// The host's logging may wait for a lock, and who has that may wait for one the caller has: it is done on a thread of
+/// its own.
+pub fn warn_aside(said: String) {
+    std::thread::spawn(move || log::warn!(target: "n6k_fusion", "{said}"));
+}
+
 impl LinkError {
     pub fn not_implemented(message: impl Into<String>) -> Self {
         Self { exception_type: "Not implemented", message: message.into(), is_bug: false }

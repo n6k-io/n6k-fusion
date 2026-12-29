@@ -16,7 +16,7 @@ use n6k_fusion_common::typing::{Column, Compare, Reader, Relation};
 use n6k_fusion_protocol::provider::{Error, ROW_ID};
 use n6k_fusion_protocol::substrait::proto::{Plan, Rel};
 
-pub use grants::{Filter, Granted, Grants};
+pub use grants::{Filter, Granted, Grants, Trial, Tried, ensure_bound, fit, trials};
 pub use n6k_fusion_protocol::provider::Declared;
 pub use sqlparser;
 

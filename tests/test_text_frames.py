@@ -7,11 +7,10 @@ from typing import Any
 
 import pytest
 import websockets
-from helpers import SCAN, control_frame, hello_frame, recv
+from helpers import SCAN, Hosting, control_frame, hello_frame, recv
 from n6k_fusion import PythonDatabase, RpcError, Server, TextSession
 from n6k_protocol import pack_frame
 from providers import table_of
-from test_authenticate import Hosting
 
 PING = pack_frame({"t": 9, "id": 1})
 

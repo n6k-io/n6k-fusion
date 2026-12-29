@@ -4,9 +4,8 @@ import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import add_postgres, run_within
+from helpers import add_postgres, explain, run_within
 from n6k_fusion import PythonDatabase, Server
-from test_pushdown import explain
 
 TENANTS = pa.table({"id": pa.array([1, 2], pa.int64()), "label": ["acme", "globex"]})
 JOIN = "SELECT u.name, t.label FROM pg.public.users u JOIN db.main.tenants t ON t.id = u.tenant"

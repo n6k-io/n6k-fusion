@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::{FT_LINK_END, FT_STREAM_END};
-use n6k_fusion_crossing::served::Served;
+use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::client::{Client, Link, ROWS, ipc, payload};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, batch, row};

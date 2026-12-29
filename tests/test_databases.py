@@ -1,15 +1,14 @@
 """One server, several named databases: each ATTACH reaches only the one it names."""
 
 import asyncio
-import time
 
 import duckdb
 import pyarrow as pa
 import pytest
 import websockets
-from helpers import connect, hello, recv, run_within, wait_until_open
+from helpers import assert_eventually_equals, connect, hello, recv, run_within, wait_until_open
 from n6k_fusion import Postgres, PythonDatabase, Server
-from n6k_protocol import pack_frame, unpack_frame
+from n6k_protocol import pack_frame
 from providers import PROVIDERS, Grants, Provider, Row
 
 A = pa.table({"id": pa.array([1], pa.int64())})
@@ -102,6 +101,8 @@ async def test_excluded_client_is_told_nothing(provider: Provider, server: Serve
     provided = provider.make(ROWS)
     provided.set_grants(GRANTED)
     server.add("d", provided, include="$sub = 'hr'")
+    # ``make`` drops the table that ``d`` opens.
+    await server.wait_until_open()
     provided = provider.make(ROWS)
     provided.set_grants(GRANTED)
     server.add("open", provided)
@@ -121,32 +122,45 @@ async def test_included_client_is_told(provider: Provider, server: Server, host:
 # Changes while clients are connected
 
 
-async def told(ws: websockets.ClientConnection) -> list[str] | None:
-    """The list of databases the client is sent, if it is sent one."""
-    try:
-        header, _ = unpack_frame(await asyncio.wait_for(ws.recv(decode=False), 0.5))
-    except TimeoutError:
-        return None
+def empty() -> PythonDatabase:
+    provided = PythonDatabase()
+    provided.set_grants({})
+    return provided
+
+
+async def listing(ws: websockets.ClientConnection) -> list[str]:
+    header, _ = await recv(ws)
     assert (header["t"], header["op"]) == (8, 20)
     return header["catalogs"]  # type: ignore[no-any-return]
+
+
+async def told(server: Server, *clients: websockets.ClientConnection) -> list[list[str] | None]:
+    """The list of databases each client has been sent, if it has been sent one: what comes before that of a marker."""
+    server.add("marker", empty())
+    server.remove("marker")
+    every: list[list[str] | None] = []
+    for ws in clients:
+        before = []
+        while "marker" not in (names := await listing(ws)):
+            before.append(names)
+        assert "marker" not in await listing(ws)
+        assert len(before) <= 1, before
+        every.append(before[0] if before else None)
+    return every
 
 
 async def test_clients_a_database_is_for_are_told_of_it(server: Server, host: str) -> None:
     async with websockets.connect(f"ws://{host}/hr/1/ws") as hr, websockets.connect(f"ws://{host}/ann/1/ws") as ann:
         await hello(hr)
         await hello(ann)
-        provided = PythonDatabase()
-        provided.set_grants({})
-        server.add("open", provided)
-        assert (await told(hr), await told(ann)) == (["db", "open"], ["db", "open"])
-        provided = PythonDatabase()
-        provided.set_grants({})
-        server.add("staff", provided, include="$sub = 'hr'")
-        assert (await told(hr), await told(ann)) == (["db", "open", "staff"], None)
+        server.add("open", empty())
+        assert await told(server, hr, ann) == [["db", "open"], ["db", "open"]]
+        server.add("staff", empty(), include="$sub = 'hr'")
+        assert await told(server, hr, ann) == [["db", "open", "staff"], None]
         server.remove("staff")
-        assert (await told(hr), await told(ann)) == (["db", "open"], None)
+        assert await told(server, hr, ann) == [["db", "open"], None]
         server.remove("open")
-        assert (await told(hr), await told(ann)) == (["db"], ["db"])
+        assert await told(server, hr, ann) == [["db"], ["db"]]
 
 
 def test_removed_database_refuses_the_next_statement(provider: Provider, server: Server, host: str) -> None:
@@ -198,12 +212,6 @@ def test_sync_keeps_who_a_database_is_for(server: Server, host: str, reset_postg
         connect(host, "ann/1")
 
 
-def empty() -> PythonDatabase:
-    provided = PythonDatabase()
-    provided.set_grants({})
-    return provided
-
-
 async def test_replacing_keeps_changes_or_clears_who_it_is_for(server: Server, host: str) -> None:
     server.add("d", empty(), include="$sub = 'hr'")
     await server.wait_until_open()
@@ -211,13 +219,13 @@ async def test_replacing_keeps_changes_or_clears_who_it_is_for(server: Server, h
         await hello(hr)
         await hello(ann)
         await server.replace("d", empty())
-        assert (await told(hr), await told(ann)) == (None, None)
+        assert await told(server, hr, ann) == [None, None]
         await server.replace("d", empty(), include="$sub = 'ann'")
-        assert (await told(hr), await told(ann)) == (["db"], ["d", "db"])
+        assert await told(server, hr, ann) == [["db"], ["d", "db"]]
         await server.replace("d", empty())
-        assert (await told(hr), await told(ann)) == (None, None)
+        assert await told(server, hr, ann) == [None, None]
         await server.replace("d", empty(), include=None)
-        assert (await told(hr), await told(ann)) == (["d", "db"], None)
+        assert await told(server, hr, ann) == [["d", "db"], None]
 
 
 def test_transaction_commits_to_the_one_that_was_replaced(provider: Provider, server: Server, host: str) -> None:
@@ -278,5 +286,4 @@ def test_include_that_fails_is_logged(
     for _ in range(2):
         with pytest.raises(duckdb.Error, match="no database named d"):
             connect(host, "ann/1")
-    time.sleep(0.2)
-    assert caplog.text.count(told) == 1
+    assert_eventually_equals(lambda: caplog.text.count(told), 1)

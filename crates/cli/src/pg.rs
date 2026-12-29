@@ -12,8 +12,8 @@ use futures::{Sink, SinkExt, stream};
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::types::{Cast, Type};
 
-use n6k_fusion_crossing::error::LinkError;
 use n6k_fusion_host_sql::{Local, Ran, Rows};
+use n6k_fusion_serving::error::LinkError;
 use pgwire::api::auth::driver::AuthOutcome;
 use pgwire::api::auth::mechanism::{AuthMechanism, AuthState};
 use pgwire::api::auth::sasl::oauth::{Oauth, OauthValidator, ValidatorModuleResult};
