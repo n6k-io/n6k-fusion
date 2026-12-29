@@ -1,5 +1,4 @@
-//! One provider over another, under grants of its own, which read the context of its own connections: see
-//! `design-narrowed.md`.
+//! One provider over another, under grants of its own, which read the context of its own connections.
 
 mod beneath;
 mod condition;
