@@ -9,8 +9,8 @@ use n6k_fusion_scan::grants::Include;
 use n6k_fusion_serving::served::{Served, ServedDatabase};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, batch, granted, holding, row};
-use n6k_fusion_testing::{Waiting, plans};
-use n6k_fusion_testing::{run, serving};
+use n6k_fusion_testing::{once_idle, plans};
+use n6k_fusion_testing::{run_paused, serving};
 
 fn database() -> Arc<dyn Provider> {
     holding(&[row(2, "b", 2.0, "y")])
@@ -23,12 +23,10 @@ fn served() -> (Arc<Served>, Arc<ServedDatabase>) {
     (served, late)
 }
 
-/// Once no more than `held` have it: nothing waits for a database any more.
+/// No more than `held` have it: nothing waits for a database any more.
 async fn assert_let_go_of(served: &Arc<Served>, held: usize) {
-    let waiting = Waiting::begin();
-    while Arc::strong_count(served) != held {
-        waiting.on("the server still waits for it").await;
-    }
+    once_idle().await;
+    assert_eq!(Arc::strong_count(served), held, "the server still waits for it");
 }
 
 async fn reads(client: &mut Client, ns: i64) -> Result<usize, String> {
@@ -39,7 +37,7 @@ async fn reads(client: &mut Client, ns: i64) -> Result<usize, String> {
 
 #[test]
 fn pending_until_it_is_open() {
-    run(async {
+    run_paused(async {
         let (served, late) = served();
         let mut client = Client::new(&served, &["db"]).await;
         for pending in [client.open(2, "late").await, client.recv().await.0] {
@@ -56,7 +54,7 @@ fn pending_until_it_is_open() {
 
 #[test]
 fn failure_is_told_to_those_who_wait_and_those_who_come_later() {
-    run(async {
+    run_paused(async {
         let (served, late) = served();
         let mut client = Client::new(&served, &["db"]).await;
         assert_eq!(client.open(2, "late").await.frame_type(), FT_OPEN_PENDING);
@@ -81,7 +79,7 @@ fn replacing_wakes_those_who_wait() {
 
 #[test]
 fn removed_while_a_client_waits() {
-    run(async {
+    run_paused(async {
         let (served, late) = served();
         let mut client = Client::new(&served, &["db"]).await;
         client.open(2, "late").await;
@@ -99,7 +97,7 @@ fn removed_while_a_client_waits() {
 
 #[test]
 fn client_that_stops_waiting_hears_no_more() {
-    run(async {
+    run_paused(async {
         let (served, late) = served();
         let mut client = Client::new(&served, &["db"]).await;
         let held = Arc::strong_count(&served);
@@ -116,7 +114,7 @@ fn client_that_stops_waiting_hears_no_more() {
 
 #[test]
 fn client_that_leaves_is_let_go_of() {
-    run(async {
+    run_paused(async {
         let (served, _late) = served();
         let held = Arc::strong_count(&served);
         let mut client = Client::new(&served, &[]).await;
@@ -128,7 +126,7 @@ fn client_that_leaves_is_let_go_of() {
 
 #[test]
 fn one_that_is_not_there_for_a_client_says_so_at_once() {
-    run(async {
+    run_paused(async {
         let served = serving([]);
         served.add("late", vec![Box::new(Include::new("$sub = 'hr'").unwrap())]).unwrap();
         let mut client = Client::new(&served, &[]).await;
@@ -140,7 +138,7 @@ fn one_that_is_not_there_for_a_client_says_so_at_once() {
 
 #[test]
 fn grant_that_needs_more_of_the_context_refuses_once_it_is_open() {
-    run(async {
+    run_paused(async {
         let (served, late) = served();
         let mut client = Client::new(&served, &[]).await;
         client.open(1, "late").await;
@@ -156,7 +154,7 @@ fn grant_that_needs_more_of_the_context_refuses_once_it_is_open() {
 
 #[test]
 fn few_may_be_waited_for_at_once() {
-    run(async {
+    run_paused(async {
         let (served, _late) = served();
         let mut client = Client::new(&served, &[]).await;
         let mut refused = 0;
@@ -171,7 +169,7 @@ fn few_may_be_waited_for_at_once() {
 
 #[test]
 fn statement_on_one_that_is_opened_again() {
-    run(async {
+    run_paused(async {
         let (served, _) = served();
         let mut client = Client::new(&served, &["db"]).await;
         served.remove("db").unwrap();
@@ -191,7 +189,7 @@ fn only(sql: &str) -> Vec<Box<dyn context::Include>> {
 
 #[test]
 fn replaced_with_another_include_serves_the_next_statement() {
-    run(async {
+    run_paused(async {
         let (served, _) = served();
         let mut client = Client::new(&served, &["db"]).await;
         assert_eq!(reads(&mut client, 1).await, Ok(1));
@@ -205,7 +203,7 @@ fn replaced_with_another_include_serves_the_next_statement() {
 
 #[test]
 fn another_include_is_told_to_those_who_gain_or_lose_it() {
-    run(async {
+    run_paused(async {
         let served = serving([("db", database())]);
         let of = |sub: &str| Context::new([("sub".to_owned(), sub.into())].into());
         let mut hr = Client::with_context(&served, of("hr"), &["db"]).await;
@@ -229,7 +227,7 @@ fn another_include_is_told_to_those_who_gain_or_lose_it() {
 
 #[test]
 fn table_of_another_database_that_failed_says_why() {
-    run(async {
+    run_paused(async {
         let served = serving([("db", database()), ("other", database())]);
         let mut client = Client::new(&served, &["db", "other"]).await;
         served.fail("other", "other: the disk is gone".to_owned()).unwrap();
@@ -265,7 +263,7 @@ fn pushed(client: &mut Client) -> Vec<(Option<i64>, Option<String>, Vec<String>)
 
 #[test]
 fn attached_invalidations_name_the_catalog_once_for_a_socket() {
-    run(async {
+    run_paused(async {
         let served = serving([("db", database()), ("other", database())]);
         let main = || vec!["main".to_owned()];
         let tagged = |name: &str| (Some(4), Some(name.to_owned()), main());
@@ -287,7 +285,7 @@ fn attached_invalidations_name_the_catalog_once_for_a_socket() {
 
 #[test]
 fn attached_invalidations_name_a_catalog_that_is_opened_again() {
-    run(async {
+    run_paused(async {
         let served = serving([("db", database()), ("other", database())]);
         let mut client = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["other"]).await;
         served.remove("db").unwrap();
@@ -306,7 +304,7 @@ fn attached_invalidations_name_a_catalog_that_is_opened_again() {
 
 #[test]
 fn attached_invalidations_name_a_catalog_that_fails_to_open_again() {
-    run(async {
+    run_paused(async {
         let served = serving([("db", database()), ("other", database())]);
         let mut one = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["other"]).await;
         let mut both = offering(&served, &[CAP_ATTACHED_INVALIDATIONS], &["db", "other"]).await;
@@ -325,7 +323,7 @@ fn attached_invalidations_name_a_catalog_that_fails_to_open_again() {
 
 #[test]
 fn attached_invalidations_tell_nothing_of_a_catalog_that_is_not_for_the_client() {
-    run(async {
+    run_paused(async {
         let served = serving([("db", database())]);
         let secret = served.add("secret", vec![Box::new(Include::new("$sub = 'hr'").unwrap())]).unwrap();
         served.finish_opening("secret", &secret, database());

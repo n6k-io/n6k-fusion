@@ -1,14 +1,14 @@
 """What the tests of ``N6kRemote`` share: the remotes, and what they serve."""
 
 import contextlib
+import json
 import math
 import socket
 import threading
-from contextlib import closing
 
 import duckdb
 import pyarrow as pa
-from helpers import HANGS_S, ITEMS, free_port, wait_until
+from helpers import ITEMS, listening
 from n6k_fusion import PythonDatabase, Rows
 from n6k_server.extension import load_n6k_server
 
@@ -87,7 +87,7 @@ class OfDuckDB:
         self.con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
         load_n6k_server(self.con)
         self.con.execute("ATTACH ':memory:' AS src")
-        self.serving: threading.Thread | None = None
+        self.serving: list[duckdb.DuckDBPyConnection] = []
         self.url = ""
 
     def reset(self) -> None:
@@ -107,35 +107,40 @@ class OfDuckDB:
             self.con.unregister("given")
 
     def serve(self) -> str:
-        if self.serving is not None:
-            return self.url
-        port = free_port()
-        serving = self.con.cursor()
-        load_n6k_server(serving)
-
-        def run() -> None:
-            try:
-                serving.execute(f"CALL n6k_serve_http('127.0.0.1', {port}, 'src')")
-            except duckdb.Error:
-                pass
-
-        self.interrupt = serving.interrupt
-        self.serving = threading.Thread(target=run, daemon=True)
-        self.serving.start()
-
-        def is_up() -> bool:
-            with contextlib.suppress(OSError), closing(socket.create_connection(("127.0.0.1", port), timeout=0.5)):
-                return True
-            return False
-
-        wait_until(is_up)
-        self.url = f"n6k://127.0.0.1:{port}"
+        if not self.url:
+            self.listener = listening()
+            self.url = f"n6k://127.0.0.1:{self.listener.getsockname()[1]}"
+            threading.Thread(target=self.accept, daemon=True).start()
         return self.url
 
+    def accept(self) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                taken, _ = self.listener.accept()
+                cursor = self.con.cursor()
+                self.serving.append(cursor)
+                threading.Thread(target=self.serve_one, args=(taken, cursor), daemon=True).start()
+
+    def serve_one(self, taken: socket.socket, cursor: duckdb.DuckDBPyConnection) -> None:
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            if not (more := taken.recv(1)):
+                return
+            head += more
+        first, *lines = head.decode().strip().split("\r\n")
+        method, uri, version = first.split(" ")
+        headers = dict(line.split(": ", 1) for line in lines)
+        request = json.dumps({"method": method, "uri": uri, "version": version, "headers": headers})
+        made = cursor.execute("SELECT session_id FROM n6k_serve_create_session(?)", [taken.detach()]).fetchone()
+        assert made is not None
+        with contextlib.suppress(duckdb.InterruptException):
+            cursor.execute("CALL n6k_serve_ws(?, ?, 'src')", [made[0], request])
+
     def stop(self) -> None:
-        if self.serving is not None:
-            self.interrupt()
-            self.serving.join(timeout=HANGS_S)
+        if self.url:
+            self.listener.close()
+        for cursor in self.serving:
+            cursor.interrupt()
 
 
 class Kept:

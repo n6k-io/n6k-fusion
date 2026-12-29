@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 from collections.abc import Callable, Iterator
@@ -18,6 +19,7 @@ from helpers import (
     TYPES,
     Cut,
     Hosted,
+    Logs,
     PgAttach,
     Verbs,
     Web,
@@ -25,9 +27,8 @@ from helpers import (
     quote_identifier,
 )
 from n6k_fusion import PythonDatabase, Server
-from n6k_fusion.server import _servers
 from n6k_remotes import DATA, Kept, OfDuckDB
-from providers import PROVIDERS, Provider
+from providers import PROVIDERS, Provider, close_inner
 from starlette.routing import WebSocketRoute
 
 os.environ.setdefault(
@@ -41,25 +42,39 @@ def database() -> PythonDatabase:
     return PythonDatabase()
 
 
-@pytest.fixture(autouse=True)
-def close_servers_after_test() -> Iterator[None]:
-    """Those that hold connections to Postgres would together use them all."""
-    before = set(_servers)
+@pytest.fixture
+def make_server() -> Iterator[Callable[..., Server]]:
+    """Closed after the test: those that hold connections to Postgres would together use them all."""
+    made: list[Server] = []
+
+    def make_server(**options: Any) -> Server:
+        made.append(Server(**options))
+        return made[-1]
 
     async def close() -> None:
-        await asyncio.gather(*(server.close() for id, server in list(_servers.items()) if id not in before))
+        await asyncio.gather(*(server.close() for server in made))
 
-    yield
-    if set(_servers) - before:
-        asyncio.run(close())
+    yield make_server
+    asyncio.run(close())
 
 
 @pytest.fixture
-def server(database: PythonDatabase) -> Server:
+def server(database: PythonDatabase, make_server: Callable[..., Server]) -> Server:
     """Serves ``database`` as ``db``."""
-    server = Server()
+    server = make_server()
     server.add("db", database)
     return server
+
+
+@pytest.fixture
+def logs() -> Iterator[Logs]:
+    logs, logger = Logs(), logging.getLogger("n6k_fusion")
+    level = logger.level
+    logger.addHandler(logs)
+    logger.setLevel(logging.DEBUG)
+    yield logs
+    logger.removeHandler(logs)
+    logger.setLevel(level)
 
 
 @pytest.fixture
@@ -85,7 +100,7 @@ def web() -> Iterator[Web]:
         WebSocketRoute("/{n:int}/anon/ws", web.plain),
         WebSocketRoute("/{n:int}/{sub}/{tenant}/ws", web.authenticated),
     ]
-    stop = helpers.start_web_server(routes, web.port)
+    stop = helpers.start_web_server(routes, web.listener)
     yield web
     stop()
 
@@ -121,7 +136,7 @@ def reset_postgres() -> Iterator[None]:
         # Statements on this test database only, so tests can read what reached Postgres.
         admin.execute(f"ALTER DATABASE {PG_DATABASE} SET log_statement = 'all'")
     with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"], autocommit=True) as conn:
-        conn.execute("SET lock_timeout = '5s'")
+        conn.execute("SET lock_timeout = '60s'")
         conn.execute(TABLES)
     yield
 
@@ -217,10 +232,11 @@ def tasks(
 
 
 @pytest.fixture(params=PROVIDERS)
-def provider(request: pytest.FixtureRequest) -> Provider:
+def provider(request: pytest.FixtureRequest) -> Iterator[Provider]:
     if "postgres" in request.param:
         request.getfixturevalue("reset_postgres")
-    return PROVIDERS[request.param]()
+    yield PROVIDERS[request.param]()
+    asyncio.run(close_inner())
 
 
 @pytest.fixture(scope="module")
@@ -251,11 +267,13 @@ def remote_hosts(web: Web) -> Iterator[Callable[[Server], str]]:
 
 
 @pytest.fixture(params=["fusion", pytest.param("duckdb", marks=pytest.mark.integration)])
-def url(request: pytest.FixtureRequest, remote_hosts: Callable[[Server], str]) -> str:
+def url(
+    request: pytest.FixtureRequest, remote_hosts: Callable[[Server], str], make_server: Callable[..., Server]
+) -> str:
     if request.param == "duckdb":
         remote: OfDuckDB = request.getfixturevalue("of_duckdb")
         return remote.serve()
-    server = Server()
+    server = make_server()
     server.add("src", Kept().functions)
     return remote_hosts(server)
 

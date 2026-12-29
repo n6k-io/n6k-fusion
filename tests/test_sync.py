@@ -6,16 +6,7 @@ import duckdb
 import psycopg
 import pytest
 import websockets
-from helpers import (
-    add_postgres,
-    assert_eventually_equals,
-    connect,
-    count_open_transactions,
-    hello,
-    recv,
-    run_within,
-    settles,
-)
+from helpers import add_postgres, catch_up, connect, count_open_transactions, hello, recv, run_within, settles
 from n6k_fusion import Postgres, Server
 from n6k_protocol import pack_frame
 
@@ -39,13 +30,6 @@ def columns(client: duckdb.DuckDBPyConnection, table: str = "pg.public.users") -
     return [(c[0], c[1]) for c in run_within(client, f"DESCRIBE {table}")]
 
 
-def wait_for_columns(
-    client: duckdb.DuckDBPyConnection, expected: list[tuple[object, object]], table: str = "pg.public.users"
-) -> None:
-    """The client drops what it knew when the server's notice reaches it, just after `sync` returns."""
-    assert_eventually_equals(lambda: columns(client, table), expected)
-
-
 USER_COLUMNS: list[tuple[object, object]] = [("id", "BIGINT"), ("name", "VARCHAR"), ("tenant", "BIGINT")]
 ORDER_COLUMNS: list[tuple[object, object]] = [("oid", "BIGINT"), ("user_id", "BIGINT"), ("total", "DOUBLE")]
 
@@ -56,7 +40,8 @@ def test_added_column(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection, 
     assert run_within(pg, USERS)[0] == (1, "ann", 1)
     upstream.sync()
     assert run_within(pg, "SELECT name FROM pg.public.users WHERE id = 1") == [("ann",)]
-    wait_for_columns(pg, [*USER_COLUMNS, ("age", "INTEGER")])
+    catch_up(pg, "pg")
+    assert columns(pg) == [*USER_COLUMNS, ("age", "INTEGER")]
     assert run_within(pg, USERS)[0] == (1, "ann", 1, 30)
     run_within(pg, "INSERT INTO pg.public.users VALUES (4, 'dee', 1, 41)")
     run_within(pg, "UPDATE pg.public.users SET age = 31 WHERE id = 1")
@@ -72,7 +57,8 @@ def test_dropped_renamed_and_retyped_columns(
     with pytest.raises(duckdb.Error):
         run_within(pg, USERS)
     upstream.sync()
-    wait_for_columns(pg, [("id", "BIGINT"), ("owner", "VARCHAR")])
+    catch_up(pg, "pg")
+    assert columns(pg) == [("id", "BIGINT"), ("owner", "VARCHAR")]
     assert run_within(pg, USERS) == [(1, "1"), (2, "2"), (3, "1")]
 
 
@@ -93,9 +79,10 @@ def test_open_transaction_goes_on(pg: duckdb.DuckDBPyConnection, admin: psycopg.
     assert len(run_within(pg, USERS)) == 4
     assert count_open_transactions(admin) == 1
     run_within(pg, "COMMIT")
-    assert settles(admin)
+    settles(admin)
     assert admin.execute("SELECT count(*) FROM public.users").fetchone() == (4,)
-    wait_for_columns(pg, [*ORDER_COLUMNS, ("paid", "BOOLEAN")], "pg.public.orders")
+    catch_up(pg, "pg")
+    assert columns(pg, "pg.public.orders") == [*ORDER_COLUMNS, ("paid", "BOOLEAN")]
 
 
 def test_filter_whose_column_is_gone(
@@ -115,7 +102,8 @@ def test_filter_whose_column_is_gone(
     caplog.clear()
     upstream.sync()
     assert not caplog.records
-    wait_for_columns(pg, ORDER_COLUMNS, "pg.public.orders")
+    catch_up(pg, "pg")
+    assert columns(pg, "pg.public.orders") == ORDER_COLUMNS
     assert run_within(pg, "SELECT oid FROM pg.public.orders ORDER BY oid") == [(10,), (13,)]
 
 

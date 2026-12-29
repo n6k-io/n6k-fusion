@@ -94,7 +94,7 @@ class InPostgres:
         with self.connect() as conn:
             conn.execute(f"""
                 SET client_min_messages = warning;
-                SET lock_timeout = '5s';
+                SET lock_timeout = '60s';
                 DROP TABLE IF EXISTS public.stock, public.deliveries;
                 CREATE TABLE public.stock {columns};
                 CREATE TABLE public.deliveries {columns};

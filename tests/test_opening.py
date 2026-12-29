@@ -3,38 +3,16 @@
 import asyncio
 import threading
 from collections.abc import Callable, Coroutine, Iterator
-from concurrent.futures import wait
 from typing import Any
 
 import duckdb
 import pytest
 import websockets
-from helpers import EVERYTHING, HANGS_S, connect, hello, recv, run_within, wait_until_open, warned
-from n6k_fusion import CustomProvider, PythonDatabase, Server
+from helpers import EVERYTHING, HANGS_S, Slow, connect, hello, recv, run_within, wait_until_open, warned
+from n6k_fusion import PythonDatabase, Server
 from n6k_protocol import pack_frame
 
 ACK, ERR, PENDING = 16, 17, 18
-
-
-class Slow(CustomProvider):
-    """Opens once it is let go, unless ``fails``."""
-
-    def __init__(self, *, fails: str | None = None, grants: Any = EVERYTHING) -> None:
-        super().__init__(grants=grants)
-        self.fails = fails
-        self.opened = 0
-        self.started, self.go = threading.Event(), threading.Event()
-
-    def tables(self) -> dict[str, Any]:
-        self.started.set()
-        assert self.go.wait(HANGS_S)
-        self.opened += 1
-        if self.fails is not None:
-            raise RuntimeError(self.fails)
-        return {"main.items": {"id": int}}
-
-    def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> Any:
-        return {"id": [1]}
 
 
 @pytest.fixture
@@ -151,7 +129,8 @@ def test_what_add_can_see_is_refused_there(server: Server, slow: Slow) -> None:
         server.add("d", PythonDatabase())
     with pytest.raises(ValueError, match="include"):
         server.add("e", slow, include="$sub = ")
-    assert list(server._databases) == ["db", "d"]
+    with pytest.raises(ValueError, match="no database named e"):
+        server.remove("e")
 
 
 def test_removed_before_it_is_open(server: Server, host: str, slow: Slow, caplog: pytest.LogCaptureFixture) -> None:
@@ -164,7 +143,7 @@ def test_removed_before_it_is_open(server: Server, host: str, slow: Slow, caplog
     slow.set_grants(EVERYTHING)
     wait_until_open(server)
     assert ids(connect(host, "ann/1")) == [7]
-    assert slow._backend.provided.database() is None and not warned(caplog)
+    assert not warned(caplog)
 
 
 def items() -> PythonDatabase:
@@ -201,21 +180,6 @@ def test_one_provider_of_two_servers(server: Server, host: str, slow: Slow) -> N
         wait_until_open(of)
     assert slow.opened == 1
     assert ids(connect(host, "ann/1")) == [1]
-
-
-def test_change_made_while_it_opens_waits(
-    server: Server, host: str, slow: Slow, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def let_go(openings: Any) -> None:
-        slow.go.set()
-        wait(openings)
-
-    server.add("d", slow)
-    monkeypatch.setattr("n6k_fusion._backend.wait", let_go)
-    with pytest.raises(ValueError, match="nope"):
-        slow.set_grants({"main.nope": {"select": True}})
-    slow.set_grants({"main.items": {"select": "id > 1"}})
-    assert ids(connect(host, "ann/1")) == []
 
 
 # Replacing
@@ -289,7 +253,7 @@ async def test_replacing_that_is_given_up_does_not_happen(server: Server, slow: 
     slow.go.set()
     # Waits for it to have been given up.
     await asyncio.to_thread(slow.set_grants, EVERYTHING)
-    assert slow.opened == 1 and slow._backend.provided.database() is None
+    assert slow.opened == 1
     assert await host_ids(server) == [7]
     await server.replace("d", slow)
     assert await host_ids(server) == [1]

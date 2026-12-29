@@ -4,7 +4,7 @@ from collections.abc import Callable
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import ITEMS, Cut, Recorder, Web, assert_eventually_equals, run_within
+from helpers import ITEMS, Cut, Recorder, Told, Web, run_within
 from n6k_fusion import Event, PythonDatabase, Rows, Server
 
 
@@ -136,15 +136,13 @@ async def test_idle_transaction_is_rolled_back_and_its_session_goes_on(database:
     saved: list[Rows] = []
     schema = pa.schema([("id", pa.int64())])
     database.table("main.t", schema.empty_table, on_insert=saved.append)
-    events: list[Event] = []
-    server = Server(idle_timeout=0.05, on_event=events.append)
+    told = Told[Event]()
+    server = Server(idle_timeout=0.05, on_event=told)
     server.add("db", database)
     await server.wait_until_open()
     async with server.session() as session:
         await session.execute("INSERT INTO db.main.t VALUES (1)")
-        await asyncio.to_thread(
-            assert_eventually_equals, lambda: [e.outcome for e in events if e.kind == "transaction"], ["idle"]
-        )
+        assert (await asyncio.to_thread(told.next, kind="transaction")).outcome == "idle"
         with pytest.raises(ValueError, match="idle"):
             await session.commit()
         assert saved == []

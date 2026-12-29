@@ -6,7 +6,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import EVERYTHING, connect, run_within, wait_until
+from helpers import EVERYTHING, Told, connect, run_within
 from n6k_fusion import Event, N6kRemote, PythonDatabase, Server
 from n6k_remotes import NO_CONSTANTS, TYPES, OfDuckDB, as_served, functions, nan_comparable
 
@@ -98,8 +98,8 @@ def test_rows_a_grant_hides(
 
 
 def test_work_goes_to_the_remote(server: Server, host: str, remote_hosts: Callable[[Server], str]) -> None:
-    events: list[Event] = []
-    remote = Server(on_event=events.append)
+    told = Told[Event]()
+    remote = Server(on_event=told)
     remote.add("src", functions())
     server.add("d", N6kRemote(remote_hosts(remote)).provider("src", grants=EVERYTHING))
     client = connect(host, "ann/1")
@@ -111,9 +111,8 @@ def test_work_goes_to_the_remote(server: Server, host: str, remote_hosts: Callab
         ("SELECT cat, count(*) FROM d.items GROUP BY cat", 3),
         ("SELECT row_number() OVER (ORDER BY id) FROM d.items", 5),
     ):
-        events.clear()
         run_within(client, sql)
-        assert wait_until(lambda: [e.rows for e in events if e.kind == "statement"]) == [rows], sql
+        assert told.next(kind="statement").rows == rows, sql
 
 
 def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:

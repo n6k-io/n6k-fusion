@@ -5,18 +5,7 @@ from collections.abc import Callable
 import duckdb
 import psycopg
 import pytest
-from helpers import (
-    TYPES,
-    A,
-    B,
-    C,
-    PgAttach,
-    add_postgres,
-    quote_identifier,
-    rows,
-    run_within,
-    settles,
-)
+from helpers import TYPES, A, B, C, PgAttach, add_postgres, quote_identifier, rows, run_within, settles
 from n6k_fusion import Server
 
 ALL = {"select": True, "insert": True, "update": True, "delete": True}
@@ -28,7 +17,7 @@ def test_update_one(pg_attach: PgAttach, admin: psycopg.Connection, statements: 
     assert rows(admin, "SELECT * FROM public.users ORDER BY id") == [(1, "anna", 1), (2, "bob", 2), (3, "cy", 1)]
     sent = [s for s in statements() if '"users"' in s]
     assert len(sent) == 1 and "UPDATE" in sent[0], sent
-    assert settles(admin)
+    settles(admin)
 
 
 def test_delete_some(pg_attach: PgAttach, admin: psycopg.Connection, statements: Callable[[], list[str]]) -> None:
@@ -146,7 +135,7 @@ def test_conflict_is_an_error(pg_attach: PgAttach, admin: psycopg.Connection) ->
     admin.execute("UPDATE public.users SET name = 'first' WHERE id = 1")
     with pytest.raises(duckdb.TransactionException, match="could not serialize"):
         run_within(client, "UPDATE pg.public.users SET name = 'second' WHERE id = 1")
-    assert settles(admin)
+    settles(admin)
     assert rows(admin, "SELECT name FROM public.users WHERE id = 1") == [("first",)]
 
 

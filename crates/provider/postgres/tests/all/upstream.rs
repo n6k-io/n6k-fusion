@@ -5,7 +5,6 @@ use n6k_fusion_common::grants::VERBS;
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_protocol::provider::{self, Commits, GrantSpec, Provider as _, Table};
 use n6k_fusion_provider_postgres::PostgresProvider;
-use n6k_fusion_testing::Waiting;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, everything};
 use n6k_fusion_testing::suite::Makes;
@@ -88,7 +87,7 @@ impl Provider for InPostgres {
         admin
             .batch_execute(
                 "SET client_min_messages = warning;
-                 SET lock_timeout = '5s';
+                 SET lock_timeout = '120s';
                  DROP SCHEMA IF EXISTS main CASCADE;
                  CREATE SCHEMA main;
                  CREATE TABLE main.items (id bigint PRIMARY KEY, name text, price double precision, cat text);
@@ -128,24 +127,10 @@ impl InPostgres {
         .await
     }
 
-    /// Once every transaction has ended.
+    /// Once every transaction that has used `main.items` has ended: Postgres gives this lock after all others.
     pub async fn settles(&self) {
-        let waiting = Waiting::begin();
-        while self.count_open_transactions().await > 0 {
-            waiting.on("a transaction is left open").await;
-        }
-    }
-
-    /// Once a connection waits for a lock that another has.
-    pub async fn is_waited_for(&self) {
-        let waits =
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
-        let waiting = Waiting::begin();
-        while self.count(waits).await == 0 {
-            waiting.on("nothing waits for a lock").await;
-            // Within a transaction it is not looked at again otherwise.
-            self.admin.batch_execute("SELECT pg_stat_clear_snapshot()").await.unwrap();
-        }
+        let lock = "BEGIN; LOCK TABLE main.items IN ACCESS EXCLUSIVE MODE; COMMIT";
+        self.admin.batch_execute(lock).await.expect("a transaction is left open");
     }
 }
 

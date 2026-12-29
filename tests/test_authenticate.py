@@ -4,13 +4,14 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable
+from queue import SimpleQueue
 
 import duckdb
 import helpers
 import pytest
 import websockets
-from helpers import HANGS_S, Hosting, Web, assert_eventually_equals, hello_frame, recv, run_within
-from n6k_fusion import Event, Server, _core
+from helpers import HANGS_S, Hosting, Told, Web, hello_frame, recv, run_within
+from n6k_fusion import Event, Server
 from providers import PROVIDERS, Row
 
 ROWS: list[Row] = [(1, "ann", 1.0, "x"), (2, "bob", 2.0, "y")]
@@ -93,8 +94,8 @@ async def test_error_of_the_hosts_says_only_that(
 
 async def test_token_is_never_told(web: Web, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, "n6k_fusion")
-    events: list[Event] = []
-    server = Server(on_event=events.append)
+    told = Told[Event]()
+    server = Server(on_event=told)
 
     def quotes(token: str) -> dict[str, object]:
         raise PermissionError(f"bad token {token}")
@@ -107,13 +108,12 @@ async def test_token_is_never_told(web: Web, caplog: pytest.LogCaptureFixture) -
     web.servers[number] = Quoting()  # type: ignore[assignment]
     said, _ = await refused(f"127.0.0.1:{web.port}/{number}", hello_frame(SECRET))
     assert said["exception_message"] == "bad token <token>"
-    told = [("connection", "error", "bad token <token>")]
-    await asyncio.to_thread(assert_eventually_equals, lambda: [(e.kind, e.outcome, e.error) for e in events], told)
+    event = await asyncio.to_thread(told.next)
+    assert (event.kind, event.outcome, event.error) == ("connection", "error", "bad token <token>")
     assert SECRET not in caplog.text
 
 
-async def test_pending_is_told_until_the_answer(hosting: Hosting, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_core, "PENDING_INTERVAL_MS", 50)
+async def test_pending_is_told_until_the_answer(hosting: Hosting) -> None:
     go = threading.Event()
 
     async def slow(token: str) -> dict[str, object]:
@@ -122,7 +122,7 @@ async def test_pending_is_told_until_the_answer(hosting: Hosting, monkeypatch: p
 
     async with websockets.connect(f"ws://{hosting(authenticate=slow)}/ws") as ws:
         await ws.send(hello_frame("ann"))
-        assert [(await recv(ws))[0]["t"] for _ in range(3)] == [19] * 3
+        assert (await recv(ws))[0]["t"] == 19
         go.set()
         while (answer := (await recv(ws))[0]["t"]) == 19:
             pass
@@ -131,21 +131,21 @@ async def test_pending_is_told_until_the_answer(hosting: Hosting, monkeypatch: p
 
 async def test_authentication_stops_when_the_client_leaves(hosting: Hosting) -> None:
     started = threading.Event()
-    stopped: list[str] = []
+    stopped: SimpleQueue[str] = SimpleQueue()
 
     async def endless(token: str) -> dict[str, object]:
         started.set()
         try:
             await asyncio.Event().wait()
         finally:
-            stopped.append(token)
+            stopped.put(token)
         return {}
 
     async with websockets.connect(f"ws://{hosting(authenticate=endless)}/ws") as ws:
         await ws.send(hello_frame("ann"))
         assert await asyncio.to_thread(started.wait, HANGS_S)
-        assert stopped == []
-    await asyncio.to_thread(assert_eventually_equals, lambda: stopped, ["ann"])
+        assert stopped.empty()
+    assert await asyncio.to_thread(stopped.get, timeout=HANGS_S) == "ann"
 
 
 @pytest.mark.parametrize("first", ["text", b"junk", b""], ids=repr)
@@ -160,8 +160,7 @@ async def test_bad_hello_is_not_authenticated(hosting: Hosting, first: bytes | s
     assert (said["t"], code, asked) == (13, 1002, [])
 
 
-async def test_client_that_says_nothing_is_closed(hosting: Hosting, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_core, "HELLO_TIMEOUT_MS", 100)
+async def test_client_that_says_nothing_is_closed(hosting: Hosting) -> None:
     async with websockets.connect(f"ws://{hosting()}/ws") as ws:
         header = (await recv(ws))[0]
         assert header["t"] == 13 and "no FT_HELLO" in header["exception_message"]

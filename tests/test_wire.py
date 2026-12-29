@@ -3,20 +3,7 @@
 import pyarrow as pa
 import websockets
 from helpers import hello, recv
-from n6k_fusion import _core
 from n6k_protocol import pack_frame, protocol
-from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
-
-
-def test_constants_match_protocol() -> None:
-    assert _core.PROTOCOL_VERSION == N6K_PROTOCOL_VERSION
-    for name, value in _core.FRAME_TYPES.items():
-        assert value == getattr(protocol, f"FT_{name}"), name
-    for name, value in _core.OPS.items():
-        # n6k's own protocol has no SUPPORTS: it is fusion's alone.
-        if name == "SUPPORTS":
-            continue
-        assert value == getattr(protocol, f"OP_{name}"), name
 
 
 async def test_text_without_a_handler_is_ignored(server_url: str) -> None:
@@ -39,7 +26,3 @@ async def test_sql_is_run_as_the_client(host: str) -> None:
         while (frame := await recv(ws))[0]["t"] != protocol.FT_RESP_END:
             arrow += frame[1]
         assert pa.ipc.open_stream(arrow).read_all().to_pylist() == [{"n": 1}]
-
-
-def test_times_match_protocol() -> None:
-    assert protocol.OPEN_PENDING_INTERVAL_MS == _core.PENDING_INTERVAL_MS

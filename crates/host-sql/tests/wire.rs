@@ -21,7 +21,7 @@ use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, Sql};
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, Row, everything, holding, row};
-use n6k_fusion_testing::{assert_memory_released, run, serving, serving_by, serving_within};
+use n6k_fusion_testing::{assert_memory_released, run, run_paused, serving, serving_by, serving_within};
 use rmpv::Value;
 use serde_json::{Value as Json, json};
 
@@ -691,7 +691,7 @@ fn survives_an_open_string() {
 
 #[test]
 fn memory_is_the_connections() {
-    run(async {
+    run_paused(async {
         let served = serving_within(ServerMemory::new(8 << 20, 1 << 20), [("db", holding(&three()))]);
         let mut client = joined(&served, &["db"]).await;
         let (kind, message) = refused(&mut client, OP_QUERY, &format!("SELECT '{}'", "a".repeat(600_000))).await;

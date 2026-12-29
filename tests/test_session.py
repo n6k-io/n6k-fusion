@@ -1,15 +1,13 @@
 """``session()``: what a connection keeps."""
 
 import asyncio
-import gc
-import weakref
 from collections.abc import Callable
 from typing import Any
 
 import duckdb
 import pytest
 import websockets
-from helpers import EVERYTHING, HANGS_S, Cut, Hosting, Web, hello_frame, recv, run_within, wait_until
+from helpers import EVERYTHING, HANGS_S, Cut, Hosting, Told, Web, hello_frame, recv, run_within
 from helpers import client as plain_client
 from n6k_fusion import CustomProvider, Event, PythonDatabase, Rows, Server, TextSession, context, session
 
@@ -76,19 +74,13 @@ async def test_text_handler_shares_it(hosting: Hosting, database: PythonDatabase
             assert await asyncio.wait_for(ws.recv(), HANGS_S) == f"ann hi {n}"
 
 
-class Thing:
-    pass
-
-
-async def test_gone_with_the_client_and_never_told(web: Web, through: Callable[[str], Cut]) -> None:
-    things: list[weakref.ref[Thing]] = []
-    events: list[Event] = []
-    database, server = PythonDatabase(), Server(on_event=events.append)
+async def test_never_told(web: Web, through: Callable[[str], Cut]) -> None:
+    told = Told[Event]()
+    database, server = PythonDatabase(), Server(on_event=told)
     server.add("db", database)
 
     def keep() -> dict[str, list[int]]:
-        session()["secret"] = thing = Thing()
-        things.append(weakref.ref(thing))
+        session()["secret"] = "kept"
         return {"n": [len(context())]}
 
     database.rpc("keep", keep, returns={"n": int})
@@ -97,11 +89,9 @@ async def test_gone_with_the_client_and_never_told(web: Web, through: Callable[[
     cut = through(f"n6k://127.0.0.1:{web.port}/{n}")
     con = attached(cut.url.removeprefix("n6k://"))
     assert await asyncio.to_thread(run_within, con, "SELECT * FROM db.keep()") == [(0,)]
-    assert things[0]() is not None
     cut.leave()
-    await asyncio.to_thread(wait_until, lambda: any(event.kind == "connection" for event in events))
-    await asyncio.to_thread(wait_until, lambda: gc.collect() >= 0 and things[0]() is None)
-    assert events and all(event.context == {} and "secret" not in repr(event) for event in events)
+    for event in await asyncio.to_thread(told.until, kind="connection"):
+        assert event.context == {} and "secret" not in repr(event)
     del web.servers[n]
 
 

@@ -16,7 +16,7 @@ def test_insert_one(pg_attach: PgAttach, admin: psycopg.Connection) -> None:
     client = pg_attach(public__users=USERS)
     assert run_within(client, "INSERT INTO pg.public.users VALUES (4, 'dee', 2)") == [(1,)]
     assert rows(admin, "SELECT * FROM public.users WHERE id = 4") == [(4, "dee", 2)]
-    assert settles(admin)
+    settles(admin)
 
 
 def test_insert_many(pg_attach: PgAttach, admin: psycopg.Connection, statements: Callable[[], list[str]]) -> None:
@@ -113,7 +113,7 @@ def test_gone_once_rolled_back(pg_attach: PgAttach, admin: psycopg.Connection) -
     client.execute("BEGIN")
     run_within(client, "INSERT INTO pg.public.users VALUES (4, 'dee', 1)")
     run_within(client, "ROLLBACK")
-    assert settles(admin)
+    settles(admin)
     assert rows(admin, "SELECT count(*) FROM public.users") == [(3,)]
 
 
@@ -123,7 +123,7 @@ def test_error_rolls_back_the_transaction(pg_attach: PgAttach, admin: psycopg.Co
     run_within(client, "INSERT INTO pg.public.users VALUES (4, 'dee', 1)")
     with pytest.raises(duckdb.ConstraintException, match="users_pkey"):
         run_within(client, "INSERT INTO pg.public.users VALUES (1, 'again', 1)")
-    assert settles(admin)
+    settles(admin)
     assert rows(admin, "SELECT count(*) FROM public.users") == [(3,)]
 
 

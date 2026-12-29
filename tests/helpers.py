@@ -10,10 +10,10 @@ import os
 import socket
 import struct
 import threading
-import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, TypedDict
 from urllib.parse import quote
 
@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 import uvicorn
 import websockets
-from n6k_fusion import Postgres, Rows, Server
+from n6k_fusion import CustomProvider, Postgres, PythonDatabase, Rows, Server, catalogs
 from n6k_protocol import pack_frame, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from n6k_server.extension import load_n6k
@@ -49,19 +49,8 @@ ITEMS = pa.schema(
 )
 
 
-# Only what hangs takes this long. No test may pass or fail by how fast it runs.
+# How long a test waits for a signal before it fails as hung: no result depends on it.
 HANGS_S = 60.0
-
-
-def wait_until[T](what: Callable[[], T], said: Callable[[], object] | None = None) -> T:
-    """``what`` it gives once that is true. For what the test has already caused: it blocks, so use ``asyncio.to_thread``
-    where that needs the running loop."""
-    deadline = time.monotonic() + HANGS_S  # noqa: TID251
-    while not (found := what()):
-        if time.monotonic() > deadline:  # noqa: TID251
-            pytest.fail(f"it does not happen: {found if said is None else said()}")
-        time.sleep(0.01)  # noqa: TID251
-    return found
 
 
 def run_within(client: duckdb.DuckDBPyConnection, sql: str) -> list[tuple[Any, ...]]:
@@ -90,19 +79,80 @@ def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
-def assert_eventually_equals(what: Callable[[], object], expected: object) -> None:
-    """The client hears of a change just after it is made. Until then it may ask for a table that has gone."""
-    found: object = None
+def catch_up(client: duckdb.DuckDBPyConnection, database: str = "d") -> None:
+    """Once ``client`` has taken every notice it has been sent of changes to ``database``: this answer comes after them,
+    on the socket they come on, and it takes one after the other."""
+    run_within(client, f"SELECT * FROM n6k_catalog_query('{database}', 'SELECT 1')")
 
-    def is_so() -> bool:
-        nonlocal found
-        try:
-            found = what()
-        except duckdb.CatalogException as exc:
-            found = exc
-        return found == expected
 
-    wait_until(is_so, lambda: found)
+class Told[T]:
+    """What a server tells its host: give it as ``on_event`` or ``on_change``."""
+
+    def __init__(self) -> None:
+        self.queue: SimpleQueue[T] = SimpleQueue()
+
+    def __call__(self, what: T) -> None:
+        self.queue.put(what)
+
+    def until(self, **so: object) -> list[T]:
+        """All up to the next whose fields are ``so``, that one last."""
+        told = []
+        while True:
+            told.append(self.queue.get(timeout=HANGS_S))
+            if all(getattr(told[-1], field) == value for field, value in so.items()):
+                return told
+
+    def next(self, **so: object) -> T:
+        """The next whose fields are ``so``."""
+        return self.until(**so)[-1]
+
+
+class Logs(logging.Handler):
+    """Each message, as it is logged."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queue: SimpleQueue[str] = SimpleQueue()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        text = record.getMessage()
+        self.queue.put(f"{text}\n{record.exc_info[1]}" if record.exc_info else text)
+
+    def wait_for(self, said: str) -> None:
+        while said not in self.queue.get(timeout=HANGS_S):
+            pass
+
+
+class Slow(CustomProvider):
+    """``main.items``, which opens once it is let go, unless ``fails``."""
+
+    def __init__(self, *, id: int = 1, fails: str | None = None, grants: Any = EVERYTHING) -> None:
+        super().__init__(grants=grants)
+        self.id, self.fails = id, fails
+        self.opened = 0
+        self.started, self.go = threading.Event(), threading.Event()
+
+    def tables(self) -> dict[str, Any]:
+        self.started.set()
+        assert self.go.wait(HANGS_S)
+        self.opened += 1
+        if self.fails is not None:
+            raise RuntimeError(self.fails)
+        return {"main.items": {"id": int}}
+
+    def scan(self, table: str, columns: list[str], filters: list[tuple[str, str, object]]) -> Any:
+        return {"id": [self.id]}
+
+
+def literal(value: object) -> str:
+    """``value`` as SQL, as a reference to an RPC writes it."""
+    database = PythonDatabase()
+
+    def f(x: int) -> None: ...
+
+    member = database.rpc("f", f, returns={"n": int})
+    with catalogs({"db": database}):
+        return str(member.ref(x=value)).removeprefix('SELECT * FROM "db"."main"."f"(').removesuffix(")")
 
 
 async def recv(ws: Any) -> tuple[dict[str, Any], bytes]:
@@ -156,12 +206,24 @@ async def run_plan(server_url: str, plan: dict[str, Any] | str, catalog: str = "
                 return header, seen
 
 
-def start_web_server(routes: list[WebSocketRoute], port: int) -> Callable[[], None]:
-    """Runs a web server on a thread of its own, and gives what stops it."""
-    uv = uvicorn.Server(uvicorn.Config(Starlette(routes=routes), host="127.0.0.1", port=port, log_level="warning"))
-    thread = threading.Thread(target=uv.run, daemon=True)
+def listening() -> socket.socket:
+    return socket.create_server(("127.0.0.1", 0))
+
+
+def start_web_server(routes: list[WebSocketRoute], listener: socket.socket) -> Callable[[], None]:
+    """Runs a web server on a thread of its own, and gives what stops it. ``listener`` takes connections already: one that
+    comes before the server is up waits for it."""
+    up = threading.Event()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        up.set()
+        yield
+
+    uv = uvicorn.Server(uvicorn.Config(Starlette(routes=routes, lifespan=lifespan), log_level="warning"))
+    thread = threading.Thread(target=uv.run, args=([listener],), daemon=True)
     thread.start()
-    wait_until(lambda: uv.started)
+    assert up.wait(HANGS_S)
 
     def stop() -> None:
         uv.should_exit = True
@@ -182,20 +244,26 @@ class Web:
     def __init__(self) -> None:
         self.servers: dict[int, Server | Hosted] = {}
         self.numbers = itertools.count(1)
-        self.port = free_port()
+        self.listener = listening()
+        self.port: int = self.listener.getsockname()[1]
         self.clients: Counter[int] = Counter()
+        self.left = threading.Condition()
 
     async def handle(self, websocket: WebSocket, **given: Any) -> None:
         n = websocket.path_params["n"]
-        self.clients[n] += 1
+        with self.left:
+            self.clients[n] += 1
         try:
             await self.servers[n].handle(websocket, **given)
         finally:
-            self.clients[n] -= 1
+            with self.left:
+                self.clients[n] -= 1
+                self.left.notify_all()
 
     def wait_until_clients_left(self, url: str) -> None:
         n = int(url.rpartition("/")[2])
-        wait_until(lambda: not self.clients[n], lambda: "the server still serves a client that has left")
+        with self.left:
+            assert self.left.wait_for(lambda: not self.clients[n], HANGS_S), "the server still serves a client"
 
     async def plain(self, websocket: WebSocket) -> None:
         await self.handle(websocket)
@@ -370,9 +438,11 @@ def count_open_transactions(admin: psycopg.Connection) -> int:
     return count
 
 
-def settles(admin: psycopg.Connection) -> bool:
-    """Once every transaction has ended."""
-    return wait_until(lambda: not count_open_transactions(admin))
+def settles(admin: psycopg.Connection, table: str = "public.users") -> None:
+    """Once every transaction that has used ``table`` has ended: Postgres gives this lock after all others."""
+    with admin.transaction():
+        admin.execute(f"SET LOCAL lock_timeout = '{HANGS_S:.0f}s'".encode())
+        admin.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE".encode())
 
 
 def rows(admin: psycopg.Connection, sql: str) -> list[tuple[object, ...]]:

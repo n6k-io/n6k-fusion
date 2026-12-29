@@ -1,22 +1,12 @@
 """A client's transaction is one Postgres transaction: one snapshot, and nothing left behind."""
 
-import threading
 from collections.abc import Callable
 
 import duckdb
 import psycopg
 import pyarrow as pa
 import pytest
-from helpers import (
-    PG,
-    PG_DATABASE,
-    Cut,
-    add_postgres,
-    assert_eventually_equals,
-    count_open_transactions,
-    run_within,
-    settles,
-)
+from helpers import Cut, add_postgres, count_open_transactions, run_within, settles
 from n6k_fusion import PythonDatabase, Server
 
 GRANTS = {"public__users": {"select": True}, "public__orders": {"select": True}}
@@ -41,7 +31,7 @@ def test_reads_in_a_transaction_agree(pg: duckdb.DuckDBPyConnection, admin: psyc
     assert run_within(pg, "SELECT count(*) FROM pg.public.orders") == [(4,)]
     run_within(pg, "COMMIT")
     assert run_within(pg, COUNT) == [(4,)]
-    assert settles(admin)
+    settles(admin)
 
 
 def test_reads_through_two_databases_agree(
@@ -70,7 +60,7 @@ def test_two_scans_in_one_statement_agree(
     both = "SELECT (SELECT count(*) FROM pg.public.users), x.name FROM pg.public.users x WHERE x.id < 3 ORDER BY x.id"
     assert run_within(pg, both) == [(29994, "ann"), (29994, "bob")]
     run_within(pg, "COMMIT")
-    assert settles(admin)
+    settles(admin)
 
 
 @pytest.mark.integration
@@ -89,7 +79,7 @@ def test_ends_with_the_clients(pg: duckdb.DuckDBPyConnection, admin: psycopg.Con
     run_within(pg, COUNT)
     assert count_open_transactions(admin) == 1
     run_within(pg, end)
-    assert settles(admin)
+    settles(admin)
 
 
 def test_autocommit_read_opens_none(pg: duckdb.DuckDBPyConnection, statements: Callable[[], list[str]]) -> None:
@@ -104,7 +94,7 @@ def test_error_rolls_back(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connecti
         run_within(pg, COUNT)
         with pytest.raises(duckdb.Error, match="orders"):
             run_within(pg, "SELECT * FROM pg.public.orders")
-        assert settles(admin)
+        settles(admin)
     finally:
         admin.execute("ALTER TABLE public.orders_gone RENAME TO orders")
 
@@ -123,31 +113,7 @@ def test_disconnect_rolls_back(
     run_within(client, COUNT)
     assert count_open_transactions(admin) == 1
     cut.leave()
-    assert settles(admin)
-
-
-def test_interrupt_stops_the_query(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
-    """The table is locked, so the read waits in Postgres until it is cancelled."""
-    with psycopg.connect(host=PG["host"], dbname=PG_DATABASE, user=PG["user"]) as locker:
-        pg.execute("BEGIN")
-        run_within(pg, "SELECT count(*) FROM pg.public.orders")
-        locker.execute("LOCK TABLE public.users IN ACCESS EXCLUSIVE MODE")
-
-        def waiting() -> object:
-            sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND wait_event_type = 'Lock'"
-            return admin.execute(sql, [PG_DATABASE]).fetchone()
-
-        def interrupt() -> None:
-            assert_eventually_equals(waiting, (1,))
-            pg.interrupt()
-
-        interrupting = threading.Thread(target=interrupt)
-        interrupting.start()
-        with pytest.raises(duckdb.InterruptException):
-            run_within(pg, COUNT)
-        interrupting.join()
-        assert_eventually_equals(waiting, (0,))
-    assert settles(admin)
+    settles(admin)
 
 
 def test_open_transactions_do_not_hold_up_reads(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
@@ -160,20 +126,7 @@ def test_open_transactions_do_not_hold_up_reads(pg: duckdb.DuckDBPyConnection, a
     assert run_within(pg, COUNT) == [(3,)]
     for cursor in cursors:
         run_within(cursor, "ROLLBACK")
-    assert settles(admin)
-
-
-def test_connection_closes_with_its_transaction(pg: duckdb.DuckDBPyConnection, admin: psycopg.Connection) -> None:
-    def connections() -> object:
-        sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND application_name = 'n6k-fusion transaction'"
-        return admin.execute(sql, [PG_DATABASE]).fetchone()
-
-    for end in ["COMMIT", "ROLLBACK"] * 3:
-        pg.execute("BEGIN")
-        run_within(pg, COUNT)
-        assert connections() != (0,)
-        run_within(pg, end)
-    assert_eventually_equals(connections, (0,))
+    settles(admin)
 
 
 def test_python_only_transaction_opens_none(

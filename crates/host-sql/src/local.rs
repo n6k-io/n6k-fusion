@@ -205,11 +205,11 @@ impl Local {
     /// `writes`, if given, is what it must do.
     async fn statement(&self, statement: Statement, writes: Option<bool>) -> Result<Ran, LinkError> {
         let mut current = self.current.lock().await;
-        if !std::mem::replace(&mut current.watched, true) {
-            self.watcher.add(&current.transaction);
-        }
         let transaction = Arc::clone(&current.transaction);
         let _busy = transaction.begin_work()?;
+        if !std::mem::replace(&mut current.watched, true) {
+            self.watcher.add(&transaction);
+        }
         transaction.log.start(&self.served.events, &self.context);
         let facts = Arc::<Facts>::default();
         let entry = self.served.events.start(Kind::Statement, &self.context);

@@ -1,17 +1,17 @@
 //! Transactions that write two Postgres databases. A server has two-phase commit if its
 //! `max_prepared_transactions` is not 0; at most one database written may be without (docs/objective.md).
 
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_testing::client::{Client, ipc};
 use n6k_fusion_testing::memory::{batch, row};
 use n6k_fusion_testing::plans::captured;
-use n6k_fusion_testing::{HANGS, run, serving};
+use n6k_fusion_testing::{run, serving};
 
 use crate::upstream::{connect, open};
 
@@ -43,22 +43,19 @@ impl Temporary {
             program("initdb").arg("-D").arg(&data).args(["-A", "trust", "--no-sync", "-U", &user]).output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let port = std::net::TcpListener::bind("localhost:0").unwrap().local_addr().unwrap().port();
-        let server = program("postgres")
+        let mut server = program("postgres")
             .arg("-D")
             .arg(&data)
             .args(["-p", &port.to_string(), "-c", "listen_addresses=localhost", "-c", "unix_socket_directories="])
             .args(["-c", "fsync=off", "-c", &format!("max_prepared_transactions={max_prepared_transactions}")])
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let since = Instant::now();
-        let admin = loop {
-            match connect("postgres", port).await {
-                Ok(admin) => break admin,
-                Err(e) => assert!(since.elapsed() < HANGS, "the temporary Postgres did not start: {e}"),
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let mut said = BufReader::new(server.stderr.take().unwrap()).lines().map(Result::unwrap);
+        assert!(said.any(|line| line.contains("ready to accept connections")), "the temporary Postgres did not start");
+        // It stops at a pipe that is full.
+        std::thread::spawn(move || said.for_each(drop));
+        let admin = connect("postgres", port).await.unwrap();
         let items = "CREATE SCHEMA main;
             CREATE TABLE main.items (id bigint UNIQUE DEFERRABLE INITIALLY DEFERRED, name text,
                                      price double precision, cat text)";

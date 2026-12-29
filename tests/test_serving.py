@@ -11,21 +11,9 @@ import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from helpers import (
-    EVERYTHING,
-    HANGS_S,
-    PG,
-    Web,
-    assert_eventually_equals,
-    connect,
-    hello_frame,
-    run_within,
-    wait_until_open,
-    warned,
-)
+from helpers import EVERYTHING, HANGS_S, PG, Web, catch_up, connect, hello_frame, run_within, wait_until_open, warned
 from n6k_fusion import CustomProvider, Files, N6kRemote, Postgres, PythonDatabase, Server
 from n6k_fusion import Provider as Served
-from n6k_fusion._client import Authenticate
 from n6k_fusion.custom import Filter
 from n6k_fusion.grants import Grants
 from providers import Provider, Row
@@ -84,14 +72,16 @@ def test_grants_of_the_provider_change_while_it_is_served(provider: Provider, se
     client = connect(host, "ann/1")
     assert tables(client) == ["hidden", "items"]
     made.set_grants({"main.items": {"select": "name = $sub"}})
-    assert_eventually_equals(lambda: tables(client), ["items"])
+    catch_up(client)
+    assert tables(client) == ["items"]
     assert ids(client) == [1]
     for bad in ({"main.items": {"select": "nope = 1"}}, {"main.nope": {"select": True}}, {"*": {"drop": True}}):
         with pytest.raises(ValueError, match="nope|drop"):
             made.set_grants(bad)
         assert ids(client) == [1]
     made.set_grants({})
-    assert_eventually_equals(lambda: tables(client), [])
+    catch_up(client)
+    assert tables(client) == []
 
 
 def test_misfit_of_the_provider_fails_at_opening(provider: Provider, server: Server) -> None:
@@ -130,7 +120,8 @@ def test_grants_of_a_function(server: Server, host: str) -> None:
     def later() -> pa.Table:
         return served
 
-    assert_eventually_equals(lambda: tables(client), ["later", "open", "own"])
+    catch_up(client)
+    assert tables(client) == ["later", "open", "own"]
     assert ids(client, "d.main.later") == [2]
 
 
@@ -159,12 +150,14 @@ def test_grants_of_a_file(tmp_path: Path, server: Server, host: str) -> None:
     client = connect(host, "ann/1")
     files.add_table("main.shut", a)
     files.add_table("main.own", a, grants={"select": "id > 1"})
-    assert_eventually_equals(lambda: tables(client), ["items", "own"])
+    catch_up(client)
+    assert tables(client) == ["items", "own"]
     assert ids(client, "d.main.own") == [2]
     with pytest.raises(ValueError, match="main.bad"):
         files.add_table("main.bad", b, grants={"select": "id > 1"})
     files.add_table("main.bad", b, grants={"select": True})
-    assert_eventually_equals(lambda: tables(client), ["bad", "items", "own"])
+    catch_up(client)
+    assert tables(client) == ["bad", "items", "own"]
 
 
 def test_no_grants_show_nothing(provider: Provider, server: Server, host: str) -> None:
@@ -200,9 +193,11 @@ def test_rpc_needs_a_grant(server: Server, host: str) -> None:
         run_within(client, "SELECT * FROM d.closed()")
 
 
-def test_one_provider_on_two_servers(provider: Provider, hosts: Callable[[Server], str]) -> None:
+def test_one_provider_on_two_servers(
+    provider: Provider, hosts: Callable[[Server], str], make_server: Callable[..., Server]
+) -> None:
     made = granted(provider.make(ROWS), {"main.items": {"select": "id = 2"}})
-    one, two = Server(), Server()
+    one, two = make_server(), make_server()
     one.add("d", made)
     two.add("d", made)
     two.add("again", made)
@@ -213,9 +208,9 @@ def test_one_provider_on_two_servers(provider: Provider, hosts: Callable[[Server
 
 
 def test_servers_with_providers_of_their_own_grants_see_their_own_rows(
-    provider: Provider, hosts: Callable[[Server], str]
+    provider: Provider, hosts: Callable[[Server], str], make_server: Callable[..., Server]
 ) -> None:
-    one, two = Server(), Server()
+    one, two = make_server(), make_server()
     one.add("d", granted(provider.make(ROWS), {"main.items": {"select": "id = 1"}}))
     # ``make`` drops the table that ``one`` opens.
     wait_until_open(one)
@@ -233,17 +228,20 @@ def test_functions_added_while_served(server: Server, host: str) -> None:
     client = connect(host, "ann/1")
     assert tables(client) == ["items"]
     functions.table("main.more", lambda: pa.table({"id": [1, 2]}, schema=IDS), grants={"select": "id > 1"})
-    assert_eventually_equals(lambda: tables(client), ["items", "more"])
+    catch_up(client)
+    assert tables(client) == ["items", "more"]
     assert ids(client, "d.main.more") == [2]
     other = pa.table({"name": ["a"]})
     with pytest.raises(ValueError, match="main.misfit"):
         functions.table("main.misfit", lambda: other, grants={"select": "id > 1"})
     assert tables(client) == ["items", "more"]
     functions.table("main.misfit", lambda: other)
-    assert_eventually_equals(lambda: tables(client), ["items", "misfit", "more"])
+    catch_up(client)
+    assert tables(client) == ["items", "misfit", "more"]
     functions.rpc("main.later", lambda: pa.table({"id": [7]}, schema=IDS), returns=IDS)
     called = "SELECT function_name FROM duckdb_functions() WHERE database_name = 'd'"
-    assert_eventually_equals(lambda: run_within(client, called), [("later",)])
+    catch_up(client)
+    assert run_within(client, called) == [("later",)]
     assert run_within(client, "SELECT * FROM d.later()") == [(7,)]
 
 
@@ -260,9 +258,11 @@ def test_file_table_added_while_served(tmp_path: Path, server: Server, host: str
     files.add_table("main.more", write(tmp_path / "b.parquet", id=[2]))
     assert tables(client) == ["items"]
     files.set_grants({"*": {"select": "id > 0"}})
-    assert_eventually_equals(lambda: tables(client), ["items", "more"])
+    catch_up(client)
+    assert tables(client) == ["items", "more"]
     files.add_table("main.third", write(tmp_path / "c.parquet", id=[3]))
-    assert_eventually_equals(lambda: tables(client), ["items", "more", "third"])
+    catch_up(client)
+    assert tables(client) == ["items", "more", "third"]
     assert ids(client, "d.main.third") == [3]
     misfit = write(tmp_path / "d.parquet", name=["a"])
     for name, path, why in [
@@ -286,7 +286,8 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
 
     write(items, name=["a"], tenant=[1])
     files.sync()
-    assert_eventually_equals(lambda: [c[0] for c in run_within(client, "DESCRIBE d.main.items")], ["name", "tenant"])
+    catch_up(client)
+    assert [c[0] for c in run_within(client, "DESCRIBE d.main.items")] == ["name", "tenant"]
     assert run_within(client, "SELECT * FROM d.main.items") == [("a", 1)]
     assert not warned(caplog)
 
@@ -300,7 +301,8 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     write(items, id=[1])
     files.sync()
     assert "main.items" in caplog.text
-    assert_eventually_equals(lambda: run_within(client, "SELECT * FROM d.main.more"), [(3,)])
+    catch_up(client)
+    assert run_within(client, "SELECT * FROM d.main.more") == [(3,)]
     with pytest.raises(duckdb.Error, match='"main.items" cannot be served'):
         ids(client)
     files.add_table("main.third", more)
@@ -309,7 +311,8 @@ def test_files_sync(tmp_path: Path, server: Server, host: str, caplog: pytest.Lo
     write(items, id=[1], tenant=[1])
     files.sync()
     assert not warned(caplog)
-    assert_eventually_equals(lambda: tables(client), ["items", "more"])
+    catch_up(client)
+    assert tables(client) == ["items", "more"]
 
 
 def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture) -> None:
@@ -329,7 +332,8 @@ def test_custom_sync(server: Server, host: str, caplog: pytest.LogCaptureFixture
     changing.names = ("main.b",)
     changing.sync()
     assert "main.items" in caplog.text
-    assert_eventually_equals(lambda: tables(client), ["b", "items"])
+    catch_up(client)
+    assert tables(client) == ["b", "items"]
     with pytest.raises(duckdb.Error, match='"main.items" cannot be served: it no longer exists in its source database'):
         ids(client)
     assert ids(client, "d.main.b") == [6]
@@ -383,7 +387,7 @@ async def never(token: str) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("authenticate", [None, never], ids=["connected", "authenticating"])
-async def test_server_is_released_when_its_client_leaves(authenticate: Authenticate | None) -> None:
+async def test_server_is_released_when_its_client_leaves(authenticate: Callable[..., Any] | None) -> None:
     messages: list[dict[str, Any]] = [
         {"type": "websocket.connect"},
         {"type": "websocket.receive", "bytes": hello_frame()},

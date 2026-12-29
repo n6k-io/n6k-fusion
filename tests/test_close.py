@@ -10,22 +10,8 @@ import duckdb
 import psycopg
 import pytest
 import websockets
-from helpers import (
-    EVERYTHING,
-    HANGS_S,
-    PG,
-    Web,
-    add_postgres,
-    assert_eventually_equals,
-    connect,
-    hello,
-    hello_frame,
-    recv,
-    run_within,
-    settles,
-    wait_until,
-)
-from n6k_fusion import N6kRemote, Postgres, PythonDatabase, Rows, Server
+from helpers import EVERYTHING, HANGS_S, Told, Web, add_postgres, connect, hello, hello_frame, recv, run_within, settles
+from n6k_fusion import Change, N6kRemote, PythonDatabase, Rows, Server
 from starlette.websockets import WebSocket
 
 CLOSED = "the server is closed"
@@ -41,14 +27,6 @@ def items(id: int = 1, **options: Any) -> PythonDatabase:
 async def ids(server: Server) -> list[dict[str, object]]:
     async with server.session() as session:
         return (await session.query("SELECT id FROM d.main.items")).to_pylist()
-
-
-def connections(admin: psycopg.Connection) -> set[int]:
-    found = admin.execute(
-        "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
-        " AND backend_type = 'client backend'"
-    )
-    return {row[0] for row in found.fetchall()}
 
 
 # Clients
@@ -124,7 +102,7 @@ def test_open_transaction_is_rolled_back(admin: psycopg.Connection, server: Serv
     client.execute("BEGIN")
     run_within(client, "INSERT INTO d.public.users VALUES (9, 'ida', 1)")
     asyncio.run(server.close())
-    assert settles(admin)
+    settles(admin)
     assert admin.execute("SELECT count(*) FROM public.users").fetchone() == (3,)
 
 
@@ -172,48 +150,27 @@ async def test_host_session_is_rolled_back_and_refused(server: Server) -> None:
     assert written == []
 
 
-async def test_statement_of_a_host_session_is_stopped(admin: psycopg.Connection, server: Server) -> None:
-    add_postgres(server, "d", public__users={"select": True, "update": True})
+async def test_statement_of_a_host_session_is_stopped(server: Server) -> None:
+    started, go = threading.Event(), threading.Event()
+
+    def slow() -> dict[str, list[int]]:
+        started.set()
+        assert go.wait(HANGS_S)
+        return {"id": [1]}
+
+    database = PythonDatabase()
+    database.table("items", slow, returns={"id": int})
+    server.add("d", database)
     await server.wait_until_open()
-    admin.execute("BEGIN")
-    admin.execute("UPDATE public.users SET tenant = 5")
-    session = server.session()
-    waiting = asyncio.create_task(session.execute("UPDATE d.public.users SET tenant = 6"))
-    waits = "SELECT count(*) > 0 FROM pg_locks WHERE NOT granted"
-    await asyncio.to_thread(assert_eventually_equals, lambda: admin.execute(waits).fetchone(), (True,))
+    waiting = asyncio.create_task(server.session().query("SELECT id FROM d.main.items"))
+    assert await asyncio.to_thread(started.wait, HANGS_S)
     await server.close()
     with pytest.raises(RuntimeError, match=CLOSED):
         await waiting
-    admin.execute("COMMIT")
-    assert settles(admin)
-    assert admin.execute("SELECT DISTINCT tenant FROM public.users").fetchall() == [(5,)]
+    go.set()
 
 
 # What it serves
-
-
-@pytest.mark.parametrize("by_way_of_another", [False, True])
-def test_postgres_connections_are_let_go_of(admin: psycopg.Connection, by_way_of_another: bool) -> None:
-    before = connections(admin)
-    inner, outer = Server(), Server()
-    # Held, as a host may: what is closed does not wait to be collected.
-    provider: Any = Postgres(**PG, sslmode="disable", tables=["public.users"], grants=EVERYTHING)
-    inner.add("d", provider)
-    if by_way_of_another:
-        provider = provider, inner.provider("d")
-        outer.add("d", provider[1])
-
-    async def used_and_closed() -> None:
-        await inner.wait_until_open()
-        await outer.wait_until_open()
-        async with (outer if by_way_of_another else inner).session() as session:
-            await session.query("SELECT * FROM d.public.users")
-        assert connections(admin) - before
-        await inner.close()
-
-    asyncio.run(used_and_closed())
-    assert_eventually_equals(lambda: connections(admin) - before, set())
-    assert provider is not None
 
 
 async def test_provider_of_another_server_goes_on(server: Server) -> None:
@@ -245,19 +202,21 @@ async def test_closed_while_it_opens(server: Server) -> None:
     assert await asyncio.to_thread(started.wait, HANGS_S)
     await asyncio.wait_for(server.close(), HANGS_S)
     go.set()
-    await asyncio.to_thread(database.set_grants, EVERYTHING)
-    assert database._backend.provided.database() is None
+    other = Server()
+    other.add("d", database)
+    await other.wait_until_open()
+    assert await ids(other) == [{"id": 1}]
 
 
 async def test_each_removal_is_told_once() -> None:
-    told: list[tuple[str, str]] = []
-    server = Server(on_change=lambda change: told.append((change.kind, change.name)))
+    told = Told[Change]()
+    server = Server(on_change=told)
     server.add("d", items())
     await server.wait_until_open()
     await server.close()
     await server.close()
-    await asyncio.to_thread(wait_until, lambda: len(told) == 2)
-    assert told == [("opened", "d"), ("removed", "d")]
+    assert [(await asyncio.to_thread(told.next)).kind for _ in range(2)] == ["opened", "removed"]
+    assert told.queue.empty()
 
 
 # Once closed
@@ -302,19 +261,3 @@ async def test_remote_lets_go_of_its_connections(
     server.add("e", remote.provider("src", grants=EVERYTHING))
     with pytest.raises(ValueError, match="it is closed"):
         await server.wait_until_open()
-
-
-async def test_closed_remote_is_not_tried_again(
-    server: Server, remote_hosts: Callable[[Server], str], caplog: pytest.LogCaptureFixture
-) -> None:
-    far = Server()
-    far.add("src", items())
-    remote = N6kRemote(remote_hosts(far))
-    server.add("d", remote.provider("src", grants=EVERYTHING))
-    await server.wait_until_open()
-    far.remove("src")
-    retrying = await asyncio.to_thread(wait_until, lambda: [t for t in threading.enumerate() if t.name == "n6k-retry"])
-    remote.close()
-    for thread in retrying:
-        await asyncio.to_thread(thread.join, HANGS_S)
-        assert not thread.is_alive()

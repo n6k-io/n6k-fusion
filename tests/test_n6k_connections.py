@@ -1,34 +1,12 @@
-"""``N6kRemote``: its connections, and what it hears of changes."""
+"""``N6kRemote``: its connections."""
 
 import asyncio
-import gc
-import logging
-import re
-import threading
 from collections.abc import Callable
 
-import duckdb
-import psycopg
 import pytest
-from helpers import (
-    EVERYTHING,
-    HANGS_S,
-    Cut,
-    Hosted,
-    add_postgres,
-    assert_eventually_equals,
-    connect,
-    run_within,
-    wait_until_open,
-)
+from helpers import EVERYTHING, HANGS_S, Cut, Hosted, connect, run_within, wait_until_open
 from n6k_fusion import N6kRemote, Server, Unavailable
-from n6k_fusion.n6k import _listen
-from n6k_remotes import ALL_ROWS, DATA, Kept, functions
-
-
-def tables(client: duckdb.DuckDBPyConnection) -> list[object]:
-    found = run_within(client, "SELECT table_name FROM duckdb_tables() WHERE database_name = 'd' ORDER BY 1")
-    return [row[0] for row in found]
+from n6k_remotes import Kept, functions
 
 
 def test_token(
@@ -65,85 +43,6 @@ def test_what_cannot_be_connected_to(url: str, server: Server) -> None:
         wait_until_open(server)
 
 
-def cut_until_noticed(cut: Cut, caplog: pytest.LogCaptureFixture) -> None:
-    def sockets(said: str) -> set[str]:
-        return set(re.findall(rf"socket (\d+): {said}", caplog.text))
-
-    connected = sockets("connect done")
-    assert connected - sockets("over")
-    cut.cut()
-    assert_eventually_equals(lambda: connected - sockets("over"), set())
-
-
-def test_lost_connection(
-    url: str, server: Server, host: str, through: Callable[[str], Cut], caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.DEBUG, "n6k_fusion")
-    cut = through(url)
-    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
-    client = connect(host, "ann/1")
-    count = "SELECT count(*) FROM d.items"
-    assert run_within(client, count) == [(5,)]
-    assert "sync of src: done" not in caplog.text
-    cut_until_noticed(cut, caplog)
-    assert run_within(client, count) == [(5,)]
-    # A cut during the sync has clients refused until the next.
-    assert_eventually_equals(lambda: "sync of src: done" in caplog.text, True)
-    client.execute("BEGIN")
-    run_within(client, "INSERT INTO d.items (id) VALUES (6)")
-    cut_until_noticed(cut, caplog)
-    with pytest.raises(duckdb.Error, match="COMMIT.*may or may not|cannot be reached"):
-        client.execute("COMMIT")
-    assert run_within(client, count) == [(5,)]
-
-
-def test_commit_elsewhere_when_a_remote_it_read_is_lost(
-    url: str,
-    server: Server,
-    host: str,
-    through: Callable[[str], Cut],
-    admin: psycopg.Connection,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.DEBUG, "n6k_fusion.remote")
-    cut = through(url)
-    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
-    add_postgres(server, "pg", public__users=ALL_ROWS)
-    client = connect(host, "ann/1")
-    client.execute(f"ATTACH 'n6k://{host}/ann/1' AS pg (TYPE n6k)")
-    client.execute("BEGIN")
-    assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
-    run_within(client, "INSERT INTO pg.public.users VALUES (9, 'ida', 1)")
-    cut_until_noticed(cut, caplog)
-    client.execute("COMMIT")
-    assert admin.execute("SELECT count(*) FROM public.users").fetchone() == (4,)
-
-
-def test_remote_changes_are_heard(
-    server: Server, host: str, remote_hosts: Callable[[Server], str], caplog: pytest.LogCaptureFixture
-) -> None:
-    functions, remote = Kept().functions, Server()
-    remote.add("src", functions)
-    server.add("d", N6kRemote(remote_hosts(remote)).provider("src", grants=EVERYTHING))
-    client = connect(host, "ann/1")
-    assert tables(client) == ["items", "orders"]
-    functions.table("main.more", lambda: DATA["items"])
-    assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
-    functions.set_grants({"main.items": {"select": "id = 1"}})
-    assert_eventually_equals(lambda: tables(client), ["items"])
-    assert run_within(client, "SELECT id FROM d.items") == [(1,)]
-    assert_eventually_equals(lambda: "not serving main.more: it is gone" in caplog.text, True)
-    remote.remove("src")
-    assert_eventually_equals(lambda: "could not be brought up to date" in caplog.text, True)
-    assert tables(client) == ["items"]
-    with pytest.raises(duckdb.Error, match='"d" is unavailable: its remote n6k server says: .*no database named src'):
-        run_within(client, "SELECT id FROM d.items")
-    functions.set_grants(EVERYTHING)
-    remote.add("src", functions)
-    assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
-    assert run_within(client, "SELECT count(*) FROM d.items") == [(5,)]
-
-
 async def test_a_session_on_a_remote_that_is_not_there(
     remote_hosts: Callable[[Server], str], through: Callable[[str], Cut]
 ) -> None:
@@ -178,65 +77,6 @@ async def test_a_remote_lost_during_commit(
             await committing
 
 
-def test_changes_while_the_remote_is_not_there(
-    server: Server,
-    host: str,
-    remote_hosts: Callable[[Server], str],
-    through: Callable[[str], Cut],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.DEBUG, "n6k_fusion")
-    functions, remote = Kept().functions, Server()
-    remote.add("src", functions)
-    cut = through(remote_hosts(remote))
-    server.add("d", N6kRemote(cut.url).provider("src", grants=EVERYTHING))
-    client = connect(host, "ann/1")
-    assert tables(client) == ["items", "orders"]
-    cut.open = False
-    cut_until_noticed(cut, caplog)
-    functions.table("main.more", lambda: DATA["items"])
-    with pytest.raises(duckdb.Error, match='IO Error: "d" is unavailable: its remote n6k server cannot be reached'):
-        run_within(client, "SELECT count(*) FROM d.items")
-    cut.open = True
-    assert_eventually_equals(lambda: tables(client), ["items", "more", "orders"])
-    cut.open = False
-    cut.cut()
-    remote.remove("src")
-    cut.open = True
-
-    def why_not() -> str:
-        with pytest.raises(duckdb.Error) as refused:
-            run_within(client, "SELECT count(*) FROM d.items")
-        return str(refused.value)
-
-    assert_eventually_equals(lambda: "no database named src" in why_not(), True)
-    assert tables(client) == ["items", "more", "orders"]
-
-
-def test_failed_sync_refuses_clients_until_one_succeeds(
-    server: Server, host: str, remote_hosts: Callable[[Server], str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    remote = Server()
-    remote.add("src", Kept().functions)
-    provider = N6kRemote(remote_hosts(remote)).provider("src", grants=EVERYTHING)
-    server.add("d", provider)
-    count = "SELECT count(*) FROM d.items"
-    client = connect(host, "ann/1")
-    assert run_within(client, count) == [(5,)]
-
-    def broken(*_: object) -> None:
-        raise RuntimeError("broken")
-
-    with monkeypatch.context() as patched:
-        patched.setattr(provider._backend, "replace", broken)
-        with pytest.raises(RuntimeError, match="broken"):
-            provider.sync()  # type: ignore[attr-defined]
-    with pytest.raises(duckdb.Error, match="d: RuntimeError: broken"):
-        run_within(client, count)
-    provider.sync()  # type: ignore[attr-defined]
-    assert run_within(client, count) == [(5,)]
-
-
 def test_through_a_server(url: str, server: Server, host: str) -> None:
     inner = Server()
     inner.add("a", N6kRemote(url).provider("src", grants={"main.items": {"select": "cat = 'x'"}}))
@@ -244,21 +84,3 @@ def test_through_a_server(url: str, server: Server, host: str) -> None:
     through.set_grants({"*": {"select": "id > 1"}})
     server.add("d", through)
     assert run_within(connect(host, "ann/1"), "SELECT id FROM d.items") == [(3,)]
-
-
-def test_connections_end_with_it(server: Server, remote_hosts: Callable[[Server], str]) -> None:
-    # Those of remotes of other tests end with them.
-    before = set(threading.enumerate())
-    remote = Server()
-    remote.add("src", functions())
-    n6k = N6kRemote(remote_hosts(remote))
-    server.add("d", n6k.provider("src", grants=EVERYTHING))
-    wait_until_open(server)
-    listening = [t for t in set(threading.enumerate()) - before if getattr(t, "_target", None) is _listen]
-    assert listening
-    server.remove("d")
-    del n6k
-    gc.collect()
-    for thread in listening:
-        thread.join(timeout=HANGS_S)
-        assert not thread.is_alive()

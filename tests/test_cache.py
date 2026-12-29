@@ -10,10 +10,9 @@ import n6k_fusion
 import numpy as np
 import pyarrow as pa
 import pytest
-from helpers import HANGS_S, Web, run_within, wait_until
+from helpers import HANGS_S, Web, run_within
 from helpers import client as plain_client
 from n6k_fusion import PythonDatabase, Rows, Server
-from n6k_fusion._cache import Source
 
 Ids = dict[str, list[int]]
 
@@ -61,27 +60,22 @@ def test_one_call_for_all(
     assert store.calls == 1
 
 
-def test_one_load_for_clients_at_once(
-    database: PythonDatabase, attached: Callable[[], duckdb.DuckDBPyConnection], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls, asked = [], []
-    load = Source._load
-
-    def asks(source: Source) -> Any:
-        asked.append(1)
-        return load(source)
+def test_one_load_for_those_who_ask_at_once(database: PythonDatabase) -> None:
+    calls = []
+    loading, go = threading.Event(), threading.Event()
 
     def slow() -> Ids:
         calls.append(1)
-        wait_until(lambda: len(asked) >= 6, lambda: asked)
+        loading.set()
+        assert go.wait(HANGS_S)
         return {"id": [1]}
 
-    monkeypatch.setattr(Source, "_load", asks)
-
-    database.table("t", slow, returns={"id": int})
-    clients = [attached() for _ in range(6)]
+    table = database.table("t", slow, returns={"id": int})
     with ThreadPoolExecutor(6) as pool:
-        assert list(pool.map(ids, clients)) == [[1]] * 6
+        asked = [pool.submit(table) for _ in range(6)]
+        assert loading.wait(HANGS_S)
+        go.set()
+        assert [one.result(HANGS_S) for one in asked] == [{"id": [1]}] * 6
     assert calls == [1]
 
 
