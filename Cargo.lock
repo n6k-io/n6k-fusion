@@ -3376,7 +3376,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-cli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-common"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "base64 0.22.1",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-crossing"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3478,7 +3478,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-host-sql"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -3500,7 +3500,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-protocol"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3516,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-duckdb"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3533,7 +3533,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-files"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3562,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-mysql"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-n6k"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-narrowed"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-postgres"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-provider-python"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-py"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "log",
  "n6k-fusion-common",
@@ -3688,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-scan"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -3706,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-serving"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-sql"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "n6k-fusion-common",
@@ -3731,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "n6k-fusion-testing"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arrow",
  "async-trait",
