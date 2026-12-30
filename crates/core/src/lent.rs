@@ -40,6 +40,7 @@ impl Source for Rows {
             row_ids: false,
             verbs: vec!["select".to_owned()],
             reading_can_fail: false,
+            comment: None,
         }]
     }
 
@@ -110,6 +111,8 @@ impl Lent {
             verbs: vec!["select".to_owned()],
             reading_can_fail: false,
             refused: Vec::new(),
+            comment: None,
+            column_comments: std::collections::BTreeMap::new(),
         }
     }
 

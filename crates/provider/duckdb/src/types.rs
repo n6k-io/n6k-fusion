@@ -47,13 +47,15 @@ pub struct Described {
     pub unique_keys: Vec<Vec<String>>,
     /// A table, not a view.
     pub is_table: bool,
+    pub comment: Option<String>,
+    pub column_comments: BTreeMap<String, String>,
 }
 
 /// The tables and views of `catalog`.
 pub fn describe(connection: &Connection, catalog: &str) -> duckdb::Result<Vec<Described>> {
     let mut found: BTreeMap<(String, String), Described> = BTreeMap::new();
     let mut columns = connection.prepare(
-        "SELECT schema_name, table_name, column_name, data_type, is_nullable FROM duckdb_columns() \
+        "SELECT schema_name, table_name, column_name, data_type, is_nullable, comment FROM duckdb_columns() \
          WHERE database_name = ? AND NOT internal ORDER BY schema_name, table_name, column_index",
     )?;
     let mut rows = columns.query([catalog])?;
@@ -76,15 +78,24 @@ pub fn describe(connection: &Connection, catalog: &str) -> duckdb::Result<Vec<De
             primary_key: Vec::new(),
             unique_keys: Vec::new(),
             is_table: false,
+            comment: None,
+            column_comments: BTreeMap::new(),
         });
+        if let Some(comment) = row.get::<_, Option<String>>(5)?.filter(|comment| !comment.is_empty()) {
+            table.column_comments.insert(column.name.clone(), comment);
+        }
         table.columns.push(column);
     }
-    let mut tables = connection
-        .prepare("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? AND NOT internal")?;
-    let mut rows = tables.query([catalog])?;
+    let mut tables = connection.prepare(
+        "SELECT schema_name, table_name, true, comment FROM duckdb_tables() WHERE database_name = ? AND NOT internal \
+         UNION ALL \
+         SELECT schema_name, view_name, false, comment FROM duckdb_views() WHERE database_name = ? AND NOT internal",
+    )?;
+    let mut rows = tables.query([catalog, catalog])?;
     while let Some(row) = rows.next()? {
         if let Some(table) = found.get_mut(&(row.get(0)?, row.get(1)?)) {
-            table.is_table = true;
+            table.is_table = row.get(2)?;
+            table.comment = row.get::<_, Option<String>>(3)?.filter(|comment| !comment.is_empty());
         }
     }
     let mut keys = connection.prepare(

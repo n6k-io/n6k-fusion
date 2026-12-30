@@ -9,6 +9,7 @@ use n6k_fusion_host_sql::{Local, Ran, Rows};
 use n6k_fusion_protocol::provider::{GrantSpec, Provider};
 use n6k_fusion_scan::Scanned;
 use n6k_fusion_serving::served::Served;
+use n6k_fusion_serving::sql::SqlDialect;
 use n6k_fusion_testing::memory::{self, Memory, Row, everything, row};
 use n6k_fusion_testing::{run, serving};
 use tokio::runtime::Handle;
@@ -33,14 +34,14 @@ fn local(served: &Arc<Served>) -> Local {
 }
 
 async fn rows(local: &Local, sql: &str) -> Vec<Row> {
-    match local.query(sql).await {
+    match local.query(sql, SqlDialect::DuckDb).await {
         Ok(rows) => memory::rows(&rows.batches),
         Err(e) => panic!("{sql}: {}", e.message),
     }
 }
 
 async fn count(local: &Local, sql: &str) -> u64 {
-    local.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+    local.execute(sql, SqlDialect::DuckDb).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message))
 }
 
 fn said(e: &n6k_fusion_serving::error::LinkError) -> String {
@@ -48,14 +49,14 @@ fn said(e: &n6k_fusion_serving::error::LinkError) -> String {
 }
 
 async fn refusal(local: &Local, sql: &str) -> String {
-    match local.query(sql).await {
+    match local.query(sql, SqlDialect::DuckDb).await {
         Err(e) => said(&e),
         Ok(_) => panic!("{sql} ran"),
     }
 }
 
 async fn write_refusal(local: &Local, sql: &str) -> String {
-    match local.execute(sql).await {
+    match local.execute(sql, SqlDialect::DuckDb).await {
         Err(e) => said(&e),
         Ok(_) => panic!("{sql} ran"),
     }
@@ -195,7 +196,7 @@ fn text_of(rows: &Rows) -> Vec<String> {
 }
 
 async fn one(local: &Local, sql: &str) -> String {
-    let rows = local.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    let rows = local.query(sql, SqlDialect::DuckDb).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message));
     text_of(&rows).join(",")
 }
 
@@ -216,7 +217,9 @@ fn functions_only_datafusion_has_run() {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         let local = local(&served);
         assert_eq!(one(&local, "SELECT power(price, 2.0) FROM db.main.items WHERE id = 3").await, "9.0");
-        assert_eq!(one(&local, "SELECT iszero(price) FROM db.main.items WHERE id = 1").await, "false");
+        let iszero = "SELECT iszero(price) FROM db.main.items WHERE id = 1";
+        let rows = local.query(iszero, SqlDialect::DataFusion).await.map_err(|e| e.message).unwrap();
+        assert_eq!(text_of(&rows), ["false"]);
     });
 }
 
@@ -239,7 +242,7 @@ fn run_gives_each_statement_its_result() {
         let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let script = local
-            .run("SELECT * FROM db.main.items; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z'); COMMIT; SELECT * FROM db.main.items")
+            .run("SELECT * FROM db.main.items; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z'); COMMIT; SELECT * FROM db.main.items", SqlDialect::DuckDb)
             .await;
         assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
         assert_eq!(shape(&script.ran), ["rows 3", "insert 1", "commit", "rows 4"]);
@@ -252,7 +255,7 @@ fn run_begin_and_commit() {
         let memory = Arc::new(Memory::new(&three()));
         let served = serving([("db", open(&memory))]);
         let local = local(&served);
-        let script = local.run("BEGIN; DELETE FROM db.main.items WHERE id = 2; COMMIT").await;
+        let script = local.run("BEGIN; DELETE FROM db.main.items WHERE id = 2; COMMIT", SqlDialect::DuckDb).await;
         assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
         assert_eq!(shape(&script.ran), ["begin", "delete 1", "commit"]);
         assert_eq!(memory.stored(), vec![three()[0].clone(), three()[2].clone()]);
@@ -266,14 +269,17 @@ fn run_stops_at_an_error_and_aborts_until_rollback() {
         let served = serving([("db", open(&memory))]);
         let local = local(&served);
         let script = local
-            .run("SELECT 1; SELECT * FROM db.main.nothing; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z')")
+            .run(
+                "SELECT 1; SELECT * FROM db.main.nothing; INSERT INTO db.main.items VALUES (4, 'd', 4.0, 'z')",
+                SqlDialect::DuckDb,
+            )
             .await;
         assert_eq!(shape(&script.ran), ["rows 1"]);
         assert!(script.error.is_some());
-        let after = local.run("SELECT 1").await;
+        let after = local.run("SELECT 1", SqlDialect::DuckDb).await;
         let error = after.error.expect("aborted");
         assert!(error.message.contains("rolled back"), "{}", said(&error));
-        let script = local.run("ROLLBACK; SELECT 1").await;
+        let script = local.run("ROLLBACK; SELECT 1", SqlDialect::DuckDb).await;
         assert!(script.error.is_none(), "{}", said(script.error.as_ref().unwrap()));
         assert_eq!(shape(&script.ran), ["rollback", "rows 1"]);
         assert_eq!(memory.stored(), three());
@@ -286,7 +292,7 @@ fn run_refuses_savepoints_and_ddl() {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         for sql in ["SAVEPOINT a", "ROLLBACK TO a", "CREATE TABLE t (a INT)", "COMMIT AND CHAIN"] {
             let local = local(&served);
-            let error = local.run(sql).await.error.unwrap_or_else(|| panic!("{sql} ran"));
+            let error = local.run(sql, SqlDialect::DuckDb).await.error.unwrap_or_else(|| panic!("{sql} ran"));
             assert!(
                 error.exception_type == "Not implemented" || error.exception_type == "Permission",
                 "{sql}: {}",
@@ -320,7 +326,7 @@ fn casts_are_named_apart_only_where_they_clash() {
             ("SELECT id::DOUBLE, id::VARCHAR FROM items i", vec!["CAST(i.id AS DOUBLE)", "CAST(i.id AS VARCHAR)"]),
             ("SELECT id::DOUBLE::VARCHAR FROM items i", vec!["i.id"]),
         ] {
-            let schema = local.query(sql).await.map_err(|e| e.message).unwrap().schema;
+            let schema = local.query(sql, SqlDialect::DuckDb).await.map_err(|e| e.message).unwrap().schema;
             let names: Vec<&str> = schema.fields().iter().map(|field| field.name().as_str()).collect();
             assert_eq!(names, expected, "{sql}");
         }
@@ -360,6 +366,72 @@ fn joins_and_samples_are_as_on_the_wire() {
             ("SELECT sum(b.id) FROM items a ASOF JOIN items b ON a.id > b.id", "3"),
             ("SELECT count(*) FROM (SELECT DISTINCT ON (cat) * FROM items) s", "2"),
             ("WITH m AS MATERIALIZED (SELECT id FROM items) SELECT count(*) FROM m a, m b", "9"),
+        ] {
+            assert_eq!(one(&local, sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn a_dialect_says_how_sql_is_read() {
+    const LAST: &str =
+        "SELECT coalesce(x, 0) FROM (SELECT x FROM (VALUES (1), (NULL), (2)) t(x) ORDER BY x DESC LIMIT 1) s";
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (dialect, expected) in [(SqlDialect::DuckDb, "2"), (SqlDialect::DataFusion, "0")] {
+            assert_eq!(text_of(&local.query(LAST, dialect).await.map_err(|e| e.message).unwrap()), [expected]);
+            let script = local.run(&format!("SELECT 1; {LAST}"), dialect).await;
+            let [_, Ran::Rows(rows)] = &script.ran[..] else { panic!("{dialect:?}") };
+            assert_eq!(text_of(rows), [expected]);
+        }
+    });
+}
+
+#[test]
+fn a_dialect_says_which_functions_there_are() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, name) in [
+            ("SELECT to_char(DATE '2024-02-29', '%Y-%m')", "to_char"),
+            ("SELECT TO_CHAR(DATE '2024-02-29', '%Y-%m')", "to_char"),
+            ("SELECT arrow_cast(id, 'Utf8') FROM items", "arrow_cast"),
+            ("SELECT btrim(name) FROM items", "btrim"),
+            ("SELECT make_array(1, 2)", "make_array"),
+            ("SELECT id FROM items WHERE id IN (SELECT id FROM items ORDER BY iszero(price))", "iszero"),
+        ] {
+            let error = local.query(sql, SqlDialect::DuckDb).await.map(|_| ()).unwrap_err();
+            assert_eq!(error.message, format!("Function with name {name} does not exist!"), "{sql}");
+            local.query(sql, SqlDialect::DataFusion).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        }
+        let write = "UPDATE items SET name = btrim(name)";
+        let error = local.execute(write, SqlDialect::DuckDb).await.unwrap_err();
+        assert_eq!(error.message, "Function with name btrim does not exist!");
+        for (sql, expected) in [
+            ("SELECT array_length([1, 2])", "2"),
+            ("SELECT 2 ^ 3", "8.0"),
+            ("SELECT 7 // 2", "3"),
+            ("SELECT coalesce(NULL, ifnull(NULL, 3))", "3"),
+            ("SELECT trim(' a ') || upper(substring('bcd', 1, 1))", "aB"),
+            ("SELECT extract(year FROM DATE '2024-02-29')", "2024"),
+        ] {
+            assert_eq!(one(&local, sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
+fn a_filter_needs_no_where() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, expected) in [
+            ("SELECT count(*) FILTER (id > 1) FROM items", "2"),
+            ("SELECT count(*) FILTER (WHERE id > 1) FROM items", "2"),
+            ("SELECT count(*) FILTER ((id > 1)) FROM items", "2"),
+            ("SELECT sum(id) FILTER (id > 1) - count(*) filter (id = 1) FROM items", "4"),
+            ("SELECT filter.a FROM (SELECT 1) filter (a)", "1"),
         ] {
             assert_eq!(one(&local, sql).await, expected, "{sql}");
         }
@@ -429,7 +501,7 @@ fn reads_give_what_datafusion_gives_planned_directly() {
             "WITH t AS (SELECT cat, sum(price) AS total FROM db.main.items GROUP BY cat) SELECT * FROM t WHERE total > 1",
             "SELECT 1, 'a', 2.5",
         ] {
-            let through = match local.query(sql).await {
+            let through = match local.query(sql, SqlDialect::DataFusion).await {
                 Ok(rows) => lines(&rows.batches),
                 Err(e) => panic!("{sql}: {}", said(&e)),
             };
@@ -485,7 +557,7 @@ fn columns_are_read_as_the_types_they_are_served_as() {
         let local = local(&served);
         // Split, and each part typed as the client's are.
         let sql = "SELECT t.j, t.u FROM db.main.typed t JOIN other.main.items i ON t.id = i.id WHERE i.id = 2";
-        let rows = local.query(sql).await.unwrap_or_else(|e| panic!("{}", said(&e)));
+        let rows = local.query(sql, SqlDialect::DuckDb).await.unwrap_or_else(|e| panic!("{}", said(&e)));
         let read = Columns::of_table(&rows.schema);
         let types: Vec<&Type> = read.iter().map(|column| &column.data_type).collect();
         assert_eq!(types, [&Type::Json, &Type::Uuid]);
@@ -547,11 +619,14 @@ fn functions_that_tell_of_the_server_are_refused() {
     run(async {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         for call in ["input_file_name()", "file_row_index()"] {
-            let refused = refusal(&local(&served), &format!("SELECT {call} FROM db.main.items")).await;
-            assert!(refused.contains("the function"), "{call}: {refused}");
-            let refused =
-                write_refusal(&local(&served), &format!("DELETE FROM db.main.items WHERE {call} IS NOT NULL")).await;
-            assert!(refused.contains("the function"), "{call}: {refused}");
+            let read = format!("SELECT {call} FROM db.main.items");
+            let write = format!("DELETE FROM db.main.items WHERE {call} IS NOT NULL");
+            for (dialect, says) in [(SqlDialect::DataFusion, "the function"), (SqlDialect::DuckDb, "does not exist")] {
+                let refused = local(&served).query(&read, dialect).await.map(|_| ()).unwrap_err();
+                assert!(refused.message.contains(says), "{call}: {}", refused.message);
+                let refused = local(&served).execute(&write, dialect).await.unwrap_err();
+                assert!(refused.message.contains(says), "{call}: {}", refused.message);
+            }
         }
     });
 }

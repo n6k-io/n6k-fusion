@@ -34,6 +34,138 @@ fn functions() {
 }
 
 #[test]
+fn filters_without_where() {
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT count(*) FILTER (id > 2) FROM items"),
+        gives("SELECT cat, sum(price) FILTER (name = 'a') FROM items GROUP BY cat"),
+        gives("SELECT cat FROM items GROUP BY cat HAVING count(*) FILTER (id > 2) > 1"),
+        gives("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) FILTER (id > 2) FROM items"),
+        gives("SELECT 1 IS DISTINCT FROM sum(id) FILTER (id > 1) FROM items"),
+        gives("SELECT extract(year FROM max(DATE '2024-02-29') FILTER (id > 1)) FROM items"),
+        gives("SELECT count(*) FILTER (flag) FROM (SELECT id > 2 AS flag FROM items) t"),
+        gives("SELECT count(*) FILTER (true), count(*) FILTER (false), count(*) FILTER (null) FROM items"),
+        gives("SELECT count(DISTINCT cat) FILTER (id > 2) FROM items"),
+        gives("SELECT sum(id) /* a */ FILTER /* b */ ( -- c\n id > 2) FROM items"),
+    ]));
+}
+
+/// Each gives `id` too, to tell a value on another row.
+#[test]
+fn filters_over_a_window() {
+    let mut all = Vec::new();
+    for of in ["count(*)", "count(name)", "sum(id)", "sum(price)", "avg(price)", "min(cat)", "max(price)"] {
+        for over in [
+            "()",
+            "(ORDER BY id)",
+            "(PARTITION BY cat ORDER BY id)",
+            "(ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
+        ] {
+            for when in ["id > 2", "WHERE price > 1", "false"] {
+                all.push(format!("SELECT id, {of} FILTER ({when}) OVER {over} FROM items"));
+            }
+        }
+    }
+    for of in [
+        "median(price)",
+        "stddev(price)",
+        "stddev_pop(price)",
+        "var_samp(price)",
+        "var_pop(price)",
+        "covar_pop(id, price)",
+        "covar_samp(id, price)",
+        "bit_and(id)",
+        "bit_or(id)",
+        "bit_xor(id)",
+        "bool_and(id > 3)",
+        "bool_or(id > 3)",
+        "string_agg(name, ',')",
+        "count(DISTINCT cat)",
+    ] {
+        all.push(format!("SELECT id, {of} OVER (ORDER BY id) FROM items"));
+        all.push(format!("SELECT id, {of} FILTER (id > 2) OVER (ORDER BY id) FROM items"));
+    }
+    all.extend(
+        [
+            "SELECT id, corr(id, price) FILTER (id > 2) OVER () FROM items",
+            "SELECT id, count(*) FILTER (id > 2) OVER w, sum(id) OVER w FROM items WINDOW w AS (ORDER BY id)",
+            "SELECT id, sum(id) FILTER (id > 2) OVER (ORDER BY id) + 1 AS n FROM items ORDER BY n, id",
+            "SELECT id FROM (SELECT id, count(*) FILTER (cat = 'x') OVER (ORDER BY id) AS n FROM items) t WHERE n > 1",
+            "SELECT cat, sum(count(*)) FILTER (cat <> 'x') OVER (ORDER BY cat) FROM items GROUP BY cat",
+        ]
+        .map(str::to_owned),
+    );
+    let mut statements: Vec<_> = all.iter().map(|sql| (&**sql, Its, Its)).collect();
+    let no = Refused("Window functions with FILTER are not supported");
+    statements.push(("SELECT id, array_agg(name) FILTER (id > 2) OVER () FROM items", no, no));
+    run(check(&statements));
+}
+
+#[test]
+fn tables_called_filter() {
+    run(check_named(&[
+        "SELECT * FROM items, range(1) filter (a)",
+        "SELECT filter.a FROM items, range(1) filter (a)",
+        "SELECT * FROM items, range(1) filter (\"A a\")",
+        "SELECT * FROM (range(2) filter (a) JOIN items ON true)",
+        "SELECT * FROM items, range(1) filter (date)",
+        "SELECT * FROM items, range(1) filter ('a')",
+        "SELECT * FROM items, range(1) AS filter (a)",
+        "SELECT * FROM items, (SELECT 1, 2) filter (a, b)",
+        "SELECT * FROM items, (SELECT 1, 2) filter ('a', 'b')",
+        "SELECT * FROM (SELECT 1) filter (a)",
+    ]));
+}
+
+/// Those of the DuckDB that is linked here, so that one with more is seen.
+#[test]
+fn every_function_of_duckdbs_is_listed() {
+    let listed: Vec<&str> = include_str!("../../src/duckdb_functions.txt").lines().collect();
+    let db = duckdb();
+    let connection = db.connection().unwrap();
+    let mut names = connection
+        .prepare(
+            "SELECT DISTINCT lower(function_name) FROM duckdb_functions()
+             WHERE regexp_full_match(function_name, '[A-Za-z][A-Za-z0-9_]*')",
+        )
+        .unwrap();
+    let names = names.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let missing: Vec<String> = names.map(Result::unwrap).filter(|name| !listed.contains(&&**name)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn functions_that_are_not_duckdbs() {
+    const NONE: &str = "Function with name to_char does not exist!";
+    run(check(&[("SELECT to_char(DATE '2024-02-29', '%Y-%m')", Refused(NONE), Refused(NONE))]));
+}
+
+#[test]
+fn names_of_any_case() {
+    run(check_named(&[
+        "SELECT id AS MyCol, NAME AS Name, cat AS CAT FROM items",
+        "SELECT ID, \"NAME\", items.Price FROM items",
+        "SELECT * FROM range(1) t(Aa)",
+        "SELECT aa, t.AA, \"aA\" FROM range(1) t(Aa)",
+        "SELECT * FROM (SELECT 1, 2) t(Aa, Bb)",
+        "SELECT mycol FROM (SELECT id AS MyCol FROM items) s WHERE MYCOL > 2",
+        "SELECT mycol FROM (SELECT id AS \"MyCol\" FROM items) s",
+        "WITH c(Aa) AS (SELECT id FROM items) SELECT * FROM c",
+        "WITH c AS (SELECT id AS Aa FROM items) SELECT max(AA) AS M FROM c",
+        "WITH c AS (SELECT id AS Aa, cat AS Bb FROM items) SELECT c.bB, count(*) AS N FROM c GROUP BY BB HAVING n > 1",
+        "SELECT id AS Aa FROM items UNION ALL SELECT 2 AS Bb",
+        "SELECT id AS Aa FROM items ORDER BY aa",
+        "SELECT *, id AS Aa FROM items",
+        "SELECT * FROM (VALUES (1)) v(Aa)",
+        "SELECT * FROM range(1) Tt",
+        "SELECT Tt FROM range(1) Tt",
+        "SELECT * FROM (SELECT 1 AS Aa, 2 AS b) a JOIN (SELECT 1 AS AA, 3 AS c) b USING (aa)",
+        "SELECT * EXCLUDE (AA) FROM (SELECT 1 AS Aa, 2 AS Bb) t",
+        "SELECT i.ID, j.Id AS Other FROM items I JOIN other.main.items J ON i.Id = J.iD",
+    ]));
+}
+
+#[test]
 fn lists() {
     const ONE: &str = "n6k-fusion serves unnest only of one";
     let gives = |sql| (sql, Its, Its);

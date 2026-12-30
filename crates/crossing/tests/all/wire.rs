@@ -7,8 +7,8 @@ use arrow::ipc::convert::try_schema_from_ipc_buffer;
 use async_trait::async_trait;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_protocol::provider::Error;
-use n6k_fusion_scan::{Answer, Expr, RpcFunction, ScannedRows, Source, SourceTable};
+use n6k_fusion_protocol::provider::{Error, RpcSignature};
+use n6k_fusion_scan::{Answer, Expr, Rpc, RpcFunction, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, payload};
 use n6k_fusion_testing::memory::{Memory, holding, info, items, open_to_all};
 use n6k_fusion_testing::{HANGS, plans, run, serving};
@@ -51,6 +51,49 @@ fn catalog_requests() {
         assert_eq!(header.frame_type(), FT_RESP_SCHEMA);
         assert_eq!(try_schema_from_ipc_buffer(&schema).unwrap(), *items());
         assert_ends(&mut client, 3).await;
+    });
+}
+
+struct Commented(Vec<Rpc>);
+
+#[async_trait]
+impl Source for Commented {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![SourceTable { comment: Some("a table".to_owned()), ..info("items", &items(), &["select"]) }]
+    }
+
+    fn rpcs(&self) -> Vec<Rpc> {
+        self.0.clone()
+    }
+
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr], _: Option<&Expr>) -> Result<ScannedRows, Error> {
+        unreachable!("it is only listed")
+    }
+}
+
+#[async_trait]
+impl RpcFunction for Commented {
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        unreachable!("it is only listed")
+    }
+}
+
+#[test]
+fn comments_are_sent() {
+    run(async {
+        let signature = RpcSignature {
+            schema: "main".to_owned(),
+            name: "f".to_owned(),
+            params: Vec::new(),
+            comment: Some("an RPC".to_owned()),
+        };
+        let rpc = Rpc { signature, function: Arc::new(Commented(Vec::new())) };
+        let mut client = Client::new(&serving([("db", open_to_all(Commented(vec![rpc])))]), &["db"]).await;
+        client.send([request(1, OP_TABLES_LIST), vec![("table_functions", true.into())]].concat(), &[]);
+        let (listed, _) = client.recv().await;
+        for (list, comment) in [("tables", "a table"), ("functions", "an RPC"), ("table_functions", "an RPC")] {
+            assert_eq!(listed.get(list).unwrap().as_array().unwrap()[0]["comment"].as_str(), Some(comment), "{list}");
+        }
     });
 }
 

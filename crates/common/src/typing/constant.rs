@@ -18,7 +18,7 @@ use n6k_fusion_protocol::substrait::proto::expression::literal::{
 };
 
 use super::{Expr, Is};
-use crate::types::{Type, of_substrait};
+use crate::types::{Type, list_of, of_substrait};
 
 /// The variation of an integer without a sign, as `in_plan` has it.
 const UNSIGNED: u32 = 1;
@@ -128,11 +128,35 @@ pub(super) fn constant(literal: &Literal) -> Result<Expr, Error> {
             }
             return Ok(Expr::new(Type::Uuid, Is::Constant(value)));
         }
-        LiteralType::List(_) | LiteralType::EmptyList(_) => return Err(none_of("list")),
+        LiteralType::List(of) => return list(&of.values),
+        LiteralType::EmptyList(of) => {
+            let item = of.r#type.as_ref().ok_or_else(|| Error::invalid("a list of no type"))?;
+            return listed(of_substrait(item)?, Vec::new());
+        }
         LiteralType::Map(_) | LiteralType::EmptyMap(_) => return Err(none_of("map")),
         LiteralType::Struct(_) => return Err(none_of("struct")),
         LiteralType::UserDefined(_) => return Err(none_of("user-defined")),
     })
+}
+
+fn list(values: &[Literal]) -> Result<Expr, Error> {
+    let items = values.iter().map(constant).collect::<Result<Vec<_>, _>>()?;
+    let first = items.iter().find(|item| !matches!(item.is, Is::Null)).or(items.first());
+    let of = first.ok_or_else(|| Error::invalid("a list of no type"))?.of.clone();
+    let mut held = Vec::with_capacity(items.len());
+    for item in items {
+        held.push(match item.is {
+            Is::Null => None,
+            Is::Constant(value) if item.of == of => Some(value),
+            _ => return Err(Error::invalid("a list of more than one type")),
+        });
+    }
+    listed(of, held)
+}
+
+fn listed(item: Type, held: Vec<Option<ArrayRef>>) -> Result<Expr, Error> {
+    let (of, value) = list_of(&item, held).ok_or_else(|| Error::invalid("a list constant that is none"))?;
+    Ok(Expr::new(of, Is::Constant(value)))
 }
 
 fn none_of(what: &str) -> Error {

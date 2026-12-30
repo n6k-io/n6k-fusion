@@ -235,7 +235,7 @@ impl PyFunctionDatabase {
         Self { inner: Arc::default() }
     }
 
-    #[pyo3(signature = (schema, name, returns, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None, scans = false))]
+    #[pyo3(signature = (schema, name, returns, primary_keys, function, on_insert = None, on_update = None, on_delete = None, on_merge = None, scans = false, comment = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_table(
         &self,
@@ -249,6 +249,7 @@ impl PyFunctionDatabase {
         on_delete: Option<Py<PyAny>>,
         on_merge: Option<Py<PyAny>>,
         scans: bool,
+        comment: Option<String>,
     ) -> PyResult<()> {
         let columns = returns.columns.clone();
         let returns = Expected { what: format!("{schema}.{name}"), columns: columns.clone() };
@@ -260,6 +261,7 @@ impl PyFunctionDatabase {
             updater: on_update.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Updater>),
             deleter: on_delete.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Deleter>),
             merger: on_merge.map(|function| Arc::new(PyWriteFunction { function }) as Arc<dyn Merger>),
+            comment: comment.filter(|comment| !comment.is_empty()),
         };
         self.inner.add_table(schema, name, table).map_err(PyValueError::new_err)
     }
@@ -278,6 +280,7 @@ impl PyFunctionDatabase {
     }
 
     /// `params`: `(name, DuckDB type, default SQL text or None)`.
+    #[pyo3(signature = (schema, name, params, returns, function, comment = None))]
     fn add_rpc(
         &self,
         schema: &str,
@@ -285,13 +288,15 @@ impl PyFunctionDatabase {
         params: Vec<(String, String, Option<String>)>,
         returns: &PySchema,
         function: Py<PyAny>,
+        comment: Option<String>,
     ) -> PyResult<()> {
+        let comment = comment.filter(|comment| !comment.is_empty());
         let supported = returns.columns.clone().supported();
         let columns = supported.map_err(|e| PyValueError::new_err(format!("{}: {}", e.column, e.error)))?;
         let returns = Expected { what: format!("rpc {schema}.{name}"), columns };
         let params = params.into_iter().map(|(name, type_name, default)| Param { name, type_name, default }).collect();
         let rpc = Rpc {
-            signature: RpcSignature { schema: schema.to_owned(), name: name.to_owned(), params },
+            signature: RpcSignature { schema: schema.to_owned(), name: name.to_owned(), params, comment },
             function: Arc::new(PyRpc { function: Arc::new(function), returns: Arc::new(returns) }),
         };
         self.inner.add_rpc(rpc).map_err(PyValueError::new_err)

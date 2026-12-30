@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::config::Dialect;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast;
 use futures::{FutureExt, TryStreamExt};
@@ -22,7 +21,7 @@ use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome};
 use n6k_fusion_serving::idle::{ClientTransaction, IdleWatcher};
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::served::Served;
-use n6k_fusion_serving::sql::{Planned, called, names_of};
+use n6k_fusion_serving::sql::{Planned, SqlDialect, called, names_of};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
@@ -95,16 +94,16 @@ impl Local {
     }
 
     /// The rows of a statement that writes nothing.
-    pub async fn query(&self, sql: &str) -> Result<Rows, LinkError> {
-        match self.statement(one(sql)?, Some(false)).await? {
+    pub async fn query(&self, sql: &str, dialect: SqlDialect) -> Result<Rows, LinkError> {
+        match self.statement(one(sql, dialect)?, Some(false), dialect).await? {
             Ran::Rows(rows) => Ok(rows),
             _ => unreachable!("a read gives rows"),
         }
     }
 
     /// How many rows a statement that writes wrote.
-    pub async fn execute(&self, sql: &str) -> Result<u64, LinkError> {
-        match self.statement(one(sql)?, Some(true)).await? {
+    pub async fn execute(&self, sql: &str, dialect: SqlDialect) -> Result<u64, LinkError> {
+        match self.statement(one(sql, dialect)?, Some(true), dialect).await? {
             Ran::Written { count, .. } => Ok(count),
             _ => unreachable!("a write gives a count"),
         }
@@ -112,9 +111,9 @@ impl Local {
 
     /// Each statement of `sql` in turn, as Postgres runs a simple query in a transaction block: BEGIN changes nothing,
     /// COMMIT and ROLLBACK end the transaction there, and the first error stops the rest and aborts the transaction.
-    pub async fn run(&self, sql: &str) -> Script {
+    pub async fn run(&self, sql: &str, dialect: SqlDialect) -> Script {
         let mut script = Script { ran: Vec::new(), error: None };
-        let statements = match plan::statements(sql, Dialect::Generic) {
+        let statements = match plan::statements(sql, plan::planned_as(dialect)) {
             Ok(statements) => statements,
             Err(error) => {
                 self.abort(&error).await;
@@ -145,9 +144,9 @@ impl Local {
                     | ast::Statement::ReleaseSavepoint { .. } => {
                         Err(LinkError::not_implemented(format!("{control}: only BEGIN, COMMIT and ROLLBACK are")))
                     }
-                    _ => self.statement(statement, None).await,
+                    _ => self.statement(statement, None, dialect).await,
                 },
-                _ => self.statement(statement, None).await,
+                _ => self.statement(statement, None, dialect).await,
             };
             match ran {
                 Ok(ran) => script.ran.push(ran),
@@ -203,7 +202,12 @@ impl Local {
     }
 
     /// `writes`, if given, is what it must do.
-    async fn statement(&self, statement: Statement, writes: Option<bool>) -> Result<Ran, LinkError> {
+    async fn statement(
+        &self,
+        statement: Statement,
+        writes: Option<bool>,
+        dialect: SqlDialect,
+    ) -> Result<Ran, LinkError> {
         let mut current = self.current.lock().await;
         let transaction = Arc::clone(&current.transaction);
         let _busy = transaction.begin_work()?;
@@ -216,7 +220,7 @@ impl Local {
         let mut logged = Logged { entry, facts: Arc::clone(&facts), transaction: Arc::clone(&transaction) };
         let mut stopped = Stopped(Some(Arc::clone(&transaction)));
         let work = async {
-            let planned = self.prepare(statement, writes, &transaction).await.map_err(|e| (e, false))?;
+            let planned = self.prepare(statement, writes, dialect, &transaction).await.map_err(|e| (e, false))?;
             self.perform(planned, &transaction, &facts).await.map_err(|e| (e, true))
         };
         let ran = AssertUnwindSafe(context::scope(self.scope(), work)).catch_unwind().await.unwrap_or_else(|panic| {
@@ -247,6 +251,7 @@ impl Local {
         &self,
         statement: Statement,
         writes: Option<bool>,
+        dialect: SqlDialect,
         transaction: &ClientTransaction,
     ) -> Result<(Planned, Vec<String>), LinkError> {
         transaction.open.ensure_not_rolled_back()?;
@@ -257,7 +262,8 @@ impl Local {
             _ => None,
         };
         self.core.serve(open);
-        let (planned, named) = plan::plan(&self.core, &gone, default.as_deref(), statement, Dialect::Generic).await?;
+        let dialect = plan::planned_as(dialect);
+        let (planned, named) = plan::plan(&self.core, &gone, default.as_deref(), statement, dialect).await?;
         match (&planned, writes) {
             (Planned::Read(..), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
             (Planned::Write(_), Some(false)) => Err(LinkError::invalid_input("this writes: run it with execute")),
@@ -333,8 +339,8 @@ pub struct Script {
     pub error: Option<LinkError>,
 }
 
-fn one(sql: &str) -> Result<Statement, LinkError> {
-    let mut statements = plan::statements(sql, Dialect::Generic)?;
+fn one(sql: &str, dialect: SqlDialect) -> Result<Statement, LinkError> {
+    let mut statements = plan::statements(sql, plan::planned_as(dialect))?;
     match statements.len() {
         1 => Ok(statements.remove(0)),
         0 => Err(LinkError::invalid_input("there is no statement")),

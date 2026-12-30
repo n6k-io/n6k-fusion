@@ -86,6 +86,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        comment: str | None = None,
         replace: bool = False,
     ) -> Table[R]: ...
 
@@ -104,6 +105,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        comment: str | None = None,
         replace: bool = False,
     ) -> Callable[[Callable[[], R]], Table[R]]: ...
 
@@ -121,6 +123,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        comment: str | None = None,
         replace: bool = False,
     ) -> Table[Any]: ...
 
@@ -138,6 +141,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        comment: str | None = None,
         replace: bool = False,
     ) -> Callable[[ScanFn], Table[Any]]: ...
 
@@ -155,6 +159,7 @@ class PythonDatabase(Provider):
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
         grants: Verbs | None = None,
+        comment: str | None = None,
         replace: bool = False,
     ) -> Any:
         """``fn`` is called when the table is first read, and its rows kept for all clients until a write hook has been
@@ -185,6 +190,8 @@ class PythonDatabase(Provider):
         ``RETURNING`` answers with the rows the hook will be given, before it is: store them as they are. An INSERT
         that leaves a column out cannot have one, since a hook may fill the column in.
 
+        Clients see ``comment``.
+
         With ``replace``, a table of that name may be there, and this takes its place, with other columns or the same.
         Attached clients are told once. If anything is wrong with the new one, the old one stays. Without ``grants``, it
         keeps those that were given for it. Tables derived from the old one are then of the new one, and their functions are
@@ -204,6 +211,7 @@ class PythonDatabase(Provider):
                 on_delete=on_delete,
                 on_merge=on_merge,
                 grants=grants,
+                comment=comment,
                 replace=replace,
             )
 
@@ -223,6 +231,7 @@ class PythonDatabase(Provider):
         on_update: UpdateFn | None = None,
         on_delete: DeleteFn | None = None,
         on_merge: MergeFn | None = None,
+        comment: str | None = None,
         parent: Table[Any] | None = None,
         replace: bool,
     ) -> Table[Any]:
@@ -291,9 +300,11 @@ class PythonDatabase(Provider):
                     def rows(columns: list[str], filters: list[Filter]) -> Any:
                         return backend.await_on_server_loop(fn(columns, filters))
 
-                    core.add_table(schema, table, columns, list(primary_keys), rows, *written, scans=True)
+                    core.add_table(
+                        schema, table, columns, list(primary_keys), rows, *written, scans=True, comment=comment
+                    )
                 else:
-                    core.add_table(schema, table, columns, list(primary_keys), source.rows, *written)
+                    core.add_table(schema, table, columns, list(primary_keys), source.rows, *written, comment=comment)
 
             is_opened = returns is not None or backend.provided.database() is not None
             # It may call the host's function, which may change the database: before that is copied.
@@ -366,14 +377,24 @@ class PythonDatabase(Provider):
             self._backend.granted_by_default.clear()
 
     @overload
-    def rpc[**P, R](self, name: str, fn: Callable[P, R], *, returns: Any, grants: Verbs | None = None) -> Rpc[P, R]: ...
+    def rpc[**P, R](
+        self, name: str, fn: Callable[P, R], *, returns: Any, grants: Verbs | None = None, comment: str | None = None
+    ) -> Rpc[P, R]: ...
 
     @overload
     def rpc[**P, R](
-        self, name: str, fn: None = None, *, returns: Any, grants: Verbs | None = None
+        self, name: str, fn: None = None, *, returns: Any, grants: Verbs | None = None, comment: str | None = None
     ) -> Callable[[Callable[P, R]], Rpc[P, R]]: ...
 
-    def rpc(self, name: str, fn: Callable[..., Any] | None = None, *, returns: Any, grants: Verbs | None = None) -> Any:
+    def rpc(
+        self,
+        name: str,
+        fn: Callable[..., Any] | None = None,
+        *,
+        returns: Any,
+        grants: Verbs | None = None,
+        comment: str | None = None,
+    ) -> Any:
         """``fn``'s parameters are the SQL arguments; a Python default makes one optional. Each is annotated ``bool``,
         ``int``, ``float``, ``str``, ``date``, ``time``, ``datetime`` (without an offset) or ``UUID``, or a ``list`` of one
         of those. Only one annotated ``T | None`` too, or whose default is ``None``, takes ``NULL``. One annotated ``Any``
@@ -386,9 +407,9 @@ class PythonDatabase(Provider):
         one task to its end. One that is not holds a thread at each step, of 512 for all that blocks, and a step cannot
         be interrupted: let one that waits long, or has no end, be async.
 
-        Without ``fn``, a decorator."""
+        Clients see ``comment``. Without ``fn``, a decorator."""
         if fn is None:
-            return lambda f: self.rpc(name, f, returns=returns, grants=grants)
+            return lambda f: self.rpc(name, f, returns=returns, grants=grants, comment=comment)
         if isinstance(fn, Rpc):
             fn = fn.function
         backend = self._backend
@@ -401,7 +422,7 @@ class PythonDatabase(Provider):
 
         with backend.locked_after_opening():
             core = backend.core.copy()
-            core.add_rpc(schema, function, params.listed, _core.Schema(returns), call)
+            core.add_rpc(schema, function, params.listed, _core.Schema(returns), call, comment)
             of = f"{schema}.{function}"
             specs = specs_of({of: {"call": True} if grants is None else grants})
             backend.provided.add_grants(specs, _core.open_functions(core), of)

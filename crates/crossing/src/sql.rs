@@ -19,7 +19,7 @@ use crate::rpc::{Answering, RpcError};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome, PendingEvent, TransactionLog};
 use n6k_fusion_serving::served::Served;
-use n6k_fusion_serving::sql::{Planned, Sql, called, names_of};
+use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect, called, names_of};
 
 /// The memory a statement takes once read, for each byte of its text.
 const SQL_BYTES: usize = 32;
@@ -33,6 +33,7 @@ pub enum Decided {
 
 pub struct Asked {
     pub sql: String,
+    pub dialect: SqlDialect,
     /// The database of the session it was asked on, if that has one.
     pub catalog: Option<String>,
     /// Of `QUERY`, rather than `EXEC`.
@@ -109,7 +110,8 @@ impl Asked {
         read.try_grow(self.sql.len().saturating_mul(SQL_BYTES))?;
         let (open, gone) = self.served.bound(&self.scope.context);
         let core = Core::new(open);
-        let (planned, named) = self.planner.plan(&self.sql, &core, &gone, self.catalog.as_deref()).await?;
+        let (planned, named) =
+            self.planner.plan(&self.sql, self.dialect, &core, &gone, self.catalog.as_deref()).await?;
         let _ = told.facts.tables.set(named);
         match planned {
             Planned::Read(..) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),

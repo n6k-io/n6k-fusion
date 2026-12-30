@@ -61,7 +61,7 @@ struct Rewriter<'a> {
     named: usize,
 }
 
-fn constraint(of: &mut JoinOperator) -> Option<&mut JoinConstraint> {
+pub fn constraint(of: &mut JoinOperator) -> Option<&mut JoinConstraint> {
     use JoinOperator::*;
     match of {
         Join(on) | Inner(on) | Left(on) | LeftOuter(on) | Right(on) | RightOuter(on) | FullOuter(on)

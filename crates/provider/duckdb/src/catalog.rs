@@ -81,7 +81,7 @@ impl DuckDbProvider {
         }
         let mut described = Tables::new();
         let mut tables = Vec::new();
-        for Described { schema, name, columns, primary_key, unique_keys, is_table } in found {
+        for Described { schema, name, columns, primary_key, unique_keys, is_table, comment, column_comments } in found {
             let served = served(&columns);
             let row_ids = is_table && !columns.iter().any(|c| c.name.eq_ignore_ascii_case(ROW_ID));
             let writes = is_table && !db.read_only;
@@ -98,6 +98,8 @@ impl DuckDbProvider {
                 verbs: VERBS.iter().take(if writes { 4 } else { 1 }).map(|verb| (*verb).to_owned()).collect(),
                 reading_can_fail: false,
                 refused: refused.collect(),
+                comment,
+                column_comments,
             });
             described.insert((schema, name), n6k_fusion_sql::Table { columns, row_ids });
         }

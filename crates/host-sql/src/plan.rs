@@ -29,14 +29,23 @@ use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, 
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 use n6k_fusion_serving::error::LinkError;
-use n6k_fusion_serving::sql::{Planned, Sql};
+use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect};
 
 use crate::names::{Hidden, Told};
+use crate::spelling::Labels;
 use crate::writer::Writer;
-use crate::{arithmetic, functions, joins, metadata, names, syntax, unnested, using, writer};
+use crate::{arithmetic, functions, joins, metadata, names, spelling, syntax, unnested, using, writer};
 
 /// The schema a name without one is of.
 pub const SCHEMA: &str = "main";
+
+/// DataFusion's own name for `dialect`.
+pub fn planned_as(dialect: SqlDialect) -> Dialect {
+    match dialect {
+        SqlDialect::DuckDb => Dialect::DuckDB,
+        SqlDialect::DataFusion => Dialect::Generic,
+    }
+}
 
 /// Plans the SQL clients send.
 pub struct Planner;
@@ -46,13 +55,15 @@ impl Sql for Planner {
     async fn plan(
         &self,
         sql: &str,
+        dialect: SqlDialect,
         core: &Core,
         gone: &[(String, String)],
         default: Option<&str>,
     ) -> Result<(Planned, Vec<String>), LinkError> {
-        let mut statements = statements(sql, Dialect::DuckDB)?;
+        let dialect = planned_as(dialect);
+        let mut statements = statements(sql, dialect)?;
         match (statements.pop(), statements.is_empty()) {
-            (Some(statement), true) => plan(core, gone, default, statement, Dialect::DuckDB).await,
+            (Some(statement), true) => plan(core, gone, default, statement, dialect).await,
             (None, _) => Err(LinkError::invalid_input("there is no statement")),
             _ => Err(LinkError::invalid_input("this is more than one statement: send one statement at a time")),
         }
@@ -185,6 +196,9 @@ pub async fn plan(
     mut statement: Statement,
     dialect: Dialect,
 ) -> Result<(Planned, Vec<String>), LinkError> {
+    if dialect == Dialect::DuckDB {
+        functions::ensure_duckdbs(&statement)?;
+    }
     let mut tables = core.tables();
     joins::rewrite(&mut statement, dialect)?;
     unnested::rewrite(&mut statement)?;
@@ -208,10 +222,12 @@ pub async fn plan(
     let mut named = Vec::new();
     let mut catalogs: HashMap<String, Arc<MemoryCatalogProvider>> = HashMap::new();
     let references = state.resolve_table_references(&statement).map_err(failed)?;
+    let mut columns = Vec::new();
     for reference in &references {
         let resolved = reference.clone().resolve(default.unwrap_or_default(), SCHEMA);
         let (catalog, schema, name) = (&*resolved.catalog, &*resolved.schema, &*resolved.table);
         let table = found(tables, gone, (catalog, schema, name), reference)?;
+        columns.push(visible(table));
         if !lent.iter().any(|lent| lent.is(&[catalog.to_owned()])) {
             named.push(format!("{catalog}.{schema}.{name}"));
         }
@@ -237,6 +253,12 @@ pub async fn plan(
         let change = Change { write, declared: Vec::new(), source: None, continues: false, more: false };
         return Ok((Planned::Write(Box::new(change)), named));
     }
+    let labels = if dialect == Dialect::DuckDB {
+        let columns = columns.iter().flat_map(|columns| columns.fields()).map(|field| field.name().as_str());
+        spelling::settle(&mut statement, columns)
+    } else {
+        Labels::default()
+    };
     names::tell_casts(&mut statement);
     using::rewrite(&mut statement, &state)?;
     let hidden = names::hide(&mut statement);
@@ -244,6 +266,7 @@ pub async fn plan(
     let (planned, told) = names::with_casts(planned).map_err(failed)?;
     let planned = arithmetic::divided(planned).map_err(failed)?;
     let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
+    let planned = writer::with_windows_unfiltered(planned).map_err(failed)?;
     let planned = writer::with_typed_nulls(planned).map_err(failed)?;
     let default = default.unwrap_or_default();
     let planned = match planned {
@@ -255,7 +278,7 @@ pub async fn plan(
         | LogicalPlan::Copy(_) => {
             return Err(LinkError::not_implemented("n6k-fusion serves SELECT, INSERT, UPDATE and DELETE"));
         }
-        read => Planned::Read(Box::new(substrait(&state, tables, default, &read, (&told, &hidden))?), lent),
+        read => Planned::Read(Box::new(substrait(&state, tables, default, &read, (&told, &hidden, &labels))?), lent),
     };
     Ok((planned, named))
 }
@@ -266,10 +289,10 @@ fn substrait(
     tables: &[Table],
     default: &str,
     read: &LogicalPlan,
-    (told, hidden): (&Told, &Hidden),
+    (told, hidden, labels): (&Told, &Hidden, &Labels),
 ) -> Result<proto::Plan, LinkError> {
     let names = read.schema().fields().iter().map(|field| field.name().clone()).collect();
-    let names = hidden.restore(told.untold(names));
+    let names = labels.restore(hidden.restore(told.untold(names)));
     let mut plan =
         writer::plan(arithmetic::with_series(read.clone()).map_err(failed)?, state, names).map_err(failed)?;
     plan::walk(&mut plan, |read| served_as(read, tables, default))?;
@@ -336,7 +359,8 @@ fn write(state: &SessionState, tables: &[Table], default: &str, dml: DmlStatemen
     match dml.op {
         WriteOp::Insert(InsertOp::Append) => {
             let (columns, rows) = inserted(input, table)?;
-            let mut plan = substrait(state, tables, default, &rows, (&Told::default(), &Hidden::default()))?;
+            let mut plan =
+                substrait(state, tables, default, &rows, (&Told::default(), &Hidden::default(), &Labels::default()))?;
             let Some(plan_rel::RelType::Root(root)) = plan.relations.pop().and_then(|of| of.rel_type) else {
                 return Err(LinkError::invalid_input("an INSERT's rows are no plan"));
             };

@@ -8,6 +8,7 @@ mod local;
 mod metadata;
 mod names;
 mod plan;
+mod spelling;
 mod syntax;
 mod text;
 mod unnested;

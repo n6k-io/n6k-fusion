@@ -589,6 +589,8 @@ mod tests {
             verbs: Vec::new(),
             reading_can_fail: false,
             refused: Vec::new(),
+            comment: None,
+            column_comments: std::collections::BTreeMap::new(),
         };
         for (place, row_ids, named) in [(0, true, false), (1, true, true), (1, false, false)] {
             let mut slices = parse(&read(place).to_string()).unwrap();
@@ -621,6 +623,8 @@ mod tests {
             verbs: Vec::new(),
             reading_can_fail: false,
             refused: Vec::new(),
+            comment: None,
+            column_comments: std::collections::BTreeMap::new(),
         };
         let mut slices = parse(&plan.to_string()).unwrap();
         in_full(&mut slices[0].work, "d", &[table]).unwrap();

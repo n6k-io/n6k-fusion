@@ -50,20 +50,22 @@ pub struct Described {
     pub columns: Vec<Column>,
     pub primary_key: Vec<String>,
     pub unique_keys: Vec<Vec<String>>,
+    pub comment: Option<String>,
+    pub column_comments: BTreeMap<String, String>,
 }
 
 /// The tables and views the user may see, of every database but MySQL's own.
 pub async fn describe(conn: &mut Conn) -> mysql_async::Result<Vec<Described>> {
     let mut found: BTreeMap<(String, String), Described> = BTreeMap::new();
-    type ColumnRow = (String, String, String, String, String, Option<u64>, Option<u64>, String);
+    type ColumnRow = (String, String, String, String, String, Option<u64>, Option<u64>, String, String);
     let columns: Vec<ColumnRow> = conn
         .query(format!(
             "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, \
-             IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA NOT IN ({SYSTEM}) \
+             IS_NULLABLE, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA NOT IN ({SYSTEM}) \
              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
         ))
         .await?;
-    for (schema, name, column, data_type, column_type, precision, scale, nullable) in columns {
+    for (schema, name, column, data_type, column_type, precision, scale, nullable, comment) in columns {
         let parsed = of_mysql(&data_type, &column_type, precision, scale);
         let column = Column {
             name: column,
@@ -78,8 +80,25 @@ pub async fn describe(conn: &mut Conn) -> mysql_async::Result<Vec<Described>> {
             columns: Vec::new(),
             primary_key: Vec::new(),
             unique_keys: Vec::new(),
+            comment: None,
+            column_comments: BTreeMap::new(),
         });
+        if !comment.is_empty() {
+            table.column_comments.insert(column.name.clone(), comment);
+        }
         table.columns.push(column);
+    }
+    // A view's is `VIEW`, or why it cannot be read.
+    let comments: Vec<(String, String, String)> = conn
+        .query(format!(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_COMMENT FROM information_schema.TABLES \
+             WHERE TABLE_TYPE <> 'VIEW' AND TABLE_COMMENT <> '' AND TABLE_SCHEMA NOT IN ({SYSTEM})"
+        ))
+        .await?;
+    for (schema, name, comment) in comments {
+        if let Some(table) = found.get_mut(&(schema, name)) {
+            table.comment = Some(comment);
+        }
     }
     let keys: Vec<(String, String, String, String)> = conn
         .query(format!(

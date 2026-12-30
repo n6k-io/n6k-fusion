@@ -54,6 +54,7 @@ impl Provider for Functions {
                 updater: held.updater("main", &name),
                 deleter: held.deleter("main", &name),
                 merger: None,
+                comment: None,
             };
             database.add_table("main", &name, table).unwrap();
         }

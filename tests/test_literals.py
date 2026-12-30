@@ -40,6 +40,13 @@ def test_bytes(updated: Callable[[str], object], client: duckdb.DuckDBPyConnecti
     assert updated(f"b = {BYTES}") == b"\x00\xff\\a'"
 
 
+def test_lists(updated: Callable[[str], object], client: duckdb.DuckDBPyConnection) -> None:
+    t = "db.main.t"
+    assert run_within(client, f"SELECT id FROM {t} WHERE list_contains(['x', 'it''s, y'], s)") == [(1,)]
+    months = f"SELECT (['jan', 'feb'])[id], list_extract([10, NULL], id) FROM {t} ORDER BY id"
+    assert run_within(client, months) == [("jan", 10), ("feb", None)]
+
+
 def test_null_and_infinity(updated: Callable[[str], object], client: duckdb.DuckDBPyConnection) -> None:
     assert updated("s = NULL") is None
     assert updated("f = '-inf'::DOUBLE") == float("-inf")

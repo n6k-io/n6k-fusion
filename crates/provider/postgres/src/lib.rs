@@ -148,7 +148,18 @@ impl Listed {
         };
         let mut described = Tables::new();
         let (mut tables, mut unservable) = (Vec::new(), Vec::new());
-        for Described { schema, name, columns, primary_key, unique_keys, row_ids, allowed } in found {
+        for described_table in found {
+            let Described {
+                schema,
+                name,
+                columns,
+                primary_key,
+                unique_keys,
+                row_ids,
+                allowed,
+                comment,
+                column_comments,
+            } = described_table;
             let refused = PRIVILEGES.into_iter().zip(allowed).filter(|(_, is)| !is);
             let refused = refused
                 .map(|(verb, _)| (verb.to_owned(), format!("the user has no {} privilege on it", verb.to_uppercase())));
@@ -175,6 +186,8 @@ impl Listed {
                 verbs: verbs.map(|verb| (*verb).to_owned()).collect(),
                 reading_can_fail,
                 refused,
+                comment,
+                column_comments,
             });
         }
         let missing = asked.iter().flatten().filter(|table| !described.contains_key(*table));
@@ -185,7 +198,8 @@ impl Listed {
 
     fn is_as(&self, before: &Self) -> bool {
         let of = |table: &Table| {
-            (table.primary_keys.clone(), table.unique_keys.clone(), table.row_ids, table.refused.clone())
+            let keys = (table.primary_keys.clone(), table.unique_keys.clone(), table.row_ids);
+            (keys, table.refused.clone(), table.comment.clone(), table.column_comments.clone())
         };
         self.described == before.described
             && self.tables.iter().map(of).eq(before.tables.iter().map(of))

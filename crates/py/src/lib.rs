@@ -27,6 +27,7 @@ use n6k_fusion_scan::grants::Include as Condition;
 use n6k_fusion_serving::error::LinkError;
 use n6k_fusion_serving::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_serving::served::{Served, ServedDatabase};
+use n6k_fusion_serving::sql::SqlDialect;
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
@@ -90,8 +91,14 @@ fn event_to_python<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, P
 /// What each entry is of, `(schema, name)` or `None` for all, and its `(verb, filter or None, check or None)`s.
 type Grants = Vec<(Option<(String, String)>, Vec<(String, Option<String>, Option<String>)>)>;
 
-type DescribedTable = (String, String, Vec<(String, String)>);
-type DescribedRpc = (String, String, Vec<String>);
+/// `(name, SQL type, nullable, comment, enum labels)`.
+type DescribedColumn = (String, String, bool, Option<String>, Option<Vec<String>>);
+/// `(columns, comment, primary key, unique keys)`.
+type TableDetails = (Vec<DescribedColumn>, Option<String>, Vec<String>, Vec<Vec<String>>);
+/// `([(parameter, SQL type, default)], comment)`.
+type RpcDetails = (Vec<(String, String, Option<String>)>, Option<String>);
+type DescribedTable = (String, String, TableDetails);
+type DescribedRpc = (String, String, RpcDetails);
 
 /// A provider, which holds its grants: nothing of it is granted until `set_grants`.
 #[pyclass(name = "Provider", frozen)]
@@ -188,16 +195,22 @@ impl PyProvider {
         self.inner.unservable().into_iter().map(|of| format!("{}.{}", of.schema, of.name)).collect()
     }
 
-    /// What is granted of it: its tables, `(schema, name, [(column, SQL type)])`s, and its RPCs, `(schema, name,
-    /// parameters)`s.
+    /// What is granted of it: its tables and its RPCs.
     fn described(&self) -> (Vec<DescribedTable>, Vec<DescribedRpc>) {
-        let tables = self.inner.tables().into_iter().map(|table| {
+        let tables = self.inner.tables().into_iter().map(|mut table| {
             let columns = Columns::of_table(&table.columns);
-            let columns = columns.iter().map(|c| (c.name.clone(), c.data_type.to_string()));
-            (table.schema, table.name, columns.collect())
+            let columns = columns.iter().map(|c| {
+                let nullable = c.nullable && !table.primary_keys.contains(&c.name);
+                let labels = Some(c.data_type.labels()).filter(|labels| !labels.is_empty());
+                (c.name.clone(), c.data_type.to_string(), nullable, table.column_comments.remove(&c.name), labels)
+            });
+            let columns = columns.collect();
+            (table.schema, table.name, (columns, table.comment, table.primary_keys, table.unique_keys))
         });
-        let rpcs = self.inner.rpcs().into_iter();
-        let rpcs = rpcs.map(|rpc| (rpc.schema, rpc.name, rpc.params.iter().map(|p| p.name.clone()).collect()));
+        let rpcs = self.inner.rpcs().into_iter().map(|rpc| {
+            let params = rpc.params.into_iter().map(|p| (p.name, p.type_name, p.default));
+            (rpc.schema, rpc.name, (params.collect(), rpc.comment))
+        });
         (tables.collect(), rpcs.collect())
     }
 }
@@ -674,19 +687,21 @@ impl PyLocal {
     }
 
     /// Awaits the rows of a statement that writes nothing, as `Rows`.
-    fn query<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+    fn query<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
         let local = Arc::clone(&self.0);
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let rows = local.query(&sql).await.map_err(raised)?;
+            let rows = local.query(&sql, dialect).await.map_err(raised)?;
             Python::attach(|py| py_rows(py, rows))
         })
     }
 
     /// Awaits a list: `Rows` for a read, a count for a write, `None` for `BEGIN`, `COMMIT` and `ROLLBACK`.
-    fn run<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+    fn run<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
         let local = Arc::clone(&self.0);
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let script = local.run(&sql).await;
+            let script = local.run(&sql, dialect).await;
             if let Some(error) = script.error {
                 return Err(raised(error));
             }
@@ -704,9 +719,13 @@ impl PyLocal {
     }
 
     /// Awaits how many rows a statement that writes wrote.
-    fn execute<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+    fn execute<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
         let local = Arc::clone(&self.0);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { local.execute(&sql).await.map_err(raised) })
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { local.execute(&sql, dialect).await.map_err(raised) },
+        )
     }
 
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

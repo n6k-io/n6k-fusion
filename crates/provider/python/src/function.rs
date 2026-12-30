@@ -38,6 +38,7 @@ pub struct FunctionTable {
     pub updater: Option<Arc<dyn Updater>>,
     pub deleter: Option<Arc<dyn Deleter>>,
     pub merger: Option<Arc<dyn Merger>>,
+    pub comment: Option<String>,
 }
 
 impl FunctionTable {
@@ -122,6 +123,7 @@ impl Source for FunctionDatabase {
                 row_ids: can_have_row_ids(&table.primary_keys, &table.columns),
                 verbs: table.verbs(),
                 reading_can_fail: false,
+                comment: table.comment.clone(),
             })
             .collect()
     }

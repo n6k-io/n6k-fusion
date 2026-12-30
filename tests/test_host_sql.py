@@ -61,6 +61,75 @@ async def test_reads_and_writes(serving: Serving, provider: Provider) -> None:
     assert provider.stored() == [(1, "ann", 11.0, "x"), (3, "cy", 13.0, "x"), (4, "dee", 4.0, "y")]
 
 
+async def test_dialect() -> None:
+    last = "SELECT x FROM (VALUES (1), (NULL), (2)) t(x) ORDER BY x DESC LIMIT 1"
+    async with Server().session() as s:
+        assert rows_of(await s.query(last)) == [(2,)]
+        assert rows_of(await s.query(last, dialect="duckdb")) == [(2,)]
+        assert rows_of(await s.query(last, dialect="datafusion")) == [(None,)]
+        for dialect, first in (("duckdb", 2), ("datafusion", None)):
+            _, rows = await s.run(f"SELECT 1; {last}", dialect=dialect)  # type: ignore[arg-type]
+            assert isinstance(rows, n6k_fusion.Rows) and rows_of(rows) == [(first,)]
+        for ask in (s.query, s.execute, s.run):
+            with pytest.raises(ValueError, match="mysql.* is not duckdb or datafusion"):
+                await ask(last, dialect="mysql")  # type: ignore[arg-type]
+
+
+async def test_functions_of_the_dialect() -> None:
+    month = "SELECT to_char(DATE '2024-02-29', '%Y-%m') AS m"
+    async with Server().session() as s:
+        with pytest.raises(ValueError, match="Function with name to_char does not exist!"):
+            await s.query(month)
+        assert rows_of(await s.query(month, dialect="datafusion")) == [("2024-02",)]
+
+
+async def test_lists(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS), READ)
+    items = "d.main.items"
+    async with server.session() as s:
+        for sql, expected in [
+            (f"SELECT id FROM {items} WHERE list_contains(['ann', 'it''s'], name)", [(1,)]),
+            (f"SELECT id, ['a, b', NULL] AS l FROM {items} WHERE id = 1", [(1, ["a, b", None])]),
+            (f"SELECT (['jan', 'feb', 'mar'])[id] AS m FROM {items} WHERE id = 2", [("feb",)]),
+        ]:
+            assert rows_of(await s.query(sql)) == expected, sql
+
+
+async def test_a_filter_over_a_window(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS), READ)
+    over = "FILTER (cat = 'x') OVER (ORDER BY id)"
+    async with server.session() as s:
+        rows = await s.query(f"SELECT id, count(*) {over} AS n, sum(price) {over} AS p FROM d.main.items ORDER BY id")
+        assert rows_of(rows) == [(1, 1, 1.0), (2, 1, 1.0), (3, 2, 4.0)]
+
+
+async def test_columns_of_any_case(make_server: Callable[..., Server]) -> None:
+    held = pa.table({"Id": [1, 2], "Full Name": ["ann", "bob"], "age": [30, 40]})
+    got: list[dict[str, object]] = []
+    database = PythonDatabase()
+    database.table("t", lambda: held, primary_keys=["Id"], on_update=lambda rows, _: got.extend(rows.to_pylist()))
+    database.set_grants({"main.t": {"select": True, "update": True}})
+    server = make_server()
+    server.add("d", database)
+    await server.wait_until_open()
+    async with server.session() as s:
+        for sql, expected in [
+            (
+                'SELECT id, t.ID AS x, "full name", AGE FROM t WHERE iD = 2',
+                {"Id": 2, "x": 2, "Full Name": "bob", "age": 40},
+            ),
+            ("SELECT max(id) AS Top FROM t", {"Top": 2}),
+            ("SELECT Id AS id FROM t ORDER BY ID LIMIT 1", {"id": 1}),
+            ("SELECT * FROM (SELECT id FROM t) u WHERE ID = 1", {"Id": 1}),
+        ]:
+            assert (await s.query(sql)).to_pylist() == [expected], sql
+        assert await s.execute("UPDATE t SET AGE = 31 WHERE id = 1") == 1
+        await s.commit()
+        assert [(row["Id"], row["age"]) for row in got] == [(1, 31)]
+        with pytest.raises(ValueError, match="No field named id"):
+            await s.query("SELECT id FROM t", dialect="datafusion")
+
+
 async def test_text_is_read_however_it_is_held() -> None:
     async with Server().session() as s:
         assert (await s.query("SELECT md5('a') AS m")).to_pylist() == [{"m": "0cc175b9c0f1b6a831c399e269772661"}]
@@ -305,14 +374,18 @@ async def test_server_sql_runs_datafusion_functions(serving: Serving) -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1, 2, 3], "x": [4.0, 0.0, 9.0]})), READ)
     async with server.session() as s:
         assert rows_of(await s.query("SELECT sum(id) FROM d.main.items")) == [(6,)]
-        assert rows_of(await s.query("SELECT power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2")) == [(0.0, True)]
+        assert rows_of(
+            await s.query("SELECT power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2", dialect="datafusion")
+        ) == [(0.0, True)]
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
 async def test_a_call_postgres_lacks_runs_on_the_server(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
-        assert rows_of(await s.query("SELECT id, iszero(price - 1.0) FROM d.main.items ORDER BY id")) == [
+        assert rows_of(
+            await s.query("SELECT id, iszero(price - 1.0) FROM d.main.items ORDER BY id", dialect="datafusion")
+        ) == [
             (1, True),
             (2, False),
             (3, False),
@@ -326,7 +399,9 @@ async def test_a_call_duckdb_lacks_runs_on_the_server(tmp_path: Path) -> None:
     server.add("d", DuckDB(sql=boot).provider(grants={"main.items": READ}))
     await server.wait_until_open()
     async with server.session() as s:
-        assert rows_of(await s.query("SELECT id, iszero(price) FROM d.main.items ORDER BY id")) == [
+        assert rows_of(
+            await s.query("SELECT id, iszero(price) FROM d.main.items ORDER BY id", dialect="datafusion")
+        ) == [
             (0, True),
             (1, False),
             (2, False),

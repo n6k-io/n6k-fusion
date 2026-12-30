@@ -219,6 +219,8 @@ mod tests {
             verbs: vec!["select".to_owned()],
             reading_can_fail: false,
             refused: Vec::new(),
+            comment: None,
+            column_comments: std::collections::BTreeMap::new(),
         }
     }
 

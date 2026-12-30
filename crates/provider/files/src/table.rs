@@ -90,6 +90,7 @@ impl Table {
             row_ids: false,
             verbs: vec!["select".to_owned()],
             reading_can_fail,
+            comment: None,
         };
         Ok(Self { info, files })
     }

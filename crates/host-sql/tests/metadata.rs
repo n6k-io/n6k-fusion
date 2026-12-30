@@ -16,6 +16,7 @@ use n6k_fusion_host_sql::Local;
 use n6k_fusion_protocol::provider::{Error, GrantSpec, Provider};
 use n6k_fusion_scan::{Expr, Scanned, ScannedRows, Source, SourceTable};
 use n6k_fusion_serving::served::Served;
+use n6k_fusion_serving::sql::SqlDialect;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{holding, row};
 use n6k_fusion_testing::{assert_memory_released, run, run_paused, serving, serving_within};
@@ -58,6 +59,7 @@ fn table(schema: &str, name: &str, keys: &[&str], columns: &[(&str, &str, bool)]
         row_ids: false,
         verbs: vec!["select".to_owned()],
         reading_can_fail: false,
+        comment: None,
     }
 }
 
@@ -82,6 +84,7 @@ async fn two() -> Arc<Served> {
         ],
     );
     dt.unique_keys = vec![vec!["name".to_owned()]];
+    dt.comment = Some("of dates".to_owned());
     let tables = vec![
         dt,
         table("main", "pair", &["l", "r"], &[("l", "BIGINT", false), ("r", "DATE", false)]),
@@ -135,7 +138,7 @@ fn tables_are_listed() {
 
         let whole = query(&mut client, "SELECT * FROM b.information_schema.tables WHERE table_name = 'dt'").await;
         assert_eq!(whole[0].num_columns(), 13);
-        assert_eq!(lines(&whole), ["a|main|dt|BASE TABLE|NULL|NULL|NULL|NULL|NULL|NO|NO|NULL|NULL"]);
+        assert_eq!(lines(&whole), ["a|main|dt|BASE TABLE|NULL|NULL|NULL|NULL|NULL|NO|NO|NULL|of dates"]);
         let counted = "SELECT count(*) FROM information_schema.tables WHERE tables.table_catalog = 'a'";
         assert_eq!(asked(&mut client, counted).await, ["3"]);
         let twice = "SELECT x.table_name FROM information_schema.tables x JOIN information_schema.tables y
@@ -326,6 +329,19 @@ fn the_tables_of_sql_are_told() {
             ("ATTACH 'n6k://x' AS y (TYPE n6k)", &[]),
             ("CREATE SECRET (TYPE n6k, TOKEN 'sesame')", &[]),
             ("FROM foo", &["NULL|NULL|foo|base_table|select"]),
+            ("SELECT count(*) FILTER (id > 1) FROM foo", &["NULL|NULL|foo|base_table|select"]),
+            ("SELECT DISTINCT ON (id) filter([id, 5], lambda x: x > 2) FROM foo", &["NULL|NULL|foo|base_table|select"]),
+            (
+                "SELECT * FROM foo PIVOT (sum(id) FILTER (flag) FOR name IN ('a', 'b'))",
+                &["NULL|NULL|foo|base_table|select"],
+            ),
+            (
+                "DELETE FROM foo USING range(2) filter (a) WHERE foo.id = filter.a",
+                &["NULL|NULL|foo|base_table|delete", "NULL|NULL|range|table_function|select"],
+            ),
+            ("SELECT filter([1, 2], x -> x > 1) FROM foo", &["NULL|NULL|foo|base_table|select"]),
+            ("SELECT filter.a FROM some_fn(1) filter (a)", &["NULL|NULL|some_fn|table_function|select"]),
+            ("SELECT filter.a FROM b.some_fn(1) filter (a)", &["b|NULL|some_fn|table_function|select"]),
             ("SELECT * FROM l POSITIONAL JOIN r", &["NULL|NULL|l|base_table|select", "NULL|NULL|r|base_table|select"]),
         ] {
             let of = quoted(sql);
@@ -395,7 +411,7 @@ fn survives_hostile_text() {
 fn the_host_may_ask_too() {
     run(async {
         let local = Local::new(two().await, Context::default(), Handle::current());
-        let rows = async |sql: &str| match local.query(sql).await {
+        let rows = async |sql: &str| match local.query(sql, SqlDialect::DuckDb).await {
             Ok(rows) => lines(&rows.batches),
             Err(e) => panic!("{sql}: {}", e.message),
         };
@@ -404,7 +420,7 @@ fn the_host_may_ask_too() {
             ["far"]
         );
         assert_eq!(rows("DESCRIBE a.other.far").await, ["x|DOUBLE|YES|NULL|NULL|NULL"]);
-        let error = local.query("SELECT current_database()").await.map(|_| ()).unwrap_err();
+        let error = local.query("SELECT current_database()", SqlDialect::DuckDb).await.map(|_| ()).unwrap_err();
         assert!(error.message.contains("catalog"), "{}", error.message);
     });
 }

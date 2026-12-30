@@ -1,6 +1,6 @@
 //! The tables and columns there are, and what each is served as.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use n6k_fusion_common::types::{self, Columns, Float, Type};
 use tokio_postgres::{Client, Row};
@@ -55,6 +55,8 @@ pub struct Described {
     pub row_ids: bool,
     /// What the user has the privilege to do, of `PRIVILEGES`.
     pub allowed: [bool; 4],
+    pub comment: Option<String>,
+    pub column_comments: BTreeMap<String, String>,
 }
 
 /// The order `TABLES` gives them in. One of any column is enough.
@@ -67,7 +69,8 @@ SELECT c.oid, n.nspname::text, c.relname::text,
        ARRAY[u.use AND pg_catalog.has_any_column_privilege(c.oid, 'SELECT'),
              u.use AND pg_catalog.has_any_column_privilege(c.oid, 'INSERT'),
              u.use AND pg_catalog.has_any_column_privilege(c.oid, 'UPDATE'),
-             u.use AND pg_catalog.has_table_privilege(c.oid, 'DELETE')]
+             u.use AND pg_catalog.has_table_privilege(c.oid, 'DELETE')],
+       pg_catalog.obj_description(c.oid, 'pg_class')
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
      CROSS JOIN LATERAL (SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE')) AS u(use)
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND CASE
@@ -89,7 +92,8 @@ SELECT a.attname::text,
        pg_catalog.format_type(a.atttypid, -1),
        CASE WHEN b.typtype = 'e' THEN ARRAY(
          SELECT e.enumlabel::text FROM pg_catalog.pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder
-       ) END
+       ) END,
+       pg_catalog.col_description(a.attrelid, a.attnum)
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
@@ -138,8 +142,12 @@ pub async fn describe(
     let tables = client.query(TABLES, &[&schemas, &names]).await?;
     let oids: Vec<u32> = tables.iter().map(|row| row.get(0)).collect();
     let mut columns: HashMap<u32, Vec<Column>> = HashMap::new();
+    let mut comments: HashMap<u32, BTreeMap<String, String>> = HashMap::new();
     for row in client.query(COLUMNS, &[&oids]).await? {
         columns.entry(row.get(5)).or_default().push(column(&row));
+        if let Some(comment) = row.get(9) {
+            comments.entry(row.get(5)).or_default().insert(row.get(0), comment);
+        }
     }
     let mut keys: HashMap<u32, (Vec<String>, Vec<Vec<String>>)> = HashMap::new();
     for row in client.query(KEYS, &[&oids]).await? {
@@ -163,6 +171,8 @@ pub async fn describe(
             unique_keys,
             row_ids: row.get(3),
             allowed: allowed.try_into().expect("TABLES gives four"),
+            comment: row.get(5),
+            column_comments: comments.remove(&oid).unwrap_or_default(),
         })
     });
     Ok(described.collect())

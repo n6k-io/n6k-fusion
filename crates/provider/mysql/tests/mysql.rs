@@ -15,7 +15,7 @@ use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::provider::{self, ErrorKind, GrantSpec, Provider as _};
 use n6k_fusion_protocol::substrait::proto::Plan;
 use n6k_fusion_provider_mysql::MySqlProvider;
-use n6k_fusion_serving::sql::{Planned, Sql as _};
+use n6k_fusion_serving::sql::{Planned, Sql as _, SqlDialect};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, everything, row};
 use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, select, table};
@@ -238,6 +238,30 @@ fn filter_ends_where_its_own_condition_does() {
 }
 
 #[test]
+fn comments_are_listed() {
+    run(async {
+        let sql = "CREATE TABLE main.t (a BIGINT, b BIGINT COMMENT 'of t') COMMENT 'a table';
+                   CREATE VIEW main.v AS SELECT a FROM main.t;";
+        let (mut admin, served, _alone) = made(sql, &["t", "v"]).await;
+        let tables = served.tables();
+        let [t, v] = &tables[..] else { panic!("{tables:?}") };
+        assert_eq!(
+            (t.comment.as_deref(), &t.column_comments),
+            (Some("a table"), &[("b".into(), "of t".into())].into())
+        );
+        assert_eq!((v.comment.as_deref(), &v.column_comments), (None, &[].into()));
+
+        assert!(served.reopened().await.unwrap().is_none());
+        admin.query_drop("ALTER TABLE main.t COMMENT 'another'").await.unwrap();
+        let (again, _) = served.reopened().await.unwrap().unwrap();
+        assert_eq!(again.tables()[0].comment.as_deref(), Some("another"));
+        admin.query_drop("ALTER TABLE main.t MODIFY b BIGINT COMMENT 'changed'").await.unwrap();
+        let (last, _) = again.reopened().await.unwrap().unwrap();
+        assert_eq!(last.tables()[0].column_comments["b"], "changed");
+    });
+}
+
+#[test]
 fn blocked_networks_are_not_reached() {
     run(async {
         let (_admin, _made, _alone) = made("CREATE TABLE main.t (id BIGINT PRIMARY KEY)", &["t"]).await;
@@ -333,7 +357,8 @@ fn positional_joins_pair_rows_by_their_order() {
         let core = Core::new(vec![("d".to_owned(), Provider::provider(&made))]);
         let sql = "SELECT * FROM (SELECT id FROM items ORDER BY price) a
                    POSITIONAL JOIN (SELECT name FROM items ORDER BY id LIMIT 2) b";
-        let planned = Planner.plan(sql, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
+        let planned =
+            Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
         let Planned::Read(plan, _) = planned else { panic!("a read") };
         let mut transaction = core.begin(true).await.unwrap();
         let batches: Vec<_> = transaction.read(*plan).await.unwrap().batches.try_collect().await.unwrap();
@@ -378,7 +403,8 @@ fn sql_answers_as_duckdb_does() {
                 "2|Bob,3|cy",
             ),
         ] {
-            let planned = Planner.plan(sql, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
+            let planned =
+                Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
             let Planned::Read(plan, _) = planned else { panic!("a read") };
             let mut transaction = core.begin(true).await.unwrap();
             let read = async { transaction.read(*plan).await?.batches.try_collect::<Vec<_>>().await };
