@@ -29,7 +29,7 @@ use n6k_fusion_protocol::provider::{Change, Declared, Provider, ROW_ID, Source, 
 use n6k_fusion_protocol::substrait::proto::r#type::{Nullability, Struct};
 use n6k_fusion_protocol::substrait::proto::{self, NamedStruct, ReadRel, Rel, plan_rel};
 use n6k_fusion_serving::error::LinkError;
-use n6k_fusion_serving::sql::{Planned, Sql};
+use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect};
 
 use crate::names::{Hidden, Told};
 use crate::writer::Writer;
@@ -37,6 +37,14 @@ use crate::{arithmetic, functions, joins, metadata, names, syntax, unnested, usi
 
 /// The schema a name without one is of.
 pub const SCHEMA: &str = "main";
+
+/// DataFusion's own name for `dialect`.
+pub fn planned_as(dialect: SqlDialect) -> Dialect {
+    match dialect {
+        SqlDialect::DuckDb => Dialect::DuckDB,
+        SqlDialect::DataFusion => Dialect::Generic,
+    }
+}
 
 /// Plans the SQL clients send.
 pub struct Planner;
@@ -46,13 +54,15 @@ impl Sql for Planner {
     async fn plan(
         &self,
         sql: &str,
+        dialect: SqlDialect,
         core: &Core,
         gone: &[(String, String)],
         default: Option<&str>,
     ) -> Result<(Planned, Vec<String>), LinkError> {
-        let mut statements = statements(sql, Dialect::DuckDB)?;
+        let dialect = planned_as(dialect);
+        let mut statements = statements(sql, dialect)?;
         match (statements.pop(), statements.is_empty()) {
-            (Some(statement), true) => plan(core, gone, default, statement, Dialect::DuckDB).await,
+            (Some(statement), true) => plan(core, gone, default, statement, dialect).await,
             (None, _) => Err(LinkError::invalid_input("there is no statement")),
             _ => Err(LinkError::invalid_input("this is more than one statement: send one statement at a time")),
         }

@@ -16,6 +16,7 @@ use n6k_fusion_host_sql::Local;
 use n6k_fusion_protocol::provider::{Error, GrantSpec, Provider};
 use n6k_fusion_scan::{Expr, Scanned, ScannedRows, Source, SourceTable};
 use n6k_fusion_serving::served::Served;
+use n6k_fusion_serving::sql::SqlDialect;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{holding, row};
 use n6k_fusion_testing::{assert_memory_released, run, run_paused, serving, serving_within};
@@ -410,7 +411,7 @@ fn survives_hostile_text() {
 fn the_host_may_ask_too() {
     run(async {
         let local = Local::new(two().await, Context::default(), Handle::current());
-        let rows = async |sql: &str| match local.query(sql).await {
+        let rows = async |sql: &str| match local.query(sql, SqlDialect::DuckDb).await {
             Ok(rows) => lines(&rows.batches),
             Err(e) => panic!("{sql}: {}", e.message),
         };
@@ -419,7 +420,7 @@ fn the_host_may_ask_too() {
             ["far"]
         );
         assert_eq!(rows("DESCRIBE a.other.far").await, ["x|DOUBLE|YES|NULL|NULL|NULL"]);
-        let error = local.query("SELECT current_database()").await.map(|_| ()).unwrap_err();
+        let error = local.query("SELECT current_database()", SqlDialect::DuckDb).await.map(|_| ()).unwrap_err();
         assert!(error.message.contains("catalog"), "{}", error.message);
     });
 }

@@ -11,6 +11,7 @@ use super::*;
 use crate::extension::{Relation, Slice};
 use crate::rpc::{err_frame as err, response};
 use n6k_fusion_serving::served::schemas_of;
+use n6k_fusion_serving::sql::SqlDialect;
 
 fn comment_of(comment: Option<&String>) -> Value {
     comment.map_or(Value::Nil, |comment| comment.as_str().into())
@@ -162,11 +163,21 @@ impl Connection {
             let op = if gives_rows { "QUERY" } else { "EXEC" };
             return vec![err(id, ns, "InvalidInputException", &format!("{op} needs sql"))];
         };
+        let dialect = match header.get("dialect") {
+            None | Some(Value::Nil) => Ok(SqlDialect::default()),
+            Some(Value::String(name)) => name.as_str().unwrap_or_default().parse(),
+            Some(_) => Err(LinkError::invalid_input("the dialect of SQL is not a string")),
+        };
+        let dialect = match dialect {
+            Ok(dialect) => dialect,
+            Err(error) => return vec![err(id, ns, "InvalidInputException", &error.message)],
+        };
         let answering = self.answering(id, ns);
         let (credits, ended) = (Arc::clone(&answering.credits), Arc::clone(&answering.ended));
         let decided = Arc::default();
         let asked = Asked {
             sql: sql.to_owned(),
+            dialect,
             catalog: self.sessions.get(&ns).map(|session| session.name.clone()),
             gives_rows,
             served: Arc::clone(&self.served),

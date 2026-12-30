@@ -5,13 +5,45 @@ from n6k_fusion._backend import Backend, FailureKind, FoundKind, log_unserved
 from n6k_fusion.grants import _VERBS, Grants, specs_of
 
 
+class ColumnDescription(NamedTuple):
+    type: str
+    """In SQL."""
+    nullable: bool
+    """``True`` too where it is not known, as of ``N6kRemote``."""
+    comment: str | None
+    enum: list[str] | None
+    """The values it may have, in their order, if it is an ``ENUM``."""
+
+
+class TableDescription(NamedTuple):
+    columns: dict[str, ColumnDescription]
+    comment: str | None
+    primary_key: list[str]
+    unique_keys: list[list[str]]
+    """The columns of each unique constraint but the primary key."""
+
+
+class ParamDescription(NamedTuple):
+    type: str
+    """In SQL."""
+    default: str | None
+    """In SQL; ``None`` if it has to be given."""
+
+
+class RpcDescription(NamedTuple):
+    params: dict[str, ParamDescription]
+    comment: str | None
+
+
 class Description(NamedTuple):
     """What a provider has, by ``schema.name``."""
 
-    tables: dict[str, dict[str, str]]
-    """The SQL type of each column."""
-    rpcs: dict[str, list[str]]
-    """The names of the parameters."""
+    tables: dict[str, TableDescription]
+    rpcs: dict[str, RpcDescription]
+
+
+_TableDetails = tuple[list[tuple[str, str, bool, str | None, list[str] | None]], str | None, list[str], list[list[str]]]
+_RpcDetails = tuple[list[tuple[str, str, str | None]], str | None]
 
 
 class CheckFailed(NamedTuple):
@@ -66,8 +98,20 @@ class Provider:
         to find out, so ``Postgres`` and ``N6kRemote`` connect. That blocks: from async code, use
         ``asyncio.to_thread``."""
         listed, rpcs = self._described()
-        tables = {f"{schema}.{name}": dict(columns) for schema, name, columns in listed}
-        return Description(tables, {f"{schema}.{name}": names for schema, name, names in rpcs})
+        return Description(
+            {
+                f"{schema}.{name}": TableDescription(
+                    {column[0]: ColumnDescription(*column[1:]) for column in columns}, comment, primary_key, unique_keys
+                )
+                for schema, name, (columns, comment, primary_key, unique_keys) in listed
+            },
+            {
+                f"{schema}.{name}": RpcDescription(
+                    {param[0]: ParamDescription(*param[1:]) for param in params}, comment
+                )
+                for schema, name, (params, comment) in rpcs
+            },
+        )
 
     def check(self) -> CheckFailed | None:
         """Connects to its source, or finds its files, as a server opening it would, but reads no schema. ``None`` once it
@@ -95,12 +139,12 @@ class Provider:
             return [Found("table", f"{schema}.{name}") for schema, name in of[:limit]]
         return [Found(*one) for one in found]
 
-    def _described(self) -> tuple[list[tuple[str, str, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]:
+    def _described(self) -> tuple[list[tuple[str, str, _TableDetails]], list[tuple[str, str, _RpcDetails]]]:
         with self._backend.locked_after_opening():
             provider = self._backend.open()
         if problems := provider.set_grants(specs_of({"*": dict.fromkeys(_VERBS, True)})):
             raise ValueError("\n".join(f"{of}: {why}" for of, why in problems))
-        described: tuple[list[tuple[str, str, list[tuple[str, str]]]], list[tuple[str, str, list[str]]]]
+        described: tuple[list[tuple[str, str, _TableDetails]], list[tuple[str, str, _RpcDetails]]]
         described = provider.described()
         return described
 

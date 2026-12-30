@@ -27,6 +27,7 @@ use n6k_fusion_scan::grants::Include as Condition;
 use n6k_fusion_serving::error::LinkError;
 use n6k_fusion_serving::event::{Event, Events, Kind, Outcome};
 use n6k_fusion_serving::served::{Served, ServedDatabase};
+use n6k_fusion_serving::sql::SqlDialect;
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
@@ -686,19 +687,21 @@ impl PyLocal {
     }
 
     /// Awaits the rows of a statement that writes nothing, as `Rows`.
-    fn query<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+    fn query<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
         let local = Arc::clone(&self.0);
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let rows = local.query(&sql).await.map_err(raised)?;
+            let rows = local.query(&sql, dialect).await.map_err(raised)?;
             Python::attach(|py| py_rows(py, rows))
         })
     }
 
     /// Awaits a list: `Rows` for a read, a count for a write, `None` for `BEGIN`, `COMMIT` and `ROLLBACK`.
-    fn run<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+    fn run<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
         let local = Arc::clone(&self.0);
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let script = local.run(&sql).await;
+            let script = local.run(&sql, dialect).await;
             if let Some(error) = script.error {
                 return Err(raised(error));
             }
@@ -716,9 +719,13 @@ impl PyLocal {
     }
 
     /// Awaits how many rows a statement that writes wrote.
-    fn execute<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+    fn execute<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
         let local = Arc::clone(&self.0);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { local.execute(&sql).await.map_err(raised) })
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { local.execute(&sql, dialect).await.map_err(raised) },
+        )
     }
 
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

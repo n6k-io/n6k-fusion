@@ -14,6 +14,7 @@ use n6k_fusion_common::types::{Cast, Type};
 
 use n6k_fusion_host_sql::{Local, Ran, Rows};
 use n6k_fusion_serving::error::LinkError;
+use n6k_fusion_serving::sql::SqlDialect;
 use pgwire::api::auth::driver::AuthOutcome;
 use pgwire::api::auth::mechanism::{AuthMechanism, AuthState};
 use pgwire::api::auth::sasl::oauth::{Oauth, OauthValidator, ValidatorModuleResult};
@@ -240,7 +241,7 @@ impl SimpleQueryHandler for Queries {
         if query.query.split(';').all(|part| part.trim().is_empty()) {
             client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?;
         } else {
-            let script = local.run(&query.query).await;
+            let script = local.run(&query.query, SqlDialect::DataFusion).await;
             for ran in script.ran {
                 let tag = match ran {
                     Ran::Rows(rows) => {

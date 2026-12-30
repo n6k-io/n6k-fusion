@@ -124,6 +124,11 @@ when `authenticate` failed, 1002 for a bad `HELLO` or none within 5 seconds.
 `QUERY` and `EXEC` run with no `ns` too, and need no `FT_OPEN`: no catalog is then the default, and a table is named in full,
 `catalog.schema.table`. Their replies, `CREDIT` and `CANCEL` carry no `ns`. Any other request needs a session.
 
+## The dialect of SQL
+
+The header of `QUERY` and `EXEC` may have a `dialect`: `duckdb`, which it is without one, or `datafusion`. Any other is an
+error. A server from before it was added ignores it, and reads the SQL as DuckDB's.
+
 ## Limits not in the protocol doc
 
 - A plan is at most 16 MB of text, and names at most 1,024 streams and as many slices.

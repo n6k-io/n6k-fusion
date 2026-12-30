@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from n6k_fusion import _core
 from n6k_fusion._rows import Rows
@@ -9,12 +9,14 @@ from n6k_fusion._rows import Rows
 if TYPE_CHECKING:
     from n6k_fusion.server import Server
 
+Dialect = Literal["duckdb", "datafusion"]
+
 
 class HostSession:
     """SQL from the host, run as a client with ``context`` would run it (``Server.session``): its grants, ``include``
-    and limits hold, and ``on_event`` is told. DataFusion's SQL, with each table named ``catalog.schema.table``; with
-    one database served, ``schema.table`` or ``table`` will do, and the schema is ``main`` if not given. ``/``, ``//`` and
-    ``^`` are DuckDB's: ``7 / 2`` is 3.5, ``7 // 2`` is 3 and ``2 ^ 3`` is 8.
+    and limits hold, and ``on_event`` is told. DuckDB's SQL, or DataFusion's with ``dialect="datafusion"``, with each
+    table named ``catalog.schema.table``; with one database served, ``schema.table`` or ``table`` will do, and the schema is
+    ``main`` if not given. ``/``, ``//`` and ``^`` are DuckDB's in both: ``7 / 2`` is 3.5, ``7 // 2`` is 3 and ``2 ^ 3`` is 8.
 
     Its statements are one transaction, until ``commit`` or ``rollback``; one that is refused before it runs leaves it
     as it was, and one that fails while it runs rolls it back, so that those after it fail until ``rollback``. Leaving
@@ -51,21 +53,21 @@ class HostSession:
             running.get_loop().call_soon_threadsafe(running.cancel)
         await self._core.rollback()
 
-    async def query(self, sql: str) -> Rows:
+    async def query(self, sql: str, *, dialect: Dialect = "duckdb") -> Rows:
         """The rows of a statement that writes nothing."""
-        rows: Rows = await self._run(lambda: self._core.query(sql))
+        rows: Rows = await self._run(lambda: self._core.query(sql, dialect))
         return rows
 
-    async def execute(self, sql: str) -> int:
+    async def execute(self, sql: str, *, dialect: Dialect = "duckdb") -> int:
         """How many rows an ``INSERT``, ``UPDATE`` or ``DELETE`` wrote."""
-        count: int = await self._run(lambda: self._core.execute(sql))
+        count: int = await self._run(lambda: self._core.execute(sql, dialect))
         return count
 
-    async def run(self, sql: str) -> list[Rows | int | None]:
+    async def run(self, sql: str, *, dialect: Dialect = "duckdb") -> list[Rows | int | None]:
         """Each statement of ``sql`` in turn, as Postgres runs them: ``Rows`` for a read, how many rows a write wrote, and
         ``None`` for ``BEGIN``, ``COMMIT`` and ``ROLLBACK``. ``BEGIN`` changes nothing; the first error is raised, and
         what is not committed is rolled back, so that what follows fails until ``ROLLBACK``."""
-        ran: list[Rows | int | None] = await self._run(lambda: self._core.run(sql))
+        ran: list[Rows | int | None] = await self._run(lambda: self._core.run(sql, dialect))
         return ran
 
     async def commit(self) -> None:

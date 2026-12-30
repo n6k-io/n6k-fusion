@@ -61,6 +61,20 @@ async def test_reads_and_writes(serving: Serving, provider: Provider) -> None:
     assert provider.stored() == [(1, "ann", 11.0, "x"), (3, "cy", 13.0, "x"), (4, "dee", 4.0, "y")]
 
 
+async def test_dialect() -> None:
+    last = "SELECT x FROM (VALUES (1), (NULL), (2)) t(x) ORDER BY x DESC LIMIT 1"
+    async with Server().session() as s:
+        assert rows_of(await s.query(last)) == [(2,)]
+        assert rows_of(await s.query(last, dialect="duckdb")) == [(2,)]
+        assert rows_of(await s.query(last, dialect="datafusion")) == [(None,)]
+        for dialect, first in (("duckdb", 2), ("datafusion", None)):
+            _, rows = await s.run(f"SELECT 1; {last}", dialect=dialect)  # type: ignore[arg-type]
+            assert isinstance(rows, n6k_fusion.Rows) and rows_of(rows) == [(first,)]
+        for ask in (s.query, s.execute, s.run):
+            with pytest.raises(ValueError, match="mysql.* is not duckdb or datafusion"):
+                await ask(last, dialect="mysql")  # type: ignore[arg-type]
+
+
 async def test_text_is_read_however_it_is_held() -> None:
     async with Server().session() as s:
         assert (await s.query("SELECT md5('a') AS m")).to_pylist() == [{"m": "0cc175b9c0f1b6a831c399e269772661"}]

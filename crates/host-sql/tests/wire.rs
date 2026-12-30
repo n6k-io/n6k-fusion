@@ -18,9 +18,9 @@ use n6k_fusion_protocol::provider::{GrantSpec, Provider};
 use n6k_fusion_scan::Scanned;
 use n6k_fusion_serving::event::{Events, Kind, Outcome};
 use n6k_fusion_serving::served::Served;
-use n6k_fusion_serving::sql::{Planned, Sql};
+use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect};
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, Row, everything, holding, row};
+use n6k_fusion_testing::memory::{Memory, Row, everything, holding, open_to_all, row};
 use n6k_fusion_testing::{assert_memory_released, run, run_paused, serving, serving_by, serving_within};
 use rmpv::Value;
 use serde_json::{Value as Json, json};
@@ -140,7 +140,10 @@ fn nothing_else_runs_on_no_session() {
 /// The functions and the relations of crossing's own that the plan of `sql` names.
 async fn said(sql: &str) -> (Vec<String>, Vec<String>) {
     let core = Core::new(vec![("db".to_owned(), holding(&three()))]);
-    let Ok((Planned::Read(mut plan, _), _)) = Planner.plan(sql, &core, &[], Some("db")).await else { panic!("{sql}") };
+    let Ok((Planned::Read(mut plan, _), _)) = Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("db")).await
+    else {
+        panic!("{sql}")
+    };
     let uses = plan::walk(&mut plan, |_| {}).unwrap();
     let own = uses.relations.into_iter().filter(|name| name.starts_with("crossing.")).collect();
     (uses.functions.iter().map(|name| name.split(':').next().unwrap().to_owned()).collect(), own)
@@ -719,6 +722,34 @@ fn the_host_is_told() {
         assert!(said.contains(&statement(None, 0, None, Outcome::Error)), "{said:?}");
         assert!(said.contains(&(Kind::Transaction, Some("commit"), 0, None, Outcome::Ok)), "{said:?}");
         assert!(said.contains(&(Kind::Transaction, Some("rollback"), 0, None, Outcome::Error)), "{said:?}");
+    });
+}
+
+#[test]
+fn a_dialect_may_be_asked_for() {
+    const LAST: &str =
+        "SELECT coalesce(x, 0) FROM (SELECT x FROM (VALUES (1), (NULL), (2)) t(x) ORDER BY x DESC LIMIT 1) s";
+    run(async {
+        let served = serving([("db", open_to_all(Memory::new(&[row(1, "a", 1.0, "x")])))]);
+        let mut client = joined(&served, &["db"]).await;
+        let mut asked = async |dialect: Option<Value>| {
+            let header = [("t", FT_REQ.into()), ("ns", 1.into()), ("id", 1.into()), ("op", OP_QUERY.into())];
+            let dialect = dialect.map(|dialect| ("dialect", dialect));
+            client.send([header.to_vec(), vec![("sql", LAST.into())], Vec::from_iter(dialect)].concat(), &[]);
+            answer(&mut client, (1, 1))
+                .await
+                .map(|(batches, _)| array_value_to_string(batches[0].column(0), 0).unwrap())
+        };
+        for (dialect, first) in
+            [(None, "2"), (Some(Value::Nil), "2"), (Some("duckdb".into()), "2"), (Some("datafusion".into()), "0")]
+        {
+            assert_eq!(asked(dialect.clone()).await.unwrap(), first, "{dialect:?}");
+        }
+        for dialect in [Value::from("mysql"), Value::from(1)] {
+            let (kind, message) = asked(Some(dialect)).await.unwrap_err();
+            assert_eq!(kind, "InvalidInputException");
+            assert!(message.contains("dialect"), "{message}");
+        }
     });
 }
 

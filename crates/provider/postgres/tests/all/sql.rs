@@ -7,7 +7,7 @@ use futures::TryStreamExt;
 use n6k_fusion_core::Core;
 use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::provider::{Provider as _, Written};
-use n6k_fusion_serving::sql::{Planned, Sql};
+use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{everything, row};
 use n6k_fusion_testing::run;
@@ -15,7 +15,7 @@ use n6k_fusion_testing::run;
 use crate::upstream::InPostgres;
 
 async fn planned(core: &Core, sql: &str) -> Planned {
-    Planner.plan(sql, core, &[], Some("pg")).await.map_err(|e| e.message).unwrap().0
+    Planner.plan(sql, SqlDialect::DuckDb, core, &[], Some("pg")).await.map_err(|e| e.message).unwrap().0
 }
 
 #[test]

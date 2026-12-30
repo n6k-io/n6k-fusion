@@ -1,5 +1,6 @@
 //! What reads SQL, and what it makes of a statement.
 
+use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow::datatypes::{Schema, SchemaRef};
@@ -16,6 +17,26 @@ pub enum Planned {
     Write(Box<Change>),
 }
 
+/// Whose SQL a statement is: its syntax, and what it means by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SqlDialect {
+    #[default]
+    DuckDb,
+    DataFusion,
+}
+
+impl FromStr for SqlDialect {
+    type Err = LinkError;
+
+    fn from_str(name: &str) -> Result<Self, LinkError> {
+        match name {
+            "duckdb" => Ok(Self::DuckDb),
+            "datafusion" => Ok(Self::DataFusion),
+            _ => Err(LinkError::invalid_input(format!("the SQL dialect {name:?} is not duckdb or datafusion"))),
+        }
+    }
+}
+
 /// Reads SQL.
 #[async_trait]
 pub trait Sql: Send + Sync {
@@ -24,6 +45,7 @@ pub trait Sql: Send + Sync {
     async fn plan(
         &self,
         sql: &str,
+        dialect: SqlDialect,
         core: &Core,
         gone: &[(String, String)],
         default: Option<&str>,
