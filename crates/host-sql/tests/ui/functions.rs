@@ -120,7 +120,7 @@ fn tables_called_filter() {
 /// Those of the DuckDB that is linked here, so that one with more is seen.
 #[test]
 fn every_function_of_duckdbs_is_listed() {
-    let listed: Vec<&str> = include_str!("../../src/duckdb_functions.txt").lines().collect();
+    let listed: Vec<&str> = include_str!("../../src/dialect/duckdb/duckdb_functions.txt").lines().collect();
     let db = duckdb();
     let connection = db.connection().unwrap();
     let mut names = connection

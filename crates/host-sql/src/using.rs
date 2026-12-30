@@ -15,9 +15,9 @@ use datafusion::sql::sqlparser::ast::{
 use futures::FutureExt;
 use n6k_fusion_serving::error::LinkError;
 
-use crate::plan::failed;
+use crate::ast::{call, called, constraint, normal};
+use crate::error::failed;
 use crate::syntax::sampled;
-use crate::unnested::call;
 
 /// `state` has the tables that `statement` names.
 pub fn rewrite(statement: &mut Statement, state: &SessionState) -> Result<(), LinkError> {
@@ -30,11 +30,6 @@ pub fn rewrite(statement: &mut Statement, state: &SessionState) -> Result<(), Li
 
 fn refused(what: &str) -> LinkError {
     LinkError::not_implemented(format!("n6k-fusion does not serve {what}"))
-}
-
-/// The name `ident` is planned as.
-pub fn normal(ident: &Ident) -> String {
-    if ident.quote_style.is_some() { ident.value.clone() } else { ident.value.to_ascii_lowercase() }
 }
 
 /// A column that `*` gives.
@@ -59,17 +54,6 @@ struct Rewriter<'a> {
     /// Those it is within, from the outermost.
     queries: Vec<Within>,
     named: usize,
-}
-
-pub fn constraint(of: &mut JoinOperator) -> Option<&mut JoinConstraint> {
-    use JoinOperator::*;
-    match of {
-        Join(on) | Inner(on) | Left(on) | LeftOuter(on) | Right(on) | RightOuter(on) | FullOuter(on)
-        | CrossJoin(on) | Semi(on) | LeftSemi(on) | RightSemi(on) | Anti(on) | LeftAnti(on) | RightAnti(on)
-        | StraightJoin(on) => Some(on),
-        AsOf { constraint, .. } => Some(constraint),
-        _ => None,
-    }
 }
 
 fn has_using(of: &mut TableWithJoins) -> bool {
@@ -159,16 +143,6 @@ fn keyed(of: &mut impl VisitMut, scope: &[Shown]) -> Result<(), LinkError> {
 
 fn is_plain(of: &WildcardAdditionalOptions) -> bool {
     *of == WildcardAdditionalOptions { wildcard_token: of.wildcard_token.clone(), ..Default::default() }
-}
-
-/// What `item` is called, if it is a column or has an alias.
-pub fn called(item: &SelectItem) -> Option<String> {
-    match item {
-        SelectItem::UnnamedExpr(Expr::Identifier(ident)) => Some(normal(ident)),
-        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts.last().map(normal),
-        SelectItem::ExprWithAlias { alias, .. } => Some(normal(alias)),
-        _ => None,
-    }
 }
 
 impl Rewriter<'_> {

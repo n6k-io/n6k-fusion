@@ -1,9 +1,6 @@
-//! Which functions DuckDB has, and those of them that DataFusion lacks, for it to plan: it knows what each answers, and
-//! only a database runs one.
+//! DuckDB's functions that DataFusion lacks, for it to plan: it knows what each answers, and only a database runs one.
 
-use std::collections::HashSet;
-use std::ops::ControlFlow;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef, TimeUnit};
 use datafusion::common::{exec_err, plan_datafusion_err};
@@ -14,37 +11,9 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility,
 };
-use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast::{Expr, Visit, Visitor};
 use n6k_fusion_common::functions::{duckdb_only, duckdb_only_answers};
 use n6k_fusion_common::types::Type;
 use n6k_fusion_scan::quotient;
-use n6k_fusion_serving::error::LinkError;
-
-static DUCKDBS: LazyLock<HashSet<&str>> = LazyLock::new(|| include_str!("duckdb_functions.txt").lines().collect());
-
-struct Unknown;
-
-impl Visitor for Unknown {
-    type Break = String;
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<String> {
-        let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
-        let Some(name) = call.name.0.last().and_then(|part| part.as_ident()) else { return ControlFlow::Continue(()) };
-        let name = name.value.to_lowercase();
-        if DUCKDBS.contains(&*name) { ControlFlow::Continue(()) } else { ControlFlow::Break(name) }
-    }
-}
-
-/// An error if `statement` calls a function that DuckDB does not have. It is to be as the client wrote it: what it is
-/// rewritten to calls DataFusion's.
-pub fn ensure_duckdbs(statement: &Statement) -> std::result::Result<(), LinkError> {
-    let Statement::Statement(statement) = statement else { return Ok(()) };
-    match statement.visit(&mut Unknown) {
-        ControlFlow::Break(name) => Err(LinkError::invalid_input(format!("Function with name {name} does not exist!"))),
-        ControlFlow::Continue(()) => Ok(()),
-    }
-}
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Elsewhere {

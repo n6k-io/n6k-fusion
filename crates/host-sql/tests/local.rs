@@ -421,6 +421,37 @@ fn a_dialect_says_which_functions_there_are() {
     });
 }
 
+/// What is refused goes by the operators once `^` is bound: a check of its own, before or after, would refuse others.
+#[test]
+fn powers_beside_bitwise_operators() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, duckdb, datafusion) in [
+            ("1 << 2 ^ 3 & 4", None, "1"),
+            ("1 << 2 & 3", None, "4"),
+            ("1 | 2 & 3", None, "3"),
+            ("1 | 2 << 3 ^ 4", Some("262145"), "262145"),
+            ("1 | 2 ^ 2 | 4", Some("5"), "5"),
+            ("1 & 2 | 3", Some("3"), "3"),
+            ("1 | (2 & 3)", Some("3"), "3"),
+            ("2 * 3 ^ 2 | 1", Some("19"), "19"),
+            ("1 + 2 << 1", Some("6"), "6"),
+        ] {
+            let sql = format!("SELECT {sql}");
+            let given = local.query(&sql, SqlDialect::DataFusion).await.map_err(|e| e.message).unwrap();
+            assert_eq!(text_of(&given), [datafusion], "{sql}");
+            match (local.query(&sql, SqlDialect::DuckDb).await, duckdb) {
+                (Ok(given), Some(duckdb)) => assert_eq!(text_of(&given), [duckdb], "{sql}"),
+                (Err(error), None) => {
+                    assert!(error.message.contains("without parentheses"), "{sql}: {}", error.message)
+                }
+                (given, _) => panic!("{sql}: {:?}", given.map(|rows| text_of(&rows)).map_err(|e| e.message)),
+            }
+        }
+    });
+}
+
 #[test]
 fn a_filter_needs_no_where() {
     run(async {

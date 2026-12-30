@@ -21,8 +21,7 @@ use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 use n6k_fusion_protocol::extension;
 use n6k_fusion_serving::error::LinkError;
 
-use crate::plan::is_said;
-use crate::using::normal;
+use crate::ast::{alias_of, is_said, normal};
 
 const SAMPLED: &str = "n6k sampled";
 const MATERIALIZED: &str = "n6k materialized";
@@ -314,25 +313,6 @@ fn told(sample: Option<TableSampleKind>) -> Result<Option<Expr>, LinkError> {
     match quantity.map(|quantity| quantity.value) {
         Some(Expr::Value(value)) if matches!(value.value, Value::SingleQuotedString(_)) => Ok(Some(Expr::Value(value))),
         _ => Err(refused("this sample: say TABLESAMPLE or USING SAMPLE")),
-    }
-}
-
-pub fn alias_of(factor: &mut TableFactor) -> Option<&mut TableAlias> {
-    match factor {
-        TableFactor::Table { alias, .. }
-        | TableFactor::Derived { alias, .. }
-        | TableFactor::TableFunction { alias, .. }
-        | TableFactor::Function { alias, .. }
-        | TableFactor::UNNEST { alias, .. }
-        | TableFactor::JsonTable { alias, .. }
-        | TableFactor::OpenJsonTable { alias, .. }
-        | TableFactor::NestedJoin { alias, .. }
-        | TableFactor::Pivot { alias, .. }
-        | TableFactor::Unpivot { alias, .. }
-        | TableFactor::MatchRecognize { alias, .. }
-        | TableFactor::XmlTable { alias, .. }
-        | TableFactor::SemanticView { alias, .. } => alias.as_mut(),
-        TableFactor::UnpivotExpr { .. } => None,
     }
 }
 

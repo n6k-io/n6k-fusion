@@ -10,8 +10,7 @@ use datafusion::sql::sqlparser::ast::{
     SelectItem, SetExpr, TableFactor, VisitMut, VisitorMut,
 };
 
-use crate::syntax::alias_of;
-use crate::using::{constraint, normal};
+use crate::ast::{alias_of, constraint, normal};
 
 /// What the outermost SELECT calls its columns, where it says: those before a `*`, and those after the last.
 #[derive(Default)]

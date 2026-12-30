@@ -2,18 +2,22 @@
 //! would run it.
 
 mod arithmetic;
+mod ast;
+mod dialect;
+mod error;
 mod functions;
 mod joins;
 mod local;
 mod metadata;
 mod names;
+mod parse;
 mod plan;
-mod spelling;
 mod syntax;
+mod tables;
 mod text;
 mod unnested;
 mod using;
 mod writer;
 
+pub use dialect::Planner;
 pub use local::{Local, Ran, Rows, Script};
-pub use plan::Planner;

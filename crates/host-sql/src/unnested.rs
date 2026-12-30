@@ -6,14 +6,13 @@ use std::ops::ControlFlow;
 use datafusion::common::config::Dialect;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
-    self, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName,
-    OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, TableAlias, TableFactor, TableFunctionArgs, VisitMut,
-    VisitorMut,
+    self, Expr, FunctionArg, FunctionArgExpr, Ident, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr,
+    TableAlias, TableFactor, TableFunctionArgs, VisitMut, VisitorMut,
 };
 use n6k_fusion_serving::error::LinkError;
 
-use crate::plan::statements;
-use crate::using::normal;
+use crate::ast::{call, normal};
+use crate::parse::statements;
 
 pub fn rewrite(statement: &mut Statement) -> Result<(), LinkError> {
     let Statement::Statement(inner) = statement else { return Ok(()) };
@@ -34,7 +33,7 @@ impl VisitorMut for Rewriter {
             (&**body, order_by)
         {
             // One that names what the SELECT gives is of that.
-            let given: Vec<String> = select.projection.iter().filter_map(crate::using::called).collect();
+            let given: Vec<String> = select.projection.iter().filter_map(crate::ast::called).collect();
             let mut names = Names::of(select);
             names.sole.take_if(|sole| given.contains(&sole.function));
             for by in exprs {
@@ -119,20 +118,6 @@ fn derived(factor: &mut TableFactor) -> Result<(), LinkError> {
     }
     *factor = TableFactor::Derived { lateral: false, subquery, alias: Some(alias), sample: sampled };
     Ok(())
-}
-
-pub fn call(name: &str, args: Vec<FunctionArg>) -> Expr {
-    let args = FunctionArgumentList { duplicate_treatment: None, args, clauses: Vec::new() };
-    Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(name)]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(args),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: Vec::new(),
-    })
 }
 
 /// A function in a FROM, whose column is called `alias`.

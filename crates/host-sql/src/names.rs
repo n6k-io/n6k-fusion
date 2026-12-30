@@ -20,8 +20,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use n6k_fusion_common::types::Type;
 
-use crate::unnested::call;
-use crate::using::{called, normal};
+use crate::ast::{call, called, normal};
 
 const TOLD: &str = "n6k cast";
 

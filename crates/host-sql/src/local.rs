@@ -9,7 +9,6 @@ use std::sync::atomic::Ordering;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast;
 use futures::{FutureExt, TryStreamExt};
 use log::warn;
 use n6k_fusion_common::context::{self, Context, Scope};
@@ -25,7 +24,9 @@ use n6k_fusion_serving::sql::{Planned, SqlDialect, called, names_of};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
-use crate::plan;
+use crate::dialect;
+use crate::parse::{Control, control};
+use crate::tables::Tables;
 
 /// The rows of a read, all held, and counted against the client's memory for as long.
 pub struct Rows {
@@ -113,7 +114,7 @@ impl Local {
     /// COMMIT and ROLLBACK end the transaction there, and the first error stops the rest and aborts the transaction.
     pub async fn run(&self, sql: &str, dialect: SqlDialect) -> Script {
         let mut script = Script { ran: Vec::new(), error: None };
-        let statements = match plan::statements(sql, plan::planned_as(dialect)) {
+        let statements = match dialect::statements(sql, dialect) {
             Ok(statements) => statements,
             Err(error) => {
                 self.abort(&error).await;
@@ -123,30 +124,21 @@ impl Local {
         };
         for statement in statements {
             let mut ends = false;
-            let ran = match &statement {
-                Statement::Statement(control) => match &**control {
-                    ast::Statement::StartTransaction { modes, modifier: None, .. } if modes.is_empty() => {
-                        warn!("there is already a transaction in progress");
-                        Ok(Ran::Began)
-                    }
-                    ast::Statement::Commit { chain: false, modifier: None, .. } => {
-                        ends = true;
-                        self.commit().await.map(|()| Ran::Committed)
-                    }
-                    ast::Statement::Rollback { chain: false, savepoint: None } => {
-                        self.rollback().await;
-                        Ok(Ran::RolledBack)
-                    }
-                    ast::Statement::StartTransaction { .. }
-                    | ast::Statement::Commit { .. }
-                    | ast::Statement::Rollback { .. }
-                    | ast::Statement::Savepoint { .. }
-                    | ast::Statement::ReleaseSavepoint { .. } => {
-                        Err(LinkError::not_implemented(format!("{control}: only BEGIN, COMMIT and ROLLBACK are")))
-                    }
-                    _ => self.statement(statement, None, dialect).await,
-                },
-                _ => self.statement(statement, None, dialect).await,
+            let ran = match control(&statement) {
+                Ok(Some(Control::Begin)) => {
+                    warn!("there is already a transaction in progress");
+                    Ok(Ran::Began)
+                }
+                Ok(Some(Control::Commit)) => {
+                    ends = true;
+                    self.commit().await.map(|()| Ran::Committed)
+                }
+                Ok(Some(Control::Rollback)) => {
+                    self.rollback().await;
+                    Ok(Ran::RolledBack)
+                }
+                Ok(None) => self.statement(statement, None, dialect).await,
+                Err(error) => Err(error),
             };
             match ran {
                 Ok(ran) => script.ran.push(ran),
@@ -262,8 +254,8 @@ impl Local {
             _ => None,
         };
         self.core.serve(open);
-        let dialect = plan::planned_as(dialect);
-        let (planned, named) = plan::plan(&self.core, &gone, default.as_deref(), statement, dialect).await?;
+        let (planned, named) =
+            dialect::plan(statement, dialect, Tables::new(&self.core, &gone, default.as_deref())).await?;
         match (&planned, writes) {
             (Planned::Read(..), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
             (Planned::Write(_), Some(false)) => Err(LinkError::invalid_input("this writes: run it with execute")),
@@ -340,7 +332,7 @@ pub struct Script {
 }
 
 fn one(sql: &str, dialect: SqlDialect) -> Result<Statement, LinkError> {
-    let mut statements = plan::statements(sql, plan::planned_as(dialect))?;
+    let mut statements = dialect::statements(sql, dialect)?;
     match statements.len() {
         1 => Ok(statements.remove(0)),
         0 => Err(LinkError::invalid_input("there is no statement")),
