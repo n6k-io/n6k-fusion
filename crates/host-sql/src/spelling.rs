@@ -141,7 +141,7 @@ struct Spelled {
 impl Spelled {
     fn ident(&self, of: &mut Ident) {
         if let Some(spelled) = self.names.get(&of.value.to_ascii_lowercase())
-            && normal(of) != *spelled
+            && (of.value != *spelled || normal(of) != *spelled)
         {
             *of = Ident { value: spelled.clone(), quote_style: Some('"'), span: of.span };
         }

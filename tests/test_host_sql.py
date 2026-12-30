@@ -108,9 +108,10 @@ async def test_columns_of_any_case(make_server: Callable[..., Server]) -> None:
     got: list[dict[str, object]] = []
     database = PythonDatabase()
     database.table("t", lambda: held, primary_keys=["Id"], on_update=lambda rows, _: got.extend(rows.to_pylist()))
-    database.set_grants({"main.t": ALL | {"insert": False, "delete": False}})
+    database.set_grants({"main.t": {"select": True, "update": True}})
     server = make_server()
     server.add("d", database)
+    await server.wait_until_open()
     async with server.session() as s:
         for sql, expected in [
             (
