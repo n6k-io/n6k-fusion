@@ -11,7 +11,9 @@ use n6k_fusion_scan::Scanned;
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::SqlDialect;
 use n6k_fusion_testing::memory::{self, Memory, Row, everything, row};
+use n6k_fusion_testing::plans::{all_of, captured, fixture, nullable_type};
 use n6k_fusion_testing::{run, serving};
+use serde_json::{Value as Json, json};
 use tokio::runtime::Handle;
 
 /// `memory`, under `grants`.
@@ -421,6 +423,37 @@ fn a_dialect_says_which_functions_there_are() {
     });
 }
 
+/// What is refused goes by the operators once `^` is bound: a check of its own, before or after, would refuse others.
+#[test]
+fn powers_beside_bitwise_operators() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, duckdb, datafusion) in [
+            ("1 << 2 ^ 3 & 4", None, "1"),
+            ("1 << 2 & 3", None, "4"),
+            ("1 | 2 & 3", None, "3"),
+            ("1 | 2 << 3 ^ 4", Some("262145"), "262145"),
+            ("1 | 2 ^ 2 | 4", Some("5"), "5"),
+            ("1 & 2 | 3", Some("3"), "3"),
+            ("1 | (2 & 3)", Some("3"), "3"),
+            ("2 * 3 ^ 2 | 1", Some("19"), "19"),
+            ("1 + 2 << 1", Some("6"), "6"),
+        ] {
+            let sql = format!("SELECT {sql}");
+            let given = local.query(&sql, SqlDialect::DataFusion).await.map_err(|e| e.message).unwrap();
+            assert_eq!(text_of(&given), [datafusion], "{sql}");
+            match (local.query(&sql, SqlDialect::DuckDb).await, duckdb) {
+                (Ok(given), Some(duckdb)) => assert_eq!(text_of(&given), [duckdb], "{sql}"),
+                (Err(error), None) => {
+                    assert!(error.message.contains("without parentheses"), "{sql}: {}", error.message)
+                }
+                (given, _) => panic!("{sql}: {:?}", given.map(|rows| text_of(&rows)).map_err(|e| e.message)),
+            }
+        }
+    });
+}
+
 #[test]
 fn a_filter_needs_no_where() {
     run(async {
@@ -679,5 +712,303 @@ fn functions_of_duckdbs_alone_run_nowhere_else() {
         assert!(refused.contains("db does not serve the function regexp_extract"), "{refused}");
         let refused = refusal(&local(&served), "SELECT year(name) FROM db.main.items").await;
         assert!(refused.contains("there is no function year(VARCHAR)"), "{refused}");
+    });
+}
+
+fn committing(served: &Arc<Served>) -> Local {
+    local(served).with_autocommit()
+}
+
+async fn ran(local: &Local, sql: &str) -> Vec<String> {
+    let script = local.run(sql, SqlDialect::DuckDb).await;
+    assert!(script.error.is_none(), "{sql}: {}", said(script.error.as_ref().unwrap()));
+    shape(&script.ran)
+}
+
+const FAILS: &str = "SELECT CAST(name AS BIGINT) FROM items";
+
+#[test]
+fn autocommit_commits_each_statement() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        assert_eq!(count(&local, "DELETE FROM items WHERE id = 1").await, 1);
+        assert_eq!(memory.stored(), three()[1..]);
+        assert_eq!(count(&local, "DELETE FROM items WHERE id = 2").await, 1);
+        assert_eq!(memory.stored(), three()[2..]);
+        local.rollback().await;
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(rows(&local, "SELECT * FROM items").await, three()[2..]);
+    });
+}
+
+#[test]
+fn autocommit_goes_on_after_an_error() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        for sql in ["SELECT * FROM nothing", FAILS] {
+            refusal(&local, sql).await;
+            assert_eq!(rows(&local, "SELECT * FROM items WHERE id = 1").await, three()[..1], "{sql}");
+            local.commit().await.map_err(|e| e.message).unwrap();
+        }
+        let script = local
+            .run(
+                &format!("DELETE FROM items WHERE id = 1; {FAILS}; DELETE FROM items WHERE id = 2"),
+                SqlDialect::DuckDb,
+            )
+            .await;
+        assert_eq!(shape(&script.ran), ["delete 1"]);
+        assert!(script.error.is_some());
+        assert_eq!(memory.stored(), three()[1..]);
+        assert_eq!(ran(&local, "SELECT * FROM items").await, ["rows 2"]);
+    });
+}
+
+#[test]
+fn autocommit_goes_on_after_a_statement_no_one_waits_for() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        drop(local.query("SELECT * FROM items", SqlDialect::DuckDb).now_or_never());
+        assert_eq!(rows(&local, "SELECT * FROM items").await, three());
+    });
+}
+
+#[test]
+fn begin_holds_until_it_is_ended() {
+    run(async {
+        for (end, left) in [("COMMIT", 1), ("ROLLBACK", 0)] {
+            let memory = Arc::new(Memory::new(&three()));
+            let served = serving([("db", open(&memory))]);
+            let local = committing(&served);
+            assert_eq!(ran(&local, "BEGIN; DELETE FROM items WHERE id = 1").await, ["begin", "delete 1"]);
+            assert_eq!(memory.stored(), three(), "{end}");
+            assert_eq!(ran(&local, end).await, [end.to_lowercase()]);
+            assert_eq!(memory.stored(), three()[left..], "{end}");
+            assert_eq!(count(&local, "DELETE FROM items WHERE id = 3").await, 1);
+            assert_eq!(memory.stored(), three()[left..2], "{end}");
+        }
+    });
+}
+
+#[test]
+fn begin_is_ended_by_a_method_too() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        ran(&local, "BEGIN; DELETE FROM items WHERE id = 1").await;
+        local.rollback().await;
+        assert_eq!(memory.stored(), three());
+        ran(&local, "BEGIN; DELETE FROM items WHERE id = 1").await;
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(memory.stored(), three()[1..]);
+        ran(&local, "BEGIN; DELETE FROM items WHERE id = 2").await;
+        drop(local);
+        assert_eq!(memory.stored(), three()[1..]);
+    });
+}
+
+#[test]
+fn an_error_within_begin_holds_until_rollback() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        let script = local.run(&format!("BEGIN; DELETE FROM items WHERE id = 1; {FAILS}"), SqlDialect::DuckDb).await;
+        assert!(script.error.is_some());
+        let refused = refusal(&local, "SELECT * FROM items").await;
+        assert!(refused.contains("rolled back"), "{refused}");
+        assert_eq!(ran(&local, "ROLLBACK; SELECT * FROM items").await, ["rollback", "rows 3"]);
+        assert_eq!(count(&local, "DELETE FROM items WHERE id = 1").await, 1);
+        assert_eq!(memory.stored(), three()[1..]);
+    });
+}
+
+#[test]
+fn one_that_fails_undoes_no_other() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        for id in 10..40 {
+            let insert = format!("INSERT INTO items VALUES ({id}, 'n', 1.0, 'x')");
+            let (written, failed) =
+                tokio::join!(local.execute(&insert, SqlDialect::DuckDb), local.query(FAILS, SqlDialect::DuckDb));
+            assert_eq!(written.map_err(|e| e.message).unwrap(), 1);
+            assert!(failed.is_err());
+            assert!(memory.stored().iter().any(|row| row.0 == id), "{id}");
+        }
+    });
+}
+
+async fn planned(local: &Local, plan: &Json) -> Ran {
+    local.run_plan(&plan.to_string()).await.unwrap_or_else(|e| panic!("{}", said(&e)))
+}
+
+async fn plan_refusal(local: &Local, plan: &str) -> String {
+    said(&local.run_plan(plan).await.err().unwrap_or_else(|| panic!("{plan} ran")))
+}
+
+#[test]
+fn a_clients_plans_run() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = local(&served);
+        let Ran::Rows(read) = planned(&local, &fixture("scan")).await else { panic!("a write") };
+        assert_eq!(memory::rows(&read.batches), three());
+        let ran = planned(&local, &captured("update", &[])).await;
+        assert_eq!(shape(&[ran]), ["update 1"]);
+        assert_eq!(memory.stored(), three());
+        local.rollback().await;
+        planned(&local, &captured("update", &[])).await;
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(memory.stored()[1], row(2, "b", 3.0, "y"));
+    });
+}
+
+#[test]
+fn a_plan_may_return_what_it_writes() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        let types = ["i64", "string", "fp64", "string"].map(nullable_type);
+        let returning = [("returning", json!(["id", "name", "price", "cat"])), ("returningTypes", json!(types))];
+        let ran = planned(&local, &captured("update", &returning)).await;
+        let Ran::Rows(rows) = ran else { panic!("a count") };
+        assert_eq!(memory::rows(&rows.batches), [row(2, "b", 3.0, "y")]);
+        assert_eq!(rows.schema.field(2).name(), "price");
+        assert_eq!(memory.stored()[1], row(2, "b", 3.0, "y"));
+    });
+}
+
+#[test]
+fn a_plan_keeps_to_grants() {
+    run(async {
+        let grants = vec![GrantSpec::new("main", "items", "select", Some("cat = 'x'"))];
+        let served = serving([("db", granted(&Arc::new(Memory::new(&three())), grants))]);
+        let local = committing(&served);
+        let Ran::Rows(read) = planned(&local, &fixture("scan")).await else { panic!("a write") };
+        assert_eq!(read.count(), 2);
+        for plan in [captured("update", &[]), all_of(&["db", "main", "hidden"])] {
+            let refused = plan_refusal(&local, &plan.to_string()).await;
+            assert!(refused.starts_with("Permission"), "{refused}");
+        }
+    });
+}
+
+#[test]
+fn plans_that_cannot_run_are_refused_and_roll_back() {
+    run(async {
+        let mut two = fixture("scan");
+        let relation = two["relations"][0].clone();
+        two["relations"].as_array_mut().unwrap().push(relation);
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        for (plan, why) in [
+            (captured("insert", &[]).to_string(), "waits for rows"),
+            (two.to_string(), "one relation"),
+            ("{\"relations\": []}".to_owned(), "one relation"),
+            ("SELECT 1".to_owned(), "plan"),
+            (deep, "deeper than"),
+        ] {
+            let memory = Arc::new(Memory::new(&three()));
+            let served = serving([("db", open(&memory))]);
+            let own = local(&served);
+            count(&own, "DELETE FROM items WHERE id = 1").await;
+            let refused = plan_refusal(&own, &plan).await;
+            assert!(refused.contains(why), "{refused}");
+            assert!(refusal(&own, "SELECT * FROM items").await.contains("rolled back"), "{why}");
+            own.rollback().await;
+            assert_eq!(rows(&own, "SELECT * FROM items").await, three(), "{why}");
+
+            let each = committing(&served);
+            plan_refusal(&each, &plan).await;
+            assert_eq!(count(&each, "DELETE FROM items WHERE id = 1").await, 1, "{why}");
+        }
+    });
+}
+
+#[test]
+fn a_plan_of_many_databases_names_its_own() {
+    run(async {
+        let of = |rows: &[Row]| open(&Arc::new(Memory::new(rows)));
+        let served = serving([("a", of(&three())), ("b", of(&three()[..1]))]);
+        let local = committing(&served);
+        let refused = plan_refusal(&local, &captured("update", &[]).to_string()).await;
+        assert!(refused.contains("which database main.items is of"), "{refused}");
+        let Ran::Rows(read) = planned(&local, &all_of(&["b", "main", "items"])).await else { panic!("a write") };
+        assert_eq!(read.count(), 1);
+        assert_eq!(shape(&[planned(&local, &captured("update", &[("catalog", "a".into())])).await]), ["update 1"]);
+    });
+}
+
+#[test]
+fn what_is_compiled_runs_as_its_sql() {
+    run(async {
+        for sql in [
+            "SELECT id AS \"My Id\", price * 2.3636507977497114e0 AS p FROM items WHERE price < 1e999 ORDER BY id DESC",
+            "INSERT INTO items VALUES (4, 'd', 2.3636507977497114, 'z'), (5, NULL, 1e999, NULL)",
+            "INSERT INTO items (id, price) SELECT id + 10, -1e999 FROM items WHERE cat = 'x'",
+            "INSERT INTO items DEFAULT VALUES",
+            "UPDATE items SET price = price / 3, name = upper(name) || '!' WHERE cat = 'x' AND id <> 3",
+            "UPDATE items SET cat = NULL",
+            "DELETE FROM items WHERE name IN ('a', 'c') OR price IS NULL",
+            "DELETE FROM items",
+        ] {
+            let mut gave = Vec::new();
+            for by_plan in [false, true] {
+                let memory = Arc::new(Memory::new(&three()));
+                let served = serving([("db", open(&memory))]);
+                let local = committing(&served);
+                let ran = if by_plan {
+                    let plan =
+                        local.compile(sql, SqlDialect::DuckDb).await.unwrap_or_else(|e| panic!("{sql}: {}", said(&e)));
+                    assert_eq!(memory.stored(), three(), "{sql}");
+                    local.run_plan(&plan).await
+                } else {
+                    let mut script = local.run(sql, SqlDialect::DuckDb).await;
+                    script.error.map_or_else(|| Ok(script.ran.remove(0)), Err)
+                };
+                let ran = match ran {
+                    Ok(Ran::Rows(rows)) => format!("{:?} {:?}", rows.schema, rows.batches),
+                    Ok(ran) => shape(&[ran]).remove(0),
+                    Err(e) => said(&e),
+                };
+                gave.push(format!("{ran} {:?}", memory.stored()));
+            }
+            assert_eq!(gave[0], gave[1], "{sql}");
+        }
+    });
+}
+
+#[test]
+fn what_has_no_plan_is_refused_and_ends_nothing() {
+    run(async {
+        let grants = ["select", "delete"].map(|verb| GrantSpec::new("main", "items", verb, None)).to_vec();
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, grants))]);
+        let local = local(&served);
+        count(&local, "DELETE FROM items WHERE id = 1").await;
+        for (sql, why) in [
+            ("SELECT * FROM information_schema.tables", "metadata"),
+            ("DESCRIBE items", "metadata"),
+            ("SELECT * FROM range(3)", "generate_series or range"),
+            ("INSERT INTO items (id) SELECT * FROM range(3)", "generate_series or range"),
+            ("SELECT * FROM hidden", "hidden"),
+            ("SELECT 1; SELECT 2", "more than one statement"),
+            ("BEGIN", ""),
+            ("SELEC 1", ""),
+        ] {
+            let refused = said(&local.compile(sql, SqlDialect::DuckDb).await.expect_err(sql));
+            assert!(refused.contains(why), "{sql}: {refused}");
+        }
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(memory.stored(), three()[1..]);
     });
 }

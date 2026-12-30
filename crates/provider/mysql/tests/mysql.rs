@@ -10,12 +10,13 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts};
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::types::{Type, to_substrait};
+use n6k_fusion_common::wire::plan::Work;
 use n6k_fusion_core::Core;
 use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::provider::{self, ErrorKind, GrantSpec, Provider as _};
 use n6k_fusion_protocol::substrait::proto::Plan;
 use n6k_fusion_provider_mysql::MySqlProvider;
-use n6k_fusion_serving::sql::{Planned, Sql as _, SqlDialect};
+use n6k_fusion_serving::sql::{Sql as _, SqlDialect};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, everything, row};
 use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, select, table};
@@ -358,8 +359,8 @@ fn positional_joins_pair_rows_by_their_order() {
         let sql = "SELECT * FROM (SELECT id FROM items ORDER BY price) a
                    POSITIONAL JOIN (SELECT name FROM items ORDER BY id LIMIT 2) b";
         let planned =
-            Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
-        let Planned::Read(plan, _) = planned else { panic!("a read") };
+            Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().work;
+        let Work::Read(plan) = planned else { panic!("a read") };
         let mut transaction = core.begin(true).await.unwrap();
         let batches: Vec<_> = transaction.read(*plan).await.unwrap().batches.try_collect().await.unwrap();
         assert_eq!(texts(&batches), [["3", "a"], ["2", "b"], ["1", ""]]);
@@ -404,8 +405,8 @@ fn sql_answers_as_duckdb_does() {
             ),
         ] {
             let planned =
-                Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().0;
-            let Planned::Read(plan, _) = planned else { panic!("a read") };
+                Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("d")).await.map_err(|e| e.message).unwrap().work;
+            let Work::Read(plan) = planned else { panic!("a read") };
             let mut transaction = core.begin(true).await.unwrap();
             let read = async { transaction.read(*plan).await?.batches.try_collect::<Vec<_>>().await };
             let given = read

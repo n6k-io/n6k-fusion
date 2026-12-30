@@ -2,6 +2,8 @@
 tested in Rust: `crates/host-sql`."""
 
 import asyncio
+import json
+import sys
 import threading
 from collections.abc import Awaitable, Callable
 from datetime import date
@@ -242,6 +244,126 @@ async def test_an_error_while_running_rolls_back(serving: Serving, provider: Pro
         await s.rollback()
         assert len(await s.query("SELECT * FROM d.main.items")) == 3
     assert provider.stored() == ROWS
+
+
+async def test_autocommit(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session(autocommit=True) as s, server.session() as other:
+        assert await s.execute("INSERT INTO d.main.items VALUES (4, 'dee', 4.0, 'y')") == 1
+        assert rows_of(await other.query("SELECT id FROM d.main.items WHERE id = 4")) == [(4,)]
+        with pytest.raises(PermissionError):
+            await s.query("SELECT * FROM d.main.nothing")
+        assert await s.run("DELETE FROM d.main.items WHERE id = 1; DELETE FROM d.main.items WHERE id = 2") == [1, 1]
+        await s.commit()
+        await s.rollback()
+    assert provider.stored() == [(3, "cy", 3.0, "x"), (4, "dee", 4.0, "y")]
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_begin_with_autocommit(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session(autocommit=True) as s:
+        await s.run("BEGIN; DELETE FROM d.main.items WHERE id = 1")
+        assert provider.stored() == ROWS
+        with pytest.raises(ValueError):
+            await s.execute("INSERT INTO d.main.items VALUES (2, 'again', 1.0, 'x')")
+        with pytest.raises(ValueError, match="rolled back"):
+            await s.query("SELECT * FROM d.main.items")
+        await s.run("ROLLBACK; BEGIN; DELETE FROM d.main.items WHERE id = 2; COMMIT")
+        assert provider.stored() == [ROWS[0], ROWS[2]]
+        await s.run("BEGIN; DELETE FROM d.main.items")
+    assert provider.stored() == [ROWS[0], ROWS[2]]
+
+
+def captured(name: str) -> str:
+    """What a DuckDB client sent, of ``db.main.items``."""
+    return (Path(__file__).parent / "fixtures" / "plans" / f"{name}.json").read_text()
+
+
+async def test_a_clients_plan(make_server: Callable[..., Server], provider: Provider) -> None:
+    told = Told[Event]()
+    server = make_server(on_event=told)
+    database = provider.make(ROWS)
+    database.set_grants({"main.items": ALL})
+    server.add("db", database)
+    await server.wait_until_open()
+    async with server.session() as s:
+        [rows] = await s.run_plan(captured("scan"))
+        assert isinstance(rows, n6k_fusion.Rows) and sorted(rows_of(rows)) == ROWS
+        assert await s.run_plan(captured("update")) == [1]
+        await s.commit()
+        assert provider.stored() == [ROWS[0], (2, "bob", 3.0, "y"), ROWS[2]]
+        with pytest.raises(ValueError, match="waits for rows"):
+            await s.run_plan(captured("insert"))
+        with pytest.raises(ValueError, match="rolled back"):
+            await s.query("SELECT 1")
+    for verb, rows_told in (("select", 3), ("update", 1)):
+        event = await asyncio.to_thread(told.next, kind="statement", verb=verb)
+        assert (event.tables, event.rows) == (["db.main.items"], rows_told)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, price * 2.3636507977497114e0 AS p FROM d.main.items WHERE cat = 'x' ORDER BY id",
+        "SELECT cat, count(*) AS n FROM d.main.items GROUP BY cat ORDER BY cat",
+        "INSERT INTO d.main.items VALUES (4, 'dee', 2.3636507977497114, 'y')",
+        "INSERT INTO d.main.items SELECT id + 10, name, price, cat FROM d.main.items WHERE cat = 'x'",
+        "UPDATE d.main.items SET price = price + 10 WHERE cat = 'x'",
+        "DELETE FROM d.main.items WHERE id = 2",
+    ],
+)
+async def test_what_is_compiled_runs_as_its_sql(serving: Serving, provider: Provider, sql: str) -> None:
+    gave = []
+    ran: n6k_fusion.Rows | int | None
+    for by_plan in (False, True):
+        server = await serving(provider.make(ROWS))
+        async with server.session(autocommit=True) as s:
+            if by_plan:
+                plan = await s.compile(sql)
+                assert provider.stored() == ROWS
+                [ran] = await s.run_plan(plan)
+            else:
+                [ran] = await s.run(sql)
+        gave.append((rows_of(ran) if isinstance(ran, n6k_fusion.Rows) else ran, provider.stored()))
+    assert gave[0] == gave[1]
+
+
+async def test_what_has_no_plan(serving: Serving) -> None:
+    server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
+    async with server.session() as s:
+        for sql in ("SELECT * FROM information_schema.tables", "SELECT * FROM range(3)"):
+            with pytest.raises(NotImplementedError, match="makes no plan of"):
+                await s.compile(sql)
+        with pytest.raises(PermissionError):
+            await s.compile("SELECT * FROM d.main.nothing")
+        assert len(await s.query("SELECT * FROM d.main.items")) == 1
+
+
+async def test_a_plan_as_deep_as_may_be(serving: Serving) -> None:
+    server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
+    number = {"i64": {"nullability": "NULLABILITY_NULLABLE"}}
+    for deep, error in ((900, None), (1100, "deeper than 1000")):
+        value: dict[str, Any] = {"literal": {"i64": "1"}}
+        for _ in range(deep):
+            value = {"cast": {"type": number, "input": value}}
+        schema = {"names": ["n"], "struct": {"types": [number], "nullability": "NULLABILITY_REQUIRED"}}
+        read = {"read": {"baseSchema": schema, "virtualTable": {"expressions": [{"fields": [value]}]}}}
+        sliced = {"detail": {"@type": "type.googleapis.com/crossing.Slice", "id": 0}, "input": read}
+        root = {"names": ["n"], "input": {"extensionSingle": sliced}}
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(20_000)
+        try:
+            plan = json.dumps({"relations": [{"root": root}]})
+        finally:
+            sys.setrecursionlimit(limit)
+        async with server.session() as s:
+            if error is None:
+                [rows] = await s.run_plan(plan)
+                assert isinstance(rows, n6k_fusion.Rows) and rows_of(rows) == [(1,)]
+            else:
+                with pytest.raises(ValueError, match=error):
+                    await s.run_plan(plan)
 
 
 async def test_what_is_refused(serving: Serving) -> None:

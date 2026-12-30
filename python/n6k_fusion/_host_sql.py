@@ -22,13 +22,17 @@ class HostSession:
     as it was, and one that fails while it runs rolls it back, so that those after it fail until ``rollback``. Leaving
     ``async with``, or ``close``, rolls back what is not committed.
 
+    With ``autocommit`` each is a transaction of its own, committed before its result is given, and one that fails
+    undoes only itself; ``commit`` and ``rollback`` then do nothing. ``run("BEGIN")`` starts a transaction as above, which
+    ``COMMIT``, ``ROLLBACK``, ``commit`` or ``rollback`` ends.
+
     ``PermissionError`` refuses what the context may not reach, ``NotImplementedError`` what is not served, and
     ``ValueError`` the rest, of which ``OutOfMemory``, ``Unavailable`` and ``InternalError`` are kinds."""
 
-    def __init__(self, server: Server, context: dict[str, object]) -> None:
+    def __init__(self, server: Server, context: dict[str, object], autocommit: bool) -> None:
         self._server = server
         self._kept: dict[str, Any] = {}
-        self._core = _core.Local(server._core, context, self._kept)
+        self._core = _core.Local(server._core, context, self._kept, autocommit)
         # But those that commit: they are not stopped.
         self._running: set[asyncio.Future[Any]] = set()
 
@@ -65,9 +69,25 @@ class HostSession:
 
     async def run(self, sql: str, *, dialect: Dialect = "duckdb") -> list[Rows | int | None]:
         """Each statement of ``sql`` in turn, as Postgres runs them: ``Rows`` for a read, how many rows a write wrote, and
-        ``None`` for ``BEGIN``, ``COMMIT`` and ``ROLLBACK``. ``BEGIN`` changes nothing; the first error is raised, and
-        what is not committed is rolled back, so that what follows fails until ``ROLLBACK``."""
+        ``None`` for ``BEGIN``, ``COMMIT`` and ``ROLLBACK``. Without ``autocommit``, ``BEGIN`` changes nothing. The first
+        error is raised, and what is not committed is rolled back, so that what follows in the transaction fails until
+        ``ROLLBACK``."""
         ran: list[Rows | int | None] = await self._run(lambda: self._core.run(sql, dialect))
+        return ran
+
+    async def compile(self, sql: str, *, dialect: Dialect = "duckdb") -> str:
+        """The plan of a statement, for ``run_plan``. It is of the tables as they are now: compile again once one
+        changes. Nothing runs, and an error leaves the transaction as it was. ``NotImplementedError`` refuses a statement
+        that reads metadata, ``generate_series`` or ``range``."""
+        plan: str = await self._run(lambda: self._core.compile(sql, dialect))
+        return plan
+
+    async def run_plan(self, plan: str) -> list[Rows | int]:
+        """A Substrait plan, as the JSON a DuckDB client sends: a list of its ``Rows`` if it reads, or returns what it
+        writes, and else of how many rows it wrote. A table it names no database for is of the only one served. An error
+        is as in ``run``. ``NotImplementedError`` refuses a plan of more than one relation, and ``ValueError`` one whose
+        rows its client was to send."""
+        ran: list[Rows | int] = await self._run(lambda: self._core.run_plan(plan))
         return ran
 
     async def commit(self) -> None:

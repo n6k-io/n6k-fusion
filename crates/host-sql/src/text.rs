@@ -13,9 +13,11 @@ use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 use n6k_fusion_serving::error::LinkError;
 
-use crate::metadata::{Shown, wrong};
-use crate::plan::{SCHEMA, is_said, may_hold_a_secret, refuse_deep};
+use crate::ast::is_said;
+use crate::error::wrong;
+use crate::parse::{may_hold_a_secret, refuse_deep};
 use crate::syntax;
+use crate::tables::{SCHEMA, Tables};
 
 fn tokens(sql: &str) -> Result<Vec<TokenWithSpan>, LinkError> {
     Tokenizer::new(&DuckDbDialect {}, sql).tokenize_with_location().map_err(wrong)
@@ -106,7 +108,7 @@ pub struct Named {
 }
 
 /// The tables and table functions `sql` names, as `n6k_parse_sql_get_tables` finds them.
-pub fn tables(sql: &str, shown: &Shown) -> Result<BTreeSet<Named>, LinkError> {
+pub fn tables(sql: &str, shown: &Tables) -> Result<BTreeSet<Named>, LinkError> {
     let tokens = tokens(sql)?;
     refuse_deep(&tokens)?;
     let limit = ConfigOptions::default().sql_parser.recursion_limit.get();
@@ -137,7 +139,7 @@ pub fn tables(sql: &str, shown: &Shown) -> Result<BTreeSet<Named>, LinkError> {
 type Ctes = HashSet<String>;
 
 struct Walk<'a> {
-    shown: &'a Shown<'a>,
+    shown: &'a Tables<'a>,
     found: BTreeSet<Named>,
 }
 
@@ -161,7 +163,7 @@ impl Walk<'_> {
         let is = |table: &n6k_fusion_protocol::provider::Table| {
             table.catalog.as_deref() == Some(default) && table.schema == name
         };
-        name == SCHEMA || self.shown.tables.iter().any(is)
+        name == SCHEMA || self.shown.all.iter().any(is)
     }
 
     fn table(&mut self, name: &ObjectName, privilege: &'static str) {

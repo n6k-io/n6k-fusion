@@ -2,7 +2,6 @@
 
 use std::ops::ControlFlow;
 
-use datafusion::common::config::Dialect;
 use datafusion::common::{JoinType, not_impl_err, plan_datafusion_err, plan_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr_rewriter::normalize_col_with_schemas_and_ambiguity_check;
@@ -10,8 +9,7 @@ use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, Relati
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
-    self, BinaryOperator, Join, JoinConstraint, JoinOperator, Select, SelectFlavor, TableFactor, TableWithJoins,
-    VisitMut, VisitorMut,
+    self, Join, JoinConstraint, JoinOperator, Select, SelectFlavor, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
 use n6k_fusion_scan::{AsOf, Does, Own, Sample};
 use n6k_fusion_serving::error::LinkError;
@@ -19,10 +17,13 @@ use n6k_fusion_serving::error::LinkError;
 use crate::arithmetic;
 use crate::syntax::{nested, sampled};
 
+/// What of an expression a dialect does not serve, once its operators are bound as DuckDB binds them.
+pub type Unserved = fn(&ast::Expr) -> Option<&'static str>;
+
 /// Renames the joins of `statement` as DataFusion has them.
-pub fn rewrite(statement: &mut Statement, dialect: Dialect) -> Result<(), LinkError> {
+pub fn rewrite(statement: &mut Statement, unserved: Unserved) -> Result<(), LinkError> {
     let Statement::Statement(inner) = statement else { return Ok(()) };
-    let mut rewriter = Rewriter { dialect };
+    let mut rewriter = Rewriter { unserved };
     match inner.visit(&mut rewriter) {
         ControlFlow::Break(error) => Err(error),
         ControlFlow::Continue(()) => Ok(()),
@@ -30,7 +31,7 @@ pub fn rewrite(statement: &mut Statement, dialect: Dialect) -> Result<(), LinkEr
 }
 
 struct Rewriter {
-    dialect: Dialect,
+    unserved: Unserved,
 }
 
 fn refused(what: &str) -> ControlFlow<LinkError> {
@@ -58,23 +59,11 @@ impl VisitorMut for Rewriter {
 
     fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<LinkError> {
         arithmetic::rewrite(expr);
-        match expr {
-            // DuckDB's bind alike and to the left, the parser's do not.
-            ast::Expr::BinaryOp { op, right, .. }
-                if self.dialect == Dialect::DuckDB
-                    && is_bitwise(op)
-                    && matches!(&**right, ast::Expr::BinaryOp { op, .. } if is_bitwise(op)) =>
-            {
-                refused("&, |, << and >> beside each other without parentheses")
-            }
-            _ => ControlFlow::Continue(()),
+        match (self.unserved)(expr) {
+            Some(what) => refused(what),
+            None => ControlFlow::Continue(()),
         }
     }
-}
-
-fn is_bitwise(op: &BinaryOperator) -> bool {
-    use BinaryOperator::{BitwiseAnd, BitwiseOr, PGBitwiseShiftLeft, PGBitwiseShiftRight};
-    matches!(op, BitwiseAnd | BitwiseOr | PGBitwiseShiftLeft | PGBitwiseShiftRight)
 }
 
 /// Whether it is one of those that `syntax` marks, and `Marked` plans.

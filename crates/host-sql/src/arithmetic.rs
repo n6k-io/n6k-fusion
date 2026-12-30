@@ -12,7 +12,7 @@ use datafusion::sql::sqlparser::ast::{self, BinaryOperator, FunctionArg, Functio
 use n6k_fusion_protocol::extension;
 use n6k_fusion_scan::Series;
 
-use crate::unnested::call;
+use crate::ast::call;
 
 /// `a ^ b` and `a // b` as DuckDB binds and computes them, which the parser binds `^` looser than `*` for.
 pub fn rewrite(expr: &mut ast::Expr) {

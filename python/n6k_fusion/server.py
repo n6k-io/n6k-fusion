@@ -392,10 +392,11 @@ class Server:
         with _moving:
             self._entry(name).backend.provided.remove(self._core, name, _stop_serving)
 
-    def session(self, context: dict[str, object] | None = None) -> HostSession:
-        """SQL from the host, run as a client with ``context`` (as ``handle`` takes it) would run it. See
-        ``HostSession``."""
-        session = HostSession(self, context or {})
+    def session(self, context: dict[str, object] | None = None, *, autocommit: bool = False) -> HostSession:
+        """SQL from the host, run as a client with ``context`` (as ``handle`` takes it) would run it. With
+        ``autocommit`` each statement is a transaction of its own, but between ``BEGIN`` and ``COMMIT`` or
+        ``ROLLBACK``. See ``HostSession``."""
+        session = HostSession(self, context or {}, autocommit)
         with self._lock:
             self._ensure_open()
             self._sessions.add(session)

@@ -21,30 +21,16 @@ use datafusion::sql::sqlparser::ast::{
 use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_common::types::{Columns, UNSUPPORTED_NAME};
 use n6k_fusion_common::wire::types::to_client;
-use n6k_fusion_core::{Core, Lent};
+use n6k_fusion_core::Lent;
 use n6k_fusion_protocol::provider::Table;
 use n6k_fusion_serving::error::LinkError;
 
-use crate::plan::{SCHEMA, found, statements, visible};
+use crate::error::wrong;
+use crate::parse::statements;
+use crate::tables::{SCHEMA, Tables, visible};
 use crate::text;
 
-/// What a client may be told of.
-pub struct Shown<'a> {
-    pub core: &'a Core,
-    pub tables: &'a [Table],
-    /// The catalogs that cannot be used, and why.
-    pub gone: &'a [(String, String)],
-    /// The catalog of a name without one.
-    pub default: Option<&'a str>,
-}
-
-impl Shown<'_> {
-    pub fn has_catalog(&self, name: &str) -> bool {
-        self.default == Some(name)
-            || self.tables.iter().any(|table| table.catalog.as_deref() == Some(name))
-            || self.gone.iter().any(|(gone, _)| gone == name)
-    }
-
+impl Tables<'_> {
     fn table(&self, name: &ObjectName) -> Result<&Table, LinkError> {
         let parts = parts(name);
         let of = match &parts[..] {
@@ -54,7 +40,7 @@ impl Shown<'_> {
             _ => return Err(LinkError::refused(format!("the table {name}"))),
         };
         let whole = of.clone().resolve(self.default.unwrap_or_default(), SCHEMA);
-        found(self.tables, self.gone, (&whole.catalog, &whole.schema, &whole.table), &of)
+        self.found((&whole.catalog, &whole.schema, &whole.table), &of)
     }
 
     fn lend(&self, batch: &RecordBatch) -> Result<Lent, LinkError> {
@@ -68,7 +54,7 @@ impl Shown<'_> {
 }
 
 /// Has `statement` read the metadata it names from what this gives.
-pub fn rewrite(statement: &mut Statement, shown: &Shown) -> Result<Vec<Lent>, LinkError> {
+pub fn rewrite(statement: &mut Statement, shown: &Tables) -> Result<Vec<Lent>, LinkError> {
     let Statement::Statement(inner) = &mut *statement else { return Ok(Vec::new()) };
     match &**inner {
         ast::Statement::ExplainTable {
@@ -94,7 +80,7 @@ pub fn rewrite(statement: &mut Statement, shown: &Shown) -> Result<Vec<Lent>, Li
 }
 
 struct Rewriter<'a> {
-    shown: &'a Shown<'a>,
+    shown: &'a Tables<'a>,
     lent: Vec<Lent>,
     /// `information_schema.tables`, once it is lent.
     listed: Option<ObjectName>,
@@ -159,7 +145,7 @@ impl Rewriter<'_> {
             None if self.lists_tables(name) => match &self.listed {
                 Some(listed) => listed.clone(),
                 None => {
-                    let lent = self.shown.lend(&listed(self.shown.tables)?)?;
+                    let lent = self.shown.lend(&listed(&self.shown.all)?)?;
                     let called = name_of(&lent);
                     self.lent.push(lent);
                     self.listed.insert(called).clone()
@@ -204,12 +190,8 @@ fn name_of(lent: &Lent) -> ObjectName {
     ObjectName::from(parts.map(|part| Ident::with_quote('"', part)).to_vec())
 }
 
-pub fn wrong(error: impl ToString) -> LinkError {
-    LinkError::invalid_input(error.to_string())
-}
-
 /// The rows of the table function `name`.
-fn answered(name: &ObjectName, args: Vec<FunctionArg>, shown: &Shown) -> Result<RecordBatch, LinkError> {
+fn answered(name: &ObjectName, args: Vec<FunctionArg>, shown: &Tables) -> Result<RecordBatch, LinkError> {
     let parts = parts(name);
     let [function] = &parts[..] else { return Err(LinkError::refused(format!("the function {name}"))) };
     match function.as_str() {
@@ -220,7 +202,7 @@ fn answered(name: &ObjectName, args: Vec<FunctionArg>, shown: &Shown) -> Result<
             };
             let schema = schema.as_deref().unwrap_or(SCHEMA);
             let named = TableReference::full(catalog.as_str(), schema, table.as_str());
-            described_whole(found(shown.tables, shown.gone, (&catalog, schema, &table), &named)?)
+            described_whole(shown.found((&catalog, schema, &table), &named)?)
         }
         "n6k_split_statements" => {
             let split = text::split(&the_text(function, args)?)?;

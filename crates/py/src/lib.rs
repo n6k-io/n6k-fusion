@@ -657,6 +657,14 @@ fn py_rows(py: Python<'_>, rows: Rows) -> PyResult<Py<PyRows>> {
     Py::new(py, PyRows { columns, batches })
 }
 
+fn py_ran(py: Python<'_>, ran: Ran) -> PyResult<Py<PyAny>> {
+    Ok(match ran {
+        Ran::Rows(rows) => py_rows(py, rows)?.into_any(),
+        Ran::Written { count, .. } => count.into_pyobject(py)?.into_any().unbind(),
+        Ran::Began | Ran::Committed | Ran::RolledBack => py.None(),
+    })
+}
+
 pyo3::import_exception!(n6k_fusion._errors, InternalError);
 pyo3::import_exception!(n6k_fusion._errors, OutOfMemory);
 pyo3::import_exception!(n6k_fusion._errors, Unavailable);
@@ -680,10 +688,11 @@ struct PyLocal(Arc<Local>);
 impl PyLocal {
     #[new]
     /// `session`: what its callbacks keep for it.
-    fn new(server: &PyServer, context: &Bound<'_, PyDict>, session: Py<PyDict>) -> PyResult<Self> {
+    fn new(server: &PyServer, context: &Bound<'_, PyDict>, session: Py<PyDict>, autocommit: bool) -> PyResult<Self> {
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         let local = Local::new(Arc::clone(&server.served), context_from_python(context)?, runtime);
-        Ok(Self(Arc::new(local.with_kept(Arc::new(Session(session))))))
+        let local = local.with_kept(Arc::new(Session(session)));
+        Ok(Self(Arc::new(if autocommit { local.with_autocommit() } else { local })))
     }
 
     /// Awaits the rows of a statement that writes nothing, as `Rows`.
@@ -705,16 +714,26 @@ impl PyLocal {
             if let Some(error) = script.error {
                 return Err(raised(error));
             }
-            Python::attach(|py| {
-                let ran = script.ran.into_iter().map(|ran| -> PyResult<Py<PyAny>> {
-                    Ok(match ran {
-                        Ran::Rows(rows) => py_rows(py, rows)?.into_any(),
-                        Ran::Written { count, .. } => count.into_pyobject(py)?.into_any().unbind(),
-                        Ran::Began | Ran::Committed | Ran::RolledBack => py.None(),
-                    })
-                });
-                ran.collect::<PyResult<Vec<_>>>()
-            })
+            Python::attach(|py| script.ran.into_iter().map(|ran| py_ran(py, ran)).collect::<PyResult<Vec<_>>>())
+        })
+    }
+
+    /// Awaits the plan of a statement, as `run_plan` takes it.
+    fn compile<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { local.compile(&sql, dialect).await.map_err(raised) },
+        )
+    }
+
+    /// Awaits what `run` gives, of a plan as a client sends it.
+    fn run_plan<'py>(&self, py: Python<'py>, plan: String) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let ran = local.run_plan(&plan).await.map_err(raised)?;
+            Python::attach(|py| Ok(vec![py_ran(py, ran)?]))
         })
     }
 
