@@ -95,6 +95,14 @@ async def test_lists(serving: Serving, provider: Provider) -> None:
             assert rows_of(await s.query(sql)) == expected, sql
 
 
+async def test_a_filter_over_a_window(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS), READ)
+    over = "FILTER (cat = 'x') OVER (ORDER BY id)"
+    async with server.session() as s:
+        rows = await s.query(f"SELECT id, count(*) {over} AS n, sum(price) {over} AS p FROM d.main.items ORDER BY id")
+        assert rows_of(rows) == [(1, 1, 1.0), (2, 1, 1.0), (3, 2, 4.0)]
+
+
 async def test_text_is_read_however_it_is_held() -> None:
     async with Server().session() as s:
         assert (await s.query("SELECT md5('a') AS m")).to_pylist() == [{"m": "0cc175b9c0f1b6a831c399e269772661"}]

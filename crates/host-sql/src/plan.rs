@@ -257,6 +257,7 @@ pub async fn plan(
     let (planned, told) = names::with_casts(planned).map_err(failed)?;
     let planned = arithmetic::divided(planned).map_err(failed)?;
     let planned = state.analyzer().execute_and_check(planned, state.config_options(), |_, _| {}).map_err(failed)?;
+    let planned = writer::with_windows_unfiltered(planned).map_err(failed)?;
     let planned = writer::with_typed_nulls(planned).map_err(failed)?;
     let default = default.unwrap_or_default();
     let planned = match planned {

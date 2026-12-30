@@ -35,7 +35,6 @@ fn functions() {
 
 #[test]
 fn filters_without_where() {
-    const WINDOW: &str = "Window functions with FILTER are not supported";
     let gives = |sql| (sql, Its, Its);
     run(check(&[
         gives("SELECT count(*) FILTER (id > 2) FROM items"),
@@ -48,9 +47,58 @@ fn filters_without_where() {
         gives("SELECT count(*) FILTER (true), count(*) FILTER (false), count(*) FILTER (null) FROM items"),
         gives("SELECT count(DISTINCT cat) FILTER (id > 2) FROM items"),
         gives("SELECT sum(id) /* a */ FILTER /* b */ ( -- c\n id > 2) FROM items"),
-        ("SELECT count(*) FILTER (id > 2) OVER () FROM items", Refused(WINDOW), Refused(WINDOW)),
-        ("SELECT count(*) FILTER (WHERE id > 2) OVER () FROM items", Refused(WINDOW), Refused(WINDOW)),
     ]));
+}
+
+/// Each gives `id` too, to tell a value on another row.
+#[test]
+fn filters_over_a_window() {
+    let mut all = Vec::new();
+    for of in ["count(*)", "count(name)", "sum(id)", "sum(price)", "avg(price)", "min(cat)", "max(price)"] {
+        for over in [
+            "()",
+            "(ORDER BY id)",
+            "(PARTITION BY cat ORDER BY id)",
+            "(ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
+        ] {
+            for when in ["id > 2", "WHERE price > 1", "false"] {
+                all.push(format!("SELECT id, {of} FILTER ({when}) OVER {over} FROM items"));
+            }
+        }
+    }
+    for of in [
+        "median(price)",
+        "stddev(price)",
+        "stddev_pop(price)",
+        "var_samp(price)",
+        "var_pop(price)",
+        "covar_pop(id, price)",
+        "covar_samp(id, price)",
+        "bit_and(id)",
+        "bit_or(id)",
+        "bit_xor(id)",
+        "bool_and(id > 3)",
+        "bool_or(id > 3)",
+        "string_agg(name, ',')",
+        "count(DISTINCT cat)",
+    ] {
+        all.push(format!("SELECT id, {of} OVER (ORDER BY id) FROM items"));
+        all.push(format!("SELECT id, {of} FILTER (id > 2) OVER (ORDER BY id) FROM items"));
+    }
+    all.extend(
+        [
+            "SELECT id, corr(id, price) FILTER (id > 2) OVER () FROM items",
+            "SELECT id, count(*) FILTER (id > 2) OVER w, sum(id) OVER w FROM items WINDOW w AS (ORDER BY id)",
+            "SELECT id, sum(id) FILTER (id > 2) OVER (ORDER BY id) + 1 AS n FROM items ORDER BY n, id",
+            "SELECT id FROM (SELECT id, count(*) FILTER (cat = 'x') OVER (ORDER BY id) AS n FROM items) t WHERE n > 1",
+            "SELECT cat, sum(count(*)) FILTER (cat <> 'x') OVER (ORDER BY cat) FROM items GROUP BY cat",
+        ]
+        .map(str::to_owned),
+    );
+    let mut statements: Vec<_> = all.iter().map(|sql| (&**sql, Its, Its)).collect();
+    let no = Refused("Window functions with FILTER are not supported");
+    statements.push(("SELECT id, array_agg(name) FILTER (id > 2) OVER () FROM items", no, no));
+    run(check(&statements));
 }
 
 #[test]

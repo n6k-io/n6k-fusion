@@ -9,7 +9,9 @@ use datafusion::error::Result;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{MaterializedCtePlan, Sort};
-use datafusion::logical_expr::{Distinct, DistinctOn, Expr, Extension, LogicalPlan, Projection, SortExpr, Values};
+use datafusion::logical_expr::{
+    Distinct, DistinctOn, Expr, Extension, LogicalPlan, Projection, SortExpr, Values, WindowFunctionDefinition, when,
+};
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_rel, to_substrait_rex,
@@ -55,6 +57,58 @@ fn of_whole_rows(plan: LogicalPlan) -> Result<LogicalPlan> {
             rows = LogicalPlan::Sort(Sort { expr: sorts, input: Arc::new(rows), fetch: None });
         }
         Projection::try_new(select_expr, Arc::new(rows)).map(|plan| Transformed::yes(LogicalPlan::Projection(plan)))
+    })?;
+    Ok(plan.data)
+}
+
+/// Those that leave out a row whose first argument is NULL.
+const SKIPS_NULLS: [&str; 19] = [
+    "avg",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bool_and",
+    "bool_or",
+    "corr",
+    "count",
+    "covar_pop",
+    "covar_samp",
+    "max",
+    "median",
+    "min",
+    "stddev",
+    "stddev_pop",
+    "string_agg",
+    "sum",
+    "var",
+    "var_pop",
+];
+
+/// `plan`, whose filters of aggregates over a window, which Substrait cannot say, are in what those are of: it is NULL
+/// for a row that is filtered out.
+pub fn with_windows_unfiltered(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let plan = plan.transform_up_with_subqueries(|node| {
+        let names = NamePreserver::new(&node);
+        let node = node.map_expressions(|expr| {
+            let saved = names.save(&expr);
+            let unfiltered = expr.transform_up(|expr| {
+                let Expr::WindowFunction(mut call) = expr else { return Ok(Transformed::no(expr)) };
+                let WindowFunctionDefinition::AggregateUDF(function) = &call.fun else {
+                    return Ok(Transformed::no(Expr::WindowFunction(call)));
+                };
+                if !SKIPS_NULLS.contains(&function.name()) || call.params.args.is_empty() {
+                    return Ok(Transformed::no(Expr::WindowFunction(call)));
+                }
+                let Some(filter) = call.params.filter.take() else {
+                    return Ok(Transformed::no(Expr::WindowFunction(call)));
+                };
+                let of = std::mem::take(&mut call.params.args[0]);
+                call.params.args[0] = when(*filter, of).end()?;
+                Ok(Transformed::yes(Expr::WindowFunction(call)))
+            })?;
+            Ok(unfiltered.update_data(|expr| saved.restore(expr)))
+        })?;
+        node.map_data(LogicalPlan::recompute_schema)
     })?;
     Ok(plan.data)
 }
