@@ -69,6 +69,29 @@ fn tables_called_filter() {
     ]));
 }
 
+/// Those of the DuckDB that is linked here, so that one with more is seen.
+#[test]
+fn every_function_of_duckdbs_is_listed() {
+    let listed: Vec<&str> = include_str!("../../src/duckdb_functions.txt").lines().collect();
+    let db = duckdb();
+    let connection = db.connection().unwrap();
+    let mut names = connection
+        .prepare(
+            "SELECT DISTINCT lower(function_name) FROM duckdb_functions()
+             WHERE regexp_full_match(function_name, '[A-Za-z][A-Za-z0-9_]*')",
+        )
+        .unwrap();
+    let names = names.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let missing: Vec<String> = names.map(Result::unwrap).filter(|name| !listed.contains(&&**name)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn functions_that_are_not_duckdbs() {
+    const NONE: &str = "Function with name to_char does not exist!";
+    run(check(&[("SELECT to_char(DATE '2024-02-29', '%Y-%m')", Refused(NONE), Refused(NONE))]));
+}
+
 #[test]
 fn lists() {
     const ONE: &str = "n6k-fusion serves unnest only of one";

@@ -217,7 +217,9 @@ fn functions_only_datafusion_has_run() {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         let local = local(&served);
         assert_eq!(one(&local, "SELECT power(price, 2.0) FROM db.main.items WHERE id = 3").await, "9.0");
-        assert_eq!(one(&local, "SELECT iszero(price) FROM db.main.items WHERE id = 1").await, "false");
+        let iszero = "SELECT iszero(price) FROM db.main.items WHERE id = 1";
+        let rows = local.query(iszero, SqlDialect::DataFusion).await.map_err(|e| e.message).unwrap();
+        assert_eq!(text_of(&rows), ["false"]);
     });
 }
 
@@ -382,6 +384,39 @@ fn a_dialect_says_how_sql_is_read() {
             let script = local.run(&format!("SELECT 1; {LAST}"), dialect).await;
             let [_, Ran::Rows(rows)] = &script.ran[..] else { panic!("{dialect:?}") };
             assert_eq!(text_of(rows), [expected]);
+        }
+    });
+}
+
+#[test]
+fn a_dialect_says_which_functions_there_are() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, name) in [
+            ("SELECT to_char(DATE '2024-02-29', '%Y-%m')", "to_char"),
+            ("SELECT TO_CHAR(DATE '2024-02-29', '%Y-%m')", "to_char"),
+            ("SELECT arrow_cast(id, 'Utf8') FROM items", "arrow_cast"),
+            ("SELECT btrim(name) FROM items", "btrim"),
+            ("SELECT make_array(1, 2)", "make_array"),
+            ("SELECT id FROM items WHERE id IN (SELECT id FROM items ORDER BY iszero(price))", "iszero"),
+        ] {
+            let error = local.query(sql, SqlDialect::DuckDb).await.map(|_| ()).unwrap_err();
+            assert_eq!(error.message, format!("Function with name {name} does not exist!"), "{sql}");
+            local.query(sql, SqlDialect::DataFusion).await.unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        }
+        let write = "UPDATE items SET name = btrim(name)";
+        let error = local.execute(write, SqlDialect::DuckDb).await.unwrap_err();
+        assert_eq!(error.message, "Function with name btrim does not exist!");
+        for (sql, expected) in [
+            ("SELECT array_length([1, 2])", "2"),
+            ("SELECT 2 ^ 3", "8.0"),
+            ("SELECT 7 // 2", "3"),
+            ("SELECT coalesce(NULL, ifnull(NULL, 3))", "3"),
+            ("SELECT trim(' a ') || upper(substring('bcd', 1, 1))", "aB"),
+            ("SELECT extract(year FROM DATE '2024-02-29')", "2024"),
+        ] {
+            assert_eq!(one(&local, sql).await, expected, "{sql}");
         }
     });
 }
@@ -584,11 +619,14 @@ fn functions_that_tell_of_the_server_are_refused() {
     run(async {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
         for call in ["input_file_name()", "file_row_index()"] {
-            let refused = refusal(&local(&served), &format!("SELECT {call} FROM db.main.items")).await;
-            assert!(refused.contains("the function"), "{call}: {refused}");
-            let refused =
-                write_refusal(&local(&served), &format!("DELETE FROM db.main.items WHERE {call} IS NOT NULL")).await;
-            assert!(refused.contains("the function"), "{call}: {refused}");
+            let read = format!("SELECT {call} FROM db.main.items");
+            let write = format!("DELETE FROM db.main.items WHERE {call} IS NOT NULL");
+            for (dialect, says) in [(SqlDialect::DataFusion, "the function"), (SqlDialect::DuckDb, "does not exist")] {
+                let refused = local(&served).query(&read, dialect).await.map(|_| ()).unwrap_err();
+                assert!(refused.message.contains(says), "{call}: {}", refused.message);
+                let refused = local(&served).execute(&write, dialect).await.unwrap_err();
+                assert!(refused.message.contains(says), "{call}: {}", refused.message);
+            }
         }
     });
 }

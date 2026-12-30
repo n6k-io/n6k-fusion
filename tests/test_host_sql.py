@@ -75,6 +75,14 @@ async def test_dialect() -> None:
                 await ask(last, dialect="mysql")  # type: ignore[arg-type]
 
 
+async def test_functions_of_the_dialect() -> None:
+    month = "SELECT to_char(DATE '2024-02-29', '%Y-%m') AS m"
+    async with Server().session() as s:
+        with pytest.raises(ValueError, match="Function with name to_char does not exist!"):
+            await s.query(month)
+        assert rows_of(await s.query(month, dialect="datafusion")) == [("2024-02",)]
+
+
 async def test_text_is_read_however_it_is_held() -> None:
     async with Server().session() as s:
         assert (await s.query("SELECT md5('a') AS m")).to_pylist() == [{"m": "0cc175b9c0f1b6a831c399e269772661"}]
@@ -319,14 +327,18 @@ async def test_server_sql_runs_datafusion_functions(serving: Serving) -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1, 2, 3], "x": [4.0, 0.0, 9.0]})), READ)
     async with server.session() as s:
         assert rows_of(await s.query("SELECT sum(id) FROM d.main.items")) == [(6,)]
-        assert rows_of(await s.query("SELECT power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2")) == [(0.0, True)]
+        assert rows_of(
+            await s.query("SELECT power(x, 2.0), iszero(x) FROM d.main.items WHERE id = 2", dialect="datafusion")
+        ) == [(0.0, True)]
 
 
 @pytest.mark.parametrize("provider", ["postgres"], indirect=True)
 async def test_a_call_postgres_lacks_runs_on_the_server(serving: Serving, provider: Provider) -> None:
     server = await serving(provider.make(ROWS))
     async with server.session() as s:
-        assert rows_of(await s.query("SELECT id, iszero(price - 1.0) FROM d.main.items ORDER BY id")) == [
+        assert rows_of(
+            await s.query("SELECT id, iszero(price - 1.0) FROM d.main.items ORDER BY id", dialect="datafusion")
+        ) == [
             (1, True),
             (2, False),
             (3, False),
@@ -340,7 +352,9 @@ async def test_a_call_duckdb_lacks_runs_on_the_server(tmp_path: Path) -> None:
     server.add("d", DuckDB(sql=boot).provider(grants={"main.items": READ}))
     await server.wait_until_open()
     async with server.session() as s:
-        assert rows_of(await s.query("SELECT id, iszero(price) FROM d.main.items ORDER BY id")) == [
+        assert rows_of(
+            await s.query("SELECT id, iszero(price) FROM d.main.items ORDER BY id", dialect="datafusion")
+        ) == [
             (0, True),
             (1, False),
             (2, False),

@@ -195,6 +195,9 @@ pub async fn plan(
     mut statement: Statement,
     dialect: Dialect,
 ) -> Result<(Planned, Vec<String>), LinkError> {
+    if dialect == Dialect::DuckDB {
+        functions::ensure_duckdbs(&statement)?;
+    }
     let mut tables = core.tables();
     joins::rewrite(&mut statement, dialect)?;
     unnested::rewrite(&mut statement)?;
