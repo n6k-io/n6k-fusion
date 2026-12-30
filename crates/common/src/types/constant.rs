@@ -10,9 +10,17 @@ impl Type {
         self.definition().write_constant(value)
     }
 
+    fn has_constants(&self) -> bool {
+        match self {
+            Self::Text => true,
+            Self::List(item) => item.has_constants(),
+            of => of.definition().takes(&Self::Text),
+        }
+    }
+
     /// The value a client says by `text`, in an array of one.
     pub fn read_constant(&self, text: &str) -> Result<ArrayRef, TypeError> {
-        if *self != Self::Text && !self.definition().takes(&Self::Text) {
+        if !self.has_constants() {
             return Err(TypeError::NoConstant(self.clone()));
         }
         let array: ArrayRef = Arc::new(StringArray::from(vec![text]));
@@ -22,7 +30,7 @@ impl Type {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, BinaryArray};
+    use arrow::array::{Array, AsArray, BinaryArray};
 
     use super::*;
 
@@ -43,6 +51,68 @@ mod tests {
         ] {
             let of: Type = name.parse().unwrap();
             assert_eq!(of.write_constant(&of.read_constant(text).unwrap()).as_deref(), Some(text), "{name}");
+        }
+    }
+
+    /// The texts are DuckDB 2.0.0's own of such lists.
+    #[test]
+    fn lists() {
+        let read = |name: &str, text: &str| name.parse::<Type>().unwrap().read_constant(text);
+        let items = |held: ArrayRef| held.as_list::<i32>().value(0);
+        let text =
+            r#"['a, b', NULL, 'NULL', 'null', '', 'it\'s', ' x ', '[y]', 'a"b', 'c\\d', 'e:f', '{', é, '(p)', x y]"#;
+        let expected = [
+            Some("a, b"),
+            None,
+            Some("NULL"),
+            Some("null"),
+            Some(""),
+            Some("it's"),
+            Some(" x "),
+            Some("[y]"),
+            Some("a\"b"),
+            Some("c\\d"),
+            Some("e:f"),
+            Some("{"),
+            Some("é"),
+            Some("(p)"),
+            Some("x y"),
+        ];
+        assert_eq!(items(read("VARCHAR[]", text).unwrap()).as_string::<i32>(), &StringArray::from(expected.to_vec()));
+        for (name, text) in [
+            ("VARCHAR[]", text),
+            ("VARCHAR[]", "[]"),
+            ("VARCHAR[]", " [ ] "),
+            ("VARCHAR[]", "[a\\, b, ]"),
+            ("VARCHAR[][]", "[['a, b', NULL], NULL, [], ['it\\'s']]"),
+            ("BIGINT[]", "[1, NULL, -3]"),
+            ("DOUBLE[]", "[1.5, inf]"),
+            ("DECIMAL(4,2)[]", "[1.50]"),
+            ("BLOB[]", "['\\\\x00a']"),
+            ("DATE[]", "[2024-01-02]"),
+            ("TIMESTAMP[]", "['2024-01-01 10:20:30']"),
+            ("BOOLEAN[]", "[true, false]"),
+        ] {
+            let of: Type = name.parse().unwrap();
+            let held = of.read_constant(text).unwrap();
+            let written = of.write_constant(&held).unwrap();
+            assert_eq!(&of.read_constant(&written).unwrap(), &held, "{name} {text} {written}");
+        }
+        assert_eq!(
+            items(read("VARCHAR[]", "[a\\, b, ]").unwrap()).as_string::<i32>(),
+            &StringArray::from(vec!["a\\", "b", ""])
+        );
+        assert_eq!(items(read("BIGINT[]", "[]").unwrap()).len(), 0);
+        for (name, text) in [
+            ("VARCHAR[]", "x"),
+            ("VARCHAR[]", "[a"),
+            ("VARCHAR[]", "[a]b"),
+            ("VARCHAR[]", "['a]"),
+            ("VARCHAR[]", "[a)]"),
+            ("BIGINT[]", "[x]"),
+            ("BIGINT[][]", "[1]"),
+        ] {
+            assert!(matches!(read(name, text), Err(TypeError::NoConversion { .. })), "{name} {text}");
         }
     }
 
@@ -70,7 +140,7 @@ mod tests {
 
     #[test]
     fn types_without_constants() {
-        for name in ["BIGINT[]", "STRUCT(a BIGINT)", "NULL"] {
+        for name in ["STRUCT(a BIGINT)", "STRUCT(a BIGINT)[]", "NULL"] {
             let of: Type = name.parse().unwrap();
             assert_eq!(of.read_constant("x").unwrap_err(), TypeError::NoConstant(of));
         }

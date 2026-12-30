@@ -83,6 +83,18 @@ async def test_functions_of_the_dialect() -> None:
         assert rows_of(await s.query(month, dialect="datafusion")) == [("2024-02",)]
 
 
+async def test_lists(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS), READ)
+    items = "d.main.items"
+    async with server.session() as s:
+        for sql, expected in [
+            (f"SELECT id FROM {items} WHERE list_contains(['ann', 'it''s'], name)", [(1,)]),
+            (f"SELECT id, ['a, b', NULL] AS l FROM {items} WHERE id = 1", [(1, ["a, b", None])]),
+            (f"SELECT (['jan', 'feb', 'mar'])[id] AS m FROM {items} WHERE id = 2", [("feb",)]),
+        ]:
+            assert rows_of(await s.query(sql)) == expected, sql
+
+
 async def test_text_is_read_however_it_is_held() -> None:
     async with Server().session() as s:
         assert (await s.query("SELECT md5('a') AS m")).to_pylist() == [{"m": "0cc175b9c0f1b6a831c399e269772661"}]

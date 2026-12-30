@@ -25,7 +25,7 @@ mod timestamp_tz;
 mod timetz;
 mod uuid;
 
-use arrow::array::{Array, ArrayRef, new_empty_array};
+use arrow::array::{Array, ArrayRef, AsArray, new_empty_array};
 use arrow::datatypes::{DataType, Field, TimeUnit};
 use n6k_fusion_common::types::{Decimal, Fields, Float, Int, Labels, Map, Members, Type};
 use n6k_fusion_protocol::provider::Error;
@@ -257,10 +257,30 @@ pub fn constant(value: &ArrayRef, of: &Type) -> Result<(String, Type), Error> {
             fitted.ok_or_else(|| Error::not_implemented(format!("postgres has no {of} of this value")))?;
         return constant(&value, &of);
     }
+    if let Type::List(item) = of {
+        return Ok((array(value, item)?, of.clone()));
+    }
     let own = in_postgres(of).constant(value).map_err(Error::invalid)?;
     let text = own.or_else(|| of.write_constant(value));
     let text = text.ok_or_else(|| Error::not_implemented(format!("n6k-fusion does not serve {of} constants yet")))?;
     Ok((text, of.clone()))
+}
+
+/// The one list of `value` as Postgres writes an array.
+fn array(value: &ArrayRef, item: &Type) -> Result<String, Error> {
+    if let Type::List(_) = item {
+        // Of more than one dimension, whose items are all as long as each other.
+        return Err(Error::not_implemented("n6k-fusion does not hand postgres constants of lists of lists"));
+    }
+    let items = value.as_list::<i32>().value(0);
+    let write = |at: usize| match items.is_null(at) {
+        true => Ok("NULL".to_owned()),
+        false => {
+            let (text, _) = constant(&items.slice(at, 1), item)?;
+            Ok(format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")))
+        }
+    };
+    Ok(format!("{{{}}}", (0..items.len()).map(write).collect::<Result<Vec<_>, Error>>()?.join(",")))
 }
 
 #[cfg(test)]
@@ -270,6 +290,20 @@ mod tests {
     use arrow::array::{TimestampNanosecondArray, UInt64Array};
 
     use super::*;
+
+    #[test]
+    fn lists() {
+        let said = |name: &str, text: &str| {
+            let of: Type = name.parse().unwrap();
+            constant(&of.read_constant(text).unwrap(), &of).map(|(text, _)| text)
+        };
+        let texts = r#"['a, b', NULL, 'NULL', '', 'a"b', 'c\\d', '{x}', 'it\'s']"#;
+        assert_eq!(said("VARCHAR[]", texts).unwrap(), r#"{"a, b",NULL,"NULL","","a\"b","c\\d","{x}","it's"}"#);
+        assert_eq!(said("BIGINT[]", "[1, NULL]").unwrap(), r#"{"1",NULL}"#);
+        assert_eq!(said("BLOB[]", "[a]").unwrap(), r#"{"\\x61"}"#);
+        assert_eq!(said("VARCHAR[]", "[]").unwrap(), "{}");
+        assert!(said("VARCHAR[][]", "[[a]]").is_err());
+    }
 
     #[test]
     fn sent_exactly_or_not_at_all() {

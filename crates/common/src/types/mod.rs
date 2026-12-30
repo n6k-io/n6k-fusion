@@ -54,6 +54,7 @@ pub use enumeration::Labels;
 pub use float::Float;
 pub use in_plan::{of_substrait, to_substrait};
 pub use int::Int;
+pub(crate) use list::list_of;
 pub use map::Map;
 pub use union::Members;
 

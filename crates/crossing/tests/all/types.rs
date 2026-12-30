@@ -282,6 +282,21 @@ fn unsupported_type_of_a_source_that_runs_nothing_is_only_tested_for_null() {
     });
 }
 
+/// As DuckDB sends one.
+#[test]
+fn list_literals() {
+    run(async {
+        let mut client = client_of(&(Arc::new(Int64Array::from(vec![1])) as _)).await;
+        let of = list_of(nullable_type("string"));
+        let select =
+            plans::select(read(&nullable_type("i64")), 1, &[cast(literal("string", "[a, 'b, c', NULL]"), &of)]);
+        let rows = client.alone(1, &plans::query(select, 1)).await.unwrap();
+        let mut expected = arrow::array::ListBuilder::new(arrow::array::StringBuilder::new());
+        expected.append_value([Some("a"), Some("b, c"), None]);
+        assert_holds(&rows, &(Arc::new(expected.finish()) as ArrayRef), &of);
+    });
+}
+
 #[test]
 fn struct_literals_are_refused() {
     run(async {
