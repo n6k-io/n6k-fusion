@@ -13,8 +13,10 @@ use futures::{FutureExt, TryStreamExt};
 use log::warn;
 use n6k_fusion_common::context::{self, Context, Scope};
 use n6k_fusion_common::memory::{self, ClientMemory, Reservation, RowReservation};
-use n6k_fusion_common::wire::plan::Work;
+use n6k_fusion_common::wire::plan::{From, Slice, Work, said};
 use n6k_fusion_core::{Core, Lent};
+use n6k_fusion_protocol::extension::{Relation as _, Series};
+use n6k_fusion_protocol::plan::{self, Uses};
 use n6k_fusion_protocol::provider::{self, Written};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome};
@@ -191,6 +193,43 @@ impl Local {
         self.autocommit && !current.in_block
     }
 
+    /// The plan of a statement, as `run_plan` takes it. Nothing runs, and the transaction goes on.
+    pub async fn compile(&self, sql: &str, dialect: SqlDialect) -> Result<String, LinkError> {
+        let compiled = AssertUnwindSafe(context::scope(self.scope(), self.plan_of(sql, dialect))).catch_unwind().await;
+        compiled.unwrap_or_else(|panic| {
+            log_panic("a statement", &*panic);
+            Err(LinkError::bug("n6k-fusion failed on this statement"))
+        })
+    }
+
+    async fn plan_of(&self, sql: &str, dialect: SqlDialect) -> Result<String, LinkError> {
+        let statement = one(sql, dialect)?;
+        let (open, gone) = self.served.bound(&self.context);
+        let default = only(open.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)));
+        // A statement may be running on `self.core`.
+        let core = Core::new(open);
+        let Planned { mut work, lent } =
+            dialect::plan(statement, dialect, Tables::new(&core, &gone, default.as_deref())).await?;
+        if !lent.is_empty() {
+            return Err(LinkError::not_implemented("n6k-fusion makes no plan of metadata: run the SQL"));
+        }
+        let (uses, declared) = match &mut work {
+            Work::Read(read) => (plan::walk(read, |_| {})?, read.extensions.clone()),
+            Work::Write(written) => {
+                let uses = match &mut written.source {
+                    Some(From::Relation(source)) => plan::walk_relation(source, &written.declared, |_| {})?,
+                    _ => Uses::default(),
+                };
+                (uses, written.declared.clone())
+            }
+        };
+        if uses.relations.contains(&format!("crossing.{}", Series::NAME)) {
+            let what = "n6k-fusion makes no plan of generate_series or range: run the SQL";
+            return Err(LinkError::not_implemented(what));
+        }
+        Ok(said(vec![Slice { id: 0, work }], declared)?.to_string())
+    }
+
     /// A plan as a client sends it, of one relation. An error is as in `run`.
     pub async fn run_plan(&self, plan: &str) -> Result<Ran, LinkError> {
         let ran = self.statement(Asked::Plan(plan)).await;
@@ -319,11 +358,7 @@ impl Local {
     ) -> Result<Planned, LinkError> {
         transaction.open.ensure_not_rolled_back()?;
         let (open, gone) = self.served.bound(&self.context);
-        let names: Vec<&String> = open.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)).collect();
-        let default = match names[..] {
-            [only] => Some(only.clone()),
-            _ => None,
-        };
+        let default = only(open.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)));
         self.core.serve(open);
         let mut planned = match asked {
             Asked::Sql(statement, writes, dialect) => {
@@ -380,6 +415,11 @@ impl Local {
             }
         }
     }
+}
+
+/// The one of `names`, if there is no other.
+fn only<'a>(mut names: impl Iterator<Item = &'a String>) -> Option<String> {
+    names.next().filter(|_| names.next().is_none()).cloned()
 }
 
 enum Asked<'a> {

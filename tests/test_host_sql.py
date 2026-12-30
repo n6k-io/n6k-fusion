@@ -302,6 +302,44 @@ async def test_a_clients_plan(make_server: Callable[..., Server], provider: Prov
         assert (event.tables, event.rows) == (["db.main.items"], rows_told)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, price * 2.3636507977497114e0 AS p FROM d.main.items WHERE cat = 'x' ORDER BY id",
+        "SELECT cat, count(*) AS n FROM d.main.items GROUP BY cat ORDER BY cat",
+        "INSERT INTO d.main.items VALUES (4, 'dee', 2.3636507977497114, 'y')",
+        "INSERT INTO d.main.items SELECT id + 10, name, price, cat FROM d.main.items WHERE cat = 'x'",
+        "UPDATE d.main.items SET price = price + 10 WHERE cat = 'x'",
+        "DELETE FROM d.main.items WHERE id = 2",
+    ],
+)
+async def test_what_is_compiled_runs_as_its_sql(serving: Serving, provider: Provider, sql: str) -> None:
+    gave = []
+    ran: n6k_fusion.Rows | int | None
+    for by_plan in (False, True):
+        server = await serving(provider.make(ROWS))
+        async with server.session(autocommit=True) as s:
+            if by_plan:
+                plan = await s.compile(sql)
+                assert provider.stored() == ROWS
+                [ran] = await s.run_plan(plan)
+            else:
+                [ran] = await s.run(sql)
+        gave.append((rows_of(ran) if isinstance(ran, n6k_fusion.Rows) else ran, provider.stored()))
+    assert gave[0] == gave[1]
+
+
+async def test_what_has_no_plan(serving: Serving) -> None:
+    server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
+    async with server.session() as s:
+        for sql in ("SELECT * FROM information_schema.tables", "SELECT * FROM range(3)"):
+            with pytest.raises(NotImplementedError, match="makes no plan of"):
+                await s.compile(sql)
+        with pytest.raises(PermissionError):
+            await s.compile("SELECT * FROM d.main.nothing")
+        assert len(await s.query("SELECT * FROM d.main.items")) == 1
+
+
 async def test_a_plan_as_deep_as_may_be(serving: Serving) -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
     number = {"i64": {"nullability": "NULLABILITY_NULLABLE"}}

@@ -75,6 +75,13 @@ class HostSession:
         ran: list[Rows | int | None] = await self._run(lambda: self._core.run(sql, dialect))
         return ran
 
+    async def compile(self, sql: str, *, dialect: Dialect = "duckdb") -> str:
+        """The plan of a statement, for ``run_plan``. It is of the tables as they are now: compile again once one
+        changes. Nothing runs, and an error leaves the transaction as it was. ``NotImplementedError`` refuses a statement
+        that reads metadata, ``generate_series`` or ``range``."""
+        plan: str = await self._run(lambda: self._core.compile(sql, dialect))
+        return plan
+
     async def run_plan(self, plan: str) -> list[Rows | int]:
         """A Substrait plan, as the JSON a DuckDB client sends: a list of its ``Rows`` if it reads, or returns what it
         writes, and else of how many rows it wrote. A table it names no database for is of the only one served. An error

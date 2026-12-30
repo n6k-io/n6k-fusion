@@ -15,11 +15,17 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::array_value_to_string;
+use n6k_fusion_common::context::Context;
+use n6k_fusion_common::types::Type;
+use n6k_fusion_host_sql::{Local, Ran, Rows};
 use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbProvider, Settings};
+use n6k_fusion_serving::served::Served;
+use n6k_fusion_serving::sql::SqlDialect;
 use n6k_fusion_testing::client::Client;
 use n6k_fusion_testing::memory::{Memory, Row, everything, open_to_all, row};
 use n6k_fusion_testing::{run, serving};
+use tokio::runtime::Handle;
 
 use asking::{answer, ask, joined};
 use n6k_fusion_crossing::frame::OP_QUERY;
@@ -130,6 +136,40 @@ async fn wrong(client: &mut Client, db: &DuckDb, sql: &str, gives: Gives, is_nam
     }
 }
 
+fn local(served: Arc<Served>) -> Local {
+    Local::new(served, Context::default(), Handle::current()).with_autocommit()
+}
+
+/// What is wrong with the plan of `sql`, which is to give what `sql` does.
+async fn wrong_by_plan([alone, both]: &[Local; 2], sql: &str, gives: Gives) -> Option<String> {
+    let (local, sql) = match sql.contains("other.") {
+        true => (both, sql.replace("FROM items", "FROM db.main.items").replace("JOIN items", "JOIN db.main.items")),
+        false => (alone, sql.to_owned()),
+    };
+    let sql = &*sql;
+    let read = |rows: Rows| {
+        let mut held = texts(&rows.batches);
+        if !is_ordered(sql) {
+            held.sort();
+        }
+        let columns = rows.schema.fields().iter().map(|of| (of.name().clone(), Type::try_from(of.as_ref()).unwrap()));
+        (columns.collect::<Vec<_>>(), held)
+    };
+    let own = local.query(sql, SqlDialect::DuckDb).await.map(read).map_err(|e| e.message);
+    let plan = match local.compile(sql, SqlDialect::DuckDb).await {
+        Ok(plan) => plan,
+        Err(e) if e.message.contains("makes no plan of") => return None,
+        Err(_) if own.is_err() && matches!(gives, Refused(_)) => return None,
+        Err(e) => return Some(format!("has no plan: {}", e.message)),
+    };
+    let ran = match local.run_plan(&plan).await {
+        Ok(Ran::Rows(rows)) => Ok(read(rows)),
+        Ok(_) => return Some("its plan writes".to_owned()),
+        Err(e) => Err(e.message),
+    };
+    (own != ran).then(|| format!("gives {own:?}, and its plan {ran:?}"))
+}
+
 /// `statements`, each with what it gives of DuckDB and of a table that is scanned.
 async fn check(statements: &[(&str, Gives, Gives)]) {
     check_all(statements, false).await;
@@ -145,14 +185,21 @@ async fn check_all(statements: &[(&str, Gives, Gives)], is_named: bool) {
     let db = duckdb();
     let all = serving([("db", served(Arc::clone(&db)).await), ("other", served(duckdb()).await)]);
     let mut duck = joined(&all, &["db", "other"]).await;
+    let of_duckdb = [local(serving([("db", served(Arc::clone(&db)).await)])), local(all)];
     let memory = || open_to_all(Memory::new(&held()));
     let all = serving([("db", memory()), ("other", memory())]);
     let mut scan = joined(&all, &["db", "other"]).await;
+    let of_scan = [local(serving([("db", memory())])), local(all)];
     let mut wrongs = Vec::new();
     for (sql, in_duckdb, scanned) in statements {
         for (of, client, gives) in [("duckdb", &mut duck, in_duckdb), ("scan", &mut scan, scanned)] {
             if let Some(wrong) = wrong(client, &db, sql, *gives, is_named).await {
                 wrongs.push(format!("{of}: {sql}\n    {wrong}"));
+            }
+        }
+        for (of, locals, gives) in [("duckdb", &of_duckdb, in_duckdb), ("scan", &of_scan, scanned)] {
+            if let Some(wrong) = wrong_by_plan(locals, sql, *gives).await {
+                wrongs.push(format!("{of}, by plan: {sql}\n    {wrong}"));
             }
         }
     }

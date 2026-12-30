@@ -718,6 +718,16 @@ impl PyLocal {
         })
     }
 
+    /// Awaits the plan of a statement, as `run_plan` takes it.
+    fn compile<'py>(&self, py: Python<'py>, sql: String, dialect: &str) -> PyResult<Bound<'py, PyAny>> {
+        let local = Arc::clone(&self.0);
+        let dialect: SqlDialect = dialect.parse().map_err(raised)?;
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { local.compile(&sql, dialect).await.map_err(raised) },
+        )
+    }
+
     /// Awaits what `run` gives, of a plan as a client sends it.
     fn run_plan<'py>(&self, py: Python<'py>, plan: String) -> PyResult<Bound<'py, PyAny>> {
         let local = Arc::clone(&self.0);

@@ -947,3 +947,68 @@ fn a_plan_of_many_databases_names_its_own() {
         assert_eq!(shape(&[planned(&local, &captured("update", &[("catalog", "a".into())])).await]), ["update 1"]);
     });
 }
+
+#[test]
+fn what_is_compiled_runs_as_its_sql() {
+    run(async {
+        for sql in [
+            "SELECT id AS \"My Id\", price * 2.3636507977497114e0 AS p FROM items WHERE price < 1e999 ORDER BY id DESC",
+            "INSERT INTO items VALUES (4, 'd', 2.3636507977497114, 'z'), (5, NULL, 1e999, NULL)",
+            "INSERT INTO items (id, price) SELECT id + 10, -1e999 FROM items WHERE cat = 'x'",
+            "INSERT INTO items DEFAULT VALUES",
+            "UPDATE items SET price = price / 3, name = upper(name) || '!' WHERE cat = 'x' AND id <> 3",
+            "UPDATE items SET cat = NULL",
+            "DELETE FROM items WHERE name IN ('a', 'c') OR price IS NULL",
+            "DELETE FROM items",
+        ] {
+            let mut gave = Vec::new();
+            for by_plan in [false, true] {
+                let memory = Arc::new(Memory::new(&three()));
+                let served = serving([("db", open(&memory))]);
+                let local = committing(&served);
+                let ran = if by_plan {
+                    let plan =
+                        local.compile(sql, SqlDialect::DuckDb).await.unwrap_or_else(|e| panic!("{sql}: {}", said(&e)));
+                    assert_eq!(memory.stored(), three(), "{sql}");
+                    local.run_plan(&plan).await
+                } else {
+                    let mut script = local.run(sql, SqlDialect::DuckDb).await;
+                    script.error.map_or_else(|| Ok(script.ran.remove(0)), Err)
+                };
+                let ran = match ran {
+                    Ok(Ran::Rows(rows)) => format!("{:?} {:?}", rows.schema, rows.batches),
+                    Ok(ran) => shape(&[ran]).remove(0),
+                    Err(e) => said(&e),
+                };
+                gave.push(format!("{ran} {:?}", memory.stored()));
+            }
+            assert_eq!(gave[0], gave[1], "{sql}");
+        }
+    });
+}
+
+#[test]
+fn what_has_no_plan_is_refused_and_ends_nothing() {
+    run(async {
+        let grants = ["select", "delete"].map(|verb| GrantSpec::new("main", "items", verb, None)).to_vec();
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", granted(&memory, grants))]);
+        let local = local(&served);
+        count(&local, "DELETE FROM items WHERE id = 1").await;
+        for (sql, why) in [
+            ("SELECT * FROM information_schema.tables", "metadata"),
+            ("DESCRIBE items", "metadata"),
+            ("SELECT * FROM range(3)", "generate_series or range"),
+            ("INSERT INTO items (id) SELECT * FROM range(3)", "generate_series or range"),
+            ("SELECT * FROM hidden", "hidden"),
+            ("SELECT 1; SELECT 2", "more than one statement"),
+            ("BEGIN", ""),
+            ("SELEC 1", ""),
+        ] {
+            let refused = said(&local.compile(sql, SqlDialect::DuckDb).await.expect_err(sql));
+            assert!(refused.contains(why), "{sql}: {refused}");
+        }
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(memory.stored(), three()[1..]);
+    });
+}
