@@ -136,6 +136,7 @@ pub struct RpcSignature {
     pub schema: String,
     pub name: String,
     pub params: Vec<Param>,
+    pub comment: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +157,9 @@ pub struct Table {
     pub reading_can_fail: bool,
     /// Of the verbs it can never do, why.
     pub refused: Vec<(String, String)>,
+    pub comment: Option<String>,
+    /// Of the columns that have one.
+    pub column_comments: BTreeMap<String, String>,
 }
 
 /// A table or RPC that is there, and cannot be served.

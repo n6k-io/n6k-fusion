@@ -238,6 +238,30 @@ fn filter_ends_where_its_own_condition_does() {
 }
 
 #[test]
+fn comments_are_listed() {
+    run(async {
+        let sql = "CREATE TABLE main.t (a BIGINT, b BIGINT COMMENT 'of t') COMMENT 'a table';
+                   CREATE VIEW main.v AS SELECT a FROM main.t;";
+        let (mut admin, served, _alone) = made(sql, &["t", "v"]).await;
+        let tables = served.tables();
+        let [t, v] = &tables[..] else { panic!("{tables:?}") };
+        assert_eq!(
+            (t.comment.as_deref(), &t.column_comments),
+            (Some("a table"), &[("b".into(), "of t".into())].into())
+        );
+        assert_eq!((v.comment.as_deref(), &v.column_comments), (None, &[].into()));
+
+        assert!(served.reopened().await.unwrap().is_none());
+        admin.query_drop("ALTER TABLE main.t COMMENT 'another'").await.unwrap();
+        let (again, _) = served.reopened().await.unwrap().unwrap();
+        assert_eq!(again.tables()[0].comment.as_deref(), Some("another"));
+        admin.query_drop("ALTER TABLE main.t MODIFY b BIGINT COMMENT 'changed'").await.unwrap();
+        let (last, _) = again.reopened().await.unwrap().unwrap();
+        assert_eq!(last.tables()[0].column_comments["b"], "changed");
+    });
+}
+
+#[test]
 fn blocked_networks_are_not_reached() {
     run(async {
         let (_admin, _made, _alone) = made("CREATE TABLE main.t (id BIGINT PRIMARY KEY)", &["t"]).await;

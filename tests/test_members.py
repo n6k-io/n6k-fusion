@@ -8,9 +8,11 @@ from uuid import UUID
 
 import duckdb
 import numpy as np
+import psycopg
 import pytest
-from helpers import EVERYTHING, PG, literal, run_within
+from helpers import EVERYTHING, PG, connect, literal, run_within, wait_until_open
 from n6k_fusion import CustomProvider, Postgres, PythonDatabase, Server, catalogs
+from n6k_fusion.provider import ColumnDescription, ParamDescription, RpcDescription, TableDescription
 
 
 class Level(enum.IntEnum):
@@ -126,6 +128,10 @@ def add_members(database: PythonDatabase) -> None:
     database.rpc("other.f", nothing, returns={"n": int})
 
 
+def types_of(table: TableDescription) -> dict[str, str]:
+    return {name: column.type for name, column in table.columns.items()}
+
+
 def test_describe(database: PythonDatabase, server: Server) -> None:
     add_members(database)
 
@@ -133,24 +139,69 @@ def test_describe(database: PythonDatabase, server: Server) -> None:
     def g(a: int, b: str = "") -> dict[str, list[int]]:
         return {"n": [a]}
 
+    database.table("kept", nothing, returns={"id": int, "n": int}, primary_keys=["id"], comment="Kept things")
+    database.rpc("h", nothing, returns={"n": int}, comment="Says n")
     for provider in (database, server.provider("db")):
         tables, rpcs = provider.describe()
-        assert tables == {
-            "main.items": {
-                "id": "BIGINT",
-                "price": "DECIMAL(5,2)",
-                "at": "TIMESTAMP WITH TIME ZONE",
-                "tags": "VARCHAR[]",
-                "t": "TIME",
-            }
+        assert types_of(tables["main.items"]) == {
+            "id": "BIGINT",
+            "price": "DECIMAL(5,2)",
+            "at": "TIMESTAMP WITH TIME ZONE",
+            "tags": "VARCHAR[]",
+            "t": "TIME",
         }
-        assert rpcs == {"main.g": ["a", "b"], "other.f": []}
+        assert tables["main.items"][1:] == (None, [], [])
+        id, n = ColumnDescription("BIGINT", False, None, None), ColumnDescription("BIGINT", True, None, None)
+        assert tables["main.kept"] == TableDescription({"id": id, "n": n}, "Kept things", ["id"], [])
+        params = {"a": ParamDescription("BIGINT", None), "b": ParamDescription("VARCHAR", "''")}
+        assert rpcs == {
+            "main.g": RpcDescription(params, None),
+            "main.h": RpcDescription({}, "Says n"),
+            "other.f": RpcDescription({}, None),
+        }
+
+
+def test_client_sees_comments(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
+    database.table("items", nothing, returns={"id": int}, comment="Things we sell")
+    seen = run_within(db, "SELECT comment FROM duckdb_tables() WHERE database_name = 'db'")
+    assert seen == [("Things we sell",)]
+
+
+def test_describe_postgres(admin: psycopg.Connection, server: Server, server_url: str) -> None:
+    admin.execute(
+        "DROP TABLE IF EXISTS public.told; DROP TYPE IF EXISTS public.told_mood;"
+        "CREATE TYPE public.told_mood AS ENUM ('sad', 'ok');"
+        "CREATE TABLE public.told (id integer PRIMARY KEY, code text NOT NULL UNIQUE, mood public.told_mood);"
+        "COMMENT ON TABLE public.told IS 'Told things'; COMMENT ON COLUMN public.told.mood IS 'How it feels'"
+    )
+    try:
+        postgres = Postgres(**PG, sslmode="disable", tables=["public.told"], grants=EVERYTHING)
+        server.add("d", postgres)
+        wait_until_open(server)
+        columns = {
+            "id": ColumnDescription("INTEGER", False, None, None),
+            "code": ColumnDescription("VARCHAR", False, None, None),
+            "mood": ColumnDescription("ENUM('sad', 'ok')", True, "How it feels", ["sad", "ok"]),
+        }
+        expected = TableDescription(columns, "Told things", ["id"], [["code"]])
+        assert postgres.describe().tables == {"public.told": expected}
+        client = connect(server_url, "ann/1")
+        listed = "SELECT comment FROM duckdb_columns() WHERE database_name = 'd' AND column_name = 'mood'"
+        assert run_within(client, listed) == [("How it feels",)]
+
+        for changed in ("TABLE public.told", "COLUMN public.told.mood"):
+            admin.execute(f"COMMENT ON {changed} IS 'changed'".encode())
+            postgres.sync()
+        assert server.provider("d").describe().tables["public.told"].comment == "changed"
+        assert run_within(client, listed) == [("changed",)]
+    finally:
+        admin.execute("DROP TABLE public.told; DROP TYPE public.told_mood")
 
 
 def test_described_types_are_those_the_client_sees(database: PythonDatabase, db: duckdb.DuckDBPyConnection) -> None:
     add_members(database)
     seen = {row[0]: row[1] for row in db.execute("DESCRIBE db.items").fetchall()}
-    assert database.describe().tables["main.items"] == seen
+    assert types_of(database.describe().tables["main.items"]) == seen
 
 
 def test_describe_before_it_is_served(reset_postgres: None) -> None:
@@ -158,6 +209,6 @@ def test_describe_before_it_is_served(reset_postgres: None) -> None:
         def tables(self) -> dict[str, Any]:
             return {"main.t": {"id": int}}
 
-    assert Computed(grants=EVERYTHING).describe().tables == {"main.t": {"id": "BIGINT"}}
+    assert types_of(Computed(grants=EVERYTHING).describe().tables["main.t"]) == {"id": "BIGINT"}
     postgres = Postgres(**PG, sslmode="disable", tables=["public.users"], grants=EVERYTHING)
-    assert postgres.describe().tables["public.users"]["name"] == "VARCHAR"
+    assert postgres.describe().tables["public.users"].columns["name"].type == "VARCHAR"

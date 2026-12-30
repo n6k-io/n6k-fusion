@@ -114,6 +114,7 @@ impl Source for ScanDatabase {
                 .map(|(verb, _)| verb.to_owned())
                 .collect(),
                 reading_can_fail: false,
+                comment: None,
             })
             .collect()
     }

@@ -65,6 +65,7 @@ impl Source for Beneath {
             row_ids: numbered(table),
             verbs: table.verbs.clone(),
             reading_can_fail: table.reading_can_fail,
+            comment: None,
         };
         self.tables.iter().map(table).collect()
     }

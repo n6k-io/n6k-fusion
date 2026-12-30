@@ -138,6 +138,17 @@ def test_types(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     ]
 
 
+def test_comments(of_duckdb: OfDuckDB) -> None:
+    of_duckdb.con.execute("COMMENT ON TABLE src.items IS 'Things'")
+    of_duckdb.con.execute("COMMENT ON COLUMN src.items.cat IS 'Its kind'")
+    of_duckdb.con.execute("CREATE MACRO src.twice(n) AS TABLE SELECT n * 2 AS v")
+    of_duckdb.con.execute("COMMENT ON MACRO TABLE src.twice IS 'Doubles'")
+    tables, rpcs = N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING).describe()
+    items = tables["main.items"]
+    assert (items.comment, items.columns["cat"].comment, items.columns["name"].comment) == ("Things", "Its kind", None)
+    assert rpcs["main.twice"].comment == "Doubles"
+
+
 def test_unsupported_column_is_read_only_as_text(of_duckdb: OfDuckDB, server: Server, host: str) -> None:
     of_duckdb.con.execute("CREATE TABLE src.bits AS SELECT 1 AS a, 'x'::VARIANT AS v, ['y'::VARIANT] AS l")
     server.add("d", N6kRemote(of_duckdb.serve()).provider("src", grants=EVERYTHING))

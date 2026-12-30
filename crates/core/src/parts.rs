@@ -61,6 +61,7 @@ impl Source for Readings {
             row_ids: false,
             verbs: vec!["select".to_owned()],
             reading_can_fail: false,
+            comment: None,
         };
         self.0.iter().map(table).collect()
     }

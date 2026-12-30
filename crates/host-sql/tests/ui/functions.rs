@@ -34,6 +34,42 @@ fn functions() {
 }
 
 #[test]
+fn filters_without_where() {
+    const WINDOW: &str = "Window functions with FILTER are not supported";
+    let gives = |sql| (sql, Its, Its);
+    run(check(&[
+        gives("SELECT count(*) FILTER (id > 2) FROM items"),
+        gives("SELECT cat, sum(price) FILTER (name = 'a') FROM items GROUP BY cat"),
+        gives("SELECT cat FROM items GROUP BY cat HAVING count(*) FILTER (id > 2) > 1"),
+        gives("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) FILTER (id > 2) FROM items"),
+        gives("SELECT 1 IS DISTINCT FROM sum(id) FILTER (id > 1) FROM items"),
+        gives("SELECT extract(year FROM max(DATE '2024-02-29') FILTER (id > 1)) FROM items"),
+        gives("SELECT count(*) FILTER (flag) FROM (SELECT id > 2 AS flag FROM items) t"),
+        gives("SELECT count(*) FILTER (true), count(*) FILTER (false), count(*) FILTER (null) FROM items"),
+        gives("SELECT count(DISTINCT cat) FILTER (id > 2) FROM items"),
+        gives("SELECT sum(id) /* a */ FILTER /* b */ ( -- c\n id > 2) FROM items"),
+        ("SELECT count(*) FILTER (id > 2) OVER () FROM items", Refused(WINDOW), Refused(WINDOW)),
+        ("SELECT count(*) FILTER (WHERE id > 2) OVER () FROM items", Refused(WINDOW), Refused(WINDOW)),
+    ]));
+}
+
+#[test]
+fn tables_called_filter() {
+    run(check_named(&[
+        "SELECT * FROM items, range(1) filter (a)",
+        "SELECT filter.a FROM items, range(1) filter (a)",
+        "SELECT * FROM items, range(1) filter (\"A a\")",
+        "SELECT * FROM (range(2) filter (a) JOIN items ON true)",
+        "SELECT * FROM items, range(1) filter (date)",
+        "SELECT * FROM items, range(1) filter ('a')",
+        "SELECT * FROM items, range(1) AS filter (a)",
+        "SELECT * FROM items, (SELECT 1, 2) filter (a, b)",
+        "SELECT * FROM items, (SELECT 1, 2) filter ('a', 'b')",
+        "SELECT * FROM (SELECT 1) filter (a)",
+    ]));
+}
+
+#[test]
 fn lists() {
     const ONE: &str = "n6k-fusion serves unnest only of one";
     let gives = |sql| (sql, Its, Its);

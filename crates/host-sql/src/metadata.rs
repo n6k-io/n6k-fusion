@@ -300,7 +300,7 @@ fn listed(tables: &[Table]) -> Result<RecordBatch, LinkError> {
         ("is_insertable_into", texts(tables.iter().map(|table| Some(writable(table))))),
         ("is_typed", all(Some("NO"))),
         ("commit_action", all(None)),
-        ("TABLE_COMMENT", all(None)),
+        ("TABLE_COMMENT", texts(tables.iter().map(|table| table.comment.as_deref()))),
     ])
 }
 

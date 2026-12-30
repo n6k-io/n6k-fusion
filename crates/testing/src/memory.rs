@@ -86,7 +86,8 @@ impl Memory {
 
     /// With `main.<name>()`, an RPC that returns rows of `main.items`.
     pub fn with_rpc(mut self, name: &str, function: Arc<dyn RpcFunction>) -> Self {
-        let signature = RpcSignature { schema: "main".to_owned(), name: name.to_owned(), params: Vec::new() };
+        let signature =
+            RpcSignature { schema: "main".to_owned(), name: name.to_owned(), params: Vec::new(), comment: None };
         self.rpcs.push(Rpc { signature, function });
         self
     }
@@ -112,6 +113,7 @@ pub fn info(table: &str, schema: &SchemaRef, verbs: &[&str]) -> SourceTable {
         unique_keys: Vec::new(),
         verbs: verbs.iter().map(|verb| (*verb).to_owned()).collect(),
         reading_can_fail: false,
+        comment: None,
     }
 }
 

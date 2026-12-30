@@ -97,7 +97,7 @@ impl MySqlProvider {
         let found = describe(&mut pool.get_conn().await.map_err(my_error)?).await.map_err(my_error)?;
         let mut described = Tables::new();
         let mut tables = Vec::new();
-        for Described { schema, name, columns, primary_key, unique_keys } in found {
+        for Described { schema, name, columns, primary_key, unique_keys, comment, column_comments } in found {
             let key = (schema.clone(), name.clone());
             if asked.as_ref().is_some_and(|asked| !asked.contains(&key)) {
                 continue;
@@ -114,6 +114,8 @@ impl MySqlProvider {
                 verbs: vec!["select".to_owned()],
                 reading_can_fail: false,
                 refused: VERBS[1..].iter().map(|verb| ((*verb).to_owned(), why.clone())).collect(),
+                comment,
+                column_comments,
             });
             described.insert(key, n6k_fusion_sql::Table { columns, row_ids: false });
         }
@@ -226,9 +228,12 @@ impl Provider for MySqlProvider {
     /// `None` if it is as it was.
     async fn reopened(&self) -> Result<Option<(Arc<dyn Provider>, Problems)>, Error> {
         let (now, problems) = Self::list(&self.pool, self.listed.asked.clone()).await?;
-        let keys = |table: &Table| (table.primary_keys.clone(), table.unique_keys.clone());
-        let same = now.described == self.listed.described
-            && now.tables.iter().map(keys).eq(self.listed.tables.iter().map(keys));
+        let of = |table: &Table| {
+            let keys = (table.primary_keys.clone(), table.unique_keys.clone());
+            (keys, table.comment.clone(), table.column_comments.clone())
+        };
+        let same =
+            now.described == self.listed.described && now.tables.iter().map(of).eq(self.listed.tables.iter().map(of));
         Ok((!same).then(|| (Arc::new(self.with(Arc::new(now), Arc::clone(&self.context))) as _, problems)))
     }
 

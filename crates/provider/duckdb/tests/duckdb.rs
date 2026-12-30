@@ -86,6 +86,25 @@ fn filter_ends_where_its_own_condition_does() {
 }
 
 #[test]
+fn comments_are_listed() {
+    n6k_fusion_testing::run(async {
+        let db = DuckDb::open(&Settings::default()).unwrap();
+        let sql = "CREATE TABLE t (a INTEGER, b INTEGER); COMMENT ON TABLE t IS 'a table'; COMMENT ON COLUMN t.b IS 'of t';
+                   CREATE VIEW v AS SELECT a AS c FROM t; COMMENT ON VIEW v IS 'a view'; COMMENT ON COLUMN v.c IS 'of v';
+                   CREATE TABLE w (a INTEGER); COMMENT ON TABLE w IS '';";
+        db.connection().unwrap().execute_batch(sql).unwrap();
+        let served = DuckDbProvider::open(db, None).await.unwrap();
+        assert_eq!(served.set_grants(n6k_fusion_testing::memory::everything()).await.unwrap(), []);
+        let tables = served.tables();
+        let of = |table: &str| tables.iter().find(|listed| listed.name == table).unwrap();
+        let on = |column: &str, comment: &str| [(column.to_owned(), comment.to_owned())].into();
+        assert_eq!((of("t").comment.as_deref(), &of("t").column_comments), (Some("a table"), &on("b", "of t")));
+        assert_eq!((of("v").comment.as_deref(), &of("v").column_comments), (Some("a view"), &on("c", "of v")));
+        assert_eq!((of("w").comment.as_deref(), &of("w").column_comments), (None, &[].into()));
+    });
+}
+
+#[test]
 fn lockdown_takes_files_and_settings_away() {
     for on_disk in [true, false] {
         locked_down(on_disk);

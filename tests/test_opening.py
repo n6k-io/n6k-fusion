@@ -317,7 +317,7 @@ def test_function_is_called_once_it_is_served(server: Server, host: str) -> None
 
 def test_describe_calls_it_too() -> None:
     database = items()
-    assert database.describe().tables == {"main.items": {"id": "BIGINT"}}
+    assert database.describe().tables["main.items"].columns["id"].type == "BIGINT"
 
 
 @pytest.mark.parametrize(

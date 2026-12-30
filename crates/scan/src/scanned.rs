@@ -1,5 +1,6 @@
 //! A provider of a source that only scans.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -66,6 +67,7 @@ pub struct SourceTable {
     pub verbs: Vec<String>,
     /// Whether reading a row can fail for a value it holds: then the source is told which rows the client may see.
     pub reading_can_fail: bool,
+    pub comment: Option<String>,
 }
 
 pub fn can_have_row_ids(primary_keys: &[String], columns: &Columns) -> bool {
@@ -85,6 +87,8 @@ impl SourceTable {
             verbs: self.verbs.clone(),
             reading_can_fail: self.reading_can_fail,
             refused: Vec::new(),
+            comment: self.comment.clone(),
+            column_comments: BTreeMap::new(),
         }
     }
 

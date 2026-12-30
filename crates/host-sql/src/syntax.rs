@@ -6,15 +6,17 @@
 //! - A sample is a `POSITIONAL JOIN`, in a nested join, of what is sampled with a table function that is a constant: its
 //!   `extension::Sample`.
 //! - A `WITH … AS MATERIALIZED` says so.
+//! - A `FILTER (…)` has its `WHERE`. After a table it is an alias, whose column is then a `WHERE` of the type it is called.
 
 use std::ops::ControlFlow;
 
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
-    self, Cte, CteAsMaterialized, Distinct, Expr, Ident, Join, JoinConstraint, JoinOperator, OrderBy, OrderByExpr,
-    OrderByKind, OrderByOptions, Query, Select, SelectItem, SetExpr, TableFactor, TableSample, TableSampleKind,
-    TableWithJoins, Value, VisitMut, VisitorMut,
+    self, Cte, CteAsMaterialized, DataType, Distinct, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
+    OrderBy, OrderByExpr, OrderByKind, OrderByOptions, Query, Select, SelectItem, SetExpr, TableAlias, TableFactor,
+    TableSample, TableSampleKind, TableWithJoins, Value, VisitMut, VisitorMut,
 };
+use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 use n6k_fusion_protocol::extension;
 use n6k_fusion_serving::error::LinkError;
@@ -94,6 +96,13 @@ fn marks(said: &[Token]) -> Result<Vec<Edit>, LinkError> {
                 Token::Comma,
             ];
             edits.push(Edit { from: from + 1, to: from + 1, put });
+        } else if is_said(rest, &["FILTER"], &[])
+            && rest.get(1) == Some(&Token::LParen)
+            && at > 0
+            && said[at - 1] == Token::RParen
+            && let Some((replaced, put)) = condition_of(&rest[2..])
+        {
+            edits.push(Edit { from: at + 2, to: at + 2 + replaced, put });
         } else if is_name {
             let is_not = is_word(rest.first(), &["NOT"]);
             let named = usize::from(is_not);
@@ -132,6 +141,39 @@ fn follows_a_table(said: &[Token]) -> bool {
         Some(Token::Word(_)) => !is_word(said.last(), &["FROM", "JOIN"]),
         Some(token) => matches!(token, Token::RParen | Token::SingleQuotedString(_)),
         None => false,
+    }
+}
+
+/// What a `FILTER (` without a WHERE is given after it, and how many tokens that replaces, if it may be an aggregate's.
+/// `rest` is what is after it.
+fn condition_of(rest: &[Token]) -> Option<(usize, Vec<Token>)> {
+    let mut depth = 0_usize;
+    let mut has_comma = false;
+    let end = rest.iter().position(|token| {
+        match token {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace if depth == 0 => return true,
+            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+            Token::Comma => has_comma |= depth == 0,
+            _ => {}
+        }
+        false
+    })?;
+    if has_comma || is_word(rest.first(), &["WHERE"]) {
+        return None;
+    }
+    let put = Token::make_keyword("WHERE");
+    match &rest[..end] {
+        [Token::SingleQuotedString(_)] => None,
+        // As the column of an alias, it would be read as a type.
+        [Token::Word(word)]
+            if word.quote_style.is_none()
+                && word.keyword != Keyword::NoKeyword
+                && !is_word(rest.first(), &["TRUE", "FALSE", "NULL"]) =>
+        {
+            Some((1, vec![put, Token::make_word(&word.value.to_lowercase(), Some('"'))]))
+        }
+        _ => Some((0, vec![put])),
     }
 }
 
@@ -275,6 +317,43 @@ fn told(sample: Option<TableSampleKind>) -> Result<Option<Expr>, LinkError> {
     }
 }
 
+fn alias_of(factor: &mut TableFactor) -> Option<&mut TableAlias> {
+    match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => alias.as_mut(),
+        TableFactor::UnpivotExpr { .. } => None,
+    }
+}
+
+/// Gives the column of an alias called `filter` the name that `mark` has put a WHERE before.
+fn unfiltered(alias: &mut TableAlias) -> Result<(), LinkError> {
+    let is = |of: &Ident, name: &str| of.quote_style.is_none() && of.value.eq_ignore_ascii_case(name);
+    let [column] = &mut alias.columns[..] else { return Ok(()) };
+    if !is(&alias.name, "FILTER") || !is(&column.name, "WHERE") {
+        return Ok(());
+    }
+    let named = match column.data_type.take() {
+        Some(DataType::Custom(ObjectName(parts), modifiers)) if modifiers.is_empty() => match &parts[..] {
+            [part] => part.as_ident().cloned(),
+            _ => None,
+        },
+        _ => None,
+    };
+    column.name = named.ok_or_else(|| LinkError::invalid_input("the alias filter names a column by no name"))?;
+    Ok(())
+}
+
 impl Settler {
     fn select(select: &mut Select) -> Result<(), LinkError> {
         let is_sampled = |factor: &TableFactor| match factor {
@@ -369,6 +448,9 @@ impl VisitorMut for Settler {
     }
 
     fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<LinkError> {
+        if let Some(Err(error)) = alias_of(factor).map(unfiltered) {
+            return ControlFlow::Break(error);
+        }
         let (TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. }) = factor else {
             return ControlFlow::Continue(());
         };

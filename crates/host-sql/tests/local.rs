@@ -367,6 +367,23 @@ fn joins_and_samples_are_as_on_the_wire() {
 }
 
 #[test]
+fn a_filter_needs_no_where() {
+    run(async {
+        let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);
+        let local = local(&served);
+        for (sql, expected) in [
+            ("SELECT count(*) FILTER (id > 1) FROM items", "2"),
+            ("SELECT count(*) FILTER (WHERE id > 1) FROM items", "2"),
+            ("SELECT count(*) FILTER ((id > 1)) FROM items", "2"),
+            ("SELECT sum(id) FILTER (id > 1) - count(*) filter (id = 1) FROM items", "4"),
+            ("SELECT filter.a FROM (SELECT 1) filter (a)", "1"),
+        ] {
+            assert_eq!(one(&local, sql).await, expected, "{sql}");
+        }
+    });
+}
+
+#[test]
 fn query_takes_one_statement() {
     run(async {
         let served = serving([("db", open(&Arc::new(Memory::new(&three()))))]);

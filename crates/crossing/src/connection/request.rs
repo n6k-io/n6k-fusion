@@ -12,6 +12,10 @@ use crate::extension::{Relation, Slice};
 use crate::rpc::{err_frame as err, response};
 use n6k_fusion_serving::served::schemas_of;
 
+fn comment_of(comment: Option<&String>) -> Value {
+    comment.map_or(Value::Nil, |comment| comment.as_str().into())
+}
+
 /// A `duckdb_functions()` row (`TABLES_LIST` `functions`).
 fn function_row(rpc: &RpcSignature) -> Value {
     map(vec![
@@ -19,7 +23,7 @@ fn function_row(rpc: &RpcSignature) -> Value {
         ("name", rpc.name.as_str().into()),
         ("type", "table".into()),
         ("description", Value::Nil),
-        ("comment", Value::Nil),
+        ("comment", comment_of(rpc.comment.as_ref())),
         ("parameters", strings(&rpc.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())),
         ("parameter_types", strings(&rpc.params.iter().map(|p| p.type_name.as_str()).collect::<Vec<_>>())),
         ("return_type", Value::Nil),
@@ -45,7 +49,7 @@ fn table_function_row(rpc: &RpcSignature) -> Value {
         ("schema", rpc.schema.as_str().into()),
         ("name", rpc.name.as_str().into()),
         ("type", "table".into()),
-        ("comment", Value::Nil),
+        ("comment", comment_of(rpc.comment.as_ref())),
         ("description", Value::Nil),
         ("examples", Value::Array(Vec::new())),
         (
@@ -329,6 +333,9 @@ impl Connection {
                     .into_iter()
                     .filter(|table| only.is_none_or(|o| o == table.schema))
                     .map(|table| {
+                        let column_comments = table.column_comments.iter();
+                        let column_comments =
+                            column_comments.map(|(name, of)| (name.as_str().into(), of.as_str().into()));
                         map(vec![
                             ("schema", table.schema.as_str().into()),
                             ("name", table.name.as_str().into()),
@@ -338,8 +345,8 @@ impl Connection {
                             ("row_ids", table.row_ids.into()),
                             ("reading_can_fail", table.reading_can_fail.into()),
                             ("unique_keys", Value::Array(table.unique_keys.iter().map(|k| strings(k)).collect())),
-                            ("comment", Value::Nil),
-                            ("column_comments", Value::Map(Vec::new())),
+                            ("comment", comment_of(table.comment.as_ref())),
+                            ("column_comments", Value::Map(column_comments.collect())),
                         ])
                     })
                     .collect();

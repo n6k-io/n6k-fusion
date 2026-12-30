@@ -174,6 +174,10 @@ async fn asked(socket: &Socket, ns: i64, op: i64, fields: Vec<(&str, Value)>) ->
     socket.request(ns, op, fields).await.map(|(headers, _)| headers)
 }
 
+fn comment_of(row: &Header) -> Option<String> {
+    row.str("comment").filter(|comment| !comment.is_empty()).map(str::to_owned)
+}
+
 async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error> {
     let answers = asked(socket, opened.ns, OP_TABLES_LIST, vec![("table_functions", true.into())]).await?;
     let lists: Vec<_> = answers.iter().filter_map(|header| header.get("tables")?.as_array()).collect();
@@ -205,6 +209,9 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error
             }
         };
         let verbs = row.strings("verbs");
+        let comments = row.get("column_comments").and_then(Value::as_map).into_iter().flatten();
+        let comments = comments.filter_map(|(column, comment)| Some((column.as_str()?, comment.as_str()?)));
+        let comments = comments.filter(|(_, comment)| !comment.is_empty());
         let unique = row.get("unique_keys").and_then(|keys| keys.as_array()).into_iter().flatten();
         let names = |key: &Value| key.as_array()?.iter().map(|c| c.as_str().map(str::to_owned)).collect();
         let unique = unique.map(names).collect::<Option<Vec<Vec<String>>>>();
@@ -219,6 +226,8 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error
             // A remote that does not say, such as DuckDB's, reads what it holds.
             reading_can_fail: row.bool("reading_can_fail").unwrap_or(false),
             refused: Vec::new(),
+            comment: comment_of(&row),
+            column_comments: comments.map(|(column, comment)| (column.to_owned(), comment.to_owned())).collect(),
             verbs: VERBS.into_iter().filter(|verb| verbs.iter().any(|v| v == verb)).map(str::to_owned).collect(),
         });
         columns.insert((schema, name), served);
@@ -231,7 +240,7 @@ async fn fetch_listing(socket: &Socket, opened: &Opened) -> Result<Listed, Error
         let name = row.str("name").ok_or_else(|| RemoteError::unexpected("a function without a name"))?.to_owned();
         let schema = row.str("schema").unwrap_or("main").to_owned();
         match rpc::params(&row) {
-            Ok(params) => rpcs.push(RpcSignature { schema, name, params }),
+            Ok(params) => rpcs.push(RpcSignature { schema, name, params, comment: comment_of(&row) }),
             Err(why) => {
                 let told = "its parameters are not supported".to_owned();
                 unservable.push(Unservable { schema, name, is_rpc: true, why, told });
