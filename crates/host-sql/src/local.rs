@@ -13,7 +13,8 @@ use futures::{FutureExt, TryStreamExt};
 use log::warn;
 use n6k_fusion_common::context::{self, Context, Scope};
 use n6k_fusion_common::memory::{ClientMemory, RowReservation};
-use n6k_fusion_core::Core;
+use n6k_fusion_common::wire::plan::Work;
+use n6k_fusion_core::{Core, Lent};
 use n6k_fusion_protocol::provider::Written;
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome};
@@ -21,6 +22,7 @@ use n6k_fusion_serving::idle::{ClientTransaction, IdleWatcher};
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, SqlDialect, called, names_of};
+use n6k_fusion_serving::work::{change, prepare};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
@@ -212,7 +214,8 @@ impl Local {
         let mut logged = Logged { entry, facts: Arc::clone(&facts), transaction: Arc::clone(&transaction) };
         let mut stopped = Stopped(Some(Arc::clone(&transaction)));
         let work = async {
-            let planned = self.prepare(statement, writes, dialect, &transaction).await.map_err(|e| (e, false))?;
+            let planned =
+                self.prepare(statement, writes, dialect, &transaction, &facts).await.map_err(|e| (e, false))?;
             self.perform(planned, &transaction, &facts).await.map_err(|e| (e, true))
         };
         let ran = AssertUnwindSafe(context::scope(self.scope(), work)).catch_unwind().await.unwrap_or_else(|panic| {
@@ -245,7 +248,8 @@ impl Local {
         writes: Option<bool>,
         dialect: SqlDialect,
         transaction: &ClientTransaction,
-    ) -> Result<(Planned, Vec<String>), LinkError> {
+        facts: &Facts,
+    ) -> Result<Planned, LinkError> {
         transaction.open.ensure_not_rolled_back()?;
         let (open, gone) = self.served.bound(&self.context);
         let names: Vec<&String> = open.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)).collect();
@@ -254,25 +258,29 @@ impl Local {
             _ => None,
         };
         self.core.serve(open);
-        let (planned, named) =
-            dialect::plan(statement, dialect, Tables::new(&self.core, &gone, default.as_deref())).await?;
-        match (&planned, writes) {
-            (Planned::Read(..), Some(true)) => Err(LinkError::invalid_input("this writes nothing: run it with query")),
-            (Planned::Write(_), Some(false)) => Err(LinkError::invalid_input("this writes: run it with execute")),
-            _ => Ok((planned, named)),
+        let mut planned = dialect::plan(statement, dialect, Tables::new(&self.core, &gone, default.as_deref())).await?;
+        match (&planned.work, writes) {
+            (Work::Read(_), Some(true)) => {
+                return Err(LinkError::invalid_input("this writes nothing: run it with query"));
+            }
+            (Work::Write(_), Some(false)) => {
+                return Err(LinkError::invalid_input("this writes: run it with execute"));
+            }
+            _ => {}
         }
+        let lent: Vec<&Lent> = planned.lent.iter().collect();
+        prepare([&mut planned.work], &lent, &self.core, default.as_deref(), &gone, facts)?;
+        Ok(planned)
     }
 
     async fn perform(
         &self,
-        (planned, named): (Planned, Vec<String>),
+        Planned { work, lent: _lent }: Planned,
         transaction: &ClientTransaction,
         facts: &Facts,
     ) -> Result<Ran, LinkError> {
-        let _ = facts.tables.set(named);
-        match planned {
-            Planned::Read(plan, _lent) => {
-                let _ = facts.verb.set("select");
+        match work {
+            Work::Read(plan) => {
                 let names = names_of(&plan);
                 let read = transaction.open.read(&self.core, *plan).await?;
                 let (mut batches, mut kept) = (Vec::new(), RowReservation::default());
@@ -291,10 +299,10 @@ impl Local {
                 facts.sent.fetch_add(rows.count() as u64, Ordering::SeqCst);
                 Ok(Ran::Rows(rows))
             }
-            Planned::Write(change) => {
-                let verb = change.write.verb();
-                let _ = facts.verb.set(verb);
-                let count = match transaction.open.write(&self.core, *change).await? {
+            Work::Write(written) => {
+                let verb = written.write.verb();
+                let change = change(*written, None, false, false)?;
+                let count = match transaction.open.write(&self.core, change).await? {
                     Written::Count(count) => count,
                     Written::Rows(_) => return Err(LinkError::invalid_input("a write gave rows it was not asked for")),
                 };

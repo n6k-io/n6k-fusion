@@ -4,18 +4,20 @@ use std::sync::Arc;
 
 use arrow::util::display::array_value_to_string;
 use futures::TryStreamExt;
+use n6k_fusion_common::wire::plan::Work;
 use n6k_fusion_core::Core;
 use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::provider::{Provider as _, Written};
-use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect};
+use n6k_fusion_serving::sql::{Sql, SqlDialect};
+use n6k_fusion_serving::work::change;
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{everything, row};
 use n6k_fusion_testing::run;
 
 use crate::upstream::InPostgres;
 
-async fn planned(core: &Core, sql: &str) -> Planned {
-    Planner.plan(sql, SqlDialect::DuckDb, core, &[], Some("pg")).await.map_err(|e| e.message).unwrap().0
+async fn planned(core: &Core, sql: &str) -> Work {
+    Planner.plan(sql, SqlDialect::DuckDb, core, &[], Some("pg")).await.map_err(|e| e.message).unwrap().work
 }
 
 #[test]
@@ -27,7 +29,7 @@ fn positional_joins_pair_rows_by_their_order() {
         let core = Core::new(vec![("pg".to_owned(), Provider::provider(&made))]);
         let sql = "SELECT * FROM (SELECT id FROM items ORDER BY price) a
                    POSITIONAL JOIN (SELECT name FROM items ORDER BY id LIMIT 2) b";
-        let Planned::Read(plan, _) = planned(&core, sql).await else { panic!("a read") };
+        let Work::Read(plan) = planned(&core, sql).await else { panic!("a read") };
         let mut transaction = core.begin(true).await.unwrap();
         let batches: Vec<_> = transaction.read(*plan).await.unwrap().batches.try_collect().await.unwrap();
         let text = |column, i| array_value_to_string(column, i).unwrap();
@@ -47,11 +49,12 @@ fn a_row_of_defaults_has_those_of_the_table() {
         made.admin.batch_execute(defaults).await.unwrap();
         assert_eq!(made.served.set_grants(everything()).await.unwrap(), []);
         let core = Core::new(vec![("pg".to_owned(), Arc::clone(&made.served) as _)]);
-        let Planned::Write(change) = planned(&core, "INSERT INTO items DEFAULT VALUES").await else {
-            panic!("a write")
-        };
+        let Work::Write(written) = planned(&core, "INSERT INTO items DEFAULT VALUES").await else { panic!("a write") };
         let mut transaction = core.begin(false).await.unwrap();
-        assert!(matches!(transaction.write(*change).await.unwrap(), Written::Count(1)));
+        assert!(matches!(
+            transaction.write(change(*written, None, false, false).map_err(|e| e.message).unwrap()).await.unwrap(),
+            Written::Count(1)
+        ));
         transaction.commit().await.unwrap();
         assert_eq!(made.stored().await, [(7, Some("new".to_owned()), None, None)]);
     });

@@ -10,6 +10,6 @@ use crate::tables::Tables;
 
 pub const RULES: Rules = Rules { parser: Dialect::Generic, nulls_last: false, unserved: |_| None };
 
-pub async fn plan(mut statement: Statement, over: Tables<'_>) -> Result<(Planned, Vec<String>), LinkError> {
+pub async fn plan(mut statement: Statement, over: Tables<'_>) -> Result<Planned, LinkError> {
     find(&mut statement, over, &RULES)?.plan(statement).await
 }

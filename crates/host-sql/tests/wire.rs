@@ -12,7 +12,7 @@ use futures::TryStreamExt;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_common::wire;
-use n6k_fusion_common::wire::plan::{Slice, Work, Written};
+use n6k_fusion_common::wire::plan::{Slice, Work};
 use n6k_fusion_core::Core;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_host_sql::Planner;
@@ -143,7 +143,8 @@ fn nothing_else_runs_on_no_session() {
 /// The functions and the relations of crossing's own that the plan of `sql` names.
 async fn said(sql: &str) -> (Vec<String>, Vec<String>) {
     let core = Core::new(vec![("db".to_owned(), holding(&three()))]);
-    let Ok((Planned::Read(mut plan, _), _)) = Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("db")).await
+    let Ok(Planned { work: Work::Read(mut plan), .. }) =
+        Planner.plan(sql, SqlDialect::DuckDb, &core, &[], Some("db")).await
     else {
         panic!("{sql}")
     };
@@ -178,17 +179,10 @@ fn plans_say_things_as_the_protocol_does() {
 
 /// The work of `sql`, said as a client says it and read again.
 async fn sent_and_read(core: &Core, sql: &str) -> Result<Work, String> {
-    let planned = Planner.plan(sql, SqlDialect::DuckDb, core, &[], Some("db")).await.map_err(|e| e.message)?.0;
-    let (work, declared) = match planned {
-        Planned::Read(plan, _) => {
-            let declared = plan.extensions.clone();
-            (Work::Read(plan), declared)
-        }
-        Planned::Write(change) => {
-            let declared = change.declared.clone();
-            let written = Written { write: change.write, declared: change.declared, source: None };
-            (Work::Write(Box::new(written)), declared)
-        }
+    let work = Planner.plan(sql, SqlDialect::DuckDb, core, &[], Some("db")).await.map_err(|e| e.message)?.work;
+    let declared = match &work {
+        Work::Read(plan) => plan.extensions.clone(),
+        Work::Write(written) => written.declared.clone(),
     };
     let said = wire::plan::said(vec![Slice { id: 0, work }], declared).map_err(|e| e.message)?.to_string();
     let mut slices = wire::plan::parse(&said).map_err(|e| format!("{}: {said}", e.message))?;
@@ -207,7 +201,7 @@ fn numbers_json_has_none_for_are_sent() {
                 format!("SELECT id FROM items, (VALUES ({number})) v(x) WHERE price >= x"),
             ] {
                 let core = Core::new(vec![("db".to_owned(), holding(&rows))]);
-                let Ok((Planned::Read(plan, _), _)) =
+                let Ok(Planned { work: Work::Read(plan), .. }) =
                     Planner.plan(&sql, SqlDialect::DuckDb, &core, &[], Some("db")).await
                 else {
                     wrong.push(format!("{sql}: not planned"));
@@ -240,7 +234,7 @@ fn numbers_json_has_none_for_are_sent() {
             match sent_and_read(&core, &sql).await {
                 Ok(Work::Write(written)) => {
                     let own = Planner.plan(&sql, SqlDialect::DuckDb, &core, &[], Some("db")).await;
-                    let Ok((Planned::Write(own), _)) = own else { panic!("a read") };
+                    let Ok(Planned { work: Work::Write(own), .. }) = own else { panic!("a read") };
                     if own.write.values != written.write.values {
                         wrong.push(format!("{sql}: {:?} is sent as {:?}", own.write.values, written.write.values));
                     }

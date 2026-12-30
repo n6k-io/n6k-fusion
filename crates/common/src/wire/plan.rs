@@ -281,15 +281,19 @@ fn slice(plan: &Plan, relation: PlanRel) -> Result<Slice, Error> {
     Ok(Slice { id, work: Work::Write(Box::new(written)) })
 }
 
-/// What `work`, of a link to `catalog`, reads and writes with every table named in full, each column a client has another
+/// What `work` reads and writes with every table named in full, of `catalog` where it does not say, each column a client has another
 /// name for the type of as its table has it, and `ROW_ID` named where it is read. `tables` are those the client may
 /// name. Gives the tables it reads.
-pub fn in_full(work: &mut Work, catalog: &str, tables: &[Table]) -> Result<Vec<Vec<String>>, Error> {
+pub fn in_full(work: &mut Work, catalog: Option<&str>, tables: &[Table]) -> Result<Vec<Vec<String>>, Error> {
     let mut found = Vec::new();
+    let mut of_none = None;
     let table = |read: &mut ReadRel| {
         let names = plan::names(read);
         if names.len() == 2 {
-            names.insert(0, catalog.to_owned());
+            match catalog {
+                Some(catalog) => names.insert(0, catalog.to_owned()),
+                None => of_none = Some(names.join(".")),
+            }
         }
         found.push(names.clone());
         let table = tables.iter().find(|table| {
@@ -309,13 +313,24 @@ pub fn in_full(work: &mut Work, catalog: &str, tables: &[Table]) -> Result<Vec<V
     match work {
         Work::Read(plan) => drop(plan::walk(plan, table)?),
         Work::Write(written) => {
-            written.write.catalog.get_or_insert_with(|| catalog.to_owned());
+            if written.write.catalog.is_none() {
+                let write = &written.write;
+                let catalog = catalog.ok_or_else(|| no_catalog(&format!("{}.{}", write.schema, write.table)))?;
+                written.write.catalog = Some(catalog.to_owned());
+            }
             if let Some(From::Relation(source)) = &mut written.source {
                 plan::walk_relation(source, &written.declared, table)?;
             }
         }
     }
-    Ok(found)
+    match of_none {
+        Some(name) => Err(no_catalog(&name)),
+        None => Ok(found),
+    }
+}
+
+fn no_catalog(table: &str) -> Error {
+    Error::invalid(format!("the plan does not say which database {table} is of"))
 }
 
 /// Adds it to the columns of `read`, which a client leaves out, if that projects the place after the last of them.
@@ -606,7 +621,7 @@ mod tests {
         };
         for (place, row_ids, named) in [(0, true, false), (1, true, true), (1, false, false)] {
             let mut slices = parse(&read(place).to_string()).unwrap();
-            assert_eq!(in_full(&mut slices[0].work, "d", &[table(row_ids)]).unwrap(), [["d", "main", "t"]]);
+            assert_eq!(in_full(&mut slices[0].work, Some("d"), &[table(row_ids)]).unwrap(), [["d", "main", "t"]]);
             let Work::Read(plan) = &slices[0].work else { panic!("a write") };
             assert_eq!(serde_json::to_string(plan).unwrap().contains(ROW_ID), named, "{place}");
             assert!(!said(slices, Vec::new()).unwrap().to_string().contains(ROW_ID), "{place}");
@@ -639,7 +654,7 @@ mod tests {
             column_comments: std::collections::BTreeMap::new(),
         };
         let mut slices = parse(&plan.to_string()).unwrap();
-        in_full(&mut slices[0].work, "d", &[table]).unwrap();
+        in_full(&mut slices[0].work, Some("d"), &[table]).unwrap();
         let Work::Read(plan) = &slices[0].work else { panic!("a write") };
         let mut read = None;
         plan::walk(&mut plan.as_ref().clone(), |of| read = of.base_schema.clone()).unwrap();

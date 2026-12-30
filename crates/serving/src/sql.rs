@@ -5,16 +5,16 @@ use std::sync::Arc;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use async_trait::async_trait;
+use n6k_fusion_common::wire::plan::Work;
 use n6k_fusion_core::{Core, Lent};
-use n6k_fusion_protocol::provider::Change;
 use n6k_fusion_protocol::substrait::proto::{Plan, plan_rel};
 
 use crate::error::LinkError;
 
-pub enum Planned {
-    /// Of these rows too, if any: they are to live until it is read.
-    Read(Box<Plan>, Vec<Lent>),
-    Write(Box<Change>),
+pub struct Planned {
+    pub work: Work,
+    /// Rows it reads among others, which are to live until it has.
+    pub lent: Vec<Lent>,
 }
 
 /// Whose SQL a statement is: its syntax, and what it means by it.
@@ -40,7 +40,7 @@ impl FromStr for SqlDialect {
 /// Reads SQL.
 #[async_trait]
 pub trait Sql: Send + Sync {
-    /// The one statement `sql` is, over the tables of `core`, and those it names, as `catalog.schema.name`. `gone` are the catalogs
+    /// The one statement `sql` is, over the tables of `core`. `gone` are the catalogs
     /// that cannot be used, and why, and `default` is that of a name without one, if there is one.
     async fn plan(
         &self,
@@ -49,7 +49,7 @@ pub trait Sql: Send + Sync {
         core: &Core,
         gone: &[(String, String)],
         default: Option<&str>,
-    ) -> Result<(Planned, Vec<String>), LinkError>;
+    ) -> Result<Planned, LinkError>;
 }
 
 /// What a plan's columns are called.

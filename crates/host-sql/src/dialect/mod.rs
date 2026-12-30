@@ -21,12 +21,7 @@ pub fn statements(sql: &str, dialect: SqlDialect) -> Result<Vec<Statement>, Link
     parse::statements(sql, rules.parser)
 }
 
-/// Also the tables it names, as `catalog.schema.name`.
-pub async fn plan(
-    statement: Statement,
-    dialect: SqlDialect,
-    over: Tables<'_>,
-) -> Result<(Planned, Vec<String>), LinkError> {
+pub async fn plan(statement: Statement, dialect: SqlDialect, over: Tables<'_>) -> Result<Planned, LinkError> {
     match dialect {
         SqlDialect::DuckDb => duckdb::plan(statement, over).await,
         SqlDialect::DataFusion => datafusion::plan(statement, over).await,
@@ -45,7 +40,7 @@ impl Sql for Planner {
         core: &Core,
         gone: &[(String, String)],
         default: Option<&str>,
-    ) -> Result<(Planned, Vec<String>), LinkError> {
+    ) -> Result<Planned, LinkError> {
         let mut statements = statements(sql, dialect)?;
         match (statements.pop(), statements.is_empty()) {
             (Some(statement), true) => plan(statement, dialect, Tables::new(core, gone, default)).await,

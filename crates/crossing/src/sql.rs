@@ -10,6 +10,7 @@ use arrow::record_batch::RecordBatch;
 use futures::{FutureExt, StreamExt, stream};
 use n6k_fusion_common::context::{self, Scope};
 use n6k_fusion_common::memory;
+use n6k_fusion_common::wire::plan::Work;
 use n6k_fusion_common::wire::types;
 use n6k_fusion_core::Core;
 use n6k_fusion_protocol::provider::{Provider, Rows, Transaction, Written};
@@ -20,6 +21,7 @@ use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome, PendingEvent, TransactionLog};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect, called, names_of};
+use n6k_fusion_serving::work::{change, prepare};
 
 /// The memory a statement takes once read, for each byte of its text.
 const SQL_BYTES: usize = 32;
@@ -110,22 +112,21 @@ impl Asked {
         read.try_grow(self.sql.len().saturating_mul(SQL_BYTES))?;
         let (open, gone) = self.served.bound(&self.scope.context);
         let core = Core::new(open);
-        let (planned, named) =
+        let Planned { mut work, lent } =
             self.planner.plan(&self.sql, self.dialect, &core, &gone, self.catalog.as_deref()).await?;
-        let _ = told.facts.tables.set(named);
-        match planned {
-            Planned::Read(..) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),
-            Planned::Read(plan, _lent) => {
-                let _ = told.facts.verb.set("select");
+        prepare([&mut work], &lent.iter().collect::<Vec<_>>(), &core, self.catalog.as_deref(), &gone, &told.facts)?;
+        match work {
+            Work::Read(_) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),
+            Work::Read(plan) => {
                 let mut transaction = core.begin(true).await?;
                 let sent = self.send_read(&mut *transaction, *plan, &told.facts).await;
                 transaction.rollback().await;
                 sent.map(|()| None)
             }
-            Planned::Write(change) => {
-                let _ = told.facts.verb.set(change.write.verb());
+            Work::Write(written) => {
+                let change = change(*written, None, false, false)?;
                 let mut transaction = core.begin(false).await?;
-                let written = match transaction.write(*change).await {
+                let written = match transaction.write(change).await {
                     Ok(Written::Count(count)) => Ok(count),
                     Ok(Written::Rows(_)) => Err(wrong("a write gave rows it was not asked for")),
                     Err(error) => Err(error.into()),

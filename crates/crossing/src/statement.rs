@@ -13,10 +13,10 @@ use futures::future::{try_join, try_join_all};
 use futures::{FutureExt, StreamExt};
 use n6k_fusion_common::memory::{self, Reservation, RowReservation};
 use n6k_fusion_common::types::{Column, Columns, of_substrait};
-use n6k_fusion_common::wire::plan::{self, From, Slice, Work, Written as Writes};
+use n6k_fusion_common::wire::plan::{self, From, Slice, Work};
 use n6k_fusion_common::wire::types;
 use n6k_fusion_core::{Core, Lent};
-use n6k_fusion_protocol::provider::{Change, Error, Provider, Rows, Source, Write, Written};
+use n6k_fusion_protocol::provider::{Change, Error, Provider, Rows, Write, Written};
 use n6k_fusion_protocol::substrait::proto::{self, Plan};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{Semaphore, oneshot};
@@ -30,6 +30,7 @@ use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Outcome};
 use n6k_fusion_serving::idle::{Busy, ClientTransaction};
 use n6k_fusion_serving::run::{Logged, commit};
+use n6k_fusion_serving::work::{change, prepare};
 
 /// Crossing names result columns by position.
 fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
@@ -154,43 +155,15 @@ impl Statement {
     /// The plan's slices, none of which has run, and the rows each is sent to read among others.
     fn slices(&self) -> Result<Vec<(Slice, Option<Fed>)>, LinkError> {
         let mut slices = plan::parse(&self.frame.plan)?;
-        let tables = self.core.tables();
-        let (mut read, mut writes) = (Vec::new(), Vec::new());
         let mut all = Vec::new();
         for slice in &mut slices {
             let mut lent = None;
             let seam = slice.take_seam(|seam| Ok(lent.insert(self.core.lend(columns_of(seam)?)).read()))?;
-            let mut names = plan::in_full(&mut slice.work, &self.catalog, &tables)?;
-            names.retain(|names| !lent.as_ref().is_some_and(|lent| lent.is(names)));
-            read.extend(names);
             all.push(seam.zip(lent).map(|(seam, lent)| Fed { seam, lent }));
-            if let Work::Write(written) = &slice.work {
-                let write = &written.write;
-                let catalog = write.catalog.clone().unwrap_or_default();
-                writes.push((vec![catalog, write.schema.clone(), write.table.clone()], write.verb()));
-            }
         }
-        let mut named: Vec<String> = Vec::new();
-        for names in writes.iter().map(|(names, _)| names).chain(&read) {
-            let name = names.join(".");
-            if !named.contains(&name) {
-                named.push(name);
-            }
-        }
-        let _ = self.facts.tables.set(named);
-        let mut verbs: Vec<&'static str> = writes.iter().map(|(_, verb)| *verb).collect();
-        verbs.dedup();
-        let _ = self.facts.verb.set(match verbs[..] {
-            [] => "select",
-            [verb] => verb,
-            _ => "merge",
-        });
-        let gone = |catalog: &String| self.gone.iter().find(|(name, _)| name == catalog);
-        if let Some((_, why)) =
-            writes.iter().map(|(names, _)| names).chain(&read).filter_map(|names| names.first()).find_map(gone)
-        {
-            return Err(LinkError::invalid_input(why.clone()));
-        }
+        let lent: Vec<&Lent> = all.iter().flatten().map(|fed| &fed.lent).collect();
+        let work = slices.iter_mut().map(|slice| &mut slice.work);
+        prepare(work, &lent, &self.core, Some(&self.catalog), &self.gone, &self.facts)?;
         Ok(slices.into_iter().zip(all).collect())
     }
 
@@ -255,23 +228,21 @@ impl Statement {
             }
             let (mut read, last) = (Some(read), writes.len() - 1);
             let writes = writes.into_iter().zip(writes_fed);
-            for (i, ((id, Writes { write, declared, source }), beside)) in writes.enumerate() {
+            for (i, ((id, written), beside)) in writes.enumerate() {
                 // The client may send a slice's rows only once the one before has been answered.
                 if let Some(beside) = &beside {
                     self.feed(&mut feed, id, beside).await?;
                 }
-                let (source, fed) = match source {
-                    None => (None, false),
-                    Some(From::Relation(relation)) => (Some(Source::Plan(relation)), beside.is_some()),
-                    Some(From::Seam(seam)) => {
-                        (Some(Source::Rows(sent(self.receive(&mut feed, id, &seam).await?))), true)
-                    }
+                let rows = match &written.source {
+                    Some(From::Seam(seam)) => Some(sent(self.receive(&mut feed, id, seam).await?)),
+                    _ => None,
                 };
+                let fed = beside.is_some() || rows.is_some();
                 // A statement reads tables as they were before it.
                 if let Some(read) = read.take() {
                     let _ = self.transaction.pause_work_for(read).await;
                 }
-                self.write(id, Change { write, declared, source, continues: i > 0, more: i < last }).await?;
+                self.write(id, change(written, rows, i > 0, i < last)?).await?;
                 if fed {
                     self.end_fed(id)?;
                 }
