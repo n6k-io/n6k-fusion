@@ -141,6 +141,31 @@ fn functions_that_are_not_duckdbs() {
 }
 
 #[test]
+fn names_of_any_case() {
+    run(check_named(&[
+        "SELECT id AS MyCol, NAME AS Name, cat AS CAT FROM items",
+        "SELECT ID, \"NAME\", items.Price FROM items",
+        "SELECT * FROM range(1) t(Aa)",
+        "SELECT aa, t.AA, \"aA\" FROM range(1) t(Aa)",
+        "SELECT * FROM (SELECT 1, 2) t(Aa, Bb)",
+        "SELECT mycol FROM (SELECT id AS MyCol FROM items) s WHERE MYCOL > 2",
+        "SELECT mycol FROM (SELECT id AS \"MyCol\" FROM items) s",
+        "WITH c(Aa) AS (SELECT id FROM items) SELECT * FROM c",
+        "WITH c AS (SELECT id AS Aa FROM items) SELECT max(AA) AS M FROM c",
+        "WITH c AS (SELECT id AS Aa, cat AS Bb FROM items) SELECT c.bB, count(*) AS N FROM c GROUP BY BB HAVING n > 1",
+        "SELECT id AS Aa FROM items UNION ALL SELECT 2 AS Bb",
+        "SELECT id AS Aa FROM items ORDER BY aa",
+        "SELECT *, id AS Aa FROM items",
+        "SELECT * FROM (VALUES (1)) v(Aa)",
+        "SELECT * FROM range(1) Tt",
+        "SELECT Tt FROM range(1) Tt",
+        "SELECT * FROM (SELECT 1 AS Aa, 2 AS b) a JOIN (SELECT 1 AS AA, 3 AS c) b USING (aa)",
+        "SELECT * EXCLUDE (AA) FROM (SELECT 1 AS Aa, 2 AS Bb) t",
+        "SELECT i.ID, j.Id AS Other FROM items I JOIN other.main.items J ON i.Id = J.iD",
+    ]));
+}
+
+#[test]
 fn lists() {
     const ONE: &str = "n6k-fusion serves unnest only of one";
     let gives = |sql| (sql, Its, Its);

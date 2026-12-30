@@ -317,7 +317,7 @@ fn told(sample: Option<TableSampleKind>) -> Result<Option<Expr>, LinkError> {
     }
 }
 
-fn alias_of(factor: &mut TableFactor) -> Option<&mut TableAlias> {
+pub fn alias_of(factor: &mut TableFactor) -> Option<&mut TableAlias> {
     match factor {
         TableFactor::Table { alias, .. }
         | TableFactor::Derived { alias, .. }

@@ -103,6 +103,32 @@ async def test_a_filter_over_a_window(serving: Serving, provider: Provider) -> N
         assert rows_of(rows) == [(1, 1, 1.0), (2, 1, 1.0), (3, 2, 4.0)]
 
 
+async def test_columns_of_any_case(make_server: Callable[..., Server]) -> None:
+    held = pa.table({"Id": [1, 2], "Full Name": ["ann", "bob"], "age": [30, 40]})
+    got: list[dict[str, object]] = []
+    database = PythonDatabase()
+    database.table("t", lambda: held, primary_keys=["Id"], on_update=lambda rows, _: got.extend(rows.to_pylist()))
+    database.set_grants({"main.t": ALL | {"insert": False, "delete": False}})
+    server = make_server()
+    server.add("d", database)
+    async with server.session() as s:
+        for sql, expected in [
+            (
+                'SELECT id, t.ID AS x, "full name", AGE FROM t WHERE iD = 2',
+                {"Id": 2, "x": 2, "Full Name": "bob", "age": 40},
+            ),
+            ("SELECT max(id) AS Top FROM t", {"Top": 2}),
+            ("SELECT Id AS id FROM t ORDER BY ID LIMIT 1", {"id": 1}),
+            ("SELECT * FROM (SELECT id FROM t) u WHERE ID = 1", {"Id": 1}),
+        ]:
+            assert (await s.query(sql)).to_pylist() == [expected], sql
+        assert await s.execute("UPDATE t SET AGE = 31 WHERE id = 1") == 1
+        await s.commit()
+        assert [(row["Id"], row["age"]) for row in got] == [(1, 31)]
+        with pytest.raises(ValueError, match="No field named id"):
+            await s.query("SELECT id FROM t", dialect="datafusion")
+
+
 async def test_text_is_read_however_it_is_held() -> None:
     async with Server().session() as s:
         assert (await s.query("SELECT md5('a') AS m")).to_pylist() == [{"m": "0cc175b9c0f1b6a831c399e269772661"}]
