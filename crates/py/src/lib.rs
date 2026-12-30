@@ -680,10 +680,11 @@ struct PyLocal(Arc<Local>);
 impl PyLocal {
     #[new]
     /// `session`: what its callbacks keep for it.
-    fn new(server: &PyServer, context: &Bound<'_, PyDict>, session: Py<PyDict>) -> PyResult<Self> {
+    fn new(server: &PyServer, context: &Bound<'_, PyDict>, session: Py<PyDict>, autocommit: bool) -> PyResult<Self> {
         let runtime = pyo3_async_runtimes::tokio::get_runtime().handle().clone();
         let local = Local::new(Arc::clone(&server.served), context_from_python(context)?, runtime);
-        Ok(Self(Arc::new(local.with_kept(Arc::new(Session(session))))))
+        let local = local.with_kept(Arc::new(Session(session)));
+        Ok(Self(Arc::new(if autocommit { local.with_autocommit() } else { local })))
     }
 
     /// Awaits the rows of a statement that writes nothing, as `Rows`.

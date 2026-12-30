@@ -712,3 +712,134 @@ fn functions_of_duckdbs_alone_run_nowhere_else() {
         assert!(refused.contains("there is no function year(VARCHAR)"), "{refused}");
     });
 }
+
+fn committing(served: &Arc<Served>) -> Local {
+    local(served).with_autocommit()
+}
+
+async fn ran(local: &Local, sql: &str) -> Vec<String> {
+    let script = local.run(sql, SqlDialect::DuckDb).await;
+    assert!(script.error.is_none(), "{sql}: {}", said(script.error.as_ref().unwrap()));
+    shape(&script.ran)
+}
+
+const FAILS: &str = "SELECT CAST(name AS BIGINT) FROM items";
+
+#[test]
+fn autocommit_commits_each_statement() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        assert_eq!(count(&local, "DELETE FROM items WHERE id = 1").await, 1);
+        assert_eq!(memory.stored(), three()[1..]);
+        assert_eq!(count(&local, "DELETE FROM items WHERE id = 2").await, 1);
+        assert_eq!(memory.stored(), three()[2..]);
+        local.rollback().await;
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(rows(&local, "SELECT * FROM items").await, three()[2..]);
+    });
+}
+
+#[test]
+fn autocommit_goes_on_after_an_error() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        for sql in ["SELECT * FROM nothing", FAILS] {
+            refusal(&local, sql).await;
+            assert_eq!(rows(&local, "SELECT * FROM items WHERE id = 1").await, three()[..1], "{sql}");
+            local.commit().await.map_err(|e| e.message).unwrap();
+        }
+        let script = local
+            .run(
+                &format!("DELETE FROM items WHERE id = 1; {FAILS}; DELETE FROM items WHERE id = 2"),
+                SqlDialect::DuckDb,
+            )
+            .await;
+        assert_eq!(shape(&script.ran), ["delete 1"]);
+        assert!(script.error.is_some());
+        assert_eq!(memory.stored(), three()[1..]);
+        assert_eq!(ran(&local, "SELECT * FROM items").await, ["rows 2"]);
+    });
+}
+
+#[test]
+fn autocommit_goes_on_after_a_statement_no_one_waits_for() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        drop(local.query("SELECT * FROM items", SqlDialect::DuckDb).now_or_never());
+        assert_eq!(rows(&local, "SELECT * FROM items").await, three());
+    });
+}
+
+#[test]
+fn begin_holds_until_it_is_ended() {
+    run(async {
+        for (end, left) in [("COMMIT", 1), ("ROLLBACK", 0)] {
+            let memory = Arc::new(Memory::new(&three()));
+            let served = serving([("db", open(&memory))]);
+            let local = committing(&served);
+            assert_eq!(ran(&local, "BEGIN; DELETE FROM items WHERE id = 1").await, ["begin", "delete 1"]);
+            assert_eq!(memory.stored(), three(), "{end}");
+            assert_eq!(ran(&local, end).await, [end.to_lowercase()]);
+            assert_eq!(memory.stored(), three()[left..], "{end}");
+            assert_eq!(count(&local, "DELETE FROM items WHERE id = 3").await, 1);
+            assert_eq!(memory.stored(), three()[left..2], "{end}");
+        }
+    });
+}
+
+#[test]
+fn begin_is_ended_by_a_method_too() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        ran(&local, "BEGIN; DELETE FROM items WHERE id = 1").await;
+        local.rollback().await;
+        assert_eq!(memory.stored(), three());
+        ran(&local, "BEGIN; DELETE FROM items WHERE id = 1").await;
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(memory.stored(), three()[1..]);
+        ran(&local, "BEGIN; DELETE FROM items WHERE id = 2").await;
+        drop(local);
+        assert_eq!(memory.stored(), three()[1..]);
+    });
+}
+
+#[test]
+fn an_error_within_begin_holds_until_rollback() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        let script = local.run(&format!("BEGIN; DELETE FROM items WHERE id = 1; {FAILS}"), SqlDialect::DuckDb).await;
+        assert!(script.error.is_some());
+        let refused = refusal(&local, "SELECT * FROM items").await;
+        assert!(refused.contains("rolled back"), "{refused}");
+        assert_eq!(ran(&local, "ROLLBACK; SELECT * FROM items").await, ["rollback", "rows 3"]);
+        assert_eq!(count(&local, "DELETE FROM items WHERE id = 1").await, 1);
+        assert_eq!(memory.stored(), three()[1..]);
+    });
+}
+
+#[test]
+fn one_that_fails_undoes_no_other() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        for id in 10..40 {
+            let insert = format!("INSERT INTO items VALUES ({id}, 'n', 1.0, 'x')");
+            let (written, failed) =
+                tokio::join!(local.execute(&insert, SqlDialect::DuckDb), local.query(FAILS, SqlDialect::DuckDb));
+            assert_eq!(written.map_err(|e| e.message).unwrap(), 1);
+            assert!(failed.is_err());
+            assert!(memory.stored().iter().any(|row| row.0 == id), "{id}");
+        }
+    });
+}

@@ -1,5 +1,5 @@
 //! SQL from the host, in this process, run as a client with its context would run it: one transaction at a time, until
-//! `commit` or `rollback`.
+//! `commit` or `rollback`, or a transaction for each statement.
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
@@ -47,11 +47,13 @@ struct Current {
     transaction: Arc<ClientTransaction>,
     /// The idle watcher has it.
     watched: bool,
+    /// Since BEGIN, which counts only with `autocommit`.
+    in_block: bool,
 }
 
 impl Current {
     fn fresh(runtime: &Handle) -> Self {
-        Self { transaction: Arc::new(ClientTransaction::new(runtime.clone())), watched: false }
+        Self { transaction: Arc::new(ClientTransaction::new(runtime.clone())), watched: false, in_block: false }
     }
 }
 
@@ -63,6 +65,7 @@ pub struct Local {
     watcher: IdleWatcher,
     core: Core,
     runtime: Handle,
+    autocommit: bool,
     /// Held while a statement runs: one at a time.
     current: Mutex<Current>,
 }
@@ -79,12 +82,28 @@ impl Local {
         let memory = Arc::new(ClientMemory::new(Arc::clone(&served.memory)));
         let watcher = IdleWatcher::new(served.idle_timeout, &runtime);
         let current = Mutex::new(Current::fresh(&runtime));
-        Self { served, context, kept: None, memory, watcher, core: Core::default(), runtime, current }
+        Self {
+            served,
+            context,
+            kept: None,
+            memory,
+            watcher,
+            core: Core::default(),
+            runtime,
+            autocommit: false,
+            current,
+        }
     }
 
     /// `kept` is there for the callbacks its statements run.
     pub fn with_kept(mut self, kept: Arc<dyn Any + Send + Sync>) -> Self {
         self.kept = Some(kept);
+        self
+    }
+
+    /// Outside BEGIN, each statement is a transaction of its own.
+    pub fn with_autocommit(mut self) -> Self {
+        self.autocommit = true;
         self
     }
 
@@ -114,6 +133,7 @@ impl Local {
 
     /// Each statement of `sql` in turn, as Postgres runs a simple query in a transaction block: BEGIN changes nothing,
     /// COMMIT and ROLLBACK end the transaction there, and the first error stops the rest and aborts the transaction.
+    /// With `autocommit`, BEGIN opens that block, and outside it an error undoes only its own statement.
     pub async fn run(&self, sql: &str, dialect: SqlDialect) -> Script {
         let mut script = Script { ran: Vec::new(), error: None };
         let statements = match dialect::statements(sql, dialect) {
@@ -128,7 +148,7 @@ impl Local {
             let mut ends = false;
             let ran = match control(&statement) {
                 Ok(Some(Control::Begin)) => {
-                    warn!("there is already a transaction in progress");
+                    self.begin().await;
                     Ok(Ran::Began)
                 }
                 Ok(Some(Control::Commit)) => {
@@ -157,9 +177,26 @@ impl Local {
         script
     }
 
+    async fn begin(&self) {
+        let mut current = self.current.lock().await;
+        if self.is_alone(&current) {
+            *current = Current { in_block: true, ..self.fresh() };
+        } else {
+            warn!("there is already a transaction in progress");
+        }
+    }
+
+    /// Whether the next statement is a transaction of its own.
+    fn is_alone(&self, current: &Current) -> bool {
+        self.autocommit && !current.in_block
+    }
+
     /// Rolls back, unless it already has, so that what follows fails until ROLLBACK.
     async fn abort(&self, error: &LinkError) {
         let current = self.current.lock().await;
+        if self.is_alone(&current) {
+            return;
+        }
         if current.transaction.open.ensure_not_rolled_back().is_ok() {
             current
                 .transaction
@@ -167,9 +204,19 @@ impl Local {
         }
     }
 
-    /// Once begun it ends, if its caller stops waiting too.
     pub async fn commit(&self) -> Result<(), LinkError> {
-        let transaction = std::mem::replace(&mut *self.current.lock().await, self.fresh()).transaction;
+        let transaction = {
+            let mut current = self.current.lock().await;
+            if self.is_alone(&current) {
+                return Ok(());
+            }
+            std::mem::replace(&mut *current, self.fresh()).transaction
+        };
+        self.save(transaction).await
+    }
+
+    /// Once begun it ends, if its caller stops waiting too.
+    async fn save(&self, transaction: Arc<ClientTransaction>) -> Result<(), LinkError> {
         let busy = transaction.begin_work()?;
         let committing = transaction.begin_commit();
         let ending = async move {
@@ -203,6 +250,30 @@ impl Local {
         dialect: SqlDialect,
     ) -> Result<Ran, LinkError> {
         let mut current = self.current.lock().await;
+        if !self.is_alone(&current) {
+            return self.run_in(&mut current, statement, writes, dialect).await;
+        }
+        // Its caller may have stopped waiting for the one before.
+        *current = self.fresh();
+        let ran = self.run_in(&mut current, statement, writes, dialect).await;
+        let transaction = std::mem::replace(&mut *current, self.fresh()).transaction;
+        match ran {
+            Ok(ran) => self.save(transaction).await.map(|()| ran),
+            Err(error) => {
+                transaction
+                    .roll_back_unless_committing(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
+                Err(error)
+            }
+        }
+    }
+
+    async fn run_in(
+        &self,
+        current: &mut Current,
+        statement: Statement,
+        writes: Option<bool>,
+        dialect: SqlDialect,
+    ) -> Result<Ran, LinkError> {
         let transaction = Arc::clone(&current.transaction);
         let _busy = transaction.begin_work()?;
         if !std::mem::replace(&mut current.watched, true) {

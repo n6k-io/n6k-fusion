@@ -244,6 +244,35 @@ async def test_an_error_while_running_rolls_back(serving: Serving, provider: Pro
     assert provider.stored() == ROWS
 
 
+async def test_autocommit(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session(autocommit=True) as s, server.session() as other:
+        assert await s.execute("INSERT INTO d.main.items VALUES (4, 'dee', 4.0, 'y')") == 1
+        assert rows_of(await other.query("SELECT id FROM d.main.items WHERE id = 4")) == [(4,)]
+        with pytest.raises(PermissionError):
+            await s.query("SELECT * FROM d.main.nothing")
+        assert await s.run("DELETE FROM d.main.items WHERE id = 1; DELETE FROM d.main.items WHERE id = 2") == [1, 1]
+        await s.commit()
+        await s.rollback()
+    assert provider.stored() == [(3, "cy", 3.0, "x"), (4, "dee", 4.0, "y")]
+
+
+@pytest.mark.parametrize("provider", ["postgres"], indirect=True)
+async def test_begin_with_autocommit(serving: Serving, provider: Provider) -> None:
+    server = await serving(provider.make(ROWS))
+    async with server.session(autocommit=True) as s:
+        await s.run("BEGIN; DELETE FROM d.main.items WHERE id = 1")
+        assert provider.stored() == ROWS
+        with pytest.raises(ValueError):
+            await s.execute("INSERT INTO d.main.items VALUES (2, 'again', 1.0, 'x')")
+        with pytest.raises(ValueError, match="rolled back"):
+            await s.query("SELECT * FROM d.main.items")
+        await s.run("ROLLBACK; BEGIN; DELETE FROM d.main.items WHERE id = 2; COMMIT")
+        assert provider.stored() == [ROWS[0], ROWS[2]]
+        await s.run("BEGIN; DELETE FROM d.main.items")
+    assert provider.stored() == [ROWS[0], ROWS[2]]
+
+
 async def test_what_is_refused(serving: Serving) -> None:
     server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
     async with server.session() as s:
