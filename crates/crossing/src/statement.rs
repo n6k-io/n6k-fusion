@@ -30,7 +30,7 @@ use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Outcome};
 use n6k_fusion_serving::idle::{Busy, ClientTransaction};
 use n6k_fusion_serving::run::{Logged, commit};
-use n6k_fusion_serving::work::{change, prepare};
+use n6k_fusion_serving::work::{PLAN_BYTES, change, prepare};
 
 /// Crossing names result columns by position.
 fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
@@ -44,9 +44,6 @@ fn positional(batch: &RecordBatch) -> Result<RecordBatch, LinkError> {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
         .map_err(|e| LinkError::invalid_input(e.to_string()))
 }
-
-/// The memory a plan takes once read, for each byte of its text: an empty list is two, and a value of 32 or more.
-const PLAN_BYTES: usize = 32;
 
 /// What the client has sent on a statement's streams into here.
 struct Feed {

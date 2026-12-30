@@ -75,6 +75,14 @@ class HostSession:
         ran: list[Rows | int | None] = await self._run(lambda: self._core.run(sql, dialect))
         return ran
 
+    async def run_plan(self, plan: str) -> list[Rows | int]:
+        """A Substrait plan, as the JSON a DuckDB client sends: a list of its ``Rows`` if it reads, or returns what it
+        writes, and else of how many rows it wrote. A table it names no database for is of the only one served. An error
+        is as in ``run``. ``NotImplementedError`` refuses a plan of more than one relation, and ``ValueError`` one whose
+        rows its client was to send."""
+        ran: list[Rows | int] = await self._run(lambda: self._core.run_plan(plan))
+        return ran
+
     async def commit(self) -> None:
         self._server._ensure_open()
         self._server._serve_here()

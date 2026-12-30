@@ -11,7 +11,9 @@ use n6k_fusion_scan::Scanned;
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::SqlDialect;
 use n6k_fusion_testing::memory::{self, Memory, Row, everything, row};
+use n6k_fusion_testing::plans::{all_of, captured, fixture, nullable_type};
 use n6k_fusion_testing::{run, serving};
+use serde_json::{Value as Json, json};
 use tokio::runtime::Handle;
 
 /// `memory`, under `grants`.
@@ -841,5 +843,107 @@ fn one_that_fails_undoes_no_other() {
             assert!(failed.is_err());
             assert!(memory.stored().iter().any(|row| row.0 == id), "{id}");
         }
+    });
+}
+
+async fn planned(local: &Local, plan: &Json) -> Ran {
+    local.run_plan(&plan.to_string()).await.unwrap_or_else(|e| panic!("{}", said(&e)))
+}
+
+async fn plan_refusal(local: &Local, plan: &str) -> String {
+    said(&local.run_plan(plan).await.err().unwrap_or_else(|| panic!("{plan} ran")))
+}
+
+#[test]
+fn a_clients_plans_run() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = local(&served);
+        let Ran::Rows(read) = planned(&local, &fixture("scan")).await else { panic!("a write") };
+        assert_eq!(memory::rows(&read.batches), three());
+        let ran = planned(&local, &captured("update", &[])).await;
+        assert_eq!(shape(&[ran]), ["update 1"]);
+        assert_eq!(memory.stored(), three());
+        local.rollback().await;
+        planned(&local, &captured("update", &[])).await;
+        local.commit().await.map_err(|e| e.message).unwrap();
+        assert_eq!(memory.stored()[1], row(2, "b", 3.0, "y"));
+    });
+}
+
+#[test]
+fn a_plan_may_return_what_it_writes() {
+    run(async {
+        let memory = Arc::new(Memory::new(&three()));
+        let served = serving([("db", open(&memory))]);
+        let local = committing(&served);
+        let types = ["i64", "string", "fp64", "string"].map(nullable_type);
+        let returning = [("returning", json!(["id", "name", "price", "cat"])), ("returningTypes", json!(types))];
+        let ran = planned(&local, &captured("update", &returning)).await;
+        let Ran::Rows(rows) = ran else { panic!("a count") };
+        assert_eq!(memory::rows(&rows.batches), [row(2, "b", 3.0, "y")]);
+        assert_eq!(rows.schema.field(2).name(), "price");
+        assert_eq!(memory.stored()[1], row(2, "b", 3.0, "y"));
+    });
+}
+
+#[test]
+fn a_plan_keeps_to_grants() {
+    run(async {
+        let grants = vec![GrantSpec::new("main", "items", "select", Some("cat = 'x'"))];
+        let served = serving([("db", granted(&Arc::new(Memory::new(&three())), grants))]);
+        let local = committing(&served);
+        let Ran::Rows(read) = planned(&local, &fixture("scan")).await else { panic!("a write") };
+        assert_eq!(read.count(), 2);
+        for plan in [captured("update", &[]), all_of(&["db", "main", "hidden"])] {
+            let refused = plan_refusal(&local, &plan.to_string()).await;
+            assert!(refused.starts_with("Permission"), "{refused}");
+        }
+    });
+}
+
+#[test]
+fn plans_that_cannot_run_are_refused_and_roll_back() {
+    run(async {
+        let mut two = fixture("scan");
+        let relation = two["relations"][0].clone();
+        two["relations"].as_array_mut().unwrap().push(relation);
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        for (plan, why) in [
+            (captured("insert", &[]).to_string(), "waits for rows"),
+            (two.to_string(), "one relation"),
+            ("{\"relations\": []}".to_owned(), "one relation"),
+            ("SELECT 1".to_owned(), "plan"),
+            (deep, "deeper than"),
+        ] {
+            let memory = Arc::new(Memory::new(&three()));
+            let served = serving([("db", open(&memory))]);
+            let own = local(&served);
+            count(&own, "DELETE FROM items WHERE id = 1").await;
+            let refused = plan_refusal(&own, &plan).await;
+            assert!(refused.contains(why), "{refused}");
+            assert!(refusal(&own, "SELECT * FROM items").await.contains("rolled back"), "{why}");
+            own.rollback().await;
+            assert_eq!(rows(&own, "SELECT * FROM items").await, three(), "{why}");
+
+            let each = committing(&served);
+            plan_refusal(&each, &plan).await;
+            assert_eq!(count(&each, "DELETE FROM items WHERE id = 1").await, 1, "{why}");
+        }
+    });
+}
+
+#[test]
+fn a_plan_of_many_databases_names_its_own() {
+    run(async {
+        let of = |rows: &[Row]| open(&Arc::new(Memory::new(rows)));
+        let served = serving([("a", of(&three())), ("b", of(&three()[..1]))]);
+        let local = committing(&served);
+        let refused = plan_refusal(&local, &captured("update", &[]).to_string()).await;
+        assert!(refused.contains("which database main.items is of"), "{refused}");
+        let Ran::Rows(read) = planned(&local, &all_of(&["b", "main", "items"])).await else { panic!("a write") };
+        assert_eq!(read.count(), 1);
+        assert_eq!(shape(&[planned(&local, &captured("update", &[("catalog", "a".into())])).await]), ["update 1"]);
     });
 }

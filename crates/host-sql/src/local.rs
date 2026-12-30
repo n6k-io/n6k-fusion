@@ -12,17 +12,17 @@ use datafusion::sql::parser::Statement;
 use futures::{FutureExt, TryStreamExt};
 use log::warn;
 use n6k_fusion_common::context::{self, Context, Scope};
-use n6k_fusion_common::memory::{ClientMemory, RowReservation};
+use n6k_fusion_common::memory::{self, ClientMemory, Reservation, RowReservation};
 use n6k_fusion_common::wire::plan::Work;
 use n6k_fusion_core::{Core, Lent};
-use n6k_fusion_protocol::provider::Written;
+use n6k_fusion_protocol::provider::{self, Written};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome};
 use n6k_fusion_serving::idle::{ClientTransaction, IdleWatcher};
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, SqlDialect, called, names_of};
-use n6k_fusion_serving::work::{change, prepare};
+use n6k_fusion_serving::work::{PLAN_BYTES, change, prepare, whole};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
@@ -117,7 +117,7 @@ impl Local {
 
     /// The rows of a statement that writes nothing.
     pub async fn query(&self, sql: &str, dialect: SqlDialect) -> Result<Rows, LinkError> {
-        match self.statement(one(sql, dialect)?, Some(false), dialect).await? {
+        match self.statement(Asked::Sql(one(sql, dialect)?, Some(false), dialect)).await? {
             Ran::Rows(rows) => Ok(rows),
             _ => unreachable!("a read gives rows"),
         }
@@ -125,7 +125,7 @@ impl Local {
 
     /// How many rows a statement that writes wrote.
     pub async fn execute(&self, sql: &str, dialect: SqlDialect) -> Result<u64, LinkError> {
-        match self.statement(one(sql, dialect)?, Some(true), dialect).await? {
+        match self.statement(Asked::Sql(one(sql, dialect)?, Some(true), dialect)).await? {
             Ran::Written { count, .. } => Ok(count),
             _ => unreachable!("a write gives a count"),
         }
@@ -159,7 +159,7 @@ impl Local {
                     self.rollback().await;
                     Ok(Ran::RolledBack)
                 }
-                Ok(None) => self.statement(statement, None, dialect).await,
+                Ok(None) => self.statement(Asked::Sql(statement, None, dialect)).await,
                 Err(error) => Err(error),
             };
             match ran {
@@ -189,6 +189,15 @@ impl Local {
     /// Whether the next statement is a transaction of its own.
     fn is_alone(&self, current: &Current) -> bool {
         self.autocommit && !current.in_block
+    }
+
+    /// A plan as a client sends it, of one relation. An error is as in `run`.
+    pub async fn run_plan(&self, plan: &str) -> Result<Ran, LinkError> {
+        let ran = self.statement(Asked::Plan(plan)).await;
+        if let Err(error) = &ran {
+            self.abort(error).await;
+        }
+        ran
     }
 
     /// Rolls back, unless it already has, so that what follows fails until ROLLBACK.
@@ -242,20 +251,14 @@ impl Local {
         transaction.roll_back_unless_committing(Ending::rolled_back(Outcome::Ok, None));
     }
 
-    /// `writes`, if given, is what it must do.
-    async fn statement(
-        &self,
-        statement: Statement,
-        writes: Option<bool>,
-        dialect: SqlDialect,
-    ) -> Result<Ran, LinkError> {
+    async fn statement(&self, asked: Asked<'_>) -> Result<Ran, LinkError> {
         let mut current = self.current.lock().await;
         if !self.is_alone(&current) {
-            return self.run_in(&mut current, statement, writes, dialect).await;
+            return self.run_in(&mut current, asked).await;
         }
         // Its caller may have stopped waiting for the one before.
         *current = self.fresh();
-        let ran = self.run_in(&mut current, statement, writes, dialect).await;
+        let ran = self.run_in(&mut current, asked).await;
         let transaction = std::mem::replace(&mut *current, self.fresh()).transaction;
         match ran {
             Ok(ran) => self.save(transaction).await.map(|()| ran),
@@ -267,13 +270,7 @@ impl Local {
         }
     }
 
-    async fn run_in(
-        &self,
-        current: &mut Current,
-        statement: Statement,
-        writes: Option<bool>,
-        dialect: SqlDialect,
-    ) -> Result<Ran, LinkError> {
+    async fn run_in(&self, current: &mut Current, asked: Asked<'_>) -> Result<Ran, LinkError> {
         let transaction = Arc::clone(&current.transaction);
         let _busy = transaction.begin_work()?;
         if !std::mem::replace(&mut current.watched, true) {
@@ -285,8 +282,8 @@ impl Local {
         let mut logged = Logged { entry, facts: Arc::clone(&facts), transaction: Arc::clone(&transaction) };
         let mut stopped = Stopped(Some(Arc::clone(&transaction)));
         let work = async {
-            let planned =
-                self.prepare(statement, writes, dialect, &transaction, &facts).await.map_err(|e| (e, false))?;
+            let reading = memory::reservation();
+            let planned = self.prepare(asked, &reading, &transaction, &facts).await.map_err(|e| (e, false))?;
             self.perform(planned, &transaction, &facts).await.map_err(|e| (e, true))
         };
         let ran = AssertUnwindSafe(context::scope(self.scope(), work)).catch_unwind().await.unwrap_or_else(|panic| {
@@ -315,9 +312,8 @@ impl Local {
 
     async fn prepare(
         &self,
-        statement: Statement,
-        writes: Option<bool>,
-        dialect: SqlDialect,
+        asked: Asked<'_>,
+        reading: &Reservation,
         transaction: &ClientTransaction,
         facts: &Facts,
     ) -> Result<Planned, LinkError> {
@@ -329,16 +325,25 @@ impl Local {
             _ => None,
         };
         self.core.serve(open);
-        let mut planned = dialect::plan(statement, dialect, Tables::new(&self.core, &gone, default.as_deref())).await?;
-        match (&planned.work, writes) {
-            (Work::Read(_), Some(true)) => {
-                return Err(LinkError::invalid_input("this writes nothing: run it with query"));
+        let mut planned = match asked {
+            Asked::Sql(statement, writes, dialect) => {
+                let planned =
+                    dialect::plan(statement, dialect, Tables::new(&self.core, &gone, default.as_deref())).await?;
+                match (&planned.work, writes) {
+                    (Work::Read(_), Some(true)) => {
+                        return Err(LinkError::invalid_input("this writes nothing: run it with query"));
+                    }
+                    (Work::Write(_), Some(false)) => {
+                        return Err(LinkError::invalid_input("this writes: run it with execute"));
+                    }
+                    _ => planned,
+                }
             }
-            (Work::Write(_), Some(false)) => {
-                return Err(LinkError::invalid_input("this writes: run it with execute"));
+            Asked::Plan(plan) => {
+                reading.try_grow(plan.len().saturating_mul(PLAN_BYTES))?;
+                Planned { work: whole(plan)?, lent: Vec::new() }
             }
-            _ => {}
-        }
+        };
         let lent: Vec<&Lent> = planned.lent.iter().collect();
         prepare([&mut planned.work], &lent, &self.core, default.as_deref(), &gone, facts)?;
         Ok(planned)
@@ -354,34 +359,47 @@ impl Local {
             Work::Read(plan) => {
                 let names = names_of(&plan);
                 let read = transaction.open.read(&self.core, *plan).await?;
-                let (mut batches, mut kept) = (Vec::new(), RowReservation::default());
-                let mut stream = read.batches;
-                while let Some(batch) = stream.try_next().await? {
-                    kept.add(&batch)?;
-                    batches.push(batch);
-                }
-                let schema = called(&read.schema, &names);
-                let batches = batches
-                    .into_iter()
-                    .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()));
-                let batches =
-                    batches.collect::<Result<Vec<_>, _>>().map_err(|e| LinkError::invalid_input(e.to_string()))?;
-                let rows = Rows { schema, batches, _kept: kept };
+                let rows = held(read, &names).await?;
                 facts.sent.fetch_add(rows.count() as u64, Ordering::SeqCst);
                 Ok(Ran::Rows(rows))
             }
             Work::Write(written) => {
-                let verb = written.write.verb();
+                let (verb, returning) = (written.write.verb(), written.write.returning.clone());
                 let change = change(*written, None, false, false)?;
-                let count = match transaction.open.write(&self.core, change).await? {
-                    Written::Count(count) => count,
-                    Written::Rows(_) => return Err(LinkError::invalid_input("a write gave rows it was not asked for")),
-                };
-                facts.written.fetch_add(count, Ordering::SeqCst);
-                Ok(Ran::Written { verb, count })
+                match transaction.open.write(&self.core, change).await? {
+                    Written::Count(count) => {
+                        facts.written.fetch_add(count, Ordering::SeqCst);
+                        Ok(Ran::Written { verb, count })
+                    }
+                    Written::Rows(rows) => {
+                        let rows = held(rows, &returning).await?;
+                        facts.written.fetch_add(rows.count() as u64, Ordering::SeqCst);
+                        Ok(Ran::Rows(rows))
+                    }
+                }
             }
         }
     }
+}
+
+enum Asked<'a> {
+    /// What it must do, if that is given: whether it writes.
+    Sql(Statement, Option<bool>, SqlDialect),
+    Plan(&'a str),
+}
+
+/// All of `read`, its columns called `names`.
+async fn held(read: provider::Rows, names: &[String]) -> Result<Rows, LinkError> {
+    let (mut batches, mut kept) = (Vec::new(), RowReservation::default());
+    let mut stream = read.batches;
+    while let Some(batch) = stream.try_next().await? {
+        kept.add(&batch)?;
+        batches.push(batch);
+    }
+    let schema = called(&read.schema, names);
+    let batches = batches.into_iter().map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()));
+    let batches = batches.collect::<Result<Vec<_>, _>>().map_err(|e| LinkError::invalid_input(e.to_string()))?;
+    Ok(Rows { schema, batches, _kept: kept })
 }
 
 /// Rolls back the transaction of a statement whose caller stopped waiting for it.

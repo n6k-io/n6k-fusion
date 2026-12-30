@@ -2,6 +2,8 @@
 tested in Rust: `crates/host-sql`."""
 
 import asyncio
+import json
+import sys
 import threading
 from collections.abc import Awaitable, Callable
 from datetime import date
@@ -271,6 +273,59 @@ async def test_begin_with_autocommit(serving: Serving, provider: Provider) -> No
         assert provider.stored() == [ROWS[0], ROWS[2]]
         await s.run("BEGIN; DELETE FROM d.main.items")
     assert provider.stored() == [ROWS[0], ROWS[2]]
+
+
+def captured(name: str) -> str:
+    """What a DuckDB client sent, of ``db.main.items``."""
+    return (Path(__file__).parent / "fixtures" / "plans" / f"{name}.json").read_text()
+
+
+async def test_a_clients_plan(make_server: Callable[..., Server], provider: Provider) -> None:
+    told = Told[Event]()
+    server = make_server(on_event=told)
+    database = provider.make(ROWS)
+    database.set_grants({"main.items": ALL})
+    server.add("db", database)
+    await server.wait_until_open()
+    async with server.session() as s:
+        [rows] = await s.run_plan(captured("scan"))
+        assert isinstance(rows, n6k_fusion.Rows) and sorted(rows_of(rows)) == ROWS
+        assert await s.run_plan(captured("update")) == [1]
+        await s.commit()
+        assert provider.stored() == [ROWS[0], (2, "bob", 3.0, "y"), ROWS[2]]
+        with pytest.raises(ValueError, match="waits for rows"):
+            await s.run_plan(captured("insert"))
+        with pytest.raises(ValueError, match="rolled back"):
+            await s.query("SELECT 1")
+    for verb, rows_told in (("select", 3), ("update", 1)):
+        event = await asyncio.to_thread(told.next, kind="statement", verb=verb)
+        assert (event.tables, event.rows) == (["db.main.items"], rows_told)
+
+
+async def test_a_plan_as_deep_as_may_be(serving: Serving) -> None:
+    server = await serving(python_database("main.items", pa.table({"id": [1]})), READ)
+    number = {"i64": {"nullability": "NULLABILITY_NULLABLE"}}
+    for deep, error in ((900, None), (1100, "deeper than 1000")):
+        value: dict[str, Any] = {"literal": {"i64": "1"}}
+        for _ in range(deep):
+            value = {"cast": {"type": number, "input": value}}
+        schema = {"names": ["n"], "struct": {"types": [number], "nullability": "NULLABILITY_REQUIRED"}}
+        read = {"read": {"baseSchema": schema, "virtualTable": {"expressions": [{"fields": [value]}]}}}
+        sliced = {"detail": {"@type": "type.googleapis.com/crossing.Slice", "id": 0}, "input": read}
+        root = {"names": ["n"], "input": {"extensionSingle": sliced}}
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(20_000)
+        try:
+            plan = json.dumps({"relations": [{"root": root}]})
+        finally:
+            sys.setrecursionlimit(limit)
+        async with server.session() as s:
+            if error is None:
+                [rows] = await s.run_plan(plan)
+                assert isinstance(rows, n6k_fusion.Rows) and rows_of(rows) == [(1,)]
+            else:
+                with pytest.raises(ValueError, match=error):
+                    await s.run_plan(plan)
 
 
 async def test_what_is_refused(serving: Serving) -> None:
