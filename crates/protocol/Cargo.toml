@@ -12,6 +12,6 @@ futures-core = "0.3"
 pbjson-types = "0.8"
 rmpv.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "unbounded_depth"] }
 substrait = { version = "0.63", features = ["serde"] }
 thiserror.workspace = true

@@ -532,6 +532,18 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Invalid);
     }
 
+    #[test]
+    fn a_long_decimal_keeps_its_digits() {
+        let long = "2.3636507977497114";
+        for (name, times) in [("project_filter", 2), ("update", 1)] {
+            let text =
+                fixture(name).replace(r#"{"literal":{"i32":2}}"#, &format!(r#"{{"literal":{{"fp64":{long}}}}}"#));
+            assert_eq!(text.matches(long).count(), times, "{name}");
+            let once = said(parse(&text).unwrap(), Vec::new()).unwrap().to_string();
+            assert_eq!(once.matches(long).count(), times, "{name}: {once}");
+        }
+    }
+
     /// Of each captured plan.
     #[test]
     fn what_is_said_is_read_as_it_was() {

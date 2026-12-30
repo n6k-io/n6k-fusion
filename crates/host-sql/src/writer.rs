@@ -10,11 +10,12 @@ use datafusion::execution::SessionState;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{MaterializedCtePlan, Sort};
 use datafusion::logical_expr::{
-    Distinct, DistinctOn, Expr, Extension, LogicalPlan, Projection, SortExpr, Values, WindowFunctionDefinition, when,
+    Distinct, DistinctOn, Expr, Extension, LogicalPlan, Projection, SortExpr, Values, WindowFunctionDefinition, cast,
+    lit, when,
 };
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::producer::{
-    DefaultSubstraitProducer, SubstraitProducer, to_substrait_rel, to_substrait_rex,
+    DefaultSubstraitProducer, SubstraitProducer, from_literal, to_substrait_rel, to_substrait_rex,
 };
 use n6k_fusion_protocol::extension::{self, Relation};
 use n6k_fusion_protocol::pbjson_types::Any;
@@ -243,6 +244,16 @@ impl SubstraitProducer for Writer<'_> {
             Some(own) => self.own(own),
             None => not_impl_err!("n6k-fusion does not write a {}", extension.node.name()),
         }
+    }
+
+    fn handle_literal(&mut self, value: &ScalarValue) -> Result<proto::Expression> {
+        let text = match value {
+            ScalarValue::Float32(Some(number)) if !number.is_finite() => number.to_string(),
+            ScalarValue::Float64(Some(number)) if !number.is_finite() => number.to_string(),
+            _ => return from_literal(self, value),
+        };
+        // JSON has no number for it.
+        to_substrait_rex(self, &cast(lit(text), value.data_type()), &Arc::new(DFSchema::empty()))
     }
 
     fn push_outer_schema(&mut self, schema: DFSchemaRef) {

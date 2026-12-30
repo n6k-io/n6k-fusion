@@ -52,6 +52,14 @@ def serve(server: Server, server_url: str, client: duckdb.DuckDBPyConnection) ->
     return serve
 
 
+def test_long_decimals_keep_their_digits(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection) -> None:
+    hooks = serve()
+    long = "2.3636507977497114"
+    run_within(client, f"UPDATE w.main.items SET price = {long}e0 WHERE id = 2")
+    matched = run_within(client, f"SELECT id FROM w.main.items WHERE price * {long}e0 = '{long}'::DOUBLE")
+    assert (hooks.updates[0][1][0]["price"], matched) == (float(long), [(1,)])
+
+
 def test_update_one(serve: Callable[..., Hooks], client: duckdb.DuckDBPyConnection) -> None:
     hooks = serve()
     assert run_within(client, "UPDATE w.main.items SET price = price + 1 WHERE id = 2") == [(1,)]

@@ -12,6 +12,6 @@ log.workspace = true
 n6k-fusion-protocol.workspace = true
 rmpv.workspace = true
 serde = "1"
-serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "unbounded_depth"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }

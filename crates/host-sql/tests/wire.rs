@@ -8,8 +8,11 @@ use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
+use futures::TryStreamExt;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_common::wire;
+use n6k_fusion_common::wire::plan::{Slice, Work, Written};
 use n6k_fusion_core::Core;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_host_sql::Planner;
@@ -170,6 +173,83 @@ fn plans_say_things_as_the_protocol_does() {
         ] {
             assert_eq!(said(sql).await.1, expected, "{sql}");
         }
+    });
+}
+
+/// The work of `sql`, said as a client says it and read again.
+async fn sent_and_read(core: &Core, sql: &str) -> Result<Work, String> {
+    let planned = Planner.plan(sql, SqlDialect::DuckDb, core, &[], Some("db")).await.map_err(|e| e.message)?.0;
+    let (work, declared) = match planned {
+        Planned::Read(plan, _) => {
+            let declared = plan.extensions.clone();
+            (Work::Read(plan), declared)
+        }
+        Planned::Write(change) => {
+            let declared = change.declared.clone();
+            let written = Written { write: change.write, declared: change.declared, source: None };
+            (Work::Write(Box::new(written)), declared)
+        }
+    };
+    let said = wire::plan::said(vec![Slice { id: 0, work }], declared).map_err(|e| e.message)?.to_string();
+    let mut slices = wire::plan::parse(&said).map_err(|e| format!("{}: {said}", e.message))?;
+    Ok(slices.remove(0).work)
+}
+
+#[test]
+fn numbers_json_has_none_for_are_sent() {
+    run(async {
+        let rows = [row(1, "a", 1.0, "x"), row(2, "b", f64::INFINITY, "y"), row(3, "c", f64::NEG_INFINITY, "x")];
+        let mut wrong = Vec::new();
+        for number in ["'inf'::DOUBLE", "'-inf'::DOUBLE", "'nan'::DOUBLE", "1e999", "-1e999", "2.3636507977497114"] {
+            for sql in [
+                format!("SELECT id FROM items WHERE price >= {number}"),
+                format!("SELECT DISTINCT ON (price >= {number}) id FROM items ORDER BY price >= {number}, id"),
+                format!("SELECT id FROM items, (VALUES ({number})) v(x) WHERE price >= x"),
+            ] {
+                let core = Core::new(vec![("db".to_owned(), holding(&rows))]);
+                let Ok((Planned::Read(plan, _), _)) =
+                    Planner.plan(&sql, SqlDialect::DuckDb, &core, &[], Some("db")).await
+                else {
+                    wrong.push(format!("{sql}: not planned"));
+                    continue;
+                };
+                let read = async |plan| {
+                    let mut transaction = core.begin(true).await.unwrap();
+                    let batches: Vec<RecordBatch> = transaction
+                        .read(plan)
+                        .await
+                        .map_err(|e| e.message)?
+                        .batches
+                        .try_collect()
+                        .await
+                        .map_err(|e| e.message)?;
+                    Ok::<_, String>(numbers(&batches))
+                };
+                let own = read(*plan).await;
+                let sent = match sent_and_read(&core, &sql).await {
+                    Ok(Work::Read(plan)) => read(*plan).await,
+                    Ok(Work::Write(_)) => panic!("a write"),
+                    Err(e) => Err(e),
+                };
+                if own.is_err() || own != sent {
+                    wrong.push(format!("{sql}: {own:?} is sent as {sent:?}"));
+                }
+            }
+            let core = Core::new(vec![("db".to_owned(), holding(&rows))]);
+            let sql = format!("UPDATE items SET price = {number} WHERE id = 1");
+            match sent_and_read(&core, &sql).await {
+                Ok(Work::Write(written)) => {
+                    let own = Planner.plan(&sql, SqlDialect::DuckDb, &core, &[], Some("db")).await;
+                    let Ok((Planned::Write(own), _)) = own else { panic!("a read") };
+                    if own.write.values != written.write.values {
+                        wrong.push(format!("{sql}: {:?} is sent as {:?}", own.write.values, written.write.values));
+                    }
+                }
+                Ok(Work::Read(_)) => panic!("a read"),
+                Err(e) => wrong.push(format!("{sql}: {e}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }
 
