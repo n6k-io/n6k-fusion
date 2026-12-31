@@ -9,7 +9,7 @@ use n6k_fusion_protocol::provider::{Context, GrantSpec, Problems, Table, Unbound
 use sqlparser::dialect::GenericDialect;
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
-use crate::{Dialect, Param, Params, ROW, quoted};
+use crate::{Dialect, Param, Params, ROW};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Piece {
@@ -44,6 +44,11 @@ pub struct Trial {
 }
 
 impl Trial {
+    /// The `$name` each of its parameters stands for, in their order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.filter.names()
+    }
+
     /// `said` is the error of preparing `sql`, if there was one.
     pub fn end(self, said: Result<(), String>, tried: &mut Tried) {
         tried.insert(self.key, said.map(|()| self.filter));
@@ -67,7 +72,7 @@ pub fn trials<D: Dialect>(specs: &[GrantSpec], tables: &[Table]) -> (Vec<Trial>,
                 match Filter::read::<D>(text) {
                     Ok(filter) => {
                         let condition = filter.write::<D, Infallible>(&mut Params::default());
-                        let (schema, name) = (quoted(schema), quoted(name));
+                        let (schema, name) = (D::quoted(schema), D::quoted(name));
                         let sql = format!("SELECT 1 FROM {schema}.{name} AS {ROW} WHERE {condition}");
                         trials.push(Trial { key, filter, sql });
                     }
@@ -129,17 +134,22 @@ impl Filter {
     /// An error for one that would end its brackets, or its statement. Whether it is a condition is for the database to
     /// say.
     pub fn read<D: Dialect>(sql: &str) -> Result<Self, String> {
-        Self::read_with(D::words(), sql)
+        Self::read_with(D::words(), D::check_filter, sql)
     }
 
     /// As `read`, in a dialect of no database's: for people to read.
     pub fn read_generic(sql: &str) -> Result<Self, String> {
-        Self::read_with(&GenericDialect {}, sql)
+        Self::read_with(&GenericDialect {}, |_| Ok(()), sql)
     }
 
-    fn read_with(words: &dyn sqlparser::dialect::Dialect, sql: &str) -> Result<Self, String> {
+    fn read_with(
+        words: &dyn sqlparser::dialect::Dialect,
+        check: impl Fn(&[TokenWithSpan]) -> Result<(), String>,
+        sql: &str,
+    ) -> Result<Self, String> {
         let words = Tokenizer::new(words, sql).with_unescape(false).tokenize_with_location();
         let words = words.map_err(|error| error.to_string())?;
+        check(&words)?;
         let mut pieces = Vec::new();
         let (mut open, mut written) = (0usize, 0);
         let said = |token: &Token| !matches!(token, Token::Whitespace(_) | Token::EOF);

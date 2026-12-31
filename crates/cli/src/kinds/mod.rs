@@ -64,6 +64,11 @@ pub trait Connection: Any + Send + Sync {
     /// As the catalog `name`; `shared` is what `share` made for its source.
     async fn open(&self, name: &str, shared: Option<Shared>) -> Result<Opened, String>;
 
+    /// How long `open` may take.
+    fn opens(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+
     /// What every catalog of its source shares, made once for them all.
     async fn share(&self) -> Result<Option<Shared>, String> {
         Ok(None)

@@ -12,7 +12,7 @@ chrono = { version = "0.4.46", default-features = false }
 datafusion.workspace = true
 futures.workspace = true
 glob = "0.3"
-n6k-fusion-common.workspace = true
+n6k-fusion-common = { workspace = true, features = ["http"] }
 n6k-fusion-protocol.workspace = true
 n6k-fusion-scan.workspace = true
 object_store = { version = "0.14", features = ["aws"] }

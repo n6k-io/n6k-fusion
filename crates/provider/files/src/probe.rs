@@ -5,11 +5,12 @@ use datafusion::arrow::array::{BooleanArray, Scalar, StringArray};
 use datafusion::arrow::compute::kernels::comparison::like;
 use datafusion::datasource::listing::ListingTableUrl;
 use futures::TryStreamExt;
+use n6k_fusion_common::http;
 use n6k_fusion_common::probe::{self, Failed, Failure, Found};
 use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::origin::{Origins, listing_url};
-use crate::{Settings, TableSpec, guard, session};
+use crate::{Settings, TableSpec, session};
 
 /// Whether each of `paths` has a file.
 pub async fn check(settings: &Settings, paths: &[String]) -> Result<(), Failed> {
@@ -73,8 +74,7 @@ fn store_of(settings: &Settings, path: &str) -> Result<(ListingTableUrl, Arc<dyn
     if settings.block_local_files && url.scheme() == "file" {
         return Err((Failure::Blocked, format!("{path}: local files are blocked")));
     }
-    guard::check(&settings.block_networks, url.get_url())
-        .map_err(|why| (Failure::Blocked, format!("{path}: {why}")))?;
+    http::check(&settings.block_networks, url.get_url()).map_err(|why| (Failure::Blocked, format!("{path}: {why}")))?;
     let (origins, unreached) = Origins::new(settings, &[TableSpec::new("", "", path)]);
     if let Some((_, why)) = unreached.into_iter().next() {
         return Err((Failure::Other, format!("{path}: {why}")));
