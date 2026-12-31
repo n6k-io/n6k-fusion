@@ -24,7 +24,6 @@ use crate::config::perms::{Docs, split_name};
 use crate::config::{Catalog, Config};
 use crate::kinds::{self, Connection, Reached, Shared, Watch};
 
-const OPENS: Duration = Duration::from_secs(60);
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// How often an outage is looked at.
@@ -46,7 +45,8 @@ fn unheard(name: &str) -> String {
 
 async fn open(name: &str, connection: &dyn Connection, shared: Option<Shared>) -> Result<kinds::Opened, String> {
     let opening = connection.open(name, shared);
-    timeout(OPENS, opening).await.unwrap_or_else(|_| Err(format!("it did not open within {}s", OPENS.as_secs())))
+    let opens = connection.opens();
+    timeout(opens, opening).await.unwrap_or_else(|_| Err(format!("it did not open within {}s", opens.as_secs())))
 }
 
 /// Per catalog, what its grants give of what its source has, or why it cannot be opened or governed.

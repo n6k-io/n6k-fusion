@@ -11,7 +11,7 @@ use n6k_fusion_protocol::provider::{Declared, Error, ErrorKind, MERGE_ACTION, RO
 use n6k_fusion_protocol::substrait::proto::Expression;
 
 use crate::relation::Renderer;
-use crate::{Dialect, Filter, Granted, Granting, Params, ROW, Served, Table, columns, quoted};
+use crate::{Dialect, Filter, Granted, Granting, Params, ROW, Served, Table, columns};
 
 /// What a statement calls the source of a write. Its columns are named so that a grant's filter, which is over `ROW`,
 /// can mean none of them.
@@ -88,7 +88,7 @@ impl<'a, D: Dialect> Writer<'a, D> {
             input.push(column.ok_or_else(|| no_column(write, name))?.clone());
             names.push(match table.columns.iter().find(|column| column.name() == name) {
                 Some(column) if column.is_supported() => D::served_column(ROW, column),
-                Some(column) => format!("{ROW}.{}", quoted(column.name())),
+                Some(column) => format!("{ROW}.{}", D::quoted(column.name())),
                 None => D::row_id(ROW),
             });
         }
@@ -145,7 +145,7 @@ impl<'a, D: Dialect> Writer<'a, D> {
     }
 
     pub fn name(&self) -> String {
-        format!("{}.{}", quoted(&self.write.schema), quoted(&self.write.table))
+        format!("{}.{}", D::quoted(&self.write.schema), D::quoted(&self.write.table))
     }
 
     pub fn granted(&self, verb: &str) -> Granted {
@@ -209,7 +209,7 @@ impl<'a, D: Dialect> Writer<'a, D> {
         params: &mut Params<G>,
     ) -> Result<Vec<(String, String)>, Error> {
         let of = |(name, value): &(String, Expr)| {
-            Ok((quoted(name), D::assigned(&self.expr(value, params)?, self.column(name)?)))
+            Ok((D::quoted(name), D::assigned(&self.expr(value, params)?, self.column(name)?)))
         };
         set.iter().map(of).collect()
     }

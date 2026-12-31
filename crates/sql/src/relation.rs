@@ -7,7 +7,7 @@ use n6k_fusion_common::typing::{
 };
 use n6k_fusion_protocol::provider::{Error, ROW_ID};
 
-use crate::{Dialect, Granting, Params, ROW, Served, quoted, unsupported};
+use crate::{Dialect, Granting, Params, ROW, Served, unsupported};
 
 pub struct Renderer<'a, D: Dialect, G> {
     of: &'a Granting<'a, D>,
@@ -31,16 +31,23 @@ struct From {
 }
 
 /// Of no items, a `NULL` that nothing reads: not every database takes a `SELECT` of none.
-fn select(items: &[String]) -> String {
+fn select<D: Dialect>(items: &[String]) -> String {
     if items.is_empty() {
         return "SELECT NULL".to_owned();
     }
-    let items: Vec<String> = items.iter().enumerate().map(|(i, item)| format!("{item} AS \"c{i}\"")).collect();
+    let items: Vec<String> =
+        items.iter().enumerate().map(|(i, item)| format!("{item} AS {}", column::<D>(i))).collect();
     format!("SELECT {}", items.join(", "))
 }
 
-fn columns_of(name: &str, count: usize) -> Vec<String> {
-    (0..count).map(|i| format!("\"{name}\".\"c{i}\"")).collect()
+/// What a query calls its column `at`.
+fn column<D: Dialect>(at: usize) -> String {
+    D::quoted(&format!("c{at}"))
+}
+
+/// Of the query called `name`, which is quoted.
+fn columns_of<D: Dialect>(name: &str, count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("{name}.{}", column::<D>(i))).collect()
 }
 
 /// Whether what is held of `column` is its own value, which only its database reads.
@@ -63,13 +70,17 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
 
     fn name(&mut self) -> String {
         self.names += 1;
-        format!("q{}", self.names)
+        D::quoted(&format!("q{}", self.names))
+    }
+
+    fn fence(&self) -> Result<&'static str, Error> {
+        if D::FENCES { Ok(D::fence()) } else { unsupported::<D, _>("what could fail on a row that is hidden") }
     }
 
     fn from(&mut self, relation: &Relation) -> Result<From, Error> {
         let sql = self.relation(relation)?;
         let name = self.name();
-        Ok(From { sql: format!("({sql}) AS \"{name}\""), columns: columns_of(&name, relation.columns.len()) })
+        Ok(From { sql: format!("({sql}) AS {name}"), columns: columns_of::<D>(&name, relation.columns.len()) })
     }
 
     /// A `SELECT` of `c0, c1, …`. Of a column not read as it is, its own value.
@@ -80,10 +91,10 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
             Node::Project { input, exprs } => {
                 let from = self.from(input)?;
                 let items = self.exprs(exprs, &from.columns)?;
-                format!("{} FROM {}", select(&items), from.sql)
+                format!("{} FROM {}", select::<D>(&items), from.sql)
             }
             Node::Filter { input, condition } => self.filtered(input, condition, "")?,
-            Node::Granted { input, condition } => self.filtered(input, condition, D::fence())?,
+            Node::Granted { input, condition } => self.filtered(input, condition, self.fence()?)?,
             Node::Sort { input, keys } => {
                 let sql = self.sorted(input, keys)?;
                 if self.in_union { sql + D::in_order() } else { sql }
@@ -94,7 +105,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
                     Node::Sort { input, keys } => self.sorted(input, keys)?,
                     _ => {
                         let from = self.from(input)?;
-                        format!("{} FROM {}", select(&from.columns), from.sql)
+                        format!("{} FROM {}", select::<D>(&from.columns), from.sql)
                     }
                 };
                 sql + &D::limit(*count, *skip)
@@ -106,7 +117,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
                 if items.is_empty() {
                     return Ok(format!("SELECT count(*) FROM {}", from.sql));
                 }
-                let mut sql = format!("{} FROM {}", select(&items), from.sql);
+                let mut sql = format!("{} FROM {}", select::<D>(&items), from.sql);
                 if !keys.is_empty() {
                     let places: Vec<String> = (1..=keys.len()).map(|i| i.to_string()).collect();
                     sql += &format!(" GROUP BY {}", places.join(", "));
@@ -122,7 +133,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
                     for (sql, _) in from.columns.iter_mut().zip(&input.columns).filter(|(_, c)| is_raw(c)) {
                         *sql = D::null_or_empty(sql);
                     }
-                    parts.push(format!("({} FROM {})", select(&from.columns), from.sql));
+                    parts.push(format!("({} FROM {})", select::<D>(&from.columns), from.sql));
                 }
                 self.in_union = was_in_union;
                 let of = match of {
@@ -134,18 +145,18 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
             }
             Node::With { number, definition, body } => {
                 let definition = self.relation(definition)?;
-                let name = format!("\"{}\"", self.name());
+                let name = self.name();
                 self.ctes.push((*number, name.clone()));
                 let body = self.from(body);
                 self.ctes.pop();
                 let From { sql, columns } = body?;
-                format!("WITH {name} AS {}({definition}) {} FROM {sql}", D::once(), select(&columns))
+                format!("WITH {name} AS {}({definition}) {} FROM {sql}", D::once(), select::<D>(&columns))
             }
             Node::Cte(number) => {
                 let cte = self.ctes.iter().rev().find(|(of, _)| of == number).map(|(_, name)| name.clone());
                 let cte = cte.ok_or_else(|| Error::invalid("a CTE is read outside its body"))?;
                 let name = self.name();
-                format!("{} FROM {cte} AS \"{name}\"", select(&columns_of(&name, relation.columns.len())))
+                format!("{} FROM {cte} AS {name}", select::<D>(&columns_of::<D>(&name, relation.columns.len())))
             }
         })
     }
@@ -153,14 +164,14 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
     fn filtered(&mut self, input: &Relation, condition: &Expr, fence: &str) -> Result<String, Error> {
         let from = self.from(input)?;
         let condition = self.expr(condition, &from.columns)?;
-        Ok(format!("{} FROM {} WHERE {condition}{fence}", select(&from.columns), from.sql))
+        Ok(format!("{} FROM {} WHERE {condition}{fence}", select::<D>(&from.columns), from.sql))
     }
 
     fn sorted(&mut self, input: &Relation, keys: &[Key]) -> Result<String, Error> {
         let from = self.from(input)?;
         let keys = self.keys(keys, &from.columns)?;
         let order = if keys.is_empty() { String::new() } else { format!(" ORDER BY {}", keys.join(", ")) };
-        Ok(format!("{} FROM {}{order}", select(&from.columns), from.sql))
+        Ok(format!("{} FROM {}{order}", select::<D>(&from.columns), from.sql))
     }
 
     /// Of the rows the client may see.
@@ -173,14 +184,14 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
             let own = table.columns.iter().find(|own| own.name() == column);
             items.push(match own {
                 Some(own) if own.is_supported() => D::served_column(ROW, own),
-                Some(own) => format!("{ROW}.{}", quoted(own.name())),
+                Some(own) => format!("{ROW}.{}", D::quoted(own.name())),
                 None if column == ROW_ID && table.row_ids => D::row_id(ROW),
                 None => return Err(missing()),
             });
         }
-        let mut sql = format!("{} FROM {}.{} AS {ROW}", select(&items), quoted(schema), quoted(name));
+        let mut sql = format!("{} FROM {}.{} AS {ROW}", select::<D>(&items), D::quoted(schema), D::quoted(name));
         if let Some(filter) = &granted.filter {
-            let fence = if self.fence { D::fence() } else { "" };
+            let fence = if self.fence { self.fence()? } else { "" };
             sql += &format!(" WHERE {}{fence}", filter.write::<D, G>(self.params));
         }
         Ok(sql)
@@ -190,19 +201,19 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
         let nulls = || columns.iter().map(|column| D::null(&column.of)).collect::<Vec<_>>();
         if rows.is_empty() {
             let none = self.name();
-            let one = D::values(&[vec!["1".to_owned()]], &["\"n\"".to_owned()], &none);
-            return Ok(format!("{} FROM {one} WHERE FALSE", select(&nulls())));
+            let one = D::values(&[vec!["1".to_owned()]], &[D::quoted("n")], &none);
+            return Ok(format!("{} FROM {one} WHERE FALSE", select::<D>(&nulls())));
         }
         if columns.is_empty() {
             let name = self.name();
             let ones = vec![vec!["1".to_owned()]; rows.len()];
-            return Ok(format!("SELECT NULL FROM {}", D::values(&ones, &["\"n\"".to_owned()], &name)));
+            return Ok(format!("SELECT NULL FROM {}", D::values(&ones, &[D::quoted("n")], &name)));
         }
         let rows = rows.iter().map(|row| self.exprs(row, &[])).collect::<Result<Vec<_>, _>>()?;
         let name = self.name();
-        let names: Vec<String> = (0..columns.len()).map(|i| format!("\"c{i}\"")).collect();
-        let columns = columns_of(&name, columns.len());
-        Ok(format!("{} FROM {}", select(&columns), D::values(&rows, &names, &format!("\"{name}\""))))
+        let names: Vec<String> = (0..columns.len()).map(column::<D>).collect();
+        let columns = columns_of::<D>(&name, columns.len());
+        Ok(format!("{} FROM {}", select::<D>(&columns), D::values(&rows, &names, &name)))
     }
 
     fn join(&mut self, kind: Join, left: &Relation, right: &Relation, on: Option<&Expr>) -> Result<String, Error> {
@@ -230,7 +241,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
                     _ => "INNER",
                 };
                 let on = on.map_or_else(|| Ok("TRUE".to_owned()), |on| self.expr(on, &both))?;
-                return Ok(format!("{} FROM {} {how} JOIN {} ON {on}", select(&both), left.sql, right.sql));
+                return Ok(format!("{} FROM {} {how} JOIN {} ON {on}", select::<D>(&both), left.sql, right.sql));
             }
         };
         let is_kept = |at: usize| (at < width) == (side == Side::Left);
@@ -240,9 +251,9 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
         };
         let (kept, columns) = (&kept.sql, &kept.columns);
         Ok(match kind {
-            Join::Semi(_) => format!("{} FROM {kept} WHERE {meets}", select(columns)),
-            Join::Anti(_) => format!("{} FROM {kept} WHERE NOT ({meets})", select(columns)),
-            _ => format!("{} FROM {kept}", select(&[&columns[..], &[format!("({meets})")]].concat())),
+            Join::Semi(_) => format!("{} FROM {kept} WHERE {meets}", select::<D>(columns)),
+            Join::Anti(_) => format!("{} FROM {kept} WHERE NOT ({meets})", select::<D>(columns)),
+            _ => format!("{} FROM {kept}", select::<D>(&[&columns[..], &[format!("({meets})")]].concat())),
         })
     }
 
@@ -259,6 +270,9 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
         let never_null = |part: &&Expr| matches!(part.is, Is::Compare(Compare::NotDistinct | Compare::Distinct, _));
         if !matches!(kind, Join::Mark(_)) || parts.iter().all(never_null) {
             return Ok(format!("EXISTS (SELECT 1 FROM {other} WHERE {})", self.expr(on, both)?));
+        }
+        if !D::IN_SUBQUERY {
+            return unsupported::<D, _>("this IN of a subquery");
         }
         // What a database can look up, where that is all that could be NULL.
         let unsure: Vec<&&Expr> = parts.iter().filter(|part| !never_null(part)).collect();
@@ -285,21 +299,25 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
 
     /// The left rows are numbered, and how many of each number there are is counted.
     fn single(&mut self, any: bool, left: &Relation, right: &Relation, on: Option<&Expr>) -> Result<String, Error> {
+        if !D::UNORDERED_NUMBERS {
+            return unsupported::<D, _>("a join of at most one row");
+        }
         let from = self.from(left)?;
         let numbered = self.name();
-        let whole = select(&from.columns);
-        let left_sql = format!("({whole}, row_number() OVER () AS \"n\" FROM {}) AS \"{numbered}\"", from.sql);
+        let whole = select::<D>(&from.columns);
+        let (n, k) = (D::quoted("n"), D::quoted("k"));
+        let left_sql = format!("({whole}, row_number() OVER () AS {n} FROM {}) AS {numbered}", from.sql);
         let right_from = self.from(right)?;
-        let both = [columns_of(&numbered, left.columns.len()), right_from.columns].concat();
+        let both = [columns_of::<D>(&numbered, left.columns.len()), right_from.columns].concat();
         let on = on.map_or_else(|| Ok("TRUE".to_owned()), |on| self.expr(on, &both))?;
         let counts = if any { "row_number()" } else { "count(*)" };
         let met = format!(
-            "{}, {counts} OVER (PARTITION BY \"{numbered}\".\"n\") AS \"k\" FROM {left_sql} LEFT JOIN {} ON {on}",
-            select(&both),
+            "{}, {counts} OVER (PARTITION BY {numbered}.{n}) AS {k} FROM {left_sql} LEFT JOIN {} ON {on}",
+            select::<D>(&both),
             right_from.sql
         );
         let name = self.name();
-        let k = format!("\"{name}\".\"k\"");
+        let k = format!("{name}.{k}");
         let holds = match any {
             true => format!("{k} = 1"),
             false => {
@@ -308,7 +326,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
                 format!("CASE WHEN {k} > 1 THEN {fails} ELSE TRUE END")
             }
         };
-        Ok(format!("{} FROM ({met}) AS \"{name}\" WHERE {holds}", select(&columns_of(&name, both.len()))))
+        Ok(format!("{} FROM ({met}) AS {name} WHERE {holds}", select::<D>(&columns_of::<D>(&name, both.len()))))
     }
 
     fn keys(&mut self, keys: &[Key], columns: &[String]) -> Result<Vec<String>, Error> {
@@ -385,6 +403,7 @@ impl<'a, D: Dialect, G> Renderer<'a, D, G> {
             Is::Window(call) => self.window(call, &expr.of, columns)?,
             Is::Scalar(of) => format!("({})", self.within(of, columns)?),
             Is::Exists(of) => format!("(EXISTS ({}))", self.within(of, columns)?),
+            Is::Within { .. } if !D::IN_SUBQUERY => return unsupported::<D, _>("an IN of a subquery"),
             Is::Within { value, among } => {
                 let value = self.expr(value, columns)?;
                 format!("({value} IN ({}))", self.within(among, columns)?)

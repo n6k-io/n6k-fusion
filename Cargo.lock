@@ -3434,11 +3434,13 @@ dependencies = [
  "ipnet",
  "log",
  "n6k-fusion-protocol",
+ "reqwest",
  "rmpv",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]

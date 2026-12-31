@@ -4,14 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+http = ["dep:reqwest", "dep:url"]
+
 [dependencies]
 arrow.workspace = true
 base64 = "0.22"
 ipnet = "2.12"
 log.workspace = true
 n6k-fusion-protocol.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"], optional = true }
 rmpv.workspace = true
 serde = "1"
 serde_json = { version = "1.0.157", features = ["float_roundtrip", "unbounded_depth"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
+url = { version = "2", optional = true }

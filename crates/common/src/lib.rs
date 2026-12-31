@@ -4,6 +4,8 @@
 pub mod context;
 pub mod functions;
 pub mod grants;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod memory;
 pub mod net;
 pub mod outage;

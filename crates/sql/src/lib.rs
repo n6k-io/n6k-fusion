@@ -5,6 +5,8 @@
 mod grants;
 mod relation;
 pub mod signatures;
+#[cfg(test)]
+mod tests;
 pub mod write;
 
 use std::collections::HashMap;
@@ -19,6 +21,8 @@ use n6k_fusion_protocol::substrait::proto::{Plan, Rel};
 pub use grants::{Filter, Granted, Grants, Trial, Tried, ensure_bound, fit, trials};
 pub use n6k_fusion_protocol::provider::Declared;
 pub use sqlparser;
+
+use sqlparser::tokenizer::TokenWithSpan;
 
 /// What a statement calls the row of a table that it reads or writes. A grant's filter is over it.
 pub const ROW: &str = "n6k_row";
@@ -54,9 +58,22 @@ pub trait Dialect: 'static {
     const NAME: &'static str;
     /// Whether it takes a `FULL JOIN`.
     const FULL_JOIN: bool = true;
+    /// Whether `fence` can keep what reads a query from running on the rows it drops.
+    const FENCES: bool = true;
+    /// Whether `value IN (SELECT …)` may be used as a value: NULL where only a NULL keeps it from being told.
+    const IN_SUBQUERY: bool = true;
+    /// Whether it numbers rows in no order of their own.
+    const UNORDERED_NUMBERS: bool = true;
 
     /// For the words of a grant's filter.
     fn words() -> &'static dyn sqlparser::dialect::Dialect;
+    /// An error for a grant's filter it may not read as `words` does.
+    fn check_filter(_words: &[TokenWithSpan]) -> Result<(), String> {
+        Ok(())
+    }
+    fn quoted(name: &str) -> String {
+        quoted(name)
+    }
     /// A table's columns, as they are served.
     fn served(columns: &[Self::Column]) -> Columns;
     /// The `n`th value a statement is given, from 1.

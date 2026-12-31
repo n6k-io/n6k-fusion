@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use n6k_fusion_common::http;
 use n6k_fusion_common::net::BlockNetworks;
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
@@ -102,7 +103,7 @@ impl Origins {
         let mut stores: BTreeMap<String, Result<Arc<dyn ObjectStore>, String>> = BTreeMap::new();
         let mut files: BTreeMap<String, Vec<(Path, Url)>> = BTreeMap::new();
         let mut failed = Vec::new();
-        let client = guard::client(&settings.block_networks);
+        let client = http::client(&settings.block_networks);
         for (at, spec) in asked.iter().enumerate() {
             let Ok(listed) = listing_url(&spec.path) else { continue };
             let url = listed.get_url();
@@ -110,7 +111,7 @@ impl Origins {
                 failed.push((at, "local files are blocked".to_owned()));
                 continue;
             }
-            if let Err(why) = guard::check(&settings.block_networks, url) {
+            if let Err(why) = http::check(&settings.block_networks, url) {
                 failed.push((at, why));
                 continue;
             }
