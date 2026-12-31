@@ -42,6 +42,8 @@ const NAMED: &[(&str, &[&str])] = &[
     ("provider/files/src/table.rs", &["Binary", "Text"]),
     // A cast to text is Postgres's own; and which calls it computes as fusion does, by the types of their arguments.
     ("provider/postgres/src/sql.rs", &["Date", "Float", "Int", "Text", "TimestampTz"]),
+    // How Databricks is to read a constant of each type, and which casts and calls it makes as fusion does.
+    ("provider/databricks/src/sql.rs", &["Binary", "Boolean", "Date", "Float", "Int", "Text"]),
     // How MySQL is to read a constant of each type, and which casts and calls it makes as fusion does.
     (
         "provider/mysql/src/sql.rs",

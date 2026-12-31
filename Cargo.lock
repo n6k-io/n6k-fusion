@@ -3395,6 +3395,7 @@ dependencies = [
  "n6k-fusion-crossing",
  "n6k-fusion-host-sql",
  "n6k-fusion-protocol",
+ "n6k-fusion-provider-databricks",
  "n6k-fusion-provider-duckdb",
  "n6k-fusion-provider-files",
  "n6k-fusion-provider-mysql",
@@ -3514,6 +3515,30 @@ dependencies = [
  "serde_json",
  "substrait",
  "thiserror",
+]
+
+[[package]]
+name = "n6k-fusion-provider-databricks"
+version = "0.5.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures",
+ "log",
+ "n6k-fusion-common",
+ "n6k-fusion-core",
+ "n6k-fusion-host-sql",
+ "n6k-fusion-protocol",
+ "n6k-fusion-serving",
+ "n6k-fusion-sql",
+ "n6k-fusion-testing",
+ "reqwest",
+ "rmpv",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

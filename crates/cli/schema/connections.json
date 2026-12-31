@@ -57,7 +57,7 @@
   "additionalProperties": false,
   "$defs": {
     "connection": {
-      "description": "Exactly one of postgres, files, n6k, duckdb or mysql.",
+      "description": "Exactly one of postgres, files, n6k, duckdb, mysql or databricks.",
       "type": "object",
       "if": { "required": ["postgres"] },
       "then": {
@@ -107,13 +107,23 @@
                 "additionalProperties": false
               },
               "else": {
-                "anyOf": [
-                  { "required": ["postgres"] },
-                  { "required": ["files"] },
-                  { "required": ["n6k"] },
-                  { "required": ["duckdb"] },
-                  { "required": ["mysql"] }
-                ]
+                "if": { "required": ["databricks"] },
+                "then": {
+                  "properties": {
+                    "databricks": { "$ref": "#/$defs/databricks" }
+                  },
+                  "additionalProperties": false
+                },
+                "else": {
+                  "anyOf": [
+                    { "required": ["postgres"] },
+                    { "required": ["files"] },
+                    { "required": ["n6k"] },
+                    { "required": ["duckdb"] },
+                    { "required": ["mysql"] },
+                    { "required": ["databricks"] }
+                  ]
+                }
               }
             }
           }
@@ -189,6 +199,21 @@
     "mysql": {
       "description": "A MySQL server: its mysql:// URL. Each of its databases the user may see is a schema of the catalog. Only read, for now.",
       "type": "string"
+    },
+    "databricks": {
+      "description": "A Databricks workspace, read by one of its SQL warehouses. Log in with token, or with client_id and refresh_token. As a source, a catalog names one of its catalogs as source.name. Only read, for now.",
+      "type": "object",
+      "properties": {
+        "host": { "type": "string", "description": "The workspace's hostname alone, such as dbc-a1b2c3d4-e5f6.cloud.databricks.com." },
+        "warehouse": { "type": "string", "description": "The SQL warehouse's id." },
+        "catalog": { "type": "string", "description": "The Unity Catalog catalog. Required, unless this is a source whose catalogs name theirs." },
+        "token": { "type": "string", "description": "An access token." },
+        "client_id": { "type": "string", "description": "The OAuth app that refresh_token was given to." },
+        "client_secret": { "type": "string", "description": "That app's secret, if it has one." },
+        "refresh_token": { "type": "string", "description": "An OAuth refresh token." }
+      },
+      "required": ["host", "warehouse"],
+      "additionalProperties": false
     },
     "n6k": {
       "description": "Another n6k server: its n6k:// or n6ks:// URL, or its fields.",

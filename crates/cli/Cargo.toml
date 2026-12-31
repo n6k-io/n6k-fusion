@@ -20,6 +20,7 @@ minijinja = "3"
 n6k-fusion-common.workspace = true
 n6k-fusion-crossing.workspace = true
 n6k-fusion-host-sql.workspace = true
+n6k-fusion-provider-databricks.workspace = true
 n6k-fusion-provider-duckdb.workspace = true
 n6k-fusion-provider-files.workspace = true
 n6k-fusion-provider-mysql.workspace = true

@@ -1,5 +1,6 @@
 //! Each kind of source a catalog connects to: how its config is read, how it opens, and how it is watched.
 
+pub mod databricks;
 pub mod duckdb;
 pub mod files;
 pub mod mysql;
@@ -107,4 +108,4 @@ pub struct Kind {
     pub parse: fn(&Reading<'_>, &str, Option<&str>, Value, &mut Fields) -> Result<Arc<dyn Connection>, String>,
 }
 
-pub const KINDS: &[Kind] = &[postgres::KIND, files::KIND, n6k::KIND, duckdb::KIND, mysql::KIND];
+pub const KINDS: &[Kind] = &[postgres::KIND, files::KIND, n6k::KIND, duckdb::KIND, mysql::KIND, databricks::KIND];
