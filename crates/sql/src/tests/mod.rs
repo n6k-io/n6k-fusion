@@ -1,3 +1,5 @@
+mod tsql;
+
 use std::collections::HashMap;
 use std::convert::Infallible;
 

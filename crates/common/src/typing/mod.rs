@@ -255,7 +255,7 @@ impl Expr {
     }
 
     /// Each expression right within this one, but for a subquery's.
-    fn parts(&self) -> Vec<&Expr> {
+    pub fn parts(&self) -> Vec<&Expr> {
         match &self.is {
             Is::Column(_) | Is::Outer { .. } | Is::Null | Is::Constant(_) | Is::Scalar(_) | Is::Exists(_) => Vec::new(),
             Is::Cast(of) | Is::CastAtSource(of) | Is::AsAtSource { value: of, .. } | Is::Not(of) | Is::IsNull(of) => {

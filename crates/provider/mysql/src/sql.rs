@@ -309,7 +309,7 @@ impl Dialect for My {
         }
     }
 
-    fn compare(how: Compare, left: &str, right: &str) -> String {
+    fn compare(how: Compare, left: &str, right: &str, _: [&Type; 2]) -> String {
         match how {
             Compare::NotDistinct => format!("({left} <=> {right})"),
             Compare::Distinct => format!("(NOT ({left} <=> {right}))"),
@@ -322,13 +322,13 @@ impl Dialect for My {
         }
     }
 
-    fn limit(count: Option<u64>, skip: u64) -> String {
-        match (count, skip) {
+    fn limit(count: Option<u64>, skip: u64, _: bool) -> Option<String> {
+        Some(match (count, skip) {
             (None, 0) => String::new(),
             (Some(count), 0) => format!(" LIMIT {count}"),
             (Some(count), skip) => format!(" LIMIT {count} OFFSET {skip}"),
             (None, skip) => format!(" LIMIT {ALL_ROWS} OFFSET {skip}"),
-        }
+        })
     }
 
     /// MySQL merges a derived table into what reads it unless it has a `LIMIT`.

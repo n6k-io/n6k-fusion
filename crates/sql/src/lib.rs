@@ -64,6 +64,25 @@ pub trait Dialect: 'static {
     const IN_SUBQUERY: bool = true;
     /// Whether it numbers rows in no order of their own.
     const UNORDERED_NUMBERS: bool = true;
+    /// Its type for a condition used as a value, of 1 and 0, where a condition is not a value nor a value a condition.
+    /// A BOOLEAN that `call` or `over_rows` gives is then a value.
+    const BIT: Option<&'static str> = None;
+    /// Whether `GROUP BY 1` is by the first column selected.
+    const ORDINALS: bool = true;
+    /// Whether an aggregate takes a `FILTER`.
+    const FILTERS: bool = true;
+    /// Whether an aggregate takes an `ORDER BY` among its arguments.
+    const SORTED_AGGREGATES: bool = true;
+    /// Whether it has an `INTERSECT ALL` and an `EXCEPT ALL`.
+    const SET_ALL: bool = true;
+    /// Whether a query within another takes a `WITH`, and an `ORDER BY` without a limit.
+    const NESTS: bool = true;
+    /// Whether a query within another may have a column without a name.
+    const UNNAMED: bool = true;
+    /// Whether an `ORDER BY` takes a constant, and a key it has already.
+    const CONSTANT_KEYS: bool = true;
+    /// Whether a window needs no `ORDER BY`, and every call over one takes a frame.
+    const BARE_WINDOWS: bool = true;
 
     /// For the words of a grant's filter.
     fn words() -> &'static dyn sqlparser::dialect::Dialect;
@@ -91,6 +110,10 @@ pub trait Dialect: 'static {
     fn call(name: &str, types: &[Type], args: &[String]) -> Option<String>;
     /// As `call`, of one over many rows or over a window.
     fn over_rows(name: &str, types: &[Type], args: &[String]) -> Option<Called>;
+    /// What it calls the aggregate or window function `name`.
+    fn named(name: &str) -> &str {
+        name
+    }
     /// `\` escapes in `pattern`, or with `plain`, nothing does; `None` where it is not as fusion's.
     fn like(value: &str, pattern: &str, plain: bool) -> Option<String>;
     /// A condition that fails and says `why`, wherever the value of `of` is worked out; `None` where none can.
@@ -104,7 +127,23 @@ pub trait Dialect: 'static {
     /// `value`, as `column` takes it.
     fn assigned(value: &str, column: &Self::Column) -> String;
 
-    fn compare(how: Compare, left: &str, right: &str) -> String {
+    /// Whether its own `=`, and so its `IN`, `DISTINCT` and `UNION`, takes values of a type for equal that are not.
+    /// `compare` and `group_keys` then tell them apart.
+    fn pads(_of: &Type) -> bool {
+        false
+    }
+
+    /// Whether it sorts values of a type as fusion does.
+    fn sorts(_of: &Type) -> bool {
+        true
+    }
+
+    /// What to group by, or partition, for each value of `key` to be apart.
+    fn group_keys(key: &str, _of: &Type) -> Vec<String> {
+        vec![key.to_owned()]
+    }
+
+    fn compare(how: Compare, left: &str, right: &str, _of: [&Type; 2]) -> String {
         let operator = match how {
             Compare::Equal => "=",
             Compare::NotEqual => "<>",
@@ -118,13 +157,14 @@ pub trait Dialect: 'static {
         format!("({left} {operator} {right})")
     }
 
-    /// What follows a query to return `count` rows, or all, after the first `skip`.
-    fn limit(count: Option<u64>, skip: u64) -> String {
+    /// What follows a query, which `is_ordered` if it ends in an `ORDER BY`, to return `count` rows, or all, after the
+    /// first `skip`; `None` if it cannot say so for a `count` of 0.
+    fn limit(count: Option<u64>, skip: u64, _is_ordered: bool) -> Option<String> {
         let mut sql = count.map(|count| format!(" LIMIT {count}")).unwrap_or_default();
         if skip > 0 {
             sql += &format!(" OFFSET {skip}");
         }
-        sql
+        Some(sql)
     }
 
     /// What follows a query that is to be run apart from what reads it.
