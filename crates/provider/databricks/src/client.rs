@@ -15,6 +15,7 @@ use futures::stream::BoxStream;
 use n6k_fusion_common::http;
 use n6k_fusion_common::memory::{self, Reservation};
 use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::probe::{Failed, Failure};
 use n6k_fusion_common::types::Columns;
 use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -26,6 +27,7 @@ use url::Url;
 use crate::auth::{Auth, Login};
 
 const STATEMENTS: &str = "/api/2.0/sql/statements";
+const WAREHOUSES: &str = "/api/2.0/sql/warehouses";
 const ANSWERS: Duration = Duration::from_secs(60);
 const DOWNLOADS: Duration = Duration::from_secs(600);
 
@@ -113,10 +115,41 @@ impl Workspace {
         Ok(Arc::new(Self { http, url, warehouse, block, login }))
     }
 
+    /// Asks for its warehouse, which does not start it.
+    pub async fn check(&self) -> Result<(), Failed> {
+        let failed = |kind| move |error: Error| (kind, error.message);
+        let token = self.login.token().await.map_err(|error| match error.kind {
+            ErrorKind::Down => failed(Failure::Unreachable)(error),
+            _ => failed(Failure::Auth)(error),
+        })?;
+        let mut path = self.url.clone();
+        path.set_path(WAREHOUSES);
+        path.path_segments_mut().expect("it has a host").push(&self.warehouse);
+        let asked = self.send(Method::GET, path.path(), None, &token).await;
+        let (status, answer) = asked.map_err(failed(Failure::Unreachable))?;
+        let kind = match status {
+            StatusCode::NOT_FOUND => Failure::NotFound,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Auth,
+            _ => Failure::Other,
+        };
+        read(status, answer).map(drop).map_err(failed(kind))
+    }
+
     async fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+        let token = self.login.token().await?;
+        let (status, answer) = self.send(method, path, body, &token).await?;
+        read(status, answer)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        token: &str,
+    ) -> Result<(StatusCode, serde_json::Result<Value>), Error> {
         let url = self.url.join(path).map_err(upstream)?;
         http::check(&self.block, &url).map_err(upstream)?;
-        let token = self.login.token().await?;
         let request = self.http.request(method, url).timeout(ANSWERS).header(AUTHORIZATION, format!("Bearer {token}"));
         let request = match body {
             Some(body) => request.header(CONTENT_TYPE, "application/json").body(body.to_string()),
@@ -124,15 +157,7 @@ impl Workspace {
         };
         let response = request.send().await.map_err(unreachable)?;
         let status = response.status();
-        let answer = serde_json::from_slice::<Value>(&response.bytes().await.map_err(unreachable)?);
-        match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                log::warn!(target: "n6k_fusion", "Databricks answered {status}: {}", message(&answer.unwrap_or_default()));
-                Err(upstream(format!("its login may not do this ({status})")))
-            }
-            _ if status.is_success() => answer.map_err(|e| upstream(format!("an answer that is not JSON: {e}"))),
-            _ => Err(upstream(format!("{status} {}", message(&answer.unwrap_or_default())))),
-        }
+        Ok((status, serde_json::from_slice(&response.bytes().await.map_err(unreachable)?)))
     }
 
     /// Runs `sql` in `catalog`, once Databricks has taken it.
@@ -152,6 +177,17 @@ impl Workspace {
         let mut statement = submitted?;
         statement.wait_while(&["PENDING"]).await?;
         Ok(statement)
+    }
+}
+
+fn read(status: StatusCode, answer: serde_json::Result<Value>) -> Result<Value, Error> {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            log::warn!(target: "n6k_fusion", "Databricks answered {status}: {}", message(&answer.unwrap_or_default()));
+            Err(upstream(format!("its login may not do this ({status})")))
+        }
+        _ if status.is_success() => answer.map_err(|e| upstream(format!("an answer that is not JSON: {e}"))),
+        _ => Err(upstream(format!("{status} {}", message(&answer.unwrap_or_default())))),
     }
 }
 

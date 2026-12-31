@@ -1525,7 +1525,7 @@ dependencies = [
  "num-traits",
  "rand 0.9.5",
  "regex",
- "sha2 0.11.3",
+ "sha2",
  "uuid",
 ]
 
@@ -2010,7 +2010,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "zeroize",
 ]
@@ -2993,7 +2993,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "simple_asn1",
  "zeroize",
@@ -3117,7 +3117,7 @@ dependencies = [
  "pkg-config",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tar",
  "ureq",
  "vcpkg",
@@ -3319,9 +3319,8 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mysql_async"
-version = "0.37.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40d11da0e2d9fad4640c9f9198ee431c6d68444568f83ef1f10f3367270071e4"
+version = "0.37.0"
+source = "git+https://github.com/n6k-io/mysql_async?rev=9d62830244aa2080aa38098f7274e5630c9a2236#9d62830244aa2080aa38098f7274e5630c9a2236"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -3350,9 +3349,9 @@ dependencies = [
 
 [[package]]
 name = "mysql_common"
-version = "0.37.3"
+version = "0.38.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f27695f286b461da077b8c2f72f47feaa04ce3c3f9c0976257410e90e21208a"
+checksum = "d11189bb0e285f58b71744ee23aa8b943bd5120ef0877555813d2107374d3970"
 dependencies = [
  "base64 0.22.1",
  "bitflags",
@@ -3361,15 +3360,16 @@ dependencies = [
  "bytes",
  "crc32fast",
  "flate2",
- "getrandom 0.3.4",
- "num-bigint 0.4.8",
+ "getrandom 0.4.4",
+ "hex",
+ "num-bigint 0.5.1",
  "num-traits",
  "regex",
  "saturating",
  "serde",
  "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
+ "sha1 0.11.0",
+ "sha2",
  "thiserror",
  "uuid",
 ]
@@ -3415,7 +3415,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "tempfile",
  "tokio",
@@ -3698,8 +3698,10 @@ dependencies = [
  "n6k-fusion-crossing",
  "n6k-fusion-host-sql",
  "n6k-fusion-protocol",
+ "n6k-fusion-provider-databricks",
  "n6k-fusion-provider-duckdb",
  "n6k-fusion-provider-files",
+ "n6k-fusion-provider-mysql",
  "n6k-fusion-provider-n6k",
  "n6k-fusion-provider-narrowed",
  "n6k-fusion-provider-postgres",
@@ -4059,7 +4061,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -4073,7 +4075,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -4416,7 +4418,7 @@ dependencies = [
  "md-5",
  "memchr",
  "rand 0.10.5",
- "sha2 0.11.3",
+ "sha2",
  "stringprep",
 ]
 
@@ -5044,7 +5046,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "spki",
  "zeroize",
@@ -5473,17 +5475,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]

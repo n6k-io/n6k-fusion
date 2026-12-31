@@ -99,6 +99,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: ./.github/actions/postgres
+      - uses: ./.github/actions/mysql
       - run: uv sync --locked
       # uvicorn closes the log file, which opens again only to append.
       - run: >-

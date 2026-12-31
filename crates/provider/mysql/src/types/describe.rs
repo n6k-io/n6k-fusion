@@ -10,7 +10,7 @@ use n6k_fusion_sql::Served;
 use super::of_mysql;
 
 /// Databases of MySQL's own.
-const SYSTEM: &str = "'mysql', 'sys', 'information_schema', 'performance_schema'";
+pub const SYSTEM: &str = "'mysql', 'sys', 'information_schema', 'performance_schema'";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {

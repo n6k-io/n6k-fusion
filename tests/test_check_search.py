@@ -5,8 +5,8 @@ import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from helpers import EVERYTHING, PG, free_port
-from n6k_fusion import DuckDB, Files, Postgres, PythonDatabase
+from helpers import EVERYTHING, MYSQL_DATABASE, MYSQL_URL, PG, free_port
+from n6k_fusion import DuckDB, Files, MySQL, Postgres, PythonDatabase
 from n6k_fusion.provider import CheckFailed, Found
 
 ROLE = "n6k_fusion_probe"
@@ -57,6 +57,37 @@ def test_postgres_search(probe_role: str) -> None:
     ]
     assert provider.search("order%", limit=1, root="public") == [Found("view", "public.order_totals")]
     assert provider.search("order\\_%", root="public") == [Found("view", "public.order_totals")]
+    assert provider.search("%", root="nope") == []
+
+
+def test_mysql_checks() -> None:
+    assert MySQL(MYSQL_URL, grants=EVERYTHING).check() is None
+
+
+@pytest.mark.parametrize(
+    ("url", "block_networks", "kind"),
+    [
+        (f"mysql://n6k_nobody:wrong@{MYSQL_URL.rpartition('@')[2]}", [], "auth"),
+        (f"{MYSQL_URL.rstrip('/')}/n6k_fusion_no_such_database", [], "not_found"),
+        ("mysql://root@127.0.0.1:1", [], "unreachable"),
+        (MYSQL_URL, ["127.0.0.0/8", "::1/128"], "blocked"),
+    ],
+)
+def test_mysql_check_fails(url: str, block_networks: list[str], kind: str) -> None:
+    failed = MySQL(url, grants=EVERYTHING, block_networks=block_networks).check()
+    assert isinstance(failed, CheckFailed)
+    assert failed.kind == kind, failed.reason
+    assert failed.reason
+
+
+def test_mysql_search(reset_mysql: None) -> None:
+    provider = MySQL(MYSQL_URL, grants=EVERYTHING)
+    names, orders = Found("view", f"{MYSQL_DATABASE}.order_names"), Found("table", f"{MYSQL_DATABASE}.orders")
+    assert provider.search("order%", root=MYSQL_DATABASE) == [names, orders]
+    assert provider.search("order%", limit=1, root=MYSQL_DATABASE) == [names]
+    assert provider.search("order\\_%", root=MYSQL_DATABASE) == [names]
+    assert provider.search("ORDERS", root=MYSQL_DATABASE) == []
+    assert orders in provider.search("orders")
     assert provider.search("%", root="nope") == []
 
 

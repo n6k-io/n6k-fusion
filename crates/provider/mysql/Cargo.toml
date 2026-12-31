@@ -9,7 +9,7 @@ arrow.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 log.workspace = true
-mysql_async = { version = "0.37", default-features = false, features = ["minimal", "native-tls-tls"] }
+mysql_async = { git = "https://github.com/n6k-io/mysql_async", rev = "9d62830244aa2080aa38098f7274e5630c9a2236", default-features = false, features = ["minimal", "native-tls-tls"] }
 n6k-fusion-common.workspace = true
 n6k-fusion-protocol.workspace = true
 n6k-fusion-sql.workspace = true
