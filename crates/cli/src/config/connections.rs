@@ -159,6 +159,7 @@ mod tests {
     use n6k_fusion_provider_files::TableSpec;
 
     use super::*;
+    use crate::kinds::databricks::Databricks;
     use crate::kinds::files::Files;
     use crate::kinds::mysql::MySql;
     use crate::kinds::n6k::N6k;
@@ -449,13 +450,46 @@ mod tests {
     }
 
     #[test]
+    fn databricks() {
+        use n6k_fusion_provider_databricks::Auth;
+
+        let text = "a: { databricks: { host: h.example.com, warehouse: w, catalog: main, token: '${PW}' } }";
+        let connection = one(text).unwrap();
+        let of_it = of::<Databricks>(&connection).unwrap();
+        assert_eq!(of_it.settings.url, "https://h.example.com");
+        assert_eq!(of_it.catalog.as_deref(), Some("main"));
+        assert!(of_it.settings.auth == Auth::Token("p@ss w/rd".to_owned()));
+        let login = "catalogs.a.databricks must have either token, or client_id and refresh_token";
+        let host =
+            "catalogs.a.databricks.host must be a hostname alone, such as dbc-a1b2c3d4-e5f6.cloud.databricks.com";
+        for (fields, error) in [
+            ("host: h, warehouse: w, catalog: c", login),
+            ("host: h, warehouse: w, catalog: c, token: t, refresh_token: r, client_id: i", login),
+            ("host: h, warehouse: w, catalog: c, refresh_token: r", login),
+            ("host: h, warehouse: w, catalog: c, token: t, client_secret: s", login),
+            ("host: h, warehouse: w, token: t", "catalogs.a.databricks.catalog is missing"),
+            ("host: h, catalog: c, token: t", "catalogs.a.databricks.warehouse is missing"),
+            ("host: 'https://h', warehouse: w, catalog: c, token: t", host),
+            ("host: 'h:80', warehouse: w, catalog: c, token: t", host),
+            ("host: 'u@h', warehouse: w, catalog: c, token: t", host),
+            ("host: 'h/x', warehouse: w, catalog: c, token: t", host),
+        ] {
+            assert_eq!(one(&format!("a: {{ databricks: {{ {fields} }} }}")).err().as_deref(), Some(error), "{fields}");
+        }
+        let source = "sources: { dbx: { databricks: { host: h, warehouse: w, token: t } } }\ncatalogs: ";
+        assert!(all(&format!("{source}{{ a: dbx.main, b: dbx.other }}")).is_ok());
+        let error = all(&format!("{source}{{ a: dbx }}")).err().unwrap();
+        assert!(error.contains("name one of its as dbx.main"), "{error}");
+    }
+
+    #[test]
     fn refuses() {
         for (text, error) in [
             ("a: 1", "catalogs.a must be a mapping"),
-            ("a: {}", "catalogs.a must have one of postgres, files, n6k, duckdb or mysql"),
+            ("a: {}", "catalogs.a must have one of postgres, files, n6k, duckdb, mysql or databricks"),
             (
                 "a: { files: { t: t }, n6k: 'n6k://h' }",
-                "catalogs.a must have one of postgres, files, n6k, duckdb or mysql",
+                "catalogs.a must have one of postgres, files, n6k, duckdb, mysql or databricks",
             ),
             (
                 "a: { files: { t: t }, schema_refresh: off }",
