@@ -13,9 +13,13 @@ use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_host_sql::{Local, Planner, Ran, Rows};
 use n6k_fusion_protocol::provider::{GrantSpec, Problems, Provider, VerbSpec};
+use n6k_fusion_provider_databricks::probe as databricks_probe;
+use n6k_fusion_provider_databricks::{Auth, DatabricksProvider, Settings as DatabricksSettings, Workspace};
 use n6k_fusion_provider_duckdb::{DuckDb, DuckDbProvider, Settings as DuckDbSettings};
 use n6k_fusion_provider_files::probe as files_probe;
 use n6k_fusion_provider_files::{DropboxSettings, FilesProvider, S3Settings, Settings, TableSpec};
+use n6k_fusion_provider_mysql::MySqlProvider;
+use n6k_fusion_provider_mysql::probe as mysql_probe;
 use n6k_fusion_provider_n6k::probe as n6k_probe;
 use n6k_fusion_provider_n6k::{Listener, N6kProvider, Remote, WebSocket};
 use n6k_fusion_provider_narrowed::Narrowed;
@@ -31,8 +35,8 @@ use n6k_fusion_serving::sql::SqlDialect;
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
+use tokio::sync::{Mutex, OnceCell};
 
 /// A context value from the host: `str`, `int`, `float`, `bool` or `None`.
 fn value_from_python(name: &str, value: &Bound<'_, PyAny>) -> PyResult<rmpv::Value> {
@@ -273,6 +277,86 @@ fn search_postgres(
 ) -> PyResult<Vec<(String, String)>> {
     let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
     searched(py, async move { postgres_probe::search(params, &block, &like, limit, schema.as_deref()).await })
+}
+
+/// Connects now. `tables`: `(database, table)`s, or `None` for all.
+#[pyfunction]
+#[pyo3(signature = (url, tables, block_networks))]
+fn open_mysql(
+    py: Python<'_>,
+    url: String,
+    tables: Option<Vec<(String, String)>>,
+    block_networks: Vec<String>,
+) -> PyResult<PyProvider> {
+    let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+    block_on_open(py, async move { MySqlProvider::connect(&url, tables, &block).await }).map(PyProvider::of)
+}
+
+/// `(kind, why)` where it cannot be connected to, as `open_mysql` would.
+#[pyfunction]
+fn check_mysql(py: Python<'_>, url: String, block_networks: Vec<String>) -> PyResult<Option<(String, String)>> {
+    let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+    Ok(checked(py, async move { mysql_probe::check(&url, &block).await }))
+}
+
+/// `(kind, database.name)` of each table and view the user may see whose name is `like`.
+#[pyfunction]
+#[pyo3(signature = (url, block_networks, like, limit, schema))]
+fn search_mysql(
+    py: Python<'_>,
+    url: String,
+    block_networks: Vec<String>,
+    like: String,
+    limit: usize,
+    schema: Option<String>,
+) -> PyResult<Vec<(String, String)>> {
+    let block = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+    searched(py, async move { mysql_probe::search(&url, &block, &like, limit, schema.as_deref()).await })
+}
+
+/// A Databricks workspace, and one login to it. It is connected to when something is opened.
+#[pyclass(name = "Workspace", frozen)]
+struct PyWorkspace {
+    settings: DatabricksSettings,
+    workspace: OnceCell<Arc<Workspace>>,
+}
+
+#[pymethods]
+impl PyWorkspace {
+    #[new]
+    #[pyo3(signature = (url, warehouse, token, client_id, client_secret, refresh_token, block_networks))]
+    fn new(
+        url: String,
+        warehouse: String,
+        token: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        refresh_token: Option<String>,
+        block_networks: Vec<String>,
+    ) -> PyResult<Self> {
+        let auth = match (token, client_id, client_secret, refresh_token) {
+            (Some(token), None, None, None) => Auth::Token(token),
+            (None, Some(client_id), client_secret, Some(refresh_token)) => {
+                Auth::Refresh { client_id, client_secret, refresh_token }
+            }
+            _ => return Err(PyValueError::new_err("give either token, or client_id and refresh_token")),
+        };
+        let block_networks = BlockNetworks::parse(&block_networks).map_err(PyValueError::new_err)?;
+        let settings = DatabricksSettings { url, warehouse, auth, block_networks };
+        Ok(Self { settings, workspace: OnceCell::new() })
+    }
+
+    fn open(&self, py: Python<'_>, catalog: &str) -> PyResult<PyProvider> {
+        let opened = block_on_open(py, async {
+            let workspace = self.workspace.get_or_try_init(|| Workspace::open(self.settings.clone())).await?;
+            DatabricksProvider::open(Arc::clone(workspace), catalog).await
+        });
+        opened.map(PyProvider::of)
+    }
+
+    fn check(&self, py: Python<'_>) -> Option<(String, String)> {
+        checked(py, databricks_probe::check(&self.settings, &self.workspace))
+    }
 }
 
 /// A DuckDB database, open in this process; each of its catalogs is opened on its own.
@@ -795,6 +879,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyProvider>()?;
     m.add_class::<PyServedAgain>()?;
     m.add_class::<PyRemote>()?;
+    m.add_class::<PyWorkspace>()?;
     m.add_class::<PyDuckDb>()?;
     m.add_class::<PyFunctionDatabase>()?;
     m.add_class::<PySchema>()?;
@@ -803,6 +888,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLoaded>()?;
     m.add_class::<PyConnection>()?;
     m.add_function(wrap_pyfunction!(open_postgres, m)?)?;
+    m.add_function(wrap_pyfunction!(open_mysql, m)?)?;
+    m.add_function(wrap_pyfunction!(check_mysql, m)?)?;
+    m.add_function(wrap_pyfunction!(search_mysql, m)?)?;
     m.add_function(wrap_pyfunction!(open_files, m)?)?;
     m.add_function(wrap_pyfunction!(check_postgres, m)?)?;
     m.add_function(wrap_pyfunction!(search_postgres, m)?)?;

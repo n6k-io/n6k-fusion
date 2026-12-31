@@ -2,6 +2,7 @@
 
 mod auth;
 mod client;
+pub mod probe;
 mod sql;
 mod types;
 

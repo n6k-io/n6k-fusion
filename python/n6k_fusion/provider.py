@@ -71,8 +71,8 @@ def _like(pattern: str) -> re.Pattern[str]:
 
 
 class Provider:
-    """What ``Server.add`` serves: ``Postgres``, ``Files``, ``PythonDatabase``, a ``CustomProvider`` of your own, or what
-    another server serves (``Server.provider``). One may be added to several servers, or to one under several names.
+    """What ``Server.add`` serves: ``Postgres``, ``MySQL``, ``Files``, ``PythonDatabase``, a ``CustomProvider`` of your
+    own, or what another server serves (``Server.provider``). One may be added to several servers, or to one under several names.
 
     Its grants (``{"schema.name": {verb: True | False | "filter"}}``) are all that a client reaches: ``select``,
     ``insert``, ``update`` and ``delete`` of a table, and ``call`` of an RPC, which takes no filter. ``"*"`` is for every
@@ -95,8 +95,8 @@ class Provider:
 
     def describe(self) -> Description:
         """All it has, whatever its grants; of ``Server.provider``, what that server grants. One not yet served is opened
-        to find out, so ``Postgres`` and ``N6kRemote`` connect. That blocks: from async code, use
-        ``asyncio.to_thread``."""
+        to find out, so ``Postgres``, ``MySQL``, ``Databricks`` and ``N6kRemote`` connect. That blocks: from async code,
+        use ``asyncio.to_thread``."""
         listed, rpcs = self._described()
         return Description(
             {
@@ -115,15 +115,16 @@ class Provider:
 
     def check(self) -> CheckFailed | None:
         """Connects to its source, or finds its files, as a server opening it would, but reads no schema. ``None`` once it
-        has; otherwise why not. ``Postgres``, ``Files``, ``DuckDB`` and ``N6kRemote`` providers connect; others have
-        nothing to connect to. Blocks: from async code, use ``asyncio.to_thread``."""
+        has; otherwise why not. ``Postgres``, ``MySQL``, ``Files``, ``DuckDB``, ``Databricks`` and ``N6kRemote`` providers
+        connect; others have nothing to connect to. One of ``Databricks`` asks for its warehouse and does not start it,
+        nor look for its catalog. Blocks: from async code, use ``asyncio.to_thread``."""
         failed = self._backend.check()
         return None if failed is None else CheckFailed(*failed)
 
     def search(self, query: str, limit: int = 100, root: str | None = None) -> list[Found]:
         """The tables and views whose name is ``query``, a SQL LIKE pattern, by ``schema.name``: of the schema ``root``,
-        or of all. Its grants do not apply: ``Postgres`` finds those its user may not read too. ``Files`` finds the
-        files under the folder ``root`` instead, and the folders they are in, by their path from it, which ``query`` is
+        or of all. Its grants do not apply: ``Postgres`` finds those its user may not read too, ``MySQL`` only
+        those its user may see. ``Files`` finds the files under the folder ``root`` instead, and the folders they are in, by their path from it, which ``query`` is
         of. Others are searched as ``describe`` gives them, and what another server serves (``N6kRemote``,
         ``Server.provider``) by what that server grants. Raises if it cannot be reached. Blocks: from async code, use
         ``asyncio.to_thread``."""

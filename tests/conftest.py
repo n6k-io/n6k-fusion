@@ -11,6 +11,7 @@ import helpers
 import psycopg
 import pytest
 from helpers import (
+    MYSQL_DATABASE,
     PG,
     PG_DATABASE,
     PG_LOG,
@@ -139,6 +140,18 @@ def reset_postgres() -> Iterator[None]:
         conn.execute("SET lock_timeout = '60s'")
         conn.execute(TABLES)
     yield
+
+
+@pytest.fixture
+def reset_mysql() -> None:
+    helpers.run_mysql(f"""
+        DROP DATABASE IF EXISTS {MYSQL_DATABASE};
+        CREATE DATABASE {MYSQL_DATABASE};
+        USE {MYSQL_DATABASE};
+        CREATE TABLE orders (id bigint PRIMARY KEY, tenant bigint, name text);
+        INSERT INTO orders VALUES (1, 1, 'ann'), (2, 2, 'bob'), (3, 1, 'cy');
+        CREATE VIEW order_names AS SELECT name FROM orders;
+    """)
 
 
 @pytest.fixture

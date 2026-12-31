@@ -1,9 +1,11 @@
 //! The databases of a MySQL server, each served as a schema. Only read, for now.
 
+pub mod probe;
 mod sql;
 mod transaction;
 mod types;
 
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
 use arrow::datatypes::{Field, Schema};
@@ -66,6 +68,19 @@ fn values(params: Params, context: &Context) -> Result<Vec<Value>, Error> {
     params.into_inner().into_iter().map(value).collect()
 }
 
+fn parsed(url: &str) -> Result<Opts, String> {
+    Opts::from_url(url).map_err(|_| "its URL is not one MySQL takes".to_owned())
+}
+
+/// `found`: the addresses to connect to, in place of those its host resolves to then.
+fn options(opts: Opts, found: Option<Vec<SocketAddr>>) -> OptsBuilder {
+    let builder = OptsBuilder::from_opts(opts).setup(vec![SETUP]);
+    match found {
+        Some(found) => builder.resolved_ips(Some(found.iter().map(SocketAddr::ip).collect::<Vec<_>>())),
+        None => builder,
+    }
+}
+
 impl MySqlProvider {
     /// Connects to the server at `url`, and opens `tables` (`(database, table)`) or all the user may see. Outside
     /// `block`, at the addresses its host resolves to now: later connections do not resolve it again. Nothing of it is
@@ -75,13 +90,12 @@ impl MySqlProvider {
         tables: Option<Vec<(String, String)>>,
         block: &BlockNetworks,
     ) -> Result<Self, String> {
-        let opts = Opts::from_url(url).map_err(|_| "its URL is not one MySQL takes".to_owned())?;
-        let mut builder = OptsBuilder::from_opts(opts.clone()).setup(vec![SETUP]);
-        if !block.is_empty() {
-            let found = block.resolve(opts.ip_or_hostname(), opts.tcp_port()).await?;
-            builder = builder.resolved_ips(Some(found.iter().map(|addr| addr.ip()).collect::<Vec<_>>()));
-        }
-        let pool = Pool::new(builder);
+        let opts = parsed(url)?;
+        let found = match block.is_empty() {
+            true => None,
+            false => Some(block.resolve(opts.ip_or_hostname(), opts.tcp_port()).await?),
+        };
+        let pool = Pool::new(options(opts, found));
         let is_all = tables.is_none();
         let (listed, missing) = Self::list(&pool, tables).await.map_err(|e| e.to_string())?;
         if is_all && listed.tables.is_empty() {

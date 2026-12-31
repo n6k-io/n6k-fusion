@@ -7,8 +7,10 @@ from n6k_fusion._members import Rpc, Table, catalogs
 from n6k_fusion._rows import Rows
 from n6k_fusion._text import RpcError, TextSession
 from n6k_fusion.custom import CustomProvider, Filter
+from n6k_fusion.databricks import Databricks
 from n6k_fusion.duckdb import DuckDB
 from n6k_fusion.files import Files
+from n6k_fusion.mysql import MySQL
 from n6k_fusion.n6k import N6kRemote
 from n6k_fusion.postgres import Postgres
 from n6k_fusion.provider import CheckFailed, Found, Provider
@@ -19,6 +21,7 @@ __all__ = [
     "Change",
     "CheckFailed",
     "CustomProvider",
+    "Databricks",
     "DuckDB",
     "Event",
     "Files",
@@ -26,6 +29,7 @@ __all__ = [
     "Found",
     "HostSession",
     "InternalError",
+    "MySQL",
     "N6kRemote",
     "OutOfMemory",
     "Postgres",

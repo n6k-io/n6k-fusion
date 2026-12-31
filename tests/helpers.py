@@ -9,13 +9,14 @@ import logging
 import os
 import socket
 import struct
+import subprocess
 import threading
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from queue import SimpleQueue
 from typing import Any, TypedDict
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import duckdb
 import psycopg
@@ -28,7 +29,7 @@ from n6k_protocol import pack_frame, unpack_frame, validate_header
 from n6k_protocol.protocol import N6K_PROTOCOL_VERSION
 from n6k_server.extension import load_n6k
 from starlette.applications import Starlette
-from starlette.routing import WebSocketRoute
+from starlette.routing import BaseRoute
 from starlette.websockets import WebSocket
 
 EVERYTHING = {"*": dict.fromkeys(["select", "insert", "update", "delete", "call"], True)}
@@ -210,7 +211,7 @@ def listening() -> socket.socket:
     return socket.create_server(("127.0.0.1", 0))
 
 
-def start_web_server(routes: list[WebSocketRoute], listener: socket.socket) -> Callable[[], None]:
+def start_web_server(routes: Sequence[BaseRoute], listener: socket.socket) -> Callable[[], None]:
     """Runs a web server on a thread of its own, and gives what stops it. ``listener`` takes connections already: one that
     comes before the server is up waits for it."""
     up = threading.Event()
@@ -412,6 +413,18 @@ INSERT INTO public.users VALUES (1, 'ann', 1), (2, 'bob', 2), (3, 'cy', 1);
 INSERT INTO public.orders VALUES (10, 1, 5.0), (11, 3, 7.5), (12, 3, 2.5), (13, 2, 100.0);
 INSERT INTO public.secret VALUES (1, 'TOPSECRET-7f3a', 1.0, 'x');
 """
+
+
+MYSQL_URL = os.environ.get("N6K_FUSION_MYSQL_URL", "mysql://root@localhost:3306")
+MYSQL_DATABASE = "n6k_fusion_python"
+
+
+def run_mysql(sql: str) -> None:
+    url = urlsplit(MYSQL_URL)
+    command = ["mysql", "--protocol=tcp", f"--host={url.hostname}", f"--port={url.port or 3306}"]
+    command.append(f"--user={unquote(url.username or 'root')}")
+    env = {**os.environ, "MYSQL_PWD": unquote(url.password or "")}
+    subprocess.run(command, input=sql, text=True, env=env, check=True, timeout=HANGS_S)
 
 
 def add_postgres(server: Server, name: str, **grants: Verbs) -> Postgres:

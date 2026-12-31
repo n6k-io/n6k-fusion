@@ -15,7 +15,7 @@ mod timestamp_tz;
 use arrow::datatypes::TimeUnit;
 use n6k_fusion_common::types::{Decimal, Float, Int, Type};
 
-pub use describe::{Column, Described, Tables, describe, served};
+pub use describe::{Column, Described, SYSTEM, Tables, describe, served};
 
 /// A column as `information_schema.COLUMNS` has it.
 struct Declared<'a> {

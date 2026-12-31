@@ -14,9 +14,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::TryStreamExt;
 use n6k_fusion_common::net::BlockNetworks;
+use n6k_fusion_common::probe::{Failed, Failure};
 use n6k_fusion_protocol::provider::{Context, Error, ErrorKind, GrantSpec, Provider};
 use n6k_fusion_protocol::substrait::proto::Plan;
-use n6k_fusion_provider_databricks::{Auth, DatabricksProvider, Settings, Workspace};
+use n6k_fusion_provider_databricks::{Auth, DatabricksProvider, Settings, Workspace, probe};
 use n6k_fusion_testing::plans::{Functions, cast, field, literal, nullable_type, select};
 use n6k_fusion_testing::run;
 use n6k_fusion_testing::suite::plan;
@@ -156,6 +157,10 @@ async fn answered(State(fake): State<Arc<Fake>>, request: Request) -> Response {
     }
     if authorization != Some(format!("Bearer {TOKEN}")) {
         return (StatusCode::UNAUTHORIZED, "{}").into_response();
+    }
+    if let [_, _, _, "warehouses", id] = parts[..] {
+        let status = if id == "w" { StatusCode::OK } else { StatusCode::NOT_FOUND };
+        return (status, json!({ "id": id, "state": "STOPPED" }).to_string()).into_response();
     }
     match parts[4..] {
         [] => {
@@ -506,6 +511,42 @@ fn blocked_networks_are_not_reached() {
         let block_networks = BlockNetworks::parse(&["::1/128"]).unwrap();
         let error = opened(Settings { block_networks, ..settings(&fake, token()) }).await.err().unwrap();
         assert!(error.contains("blocked network") && !error.contains(LINK), "{error}");
+    });
+}
+
+async fn checked(settings: Settings) -> Result<(), Failed> {
+    probe::check(&settings, &tokio::sync::OnceCell::new()).await
+}
+
+#[test]
+fn a_check_runs_no_statement() {
+    run(async {
+        let fake = fake().await;
+        for auth in [token(), refresh()] {
+            checked(settings(&fake, auth)).await.unwrap();
+        }
+        assert_eq!((fake.paths("/sql/statements"), fake.paths("/sql/warehouses/w")), (0, 2));
+    });
+}
+
+#[test]
+fn a_check_says_why_it_failed() {
+    run(async {
+        let fake = fake().await;
+        let ended = Auth::Refresh { client_id: "app".into(), client_secret: None, refresh_token: "SECRET-old".into() };
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let of = |auth| settings(&fake, auth);
+        for (settings, kind) in [
+            (of(Auth::Token("SECRET-wrong".into())), Failure::Auth),
+            (of(ended), Failure::Auth),
+            (Settings { warehouse: "x".into(), ..of(token()) }, Failure::NotFound),
+            (Settings { url: format!("http://{gone}"), ..of(token()) }, Failure::Unreachable),
+            (Settings { block_networks: BlockNetworks::sandbox(), ..of(token()) }, Failure::Blocked),
+        ] {
+            let (failure, why) = checked(settings).await.unwrap_err();
+            assert_eq!(failure, kind, "{why}");
+            assert!(!why.is_empty() && !why.contains("SECRET"), "{why}");
+        }
     });
 }
 
