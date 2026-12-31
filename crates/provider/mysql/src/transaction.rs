@@ -1,6 +1,8 @@
 //! Running SQL on MySQL connections: a read alone on one of the pool's, or a client's transaction on one of its own.
-//! A connection runs one statement at a time, so a read in a transaction is read whole before the next can run.
+//! A connection sends one result at a time, so a read in a transaction is of a cursor: others can run between its batches.
 
+use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch, RecordBatchOptions, StringArray};
@@ -8,8 +10,9 @@ use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Pool, Row, Value};
+use mysql_async::{Conn, Cursor, Pool, Row, Value};
 use n6k_fusion_common::memory::{self, Reservation};
 use n6k_fusion_common::types::Columns;
 use n6k_fusion_protocol::provider::{Error, ErrorKind};
@@ -17,6 +20,10 @@ use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 const BATCH_ROWS: usize = 2048;
+/// Before it is known how wide the rows are.
+const FIRST_ROWS: usize = 64;
+/// What is read at once, unless one row is larger.
+const READ_BYTES: usize = 2 << 20;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -61,7 +68,8 @@ impl Transaction {
         };
         let begin = async || {
             let mut conn = self.pool.get_conn().await.map_err(my_error)?;
-            conn.query_drop("START TRANSACTION").await.map_err(my_error)?;
+            let begin = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION";
+            conn.query_drop(begin).await.map_err(my_error)?;
             Ok::<_, Error>(AsyncMutex::new(conn))
         };
         begun.get_or_try_init(begin).await
@@ -77,6 +85,9 @@ impl Transaction {
     }
 }
 
+/// Rows, and the memory they are counted in.
+type Counted = (RecordBatch, Reservation);
+
 /// The rows of `sql`, given `values`, as `schema`, a batch at a time. Those last read are counted in the memory of the
 /// client this is called for.
 pub fn stream(
@@ -85,26 +96,62 @@ pub fn stream(
     values: Vec<Value>,
     schema: SchemaRef,
 ) -> BoxStream<'static, Result<RecordBatch>> {
-    let (last, ahead) = (memory::reservation(), memory::reservation());
-    let (send, receive) = mpsc::channel::<Result<RecordBatch>>(1);
+    let (send, receive) = mpsc::channel::<Result<Counted>>(1);
+    let mut reading = Reading { schema, held: memory::reservation(), rows: Vec::new(), send };
     tokio::spawn(async move {
         let read = match &transaction.begun {
-            Some(_) => read_in(&transaction, &sql, &values, &schema, &send, &ahead).await,
-            None => read_alone(&transaction.pool, &sql, &values, &schema, &send).await,
+            Some(_) => read_in(&transaction, &sql, &values, &mut reading).await,
+            None => read_alone(&transaction.pool, &sql, &values, &mut reading).await,
         };
         if let Err(error) = read {
-            let _ = send.send(Err(error)).await;
+            let _ = reading.send.send(Err(error)).await;
         }
     });
-    futures::stream::unfold((receive, last), |(mut receive, mut last)| async move {
-        let batch = receive.recv().await?;
-        let batch = batch.and_then(|batch| {
-            last.try_resize(batch.get_array_memory_size())?;
-            Ok(batch)
-        });
-        Some((batch, (receive, last)))
+    futures::stream::unfold((receive, None), |(mut receive, last)| async move {
+        drop(last);
+        match receive.recv().await? {
+            Ok((batch, held)) => Some((Ok(batch), (receive, Some(held)))),
+            Err(error) => Some((Err(error), (receive, None))),
+        }
     })
     .boxed()
+}
+
+fn row_bytes(row: &Row) -> usize {
+    let bytes = |at| match row.as_ref(at) {
+        Some(Value::Bytes(bytes)) => bytes.len(),
+        _ => 0,
+    };
+    size_of::<Row>() + (0..row.len()).map(|at| size_of::<Value>() + bytes(at)).sum::<usize>()
+}
+
+struct Reading {
+    schema: SchemaRef,
+    /// Counts `rows`.
+    held: Reservation,
+    rows: Vec<Row>,
+    send: Sender<Result<Counted>>,
+}
+
+impl Reading {
+    fn add(&mut self, row: Row) -> Result<()> {
+        self.held.try_grow(row_bytes(&row))?;
+        self.rows.push(row);
+        Ok(())
+    }
+
+    /// Sends `rows`. Whether they are still read.
+    async fn flush(&mut self) -> Result<bool> {
+        if self.rows.is_empty() {
+            return Ok(true);
+        }
+        let batch = decoded(&self.rows, &self.schema)?;
+        self.rows.clear();
+        let bytes = batch.get_array_memory_size();
+        self.held.try_resize(bytes)?;
+        let held = self.held.split(bytes);
+        Ok(self.send.send(Ok((batch, held))).await.is_ok())
+    }
 }
 
 /// Sets what the statement's parameters stand for: each a variable of the session.
@@ -116,65 +163,58 @@ async fn set(conn: &mut Conn, values: &[Value]) -> Result<()> {
     conn.exec_drop(format!("SET {}", each.join(", ")), values.to_vec()).await.map_err(my_error)
 }
 
-async fn read_alone(
-    pool: &Pool,
-    sql: &str,
-    values: &[Value],
-    schema: &SchemaRef,
-    send: &Sender<Result<RecordBatch>>,
-) -> Result<()> {
+async fn read_alone(pool: &Pool, sql: &str, values: &[Value], reading: &mut Reading) -> Result<()> {
     let mut conn = pool.get_conn().await.map_err(my_error)?;
     set(&mut conn, values).await?;
     let mut result = conn.query_iter(sql).await.map_err(my_error)?;
-    let mut rows = Vec::new();
     while let Some(row) = result.next().await.map_err(my_error)? {
-        rows.push(row);
-        if rows.len() == BATCH_ROWS && send.send(decoded(&std::mem::take(&mut rows), schema)).await.is_err() {
+        reading.add(row)?;
+        if (reading.rows.len() == BATCH_ROWS || reading.held.size() >= READ_BYTES) && !reading.flush().await? {
             return Ok(());
         }
     }
-    if !rows.is_empty() {
-        let _ = send.send(decoded(&rows, schema)).await;
-    }
-    Ok(())
+    reading.flush().await.map(drop)
 }
 
-/// Reads all, counted in `ahead`, then lets the connection go before any is sent.
-async fn read_in(
-    transaction: &Transaction,
-    sql: &str,
-    values: &[Value],
-    schema: &SchemaRef,
-    send: &Sender<Result<RecordBatch>>,
-    ahead: &Reservation,
-) -> Result<()> {
-    let mut batches = Vec::new();
-    {
-        let mut conn = transaction.begun().await?.lock().await;
+/// Holds the connection only while it opens the cursor, for each fetch, and to close it.
+async fn read_in(transaction: &Transaction, sql: &str, values: &[Value], reading: &mut Reading) -> Result<()> {
+    let conn = transaction.begun().await?;
+    let mut cursor = {
+        let mut conn = conn.lock().await;
         set(&mut conn, values).await?;
-        let mut result = conn.query_iter(sql).await.map_err(my_error)?;
-        let mut rows = Vec::new();
-        while let Some(row) = result.next().await.map_err(my_error)? {
-            rows.push(row);
-            if rows.len() == BATCH_ROWS {
-                let batch = decoded(&std::mem::take(&mut rows), schema)?;
-                ahead.try_grow(batch.get_array_memory_size())?;
-                batches.push(batch);
+        conn.open_cursor(sql, ()).await.map_err(my_error)?
+    };
+    let read = fetched(conn, &mut cursor, reading).await;
+    let closed = conn.lock().await.close_cursor(cursor).await.map_err(my_error);
+    read.and(closed)
+}
+
+async fn fetched(conn: &AsyncMutex<Conn>, cursor: &mut Cursor, reading: &mut Reading) -> Result<()> {
+    let mut count = FIRST_ROWS;
+    loop {
+        // Read only once there is room for it.
+        if reading.send.reserve().await.is_err() {
+            return Ok(());
+        }
+        {
+            let mut conn = conn.lock().await;
+            let asked = NonZeroU32::new(count as u32).expect("it is at least one");
+            let mut result = conn.fetch_cursor(cursor, asked).await.map_err(my_error)?;
+            while let Some(row) = result.next().await.map_err(my_error)? {
+                reading.add(row)?;
             }
         }
-        if !rows.is_empty() {
-            batches.push(decoded(&rows, schema)?);
+        let is_last = reading.rows.len() < count;
+        let next = (READ_BYTES / (reading.held.size() / count).max(1)).clamp(1, BATCH_ROWS);
+        if !reading.flush().await? || is_last {
+            return Ok(());
         }
+        count = next;
     }
-    for batch in batches {
-        if send.send(Ok(batch)).await.is_err() {
-            break;
-        }
-    }
-    Ok(())
 }
 
-/// MySQL sends each value as text, but those of binary columns, which are their bytes.
+/// Of a cursor, each value is of its column's type. Otherwise it is text, but those of binary columns, which are their
+/// bytes.
 fn decoded(rows: &[Row], schema: &SchemaRef) -> Result<RecordBatch> {
     let columns = schema.fields().iter().enumerate().map(|(at, field)| column(rows, at, field));
     let columns = columns.collect::<Result<Vec<_>>>()?;
@@ -183,13 +223,35 @@ fn decoded(rows: &[Row], schema: &SchemaRef) -> Result<RecordBatch> {
     Ok(Columns::of_table(schema).fit(&batch)?)
 }
 
+/// As MySQL sends it as text; `None` for a type that no column is served as.
+fn as_text(value: &Value, of: ColumnType) -> Option<Cow<'_, [u8]>> {
+    let text = match value {
+        Value::Bytes(bytes) => return Some(Cow::Borrowed(bytes)),
+        Value::Int(number) => number.to_string(),
+        Value::UInt(number) => number.to_string(),
+        Value::Float(number) => number.to_string(),
+        Value::Double(number) => number.to_string(),
+        Value::Date(year, month, day, ..) if of == ColumnType::MYSQL_TYPE_DATE => {
+            format!("{year:04}-{month:02}-{day:02}")
+        }
+        Value::Date(year, month, day, hour, minute, second, micros) => {
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{micros:06}")
+        }
+        Value::NULL | Value::Time(..) => return None,
+    };
+    Some(Cow::Owned(text.into_bytes()))
+}
+
 fn column(rows: &[Row], at: usize, field: &Field) -> Result<ArrayRef> {
     let values = rows.iter().map(|row| match row.as_ref(at) {
         None | Some(Value::NULL) => Ok(None),
-        Some(Value::Bytes(bytes)) => Ok(Some(bytes.as_slice())),
-        Some(other) => Err(lost(format!("column {:?} came as {other:?}", field.name()))),
+        Some(value) => match as_text(value, row.columns_ref()[at].column_type()) {
+            Some(text) => Ok(Some(text)),
+            None => Err(lost(format!("column {:?} is of a type that is not served", field.name()))),
+        },
     });
     let values = values.collect::<Result<Vec<_>>>()?;
+    let values: Vec<Option<&[u8]>> = values.iter().map(Option::as_deref).collect();
     match field.data_type() {
         DataType::Binary => Ok(Arc::new(BinaryArray::from(values))),
         DataType::LargeBinary => Ok(Arc::new(LargeBinaryArray::from(values))),

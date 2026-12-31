@@ -294,6 +294,8 @@ impl Dialect for My {
         match (column.is_supported, &column.data_type) {
             (false, _) => Self::null_or_empty(&read),
             (true, Type::Text) => format!("(CONVERT({read} USING utf8mb4) COLLATE {EXACT})"),
+            // As text, MySQL rounds a FLOAT to six digits.
+            (true, Type::Float(Float::F32)) => cast_as(&read, "DOUBLE"),
             (true, _) => read,
         }
     }

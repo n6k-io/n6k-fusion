@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{AsArray, RecordBatch};
+use arrow::datatypes::Float32Type;
 use arrow::util::display::array_value_to_string;
 use futures::TryStreamExt;
 use mysql_async::prelude::Queryable;
@@ -208,6 +209,69 @@ fn types_are_read_and_compared() {
             let found = all(&provider, plan(read, names.len(), &functions)).await.unwrap();
             assert_eq!(texts(&found).iter().map(|row| row[0].clone()).collect::<Vec<_>>(), ids, "{name}");
         }
+    });
+}
+
+/// Alone MySQL sends text, and by a cursor binary values.
+#[test]
+fn a_transaction_reads_the_same_values() {
+    run(async {
+        let (_admin, provider, _alone) = made(
+            "CREATE TABLE main.t (id BIGINT UNSIGNED PRIMARY KEY, tiny TINYINT, small SMALLINT UNSIGNED, year YEAR,
+                 f FLOAT, d DOUBLE, cost DECIMAL(20,4), day DATE, seen DATETIME(6), whole DATETIME, at TIMESTAMP(6) NULL,
+                 name TEXT, kind ENUM('a', 'b'), bytes BLOB, doc JSON);
+             INSERT INTO main.t VALUES
+                 (1, -5, 65535, 2024, 1234567.875, 0.1, -12.5, '2024-02-29', '2024-02-29 01:02:03.000004',
+                  '2024-02-29 00:00:00', '2024-02-29 00:00:00', 'a:b', 'b', X'00FF', '[1, null]'),
+                 (18446744073709551615, 127, 0, 1901, -1.5e-30, 1.7976931348623157e308, 0, '0999-01-01',
+                  '9999-12-31 23:59:59.999999', '1000-01-01 00:00:00', '2038-01-19 03:14:07.5', '', 'a', '', '{}'),
+                 (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            &["t"],
+        )
+        .await;
+        let columns = provider.tables()[0].columns.clone();
+        let names: Vec<&str> = columns.fields().iter().map(|field| field.name().as_str()).collect();
+        let read = || plan(of_t(&provider, &names), names.len(), &Functions::default());
+        let alone = all(&provider, read()).await.unwrap();
+        let mut transaction = provider.begin(false).await.unwrap();
+        let within: Vec<_> = transaction.read(read()).await.unwrap().batches.try_collect().await.unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(texts(&within), texts(&alone));
+        assert_eq!(
+            texts(&within)[1..].iter().map(|row| row.join("|")).collect::<Vec<_>>(),
+            [
+                "2||||||||||||||",
+                "18446744073709551615|127|0|1901|-1.5e-30|1.7976931348623157e308|0.0000|0999-01-01|\
+                 9999-12-31T23:59:59.999999|1000-01-01T00:00:00|2038-01-19T03:14:07.500Z||a||{}",
+            ]
+        );
+        let float = within[0].column(4).as_primitive::<Float32Type>().value(0);
+        assert_eq!(f64::from(float), 1_234_567.875);
+    });
+}
+
+/// Whatever isolation the server gives by default.
+#[test]
+fn a_transaction_reads_one_snapshot() {
+    run(async {
+        let made = <InMySql as Provider>::make(&[row(1, "a", 1.0, "x")]).await;
+        let mut admin = made.admin.lock().await;
+        let before: String = admin.query_first("SELECT @@GLOBAL.transaction_isolation").await.unwrap().unwrap();
+        admin.query_drop("SET GLOBAL transaction_isolation = 'READ-COMMITTED'").await.unwrap();
+        let tables = Some(vec![("main".to_owned(), "items".to_owned())]);
+        let provider = MySqlProvider::connect(&url(), tables, &BlockNetworks::default()).await.unwrap();
+        provider.set_grants(everything()).await.unwrap();
+        let mut transaction = provider.begin(false).await.unwrap();
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            let all = plan(table(&["main", "items"]), WIDTH, &Functions::default());
+            let found: Vec<RecordBatch> = transaction.read(all).await.unwrap().batches.try_collect().await.unwrap();
+            counts.push(texts(&found).len());
+            admin.query_drop("INSERT INTO main.items VALUES (2, 'b', 2, 'x')").await.ok();
+        }
+        transaction.commit().await.unwrap();
+        admin.query_drop(format!("SET GLOBAL transaction_isolation = '{before}'")).await.unwrap();
+        assert_eq!(counts, [1, 1]);
     });
 }
 
