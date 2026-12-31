@@ -1,5 +1,5 @@
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Error};
+use mysql_async::{Conn, DriverError, Error};
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::probe::{self, Failed, Failure, Found};
 
@@ -62,8 +62,21 @@ fn failed(error: Error) -> Failed {
             1049 => Failure::NotFound,
             _ => Failure::Other,
         },
+        Error::Driver(DriverError::UnknownAuthPlugin { .. }) => Failure::Auth,
         Error::Io(_) => Failure::Unreachable,
         _ => Failure::Other,
     };
     (kind, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unsupported_auth_plugin_is_auth() {
+        let error = DriverError::UnknownAuthPlugin { name: "sha256_password".into() };
+        let (kind, _) = failed(error.into());
+        assert_eq!(kind.as_str(), "auth");
+    }
 }
