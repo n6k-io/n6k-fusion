@@ -36,6 +36,7 @@ use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_serving::error::{LinkError, warn_aside};
 use n6k_fusion_serving::event::{self, Ending, Facts, Kind, Outcome};
 use n6k_fusion_serving::idle::{Busy, ClientTransaction, IdleWatcher};
+use n6k_fusion_serving::places::Wants;
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::served::{Served, ServedDatabase, State, Watcher};
 use n6k_fusion_serving::sql::Sql;
@@ -98,6 +99,7 @@ pub struct Connection {
     /// What the host keeps for it.
     kept: Option<Arc<dyn Any + Send + Sync>>,
     memory: Arc<ClientMemory>,
+    wants: Wants,
     runtime: Handle,
     outbound: Outbound,
     greeted: bool,
@@ -208,6 +210,7 @@ impl Connection {
         let log = served.events.start(Kind::Connection, &context);
         let watched = IdleWatcher::new(served.idle_timeout, &runtime);
         Self {
+            wants: served.parallel.wants(),
             served,
             attached,
             watching: None,

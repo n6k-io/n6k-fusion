@@ -2,6 +2,7 @@
 
 mod asking;
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use n6k_fusion_protocol::plan;
 use n6k_fusion_protocol::provider::{Error, GrantSpec, Provider};
 use n6k_fusion_scan::{Expr, Inserter, Scanned, ScannedRows, Source, SourceTable};
 use n6k_fusion_serving::event::{Events, Kind, Outcome};
+use n6k_fusion_serving::places::Parallel;
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect};
 use n6k_fusion_testing::client::Client;
@@ -971,5 +973,34 @@ fn query_that_takes_too_long_is_stopped() {
         tokio::time::sleep(TIMEOUT * 3).await;
         answer(&mut client, (1, 1)).await.unwrap();
         assert_memory_released(&served).await;
+    });
+}
+
+/// Each of them lets go of its place before its client is told that it is over.
+#[test]
+fn sql_takes_places() {
+    run(async {
+        let parallel =
+            Parallel { of_client: Some(NonZeroUsize::MIN), queue_time: Duration::ZERO, ..Parallel::default() };
+        let served = Served::default().with_parallel(parallel);
+        let served = serving_by(served, [("db", holding(&three())), ("never", open_to_all(NeverComes))]);
+        let mut client = joined(&served, &["db", "never"]).await;
+        for _ in 0..20 {
+            query(&mut client, "SELECT id FROM items").await;
+            query(&mut client, "INSERT INTO items VALUES (4, 'd', 1.0, 'x')").await;
+            query(&mut client, "DELETE FROM items WHERE id = 4").await;
+            refused(&mut client, OP_QUERY, "SELECT 1 // 0 FROM nope").await;
+        }
+        ask(&mut client, (1, 2), OP_QUERY, "SELECT id FROM never.main.items");
+        let refusal = async {
+            loop {
+                ask(&mut client, (1, 1), OP_QUERY, "SELECT id FROM items");
+                if let Err(refusal) = answer(&mut client, (1, 1)).await {
+                    return refusal;
+                }
+            }
+        };
+        let (kind, message) = refusal.await;
+        assert!(kind == "IOException" && message.contains("one connection may run 1"), "{kind}: {message}");
     });
 }

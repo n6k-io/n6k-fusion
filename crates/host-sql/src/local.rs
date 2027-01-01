@@ -22,6 +22,7 @@ use n6k_fusion_protocol::provider::{self, Written};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome};
 use n6k_fusion_serving::idle::{ClientTransaction, IdleWatcher};
+use n6k_fusion_serving::places::Wants;
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, SqlDialect, called, names_of};
@@ -65,6 +66,7 @@ pub struct Local {
     context: Context,
     kept: Option<Arc<dyn Any + Send + Sync>>,
     memory: Arc<ClientMemory>,
+    wants: Wants,
     watcher: IdleWatcher,
     core: Core,
     runtime: Handle,
@@ -86,6 +88,7 @@ impl Local {
         let watcher = IdleWatcher::new(served.idle_timeout, &runtime);
         let current = Mutex::new(Current::fresh(&runtime));
         Self {
+            wants: served.parallel.wants(),
             served,
             context,
             kept: None,
@@ -333,6 +336,8 @@ impl Local {
             let clock = context::clock();
             let planned = clock.run(self.prepare(asked, &reading, &transaction, &facts)).await;
             let planned = planned.map_err(LinkError::from).flatten().map_err(|e| (e, false))?;
+            let places = transaction.open.places(&self.wants, true).await;
+            let _places = places.map_err(|e| (e.into(), false))?;
             let ran = clock.run(self.perform(planned, &transaction, &facts)).await;
             ran.map_err(LinkError::from).flatten().map_err(|e| (e, true))
         };

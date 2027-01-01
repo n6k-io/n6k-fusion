@@ -16,15 +16,19 @@ class Limits:
     ``query_time`` is how many seconds n6k-fusion and the databases may work on a query, a write, or a call of a function.
     Waiting for its client, or for others to let go of a pooled connection to Postgres, does not count. Then it is stopped,
     and its transaction rolls back. A ``COMMIT`` is never stopped, nor the writes that some providers only make in one; and
-    Python code that blocks goes on, though its client is told."""
+    Python code that blocks goes on, though its client is told.
+
+    ``parallel_queries`` is how many queries, writes and calls of a function may run at once. A transaction counts as one,
+    from its first statement until it ends, and so a ``Server`` needs an ``idle_timeout`` with this. What a callback asks
+    of a ``HostSession`` counts too, beside the query that called it."""
 
     memory: int | None = None
     query_cores: int | None = None
     query_time: float | None = None
+    parallel_queries: int | None = None
 
     def __post_init__(self) -> None:
-        limits = {"memory": self.memory, "query_cores": self.query_cores, "query_time": self.query_time}
-        for name, limit in limits.items():
+        for name, limit in vars(self).items():
             if limit is not None and not 0 < limit < math.inf:
                 raise ValueError(f"{name} is a positive number, or None")
 
@@ -36,11 +40,27 @@ class Limiter:
     server has limits of its own, the smallest holds.
 
     What needs more memory than ``limits`` has left raises ``LimitReached``, and than ``per_connection`` has,
-    ``OutOfMemory``. What takes longer than either ``query_time`` raises ``LimitReached``."""
+    ``OutOfMemory``. What takes longer than either ``query_time`` raises ``LimitReached``.
 
-    def __init__(self, *, limits: Limits | None = None, per_connection: Limits | None = None) -> None:
+    Where ``parallel_queries`` run, of either, the next waits for one to end, and first come is first served. After
+    ``queue_time`` seconds it raises ``LimitReached``; with 0, at once."""
+
+    def __init__(
+        self, *, limits: Limits | None = None, per_connection: Limits | None = None, queue_time: float = 10
+    ) -> None:
         limits, per_connection = limits or Limits(), per_connection or Limits()
         if limits.query_cores is not None:
             raise ValueError("query_cores is a limit of each connection: give it in per_connection")
+        if not 0 <= queue_time < math.inf:
+            raise ValueError("queue_time is a number of seconds, or 0")
+        self._counts_queries = (limits.parallel_queries or per_connection.parallel_queries) is not None
         query_time = min((of.query_time for of in (limits, per_connection) if of.query_time is not None), default=None)
-        self._core = _core.Limiter(limits.memory, per_connection.memory, per_connection.query_cores, query_time)
+        self._core = _core.Limiter(
+            limits.memory,
+            per_connection.memory,
+            per_connection.query_cores,
+            query_time,
+            limits.parallel_queries,
+            per_connection.parallel_queries,
+            queue_time,
+        )

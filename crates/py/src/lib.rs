@@ -31,6 +31,7 @@ use n6k_fusion_scan::Scanned;
 use n6k_fusion_scan::grants::Include as Condition;
 use n6k_fusion_serving::error::LinkError;
 use n6k_fusion_serving::event::{Event, Events, Kind, Outcome};
+use n6k_fusion_serving::places::{Limit, Parallel};
 use n6k_fusion_serving::served::{Served, ServedDatabase};
 use n6k_fusion_serving::sql::SqlDialect;
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
@@ -587,20 +588,33 @@ struct PyLimiter {
     memory: Arc<ServerMemory>,
     query_cores: Option<NonZeroUsize>,
     query_time: Option<Duration>,
+    parallel: Option<Arc<Limit>>,
+    client_parallel: Option<NonZeroUsize>,
+    queue_time: Duration,
 }
 
 #[pymethods]
 impl PyLimiter {
     #[new]
-    #[pyo3(signature = (memory, client_memory, query_cores, query_time))]
+    #[pyo3(signature = (memory, client_memory, query_cores, query_time, parallel, client_parallel, queue_time))]
     fn new(
         memory: Option<usize>,
         client_memory: Option<usize>,
         query_cores: Option<NonZeroUsize>,
         query_time: Option<f64>,
+        parallel: Option<NonZeroUsize>,
+        client_parallel: Option<NonZeroUsize>,
+        queue_time: f64,
     ) -> Self {
         let memory = ServerMemory::new(memory.unwrap_or(usize::MAX), client_memory.unwrap_or(usize::MAX));
-        Self { memory: Arc::new(memory), query_cores, query_time: query_time.map(Duration::from_secs_f64) }
+        Self {
+            memory: Arc::new(memory),
+            query_cores,
+            query_time: query_time.map(Duration::from_secs_f64),
+            parallel: parallel.map(Limit::of_servers),
+            client_parallel,
+            queue_time: Duration::from_secs_f64(queue_time),
+        }
     }
 
     #[getter]
@@ -629,9 +643,9 @@ impl PyServer {
         limiter: Option<PyRef<'_, PyLimiter>>,
     ) -> Self {
         let memory = ServerMemory::new(memory_limit.unwrap_or(usize::MAX), client_memory_limit.unwrap_or(usize::MAX));
-        let (memory, query_cores, query_time) = match limiter {
-            Some(of) => (memory.sharing(Arc::clone(&of.memory)), of.query_cores, of.query_time),
-            None => (memory, None, None),
+        let memory = match &limiter {
+            Some(of) => memory.sharing(Arc::clone(&of.memory)),
+            None => memory,
         };
         let (events, receiver) = if events {
             let (events, receiver) = Events::new();
@@ -639,14 +653,13 @@ impl PyServer {
         } else {
             (Events::default(), None)
         };
-        Self {
-            served: Arc::new(
-                Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events)
-                    .with_query_cores(query_cores)
-                    .with_query_time(query_time),
-            ),
-            events: receiver,
+        let mut served = Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events);
+        if let Some(of) = limiter {
+            let parallel =
+                Parallel { of_servers: of.parallel.clone(), of_client: of.client_parallel, queue_time: of.queue_time };
+            served = served.with_query_cores(of.query_cores).with_query_time(of.query_time).with_parallel(parallel);
         }
+        Self { served: Arc::new(served), events: receiver }
     }
 
     #[getter]

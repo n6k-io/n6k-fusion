@@ -30,6 +30,7 @@ use crate::stream::{
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Outcome};
 use n6k_fusion_serving::idle::{Busy, ClientTransaction};
+use n6k_fusion_serving::places::Wants;
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::work::{PLAN_BYTES, change, prepare};
 
@@ -115,6 +116,7 @@ pub struct Statement {
     pub transaction: Arc<ClientTransaction>,
     pub _busy: Busy,
     pub clock: Arc<Clock>,
+    pub wants: Wants,
     pub facts: Arc<Facts>,
     /// The link has run another statement before this one.
     pub continues: bool,
@@ -189,6 +191,7 @@ impl Statement {
         // One that is all of its client's transaction, and only reads, needs no part in it.
         let writes = slices.iter().any(|(slice, _)| matches!(slice.work, Work::Write(_)));
         let alone = self.frame.ends_transaction && self.transaction.open.is_empty() && !writes;
+        let _places = self.clock.pause_for(self.transaction.open.places(&self.wants, !alone)).await?;
         let ids: Vec<i64> = slices.iter().map(|(slice, _)| slice.id).collect();
         if ids != self.frame.slices {
             return Err(LinkError::invalid_input("a plan's relations are not the slices it names"));

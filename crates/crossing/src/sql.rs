@@ -19,6 +19,7 @@ use n6k_fusion_protocol::substrait::proto::Plan;
 use crate::rpc::{Answering, RpcError};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome, PendingEvent, TransactionLog};
+use n6k_fusion_serving::places::{Places, Wants};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect, called, names_of};
 use n6k_fusion_serving::work::{change, prepare};
@@ -42,6 +43,7 @@ pub struct Asked {
     pub gives_rows: bool,
     pub served: Arc<Served>,
     pub scope: Scope,
+    pub wants: Wants,
     pub planner: Arc<dyn Sql>,
     pub answering: Answering,
     pub decided: Arc<OnceLock<Decided>>,
@@ -52,10 +54,13 @@ struct Told {
     entry: PendingEvent,
     facts: Facts,
     log: TransactionLog,
+    places: Places,
 }
 
 impl Told {
+    /// Before its client is told: it may ask for the next at once.
     fn end(&mut self, ending: Ending) {
+        self.places = Places::default();
         let (outcome, error) = (ending.outcome, ending.error.clone());
         self.log.end(ending);
         self.note();
@@ -87,7 +92,8 @@ impl Asked {
     pub async fn run(self) {
         let mut entry = self.served.events.start(Kind::Statement, &self.scope.context);
         entry.note(|event| event.catalog = self.catalog.clone());
-        let mut told = Told { entry, facts: Facts::default(), log: TransactionLog::default() };
+        let mut told =
+            Told { entry, facts: Facts::default(), log: TransactionLog::default(), places: Places::default() };
         told.log.start(&self.served.events, &self.scope.context);
         let clock = context::clock();
         let done = async { clock.run(self.answer(&mut told)).await? };
@@ -118,8 +124,11 @@ impl Asked {
         let Planned { mut work, lent } =
             self.planner.plan(&self.sql, self.dialect, &core, &gone, self.catalog.as_deref()).await?;
         prepare([&mut work], &lent.iter().collect::<Vec<_>>(), &core, self.catalog.as_deref(), &gone, &told.facts)?;
+        if matches!(work, Work::Read(_)) && !self.gives_rows {
+            return Err(wrong("EXEC is for a statement that writes: use QUERY"));
+        }
+        told.places = context::clock().pause_for(self.wants.places()).await?;
         match work {
-            Work::Read(_) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),
             Work::Read(plan) => {
                 let mut transaction = core.begin(true).await?;
                 let sent = self.send_read(&mut *transaction, *plan, &told.facts).await;

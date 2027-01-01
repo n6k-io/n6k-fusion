@@ -7,6 +7,7 @@ mod links;
 mod memory;
 mod merge;
 mod opening;
+mod parallel;
 mod query_time;
 mod security;
 mod single;

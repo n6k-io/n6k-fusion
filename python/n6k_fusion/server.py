@@ -145,6 +145,8 @@ class Server:
             client_memory_limit = 256 << 20 if client_memory_limit is None else client_memory_limit
         if idle_timeout is not None and not 0 < idle_timeout < float("inf"):
             raise ValueError("idle_timeout is a positive number of seconds, or None")
+        if limiter is not None and limiter._counts_queries and idle_timeout is None:
+            raise ValueError("parallel_queries needs an idle_timeout: an idle transaction would keep its place")
         shared = None if limiter is None else limiter._core
         self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout, on_event is not None, shared)
         self._id = self._core.id

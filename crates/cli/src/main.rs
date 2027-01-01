@@ -23,6 +23,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_serving::event::Events;
+use n6k_fusion_serving::places::{Limit, Parallel};
 use n6k_fusion_serving::served::Served;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -113,6 +114,18 @@ struct Flags {
     /// Stop a query this has worked on for this long, such as 1m, not counting waits for its client [default: never]
     #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
     query_time: Option<Duration>,
+
+    /// Queries run at once, a transaction counting until it ends [default: no limit]
+    #[arg(long, value_name = "N", requires = "idle_transaction_timeout")]
+    parallel_queries: Option<NonZeroUsize>,
+
+    /// Queries run at once for each client [default: no limit]
+    #[arg(long, value_name = "N", requires = "idle_transaction_timeout")]
+    client_parallel_queries: Option<NonZeroUsize>,
+
+    /// How long a query waits for others to end, where too many run
+    #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = humantime::parse_duration)]
+    queue_time: Duration,
 
     /// Open everything as it would be to start, say what is wrong with it, and exit
     #[arg(long)]
@@ -507,7 +520,13 @@ async fn run(flags: Flags) -> Result<(), String> {
 
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
     let served = Served::within(memory, flags.idle_transaction_timeout, Events::default());
-    let served = Arc::new(served.with_query_cores(flags.query_cores).with_query_time(flags.query_time));
+    let parallel = Parallel {
+        of_servers: flags.parallel_queries.map(Limit::of_servers),
+        of_client: flags.client_parallel_queries,
+        queue_time: flags.queue_time,
+    };
+    let served = served.with_query_cores(flags.query_cores).with_query_time(flags.query_time).with_parallel(parallel);
+    let served = Arc::new(served);
     let (catalogs, mut failures) = Catalogs::start(Arc::clone(&served), opened)?;
     if matches!(auth, Auth::None) {
         warn!("--no-auth: anyone who can reach {at} is served");

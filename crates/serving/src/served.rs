@@ -10,6 +10,7 @@ use tokio::sync::watch;
 
 use crate::error::warn_aside;
 use crate::event::Events;
+use crate::places::Parallel;
 use n6k_fusion_common::context::{Context, Include};
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_protocol::provider::Provider;
@@ -80,6 +81,7 @@ pub struct Served {
     pub query_cores: Option<NonZeroUsize>,
     /// How long each statement may be worked on.
     pub query_time: Option<Duration>,
+    pub parallel: Parallel,
     /// How long a transaction may wait for its client.
     pub idle_timeout: Option<Duration>,
     pub events: Events,
@@ -102,6 +104,11 @@ impl Served {
 
     pub fn with_query_time(self, query_time: Option<Duration>) -> Self {
         Self { query_time, ..self }
+    }
+
+    /// With `idle_timeout`: else an idle transaction may keep its place forever.
+    pub fn with_parallel(self, parallel: Parallel) -> Self {
+        Self { parallel, ..self }
     }
 
     /// Those that are there for a client.

@@ -333,6 +333,7 @@ impl Connection {
             transaction: Arc::clone(&state.transaction),
             _busy: busy,
             clock: Arc::clone(&scope.clock),
+            wants: self.wants.clone(),
             facts: Arc::clone(&facts),
             continues: std::mem::replace(&mut state.used, true),
             outbound: state.out.clone(),

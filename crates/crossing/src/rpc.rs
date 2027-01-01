@@ -21,6 +21,7 @@ use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_protocol::provider::{Error, ErrorKind, Provider, RpcSignature};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Outcome, PendingEvent};
+use n6k_fusion_serving::places::Wants;
 
 pub struct RpcError {
     pub exception_type: &'static str,
@@ -164,6 +165,7 @@ pub struct Call {
     pub schema: String,
     pub provider: Arc<dyn Provider>,
     pub args: Vec<(String, Value)>,
+    pub wants: Wants,
     pub answering: Answering,
 }
 
@@ -201,6 +203,7 @@ impl Call {
             ErrorKind::Limited => LinkError::from(named(e)),
             _ => LinkError::invalid_input(named(e).message),
         };
+        let places = context::clock().pause_for(self.wants.places()).await.map_err(raised).map_err(failed)?;
         // Not a client transaction's: it is one of its own.
         let mut transaction = self.provider.begin(true).await.map_err(raised).map_err(failed)?;
         let answer = transaction.call(&self.schema, &self.function_name, self.args).await;
@@ -213,6 +216,8 @@ impl Call {
         };
         self.answering.rows(&answer.schema, batches, note).await.map_err(failed)?;
         entry.note(|event| event.rows = Some(sent));
+        // The client may ask for the next as soon as it has the end.
+        drop(places);
         self.answering.end(vec![("rowcount", Value::Nil)]).map_err(failed)?;
         transaction.rollback().await;
         Ok(())
