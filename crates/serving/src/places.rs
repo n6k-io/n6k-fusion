@@ -3,43 +3,24 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use n6k_fusion_protocol::limits::{DatabaseLimits, Limit};
 use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 pub const QUEUE_TIME: Duration = Duration::from_secs(10);
 
-/// So many places.
-#[derive(Debug)]
-pub struct Limit {
-    most: usize,
-    whose: &'static str,
-    /// Changed only with the `LINE` locked.
-    used: AtomicUsize,
-}
-
-impl Limit {
-    fn new(most: NonZeroUsize, whose: &'static str) -> Arc<Self> {
-        Arc::new(Self { most: most.get(), whose, used: AtomicUsize::new(0) })
-    }
-
-    /// Of the servers given it, together.
-    pub fn of_servers(most: NonZeroUsize) -> Arc<Self> {
-        Self::new(most, "all servers together")
-    }
-
-    fn is_full(&self) -> bool {
-        self.used.load(Ordering::Relaxed) >= self.most
-    }
-}
+/// One that a query is under, and whose it is, for errors.
+#[derive(Clone, Debug)]
+struct Under(Arc<Limit>, &'static str);
 
 struct Waiting {
     id: u64,
-    limits: Arc<[Arc<Limit>]>,
+    limits: Arc<[Under]>,
     call: oneshot::Sender<Places>,
 }
 
@@ -50,26 +31,22 @@ fn line() -> MutexGuard<'static, VecDeque<Waiting>> {
 }
 
 /// With the `LINE` locked.
-fn taken(limits: &Arc<[Arc<Limit>]>) -> Option<Places> {
-    if limits.iter().any(|limit| limit.is_full()) {
+fn taken(limits: &Arc<[Under]>) -> Option<Places> {
+    if limits.iter().any(|Under(limit, _)| limit.is_full()) {
         return None;
     }
-    for limit in limits.iter() {
-        limit.used.fetch_add(1, Ordering::Relaxed);
-    }
+    limits.iter().for_each(|Under(limit, _)| limit.take());
     Some(Places(Arc::clone(limits)))
 }
 
 /// Given back once they are dropped.
 #[derive(Debug, Default)]
-pub struct Places(Arc<[Arc<Limit>]>);
+pub struct Places(Arc<[Under]>);
 
 impl Places {
     /// With the `LINE` locked.
     fn give_back(&mut self) {
-        for limit in std::mem::take(&mut self.0).iter() {
-            limit.used.fetch_sub(1, Ordering::Relaxed);
-        }
+        std::mem::take(&mut self.0).iter().for_each(|Under(limit, _)| limit.give_back());
     }
 }
 
@@ -105,14 +82,20 @@ impl Drop for InLine {
 /// The limits that a client's queries are under.
 #[derive(Clone, Debug, Default)]
 pub struct Wants {
-    limits: Arc<[Arc<Limit>]>,
+    limits: Arc<[Under]>,
     queue_time: Duration,
 }
 
 impl Wants {
     fn refused(&self) -> Error {
-        let full = self.limits.iter().find(|limit| limit.is_full()).or(self.limits.first());
-        let full = full.map_or_else(String::new, |limit| format!("{} may run {} at once", limit.whose, limit.most));
+        let full = |Under(limit, whose): &Under| format!("{whose} may run {} at once", limit.most());
+        let full = self
+            .limits
+            .iter()
+            .find(|Under(limit, _)| limit.is_full())
+            .or(self.limits.first())
+            .map(full)
+            .unwrap_or_default();
         let why = format!("too many queries run: {full}, and none ended within {:?}", self.queue_time);
         Error::new(ErrorKind::Limited, why)
     }
@@ -138,43 +121,84 @@ impl Wants {
     pub async fn places(&self) -> Result<Places, Error> {
         self.places_by(Instant::now() + self.queue_time).await
     }
+
+    /// Of a query on databases that have `limits` too.
+    pub fn on(&self, limits: &[Arc<DatabaseLimits>]) -> Self {
+        let mut wants = self.clone();
+        for of in limits {
+            let Some(places) = &of.places else { continue };
+            let is_first = wants.limits.is_empty();
+            wants.queue_time = if is_first { of.queue_time } else { wants.queue_time.min(of.queue_time) };
+            if !wants.limits.iter().any(|Under(limit, _)| Arc::ptr_eq(limit, places)) {
+                let more = Under(Arc::clone(places), "its database");
+                wants.limits = wants.limits.iter().cloned().chain([more]).collect();
+            }
+        }
+        wants
+    }
+
+    /// Those of it that none of `held` is of.
+    fn beyond(&self, held: &[Arc<Places>]) -> Self {
+        let is_held = |Under(limit, _): &Under| held.iter().any(|places| places.is_of(limit));
+        Self { limits: self.limits.iter().filter(|under| !is_held(under)).cloned().collect(), ..self.clone() }
+    }
 }
+
+impl Places {
+    fn is_of(&self, limit: &Arc<Limit>) -> bool {
+        self.0.iter().any(|Under(held, _)| Arc::ptr_eq(held, limit))
+    }
+}
+
+/// How long a statement on databases that have `limits` may be worked on, at the most.
+pub fn query_time(limits: &[Arc<DatabaseLimits>]) -> Option<Duration> {
+    limits.iter().filter_map(|of| of.query_time).min()
+}
+
+/// Of a transaction, some for each statement that was the first to need them.
+type Held = Vec<Arc<Places>>;
 
 /// Those of one transaction, whose statements share them.
 #[derive(Debug, Default)]
 pub struct Shared {
-    /// Of the statements that run, and of `kept`. Held while one waits for them.
-    taken: tokio::sync::Mutex<Weak<Places>>,
+    /// Of the statements that run, and of `kept`. Held while one waits for more.
+    taken: tokio::sync::Mutex<Vec<Weak<Places>>>,
     /// Until the transaction ends.
-    kept: Mutex<Option<Arc<Places>>>,
+    kept: Mutex<Held>,
 }
 
 impl Shared {
-    fn kept(&self) -> MutexGuard<'_, Option<Arc<Places>>> {
+    fn kept(&self) -> MutexGuard<'_, Held> {
         self.kept.lock().expect("kept lock poisoned")
     }
 
     /// The transaction has ended once what this gives is dropped.
-    pub fn end(&self) -> Option<Arc<Places>> {
-        self.kept().take()
+    pub fn end(&self) -> Held {
+        std::mem::take(&mut *self.kept())
     }
 
-    /// For one statement, and with `keeps`, until the transaction's `end`.
-    pub async fn places(&self, wants: &Wants, keeps: bool) -> Result<Arc<Places>, Error> {
+    /// For one statement, and with `keeps`, until the transaction's `end`. It waits only for what the transaction does not
+    /// have.
+    pub async fn places(&self, wants: &Wants, keeps: bool) -> Result<Held, Error> {
         if wants.limits.is_empty() {
-            return Ok(Arc::default());
+            return Ok(Held::new());
         }
         let until = Instant::now() + wants.queue_time;
         let mut taken = timeout_at(until, self.taken.lock()).await.map_err(|_| wants.refused())?;
-        let places = match taken.upgrade() {
-            Some(places) => places,
-            None => Arc::new(wants.places_by(until).await?),
-        };
-        *taken = Arc::downgrade(&places);
-        if keeps {
-            *self.kept() = Some(Arc::clone(&places));
+        let mut held: Held = taken.iter().filter_map(Weak::upgrade).collect();
+        let more = wants.beyond(&held);
+        if !more.limits.is_empty() {
+            held.push(Arc::new(more.places_by(until).await?));
         }
-        Ok(places)
+        *taken = held.iter().map(Arc::downgrade).collect();
+        held.retain(|places| wants.limits.iter().any(|Under(limit, _)| places.is_of(limit)));
+        if keeps {
+            let mut kept = self.kept();
+            let more = held.iter().filter(|places| !kept.iter().any(|one| Arc::ptr_eq(one, places)));
+            let more: Held = more.cloned().collect();
+            kept.extend(more);
+        }
+        Ok(held)
     }
 }
 
@@ -195,8 +219,9 @@ impl Default for Parallel {
 impl Parallel {
     /// For a new client.
     pub fn wants(&self) -> Wants {
-        let own = self.of_client.map(|most| Limit::new(most, "one connection"));
-        let limits = own.into_iter().chain(self.of_servers.clone()).collect();
+        let own = self.of_client.map(|most| Under(Limit::new(most), "one connection"));
+        let shared = self.of_servers.clone().map(|limit| Under(limit, "all servers together"));
+        let limits = own.into_iter().chain(shared).collect();
         Wants { limits, queue_time: self.queue_time }
     }
 }

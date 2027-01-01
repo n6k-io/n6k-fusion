@@ -89,6 +89,9 @@ class _ServedBackend(Backend):
         provider: _core.Provider = reads.provider()
         return provider
 
+    def counts_queries(self) -> bool:
+        return self.served.backend.counts_queries()
+
     def context_conditions(self) -> list[str]:
         return self.served.conditions()
 
@@ -145,8 +148,8 @@ class Server:
             client_memory_limit = 256 << 20 if client_memory_limit is None else client_memory_limit
         if idle_timeout is not None and not 0 < idle_timeout < float("inf"):
             raise ValueError("idle_timeout is a positive number of seconds, or None")
-        if limiter is not None and limiter._counts_queries and idle_timeout is None:
-            raise ValueError("parallel_queries needs an idle_timeout: an idle transaction would keep its place")
+        self._can_be_idle = idle_timeout is None
+        self._ensure_none_keeps_its_place(limiter is not None and limiter._counts_queries)
         shared = None if limiter is None else limiter._core
         self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout, on_event is not None, shared)
         self._id = self._core.id
@@ -164,6 +167,10 @@ class Server:
         self._changes = None if on_change is None else Changes(on_change)
         self._offer_running_loop()
 
+    def _ensure_none_keeps_its_place(self, counts_queries: bool) -> None:
+        if counts_queries and self._can_be_idle:
+            raise ValueError("parallel_queries needs an idle_timeout: an idle transaction would keep its place")
+
     def add(self, name: str, provider: Provider, *, include: str | None = None) -> None:
         """``name`` is what a client's ``ATTACH … AS name`` (or its ``catalog`` option) names. Clients it is there for are
         told of it, if any are connected. A client reaches what ``provider`` grants (``Provider.set_grants``): a server
@@ -178,6 +185,7 @@ class Server:
         began = time.monotonic()
         self._offer_running_loop()
         backend = provider._backend
+        self._ensure_none_keeps_its_place(backend.counts_queries())
         own = [] if include is None else [include]
         with self._lock:
             self._ensure_open()
@@ -257,6 +265,7 @@ class Server:
         cannot be opened they go on."""
         began = time.monotonic()
         self._ensure_open()
+        self._ensure_none_keeps_its_place(provider._backend.counts_queries())
         self._offer_running_loop()
         served = self._entry(name)
         given = include if isinstance(include, _Kept) else [] if include is None else [include]

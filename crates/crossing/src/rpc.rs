@@ -21,7 +21,7 @@ use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_protocol::provider::{Error, ErrorKind, Provider, RpcSignature};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Outcome, PendingEvent};
-use n6k_fusion_serving::places::Wants;
+use n6k_fusion_serving::places::{Wants, query_time};
 
 pub struct RpcError {
     pub exception_type: &'static str,
@@ -203,7 +203,9 @@ impl Call {
             ErrorKind::Limited => LinkError::from(named(e)),
             _ => LinkError::invalid_input(named(e).message),
         };
-        let places = context::clock().pause_for(self.wants.places()).await.map_err(raised).map_err(failed)?;
+        let (clock, limits) = (context::clock(), self.provider.limits());
+        query_time(&limits).inspect(|most| clock.limit_to(*most));
+        let places = clock.pause_for(self.wants.on(&limits).places()).await.map_err(raised).map_err(failed)?;
         // Not a client transaction's: it is one of its own.
         let mut transaction = self.provider.begin(true).await.map_err(raised).map_err(failed)?;
         let answer = transaction.call(&self.schema, &self.function_name, self.args).await;

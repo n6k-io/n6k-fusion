@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::provider::GrantSpec;
 
 use crate::config::connections::Connected;
@@ -21,6 +22,7 @@ pub struct Catalog {
     pub connection: Arc<dyn Connection>,
     /// How long it may be down before the server stops.
     pub max_downtime: Option<Duration>,
+    pub limits: Option<Arc<DatabaseLimits>>,
     /// The entry of `sources` it is of, which it shares with others.
     pub source: Option<String>,
     pub grants: Vec<GrantSpec>,
@@ -71,10 +73,10 @@ fn joined(
 ) -> Result<Config, String> {
     let mut config = Config::new();
     let mut problems = Vec::new();
-    for (name, Connected { connection, max_downtime, source }) in connections {
+    for (name, Connected { connection, max_downtime, limits, source }) in connections {
         match granted.remove(&name) {
             Some(perms::Catalog { grants, docs }) => {
-                config.insert(name, Catalog { connection, max_downtime, source, grants, docs });
+                config.insert(name, Catalog { connection, max_downtime, limits, source, grants, docs });
             }
             None => problems.push(format!("{name} has a connection and no perms")),
         }

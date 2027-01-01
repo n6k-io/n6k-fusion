@@ -210,6 +210,10 @@ fn table_whose_reading_can_fail_is_not_read_here() {
         fn commits(&self) -> Commits {
             Commits::Alone
         }
+        fn limits(&self) -> Vec<Arc<n6k_fusion_protocol::limits::DatabaseLimits>> {
+            Vec::new()
+        }
+
         fn bind(&self, _: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
             Ok(None)
         }

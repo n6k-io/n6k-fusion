@@ -2,7 +2,7 @@
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -30,7 +30,9 @@ impl Worked {
 /// Runs while any part of its statement is at work.
 #[derive(Debug, Default)]
 pub struct Clock {
-    limit: Option<Duration>,
+    limit: Mutex<Option<Duration>>,
+    /// Told once that is less.
+    lowered: Notify,
     worked: Mutex<Worked>,
     started: Notify,
 }
@@ -51,7 +53,18 @@ impl Drop for Change<'_> {
 
 impl Clock {
     pub fn new(limit: Option<Duration>) -> Self {
-        Self { limit, ..Self::default() }
+        Self { limit: Mutex::new(limit), ..Self::default() }
+    }
+
+    fn limit(&self) -> MutexGuard<'_, Option<Duration>> {
+        self.limit.lock().expect("clock lock poisoned")
+    }
+
+    /// If that is less than it has.
+    pub fn limit_to(&self, most: Duration) {
+        let mut limit = self.limit();
+        *limit = Some(limit.map_or(most, |limit| limit.min(most)));
+        self.lowered.notify_one();
     }
 
     fn add(&self, parts: isize, queued: isize) {
@@ -92,15 +105,20 @@ impl Clock {
         place.await
     }
 
-    async fn reaches(&self, limit: Duration) {
+    /// Gives the limit, once it is reached.
+    async fn reached(&self) -> Duration {
         loop {
+            let Some(limit) = *self.limit() else {
+                self.lowered.notified().await;
+                continue;
+            };
             let (time, runs) = {
                 let worked = self.worked.lock().expect("clock lock poisoned");
                 (worked.time(), worked.since.is_some())
             };
             match limit.checked_sub(time).filter(|left| !left.is_zero()) {
-                None => return,
-                Some(left) if runs => tokio::time::sleep(left).await,
+                None => return limit,
+                Some(left) if runs => drop(tokio::time::timeout(left, self.lowered.notified()).await),
                 Some(_) => self.started.notified().await,
             }
         }
@@ -109,16 +127,13 @@ impl Clock {
     /// `work`, which is dropped once the clock reaches its limit.
     pub async fn run<F: Future>(&self, work: F) -> Result<F::Output, Error> {
         let _working = self.work();
-        let Some(limit) = self.limit else {
-            return Ok(work.await);
-        };
-        let (mut work, mut reached) = (pin!(work), pin!(self.reaches(limit)));
+        let (mut work, mut reached) = (pin!(work), pin!(self.reached()));
         poll_fn(|cx| {
             if let Poll::Ready(done) = work.as_mut().poll(cx) {
                 return Poll::Ready(Ok(done));
             }
-            let over = || Error::new(ErrorKind::Limited, format!("this ran for longer than the {limit:?} a query may"));
-            reached.as_mut().poll(cx).map(|()| Err(over()))
+            let over = |limit| format!("this ran for longer than the {limit:?} a query may");
+            reached.as_mut().poll(cx).map(|limit| Err(Error::new(ErrorKind::Limited, over(limit))))
         })
         .await
     }

@@ -15,6 +15,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::context;
 use n6k_fusion_common::types::{Columns, Type, UNSUPPORTED_NAME};
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::plan::RELATIONS;
 use n6k_fusion_protocol::provider::{
     self, Change, Commits, Context, Error, ErrorKind, GrantSpec, Problems, Provider, ROW_ID, RpcSignature, Supported,
@@ -259,6 +260,10 @@ impl Provider for Scanned {
 
     fn commits(&self) -> Commits {
         Commits::Alone
+    }
+
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        Vec::new()
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {

@@ -18,6 +18,7 @@ use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::SessionConfig;
 use n6k_fusion_common::types::Type;
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::provider::{
     self, Commits, Context, Error, GrantSpec, Problems, Provider, RpcSignature, Supported, Supports, Table as Served,
     Unbound, Unservable,
@@ -193,6 +194,10 @@ impl Provider for FilesProvider {
 
     fn commits(&self) -> Commits {
         Commits::Alone
+    }
+
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        Vec::new()
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {

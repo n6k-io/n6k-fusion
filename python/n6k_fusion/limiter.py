@@ -43,7 +43,18 @@ class Limiter:
     ``OutOfMemory``. What takes longer than either ``query_time`` raises ``LimitReached``.
 
     Where ``parallel_queries`` run, of either, the next waits for one to end, and first come is first served. After
-    ``queue_time`` seconds it raises ``LimitReached``; with 0, at once."""
+    ``queue_time`` seconds it raises ``LimitReached``; with 0, at once.
+
+    A provider may have one too, such as ``Postgres(..., limiter=...)``: its ``limits``, of ``parallel_queries`` and
+    ``query_time``, are then for all queries on the providers given it, from whichever server. A query on several databases
+    runs once there is a place for it in each, and has none of them while it waits. In a transaction, a later statement
+    on another database waits with the places the transaction has."""
+
+    def _of_databases(self) -> Limiter:
+        """This, for a provider."""
+        if self._is_of_servers:
+            raise ValueError("a provider's limiter has only limits, of parallel_queries and query_time")
+        return self
 
     def __init__(
         self, *, limits: Limits | None = None, per_connection: Limits | None = None, queue_time: float = 10
@@ -54,6 +65,7 @@ class Limiter:
         if not 0 <= queue_time < math.inf:
             raise ValueError("queue_time is a number of seconds, or 0")
         self._counts_queries = (limits.parallel_queries or per_connection.parallel_queries) is not None
+        self._is_of_servers = per_connection != Limits() or limits.memory is not None
         query_time = min((of.query_time for of in (limits, per_connection) if of.query_time is not None), default=None)
         self._core = _core.Limiter(
             limits.memory,

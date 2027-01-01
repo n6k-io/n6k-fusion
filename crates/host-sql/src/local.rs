@@ -17,12 +17,13 @@ use n6k_fusion_common::memory::{self, ClientMemory, Reservation, RowReservation}
 use n6k_fusion_common::wire::plan::{From, Slice, Work, said};
 use n6k_fusion_core::{Core, Lent};
 use n6k_fusion_protocol::extension::{Relation as _, Series};
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::plan::{self, Uses};
 use n6k_fusion_protocol::provider::{self, Written};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome};
 use n6k_fusion_serving::idle::{ClientTransaction, IdleWatcher};
-use n6k_fusion_serving::places::Wants;
+use n6k_fusion_serving::places::{Wants, query_time};
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, SqlDialect, called, names_of};
@@ -335,8 +336,9 @@ impl Local {
             let reading = memory::reservation();
             let clock = context::clock();
             let planned = clock.run(self.prepare(asked, &reading, &transaction, &facts)).await;
-            let planned = planned.map_err(LinkError::from).flatten().map_err(|e| (e, false))?;
-            let places = transaction.open.places(&self.wants, true).await;
+            let (planned, limits) = planned.map_err(LinkError::from).flatten().map_err(|e| (e, false))?;
+            query_time(&limits).inspect(|most| clock.limit_to(*most));
+            let places = transaction.open.places(&self.wants.on(&limits), true).await;
             let _places = places.map_err(|e| (e.into(), false))?;
             let ran = clock.run(self.perform(planned, &transaction, &facts)).await;
             ran.map_err(LinkError::from).flatten().map_err(|e| (e, true))
@@ -371,7 +373,7 @@ impl Local {
         reading: &Reservation,
         transaction: &ClientTransaction,
         facts: &Facts,
-    ) -> Result<Planned, LinkError> {
+    ) -> Result<(Planned, Vec<Arc<DatabaseLimits>>), LinkError> {
         transaction.open.ensure_not_rolled_back()?;
         let (open, gone) = self.served.bound(&self.context);
         let default = only(open.iter().map(|(name, _)| name).chain(gone.iter().map(|(name, _)| name)));
@@ -396,8 +398,9 @@ impl Local {
             }
         };
         let lent: Vec<&Lent> = planned.lent.iter().collect();
-        prepare([&mut planned.work], &lent, &self.core, default.as_deref(), &gone, facts)?;
-        Ok(planned)
+        let limits = prepare([&mut planned.work], &lent, &self.core, default.as_deref(), &gone, facts)?;
+        drop(lent);
+        Ok((planned, limits))
     }
 
     async fn perform(

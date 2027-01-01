@@ -1,7 +1,10 @@
 //! A plan's work, whoever made it: what is settled before it runs, and what a provider is given of it.
 
+use std::sync::Arc;
+
 use n6k_fusion_common::wire::plan::{self, From, Work, Written};
 use n6k_fusion_core::{Core, Lent};
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::provider::{Change, Error, Provider as _, Rows, Source};
 
 use crate::error::LinkError;
@@ -11,7 +14,7 @@ use crate::event::Facts;
 pub const PLAN_BYTES: usize = 32;
 
 /// Names the tables of a statement's `work` in full, of `catalog` where it does not say, and notes them in `facts`, those
-/// it writes first. `gone` are the catalogs that cannot be used, and why.
+/// it writes first. `gone` are the catalogs that cannot be used, and why. Gives the limits of the databases it is on.
 pub fn prepare<'a>(
     work: impl IntoIterator<Item = &'a mut Work>,
     lent: &[&Lent],
@@ -19,7 +22,7 @@ pub fn prepare<'a>(
     catalog: Option<&str>,
     gone: &[(String, String)],
     facts: &Facts,
-) -> Result<(), LinkError> {
+) -> Result<Vec<Arc<DatabaseLimits>>, LinkError> {
     let tables = core.tables();
     let (mut names, mut read) = (Vec::new(), Vec::new());
     let mut verbs = Vec::new();
@@ -49,7 +52,7 @@ pub fn prepare<'a>(
     let why = |names: &Vec<String>| gone.iter().find(|(name, _)| names.first() == Some(name));
     match names.iter().find_map(why) {
         Some((_, why)) => Err(LinkError::invalid_input(why.clone())),
-        None => Ok(()),
+        None => Ok(core.limits_of(names.iter().filter_map(|names| names.first()).map(String::as_str))),
     }
 }
 

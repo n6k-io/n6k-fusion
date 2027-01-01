@@ -2,11 +2,14 @@
 
 import asyncio
 import threading
+from pathlib import Path
 from typing import Any
 
+import duckdb
+import psycopg
 import pytest
-from helpers import HANGS_S
-from n6k_fusion import Limiter, LimitReached, Limits, PythonDatabase, Server
+from helpers import HANGS_S, PG
+from n6k_fusion import DuckDB, Limiter, LimitReached, Limits, MySQL, N6kRemote, Postgres, PythonDatabase, Server
 
 ONE = Limits(parallel_queries=1)
 
@@ -69,3 +72,74 @@ def test_idle_timeout_is_needed(limits: dict[str, Any]) -> None:
 def test_queue_time_is_a_time(seconds: float) -> None:
     with pytest.raises(ValueError, match="queue_time"):
         Limiter(queue_time=seconds)
+
+
+async def test_databases_that_share_a_limiter_share_places(tmp_path: Path) -> None:
+    """Also those another server serves again."""
+    limiter = Limiter(limits=ONE, queue_time=0)
+    with duckdb.connect(tmp_path / "db") as db:
+        db.execute("CREATE TABLE t AS SELECT 1 AS id")
+    made = [DuckDB(tmp_path / "db", read_only=True, limiter=limiter) for _ in range(2)]
+    databases = [one.provider(grants={"main.t": {"select": True}}) for one in made]
+    first, second = Server(idle_timeout=60), Server(idle_timeout=60)
+    first.add("a", databases[0])
+    first.add("b", databases[1])
+    await first.wait_until_open()
+    second.add("a", first.provider("a"))
+    await second.wait_until_open()
+    sql = "SELECT id FROM {}.main.t"
+    async with first.session() as one, second.session() as two:
+        await one.query(sql.format("b"))
+        with pytest.raises(LimitReached, match="its database may run 1 at once"):
+            await two.query(sql.format("a"))
+        await one.commit()
+        await two.query(sql.format("a"))
+
+
+async def test_limits_stay_after_a_sync(admin: psycopg.Connection) -> None:
+    limiter = Limiter(limits=Limits(parallel_queries=1, query_time=60), queue_time=0)
+    postgres = Postgres(**PG, sslmode="disable", grants={"public.users": {"select": True}}, limiter=limiter)
+    server, again = Server(idle_timeout=60), Server(idle_timeout=60)
+    server.add("pg", postgres)
+    await server.wait_until_open()
+    again.add("pg", server.provider("pg"))
+    await again.wait_until_open()
+    for column in ("one", "two"):
+        admin.execute(f"ALTER TABLE public.users ADD COLUMN {column} int")
+        await asyncio.to_thread(postgres.sync)
+        async with server.session() as one, again.session() as two:
+            await one.query(f"SELECT {column} FROM pg.public.users")
+            with pytest.raises(LimitReached, match="its database"):
+                await two.query(f"SELECT {column} FROM pg.public.users")
+
+
+@pytest.mark.parametrize(
+    "limiter",
+    [
+        Limiter(limits=Limits(memory=1)),
+        Limiter(per_connection=ONE),
+        Limiter(per_connection=Limits(query_cores=1)),
+    ],
+    ids=["memory", "per_connection", "query_cores"],
+)
+def test_a_provider_takes_only_limits_of_databases(limiter: Limiter) -> None:
+    for make in (
+        lambda: DuckDB(limiter=limiter),
+        lambda: MySQL("mysql://h", grants={}, limiter=limiter),
+        lambda: N6kRemote("n6k://h", limiter=limiter),
+        lambda: Postgres(host="h", database="d", grants={}, limiter=limiter),
+    ):
+        with pytest.raises(ValueError, match="a provider's limiter"):
+            make()
+
+
+async def test_idle_timeout_is_needed_for_a_database() -> None:
+    limited = DuckDB(limiter=Limiter(limits=ONE)).provider(grants={"*": {"select": True}})
+    with pytest.raises(ValueError, match="idle_timeout"):
+        Server().add("d", limited)
+    first = Server(idle_timeout=60)
+    first.add("d", limited)
+    await first.wait_until_open()
+    with pytest.raises(ValueError, match="idle_timeout"):
+        Server().add("d", first.provider("d"))
+    Server().add("d", DuckDB(limiter=Limiter(limits=Limits(query_time=1))).provider(grants={}))

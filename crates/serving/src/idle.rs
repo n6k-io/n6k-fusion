@@ -61,7 +61,7 @@ impl Open {
     }
 
     /// For one statement; with `keeps`, until the transaction ends, whose other statements then run on the same.
-    pub async fn places(&self, wants: &Wants, keeps: bool) -> Result<Arc<Places>, Error> {
+    pub async fn places(&self, wants: &Wants, keeps: bool) -> Result<Vec<Arc<Places>>, Error> {
         let places = self.places.places(wants, keeps).await?;
         if let Err(error) = self.ensure_not_rolled_back() {
             self.places.end();

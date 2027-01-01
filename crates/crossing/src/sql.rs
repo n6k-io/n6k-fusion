@@ -19,7 +19,7 @@ use n6k_fusion_protocol::substrait::proto::Plan;
 use crate::rpc::{Answering, RpcError};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome, PendingEvent, TransactionLog};
-use n6k_fusion_serving::places::{Places, Wants};
+use n6k_fusion_serving::places::{Places, Wants, query_time};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect, called, names_of};
 use n6k_fusion_serving::work::{change, prepare};
@@ -123,11 +123,14 @@ impl Asked {
         let core = Core::new(open);
         let Planned { mut work, lent } =
             self.planner.plan(&self.sql, self.dialect, &core, &gone, self.catalog.as_deref()).await?;
-        prepare([&mut work], &lent.iter().collect::<Vec<_>>(), &core, self.catalog.as_deref(), &gone, &told.facts)?;
+        let lent: Vec<_> = lent.iter().collect();
+        let limits = prepare([&mut work], &lent, &core, self.catalog.as_deref(), &gone, &told.facts)?;
         if matches!(work, Work::Read(_)) && !self.gives_rows {
             return Err(wrong("EXEC is for a statement that writes: use QUERY"));
         }
-        told.places = context::clock().pause_for(self.wants.places()).await?;
+        let clock = context::clock();
+        query_time(&limits).inspect(|most| clock.limit_to(*most));
+        told.places = clock.pause_for(self.wants.on(&limits).places()).await?;
         match work {
             Work::Read(plan) => {
                 let mut transaction = core.begin(true).await?;

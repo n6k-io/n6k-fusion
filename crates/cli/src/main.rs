@@ -22,8 +22,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_protocol::limits::Limit;
 use n6k_fusion_serving::event::Events;
-use n6k_fusion_serving::places::{Limit, Parallel};
+use n6k_fusion_serving::places::Parallel;
 use n6k_fusion_serving::served::Served;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -498,6 +499,10 @@ async fn run(flags: Flags) -> Result<(), String> {
         unreachable!("clap requires them without a command");
     };
     let config = config::load(connections, perms, flags.sandbox)?;
+    let limited = config.iter().find(|(_, of)| of.limits.as_ref().is_some_and(|limits| limits.places.is_some()));
+    if let (Some((name, _)), None) = (limited, flags.idle_transaction_timeout) {
+        return Err(format!("{name} has parallel_queries, which needs --idle-transaction-timeout"));
+    }
     let names: Vec<String> = config.keys().cloned().collect();
     let (ready, opened) = tokio::join!(auth.ready(), catalogs::open_all(config, knows_clients));
     let opened = match (ready, opened) {
@@ -521,7 +526,7 @@ async fn run(flags: Flags) -> Result<(), String> {
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
     let served = Served::within(memory, flags.idle_transaction_timeout, Events::default());
     let parallel = Parallel {
-        of_servers: flags.parallel_queries.map(Limit::of_servers),
+        of_servers: flags.parallel_queries.map(Limit::new),
         of_client: flags.client_parallel_queries,
         queue_time: flags.queue_time,
     };

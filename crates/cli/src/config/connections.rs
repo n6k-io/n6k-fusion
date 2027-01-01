@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use n6k_fusion_protocol::limits::{DatabaseLimits, Limit};
 use n6k_fusion_provider_files::{DropboxSettings, S3Settings, Settings};
+use n6k_fusion_serving::places::QUEUE_TIME;
 use serde_yaml_ng::Value;
 
 use crate::config::env::{Lookup, filled};
@@ -14,6 +17,8 @@ use crate::kinds::{Connection, KINDS, Reading as KindReading};
 pub struct Connected {
     pub connection: Arc<dyn Connection>,
     pub max_downtime: Option<Duration>,
+    /// Which the catalogs of a source share.
+    pub limits: Option<Arc<DatabaseLimits>>,
     /// The entry of `sources` it is of; `None` where it is written in place.
     pub source: Option<String>,
 }
@@ -80,7 +85,8 @@ fn referenced(at: &str, reference: &str, sources: &BTreeMap<String, Connected>) 
         return Err(format!("{at}: {reference:?} names no catalog of {source}"));
     }
     let connection = Arc::clone(&found.connection).of(source, of).map_err(|e| format!("{at}: {e}"))?;
-    Ok(Connected { connection, source: Some(source.to_owned()), max_downtime: found.max_downtime })
+    let (max_downtime, limits) = (found.max_downtime, found.limits.clone());
+    Ok(Connected { connection, source: Some(source.to_owned()), max_downtime, limits })
 }
 
 struct Reading<'a> {
@@ -102,10 +108,12 @@ impl Reading<'_> {
                 Some(max.ok_or_else(|| format!("{at}.max_downtime must be how long, such as 10m"))?)
             }
         };
+        let limits =
+            fields.take("limits").map(|value| limits_of(Fields::new(fields.at("limits"), value)?)).transpose()?;
         let connection = self.connection(at, name, fields)?;
         match connection.unnoticed().filter(|_| max_downtime.is_some()) {
             Some(why) => Err(format!("{at} cannot have a max_downtime: {why}")),
-            None => Ok(Connected { connection, max_downtime, source: None }),
+            None => Ok(Connected { connection, max_downtime, limits, source: None }),
         }
     }
 
@@ -128,6 +136,30 @@ impl Reading<'_> {
 
 pub fn at_least_a_second(text: &str) -> Option<Duration> {
     humantime::parse_duration(text).ok().filter(|time| *time >= Duration::from_secs(1))
+}
+
+fn limits_of(mut fields: Fields) -> Result<Arc<DatabaseLimits>, String> {
+    let mut time = |key: &str| match fields.text(key)? {
+        None => Ok(None),
+        Some(text) => match humantime::parse_duration(&text) {
+            Ok(time) => Ok(Some(time)),
+            Err(_) => Err(format!("{} must be how long, such as 30s", fields.at(key))),
+        },
+    };
+    let (query_time, queue_time) = (time("query_time")?, time("queue_time")?);
+    if query_time.is_some_and(|time| time.is_zero()) {
+        return Err(format!("{} must be how long, such as 30s", fields.at("query_time")));
+    }
+    let places = match fields.take("parallel_queries") {
+        None => None,
+        Some(value) => {
+            let most = value.as_u64().and_then(|most| NonZeroUsize::new(usize::try_from(most).ok()?));
+            Some(most.ok_or_else(|| format!("{} must be how many, such as 10", fields.at("parallel_queries")))?)
+        }
+    };
+    fields.finish("parallel_queries, queue_time, query_time")?;
+    let (places, queue_time) = (places.map(Limit::new), queue_time.unwrap_or(QUEUE_TIME));
+    Ok(Arc::new(DatabaseLimits { places, queue_time, query_time }))
 }
 
 fn s3_of(mut fields: Fields) -> Result<S3Settings, String> {
@@ -276,6 +308,32 @@ mod tests {
                 error, "catalogs.a.schema_refresh must be listen, off, or how often to check, such as 30s",
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn limits() {
+        let with = |catalogs: &str| parse(catalogs, Path::new(""), &|_| None, false);
+        let all = with(
+            "sources: { s: { mysql: 'mysql://u@h', limits: { parallel_queries: 10, query_time: 30s } }, \
+                        t: { postgres: 'postgres://u@h', limits: { parallel_queries: 2, queue_time: 0s } } }\n\
+             catalogs: { a: s, b: s, c: t.x, d: t.y, e: { mysql: 'mysql://u@h' } }",
+        );
+        let all = all.unwrap();
+        let of = |name: &str| all[name].limits.clone();
+        let (a, c) = (of("a").unwrap(), of("c").unwrap());
+        assert!(Arc::ptr_eq(&a, &of("b").unwrap()) && Arc::ptr_eq(&c, &of("d").unwrap()) && of("e").is_none());
+        let told = |of: &DatabaseLimits| (of.places.as_ref().map(|limit| limit.most()), of.query_time, of.queue_time);
+        assert_eq!(told(&a), (Some(10), Some(Duration::from_secs(30)), QUEUE_TIME));
+        assert_eq!(told(&c), (Some(2), None, Duration::ZERO));
+        for (limits, error) in [
+            ("{ parallel_queries: 0 }", "catalogs.a.limits.parallel_queries must be how many, such as 10"),
+            ("{ query_time: 0s }", "catalogs.a.limits.query_time must be how long, such as 30s"),
+            ("{ queue_time: soon }", "catalogs.a.limits.queue_time must be how long, such as 30s"),
+            ("{ memory: 1 }", "catalogs.a.limits: \"memory\" is not one of parallel_queries, queue_time, query_time"),
+        ] {
+            let refused = with(&format!("catalogs: {{ a: {{ mysql: 'mysql://u@h', limits: {limits} }} }}"));
+            assert_eq!(refused.err().as_deref(), Some(error));
         }
     }
 

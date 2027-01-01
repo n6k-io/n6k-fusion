@@ -13,6 +13,7 @@ use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_host_sql::{Local, Planner, Ran, Rows};
+use n6k_fusion_protocol::limits::{DatabaseLimits, Limit};
 use n6k_fusion_protocol::provider::{GrantSpec, Problems, Provider, VerbSpec};
 use n6k_fusion_provider_databricks::probe as databricks_probe;
 use n6k_fusion_provider_databricks::{Auth, DatabricksProvider, Settings as DatabricksSettings, Workspace};
@@ -31,7 +32,8 @@ use n6k_fusion_scan::Scanned;
 use n6k_fusion_scan::grants::Include as Condition;
 use n6k_fusion_serving::error::LinkError;
 use n6k_fusion_serving::event::{Event, Events, Kind, Outcome};
-use n6k_fusion_serving::places::{Limit, Parallel};
+use n6k_fusion_serving::limited::Limited;
+use n6k_fusion_serving::places::Parallel;
 use n6k_fusion_serving::served::{Served, ServedDatabase};
 use n6k_fusion_serving::sql::SqlDialect;
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
@@ -194,6 +196,12 @@ impl PyProvider {
         }
         let inner = Arc::clone(&self.inner);
         block_on_open(py, async move { inner.set_grants(grants).await.map_err(|e| e.message) })
+    }
+
+    /// It, its statements held to what `limiter` is for databases.
+    fn limited(&self, limiter: &PyLimiter) -> Self {
+        let (of, limits) = (Arc::clone(&self.inner), Arc::clone(&limiter.database));
+        Self { inner: Arc::new(Limited { of, limits }), files: None, scanned: None }
     }
 
     /// What is granted of it that cannot be served, as `schema.name`.
@@ -588,9 +596,9 @@ struct PyLimiter {
     memory: Arc<ServerMemory>,
     query_cores: Option<NonZeroUsize>,
     query_time: Option<Duration>,
-    parallel: Option<Arc<Limit>>,
+    /// Of the servers given it, and of the databases, together.
+    database: Arc<DatabaseLimits>,
     client_parallel: Option<NonZeroUsize>,
-    queue_time: Duration,
 }
 
 #[pymethods]
@@ -607,14 +615,10 @@ impl PyLimiter {
         queue_time: f64,
     ) -> Self {
         let memory = ServerMemory::new(memory.unwrap_or(usize::MAX), client_memory.unwrap_or(usize::MAX));
-        Self {
-            memory: Arc::new(memory),
-            query_cores,
-            query_time: query_time.map(Duration::from_secs_f64),
-            parallel: parallel.map(Limit::of_servers),
-            client_parallel,
-            queue_time: Duration::from_secs_f64(queue_time),
-        }
+        let query_time = query_time.map(Duration::from_secs_f64);
+        let (places, queue_time) = (parallel.map(Limit::new), Duration::from_secs_f64(queue_time));
+        let database = Arc::new(DatabaseLimits { places, queue_time, query_time });
+        Self { memory: Arc::new(memory), query_cores, query_time, database, client_parallel }
     }
 
     #[getter]
@@ -655,8 +659,11 @@ impl PyServer {
         };
         let mut served = Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events);
         if let Some(of) = limiter {
-            let parallel =
-                Parallel { of_servers: of.parallel.clone(), of_client: of.client_parallel, queue_time: of.queue_time };
+            let parallel = Parallel {
+                of_servers: of.database.places.clone(),
+                of_client: of.client_parallel,
+                queue_time: of.database.queue_time,
+            };
             served = served.with_query_cores(of.query_cores).with_query_time(of.query_time).with_parallel(parallel);
         }
         Self { served: Arc::new(served), events: receiver }

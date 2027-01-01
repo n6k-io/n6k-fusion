@@ -7,19 +7,23 @@ use std::time::Duration;
 
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::*;
-use n6k_fusion_protocol::provider::Error;
+use n6k_fusion_protocol::limits::{DatabaseLimits, Limit};
+use n6k_fusion_protocol::provider::{Error, Provider};
+use n6k_fusion_provider_narrowed::Narrowed;
 use n6k_fusion_scan::{Answer, Expr, Rpc, RpcFunction, ScannedRows, Source, SourceTable};
 use n6k_fusion_serving::event::Events;
-use n6k_fusion_serving::places::{Limit, Parallel};
+use n6k_fusion_serving::limited::Limited;
+use n6k_fusion_serving::places::Parallel;
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::client::{Client, Link};
-use n6k_fusion_testing::memory::{Memory, batch, info, items, open_to_all, row};
-use n6k_fusion_testing::plans::all_of;
+use n6k_fusion_testing::memory::{Memory, batch, everything, info, items, open_to_all, row};
+use n6k_fusion_testing::plans::{self, all_of};
 use n6k_fusion_testing::{once_idle, run_paused, serving_by};
 use rmpv::Value;
+use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep};
 
@@ -103,7 +107,7 @@ impl RpcFunction for GatedCall {
 /// `all` together, and `each` for each client.
 fn limited(work: &Arc<Work>, all: Option<usize>, each: Option<usize>, queue_time: Duration) -> Arc<Served> {
     let some = |most: usize| NonZeroUsize::new(most).unwrap();
-    let parallel = Parallel { of_servers: all.map(some).map(Limit::of_servers), of_client: each.map(some), queue_time };
+    let parallel = Parallel { of_servers: all.map(some).map(Limit::new), of_client: each.map(some), queue_time };
     let served = Served::within(ServerMemory::default(), Some(IDLE), Events::default()).with_parallel(parallel);
     let memory = Memory::new(&[row(1, "a", 1.0, "x")]).with_rpc("f", Arc::new(GatedCall(Arc::clone(work))));
     serving_by(served, [("db", open_to_all(Gated(Arc::clone(work), memory)))])
@@ -215,7 +219,7 @@ fn one_client_s_queue_holds_up_no_other() {
 fn servers_share_places() {
     run_paused(async {
         let work = Arc::<Work>::default();
-        let shared = Limit::of_servers(NonZeroUsize::MIN);
+        let shared = Limit::new(NonZeroUsize::MIN);
         let server = || {
             let parallel = Parallel { of_servers: Some(Arc::clone(&shared)), ..Parallel::default() };
             let database = open_to_all(Gated(Arc::clone(&work), Memory::new(&[])));
@@ -328,8 +332,7 @@ fn links_of_one_transaction_count_once() {
 fn time_in_the_queue_is_not_query_time() {
     run_paused(async {
         let work = Arc::<Work>::default();
-        let parallel =
-            Parallel { of_servers: Some(Limit::of_servers(NonZeroUsize::MIN)), of_client: None, queue_time: QUEUE };
+        let parallel = Parallel { of_servers: Some(Limit::new(NonZeroUsize::MIN)), of_client: None, queue_time: QUEUE };
         let served = Served::default().with_parallel(parallel).with_query_time(Some(QUEUE / 2));
         let served = serving_by(served, [("db", open_to_all(Gated(Arc::clone(&work), Memory::new(&[]))))]);
         let (mut ann, mut bob) = (client(&served).await, client(&served).await);
@@ -343,5 +346,147 @@ fn time_in_the_queue_is_not_query_time() {
         work.is(1).await;
         work.may_end.add_permits(1);
         bob.reply(waits).await.unwrap();
+    });
+}
+
+// Of databases
+
+/// `databases`, each of `work`, under limits `of` them.
+fn on_databases<const N: usize>(
+    all: Option<usize>,
+    databases: [(&'static str, &Arc<Work>, &Arc<DatabaseLimits>); N],
+) -> Arc<Served> {
+    let of_servers = all.map(|most| Limit::new(NonZeroUsize::new(most).unwrap()));
+    let served = Served::within(ServerMemory::default(), Some(IDLE), Events::default());
+    let served = served.with_parallel(Parallel { of_servers, of_client: None, queue_time: QUEUE });
+    serving_by(
+        served,
+        databases.map(|(name, work, limits)| {
+            let memory = Memory::new(&[row(1, "a", 1.0, "x")]).with_rpc("f", Arc::new(GatedCall(Arc::clone(work))));
+            let limited = Limited { of: open_to_all(Gated(Arc::clone(work), memory)), limits: Arc::clone(limits) };
+            // As another server serves it.
+            let again = Narrowed::new(Arc::new(limited));
+            assert_eq!(again.set_grants(everything()).now_or_never().unwrap().unwrap(), []);
+            (name, Arc::new(again) as Arc<dyn Provider>)
+        }),
+    )
+}
+
+fn one_at_a_time() -> Arc<DatabaseLimits> {
+    let places = Some(Limit::new(NonZeroUsize::MIN));
+    Arc::new(DatabaseLimits { places, queue_time: QUEUE, query_time: None })
+}
+
+/// Of `main.items` of each of `databases`.
+fn read_of(client: &mut Client, databases: &[&str]) -> Link {
+    let tables: Vec<_> = databases.iter().map(|name| plans::table(&[name, "main", "items"])).collect();
+    let plan = match databases {
+        [one] => all_of(&[one, "main", "items"]),
+        _ => plans::query(json!({ "set": { "inputs": tables, "op": "SET_OP_UNION_ALL" } }), plans::WIDTH),
+    };
+    let link = client.link(1, None);
+    client.control(link, &format!("PLAN\n1\n1\n0\n{plan}"));
+    link
+}
+
+#[test]
+fn full_database_holds_up_no_other() {
+    run_paused(async {
+        let (slow, fast) = (Arc::<Work>::default(), Arc::<Work>::default());
+        let free = Arc::new(DatabaseLimits { places: None, queue_time: QUEUE, query_time: None });
+        let served = on_databases(Some(2), [("a", &slow, &one_at_a_time()), ("b", &fast, &free)]);
+        let (mut ann, mut bob) = (Client::new(&served, &["a", "b"]).await, Client::new(&served, &["a", "b"]).await);
+        // It reads `a` twice, in one place.
+        let twice = read_of(&mut ann, &["a", "a"]);
+        slow.is(1).await;
+        let on_a = [(); 5].map(|()| read_of(&mut ann, &["a"]));
+        for _ in 0..3 {
+            let on_b = read_of(&mut bob, &["b"]);
+            fast.is(1).await;
+            fast.may_end.add_permits(1);
+            bob.reply(on_b).await.unwrap();
+        }
+        call(&mut bob, 5);
+        slow.may_end.add_permits(8);
+        ann.reply(twice).await.unwrap();
+        for link in on_a {
+            ann.reply(link).await.unwrap();
+        }
+        called(&mut bob).await.unwrap();
+    });
+}
+
+#[test]
+fn queries_of_the_same_databases_do_not_block_each_other() {
+    run_paused(async {
+        let work = Arc::<Work>::default();
+        let served = on_databases(None, [("a", &work, &one_at_a_time()), ("b", &work, &one_at_a_time())]);
+        let (mut ann, mut bob) = (Client::new(&served, &["a", "b"]).await, Client::new(&served, &["a", "b"]).await);
+        work.may_end.add_permits(40);
+        let of_ann = [(); 10].map(|()| read_of(&mut ann, &["a", "b"]));
+        let of_bob = [(); 10].map(|()| read_of(&mut bob, &["b", "a"]));
+        for (one, two) in of_ann.into_iter().zip(of_bob) {
+            ann.reply(one).await.unwrap();
+            bob.reply(two).await.unwrap();
+        }
+        work.is(0).await;
+    });
+}
+
+#[test]
+fn transaction_waits_only_for_the_database_it_adds() {
+    run_paused(async {
+        let (first, second) = (Arc::<Work>::default(), Arc::<Work>::default());
+        let served = on_databases(Some(3), [("a", &first, &one_at_a_time()), ("b", &second, &one_at_a_time())]);
+        let (mut ann, mut bob) = (Client::new(&served, &["a", "b"]).await, Client::new(&served, &["a", "b"]).await);
+        let in_a = all_of(&["a", "main", "items"]);
+        let in_b = all_of(&["b", "main", "items"]);
+        let (link, other) = (ann.link(1, None), bob.link(1, None));
+        first.may_end.add_permits(2);
+        second.may_end.add_permits(2);
+        ann.run(link, &in_a).await.unwrap();
+        bob.run(other, &in_b).await.unwrap();
+        ann.run(link, &in_a).await.unwrap();
+        ann.control(link, &format!("PLAN\n0\n1\n0\n{in_b}"));
+        second.is(0).await;
+        bob.end(other, "COMMIT").await.unwrap();
+        ann.reply(link).await.unwrap();
+        // It has both until it ends.
+        let waits = [read_of(&mut bob, &["a"]), read_of(&mut bob, &["b"])];
+        first.is(0).await;
+        second.is(0).await;
+        ann.end(link, "ROLLBACK").await.unwrap();
+        first.is(1).await;
+        second.is(1).await;
+        first.may_end.add_permits(1);
+        second.may_end.add_permits(1);
+        for link in waits {
+            bob.reply(link).await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn limits_of_a_database_are_told_apart() {
+    run_paused(async {
+        let work = Arc::<Work>::default();
+        let limits = DatabaseLimits {
+            places: Some(Limit::new(NonZeroUsize::MIN)),
+            queue_time: Duration::ZERO,
+            query_time: Some(QUEUE),
+        };
+        let served = on_databases(Some(5), [("a", &work, &Arc::new(limits))]);
+        let mut client = Client::new(&served, &["a"]).await;
+        let first = read_of(&mut client, &["a"]);
+        work.is(1).await;
+        call(&mut client, 5);
+        let error = called(&mut client).await.unwrap_err();
+        assert!(error.contains("its database may run 1 at once"), "{error}");
+        let error = client.reply(first).await.unwrap_err();
+        assert!(error.contains("longer than the 10s"), "{error}");
+        call(&mut client, 6);
+        let error = called(&mut client).await.unwrap_err();
+        assert!(error.contains("longer than the 10s"), "{error}");
+        work.is(0).await;
     });
 }

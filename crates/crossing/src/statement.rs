@@ -17,6 +17,7 @@ use n6k_fusion_common::types::{Column, Columns, of_substrait};
 use n6k_fusion_common::wire::plan::{self, From, Slice, Work};
 use n6k_fusion_common::wire::types;
 use n6k_fusion_core::{Core, Lent};
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::provider::{Change, Error, Provider, Rows, Write, Written};
 use n6k_fusion_protocol::substrait::proto::{self, Plan};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -30,7 +31,7 @@ use crate::stream::{
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Outcome};
 use n6k_fusion_serving::idle::{Busy, ClientTransaction};
-use n6k_fusion_serving::places::Wants;
+use n6k_fusion_serving::places::{Wants, query_time};
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::work::{PLAN_BYTES, change, prepare};
 
@@ -153,8 +154,9 @@ impl Statement {
         self.outbound.send(frame)
     }
 
-    /// The plan's slices, none of which has run, and the rows each is sent to read among others.
-    fn slices(&self) -> Result<Vec<(Slice, Option<Fed>)>, LinkError> {
+    /// The plan's slices, none of which has run, and the rows each is sent to read among others; and the limits of the
+    /// databases they are on.
+    fn slices(&self) -> Result<(Vec<(Slice, Option<Fed>)>, Vec<Arc<DatabaseLimits>>), LinkError> {
         let mut slices = plan::parse(&self.frame.plan)?;
         let mut all = Vec::new();
         for slice in &mut slices {
@@ -164,8 +166,8 @@ impl Statement {
         }
         let lent: Vec<&Lent> = all.iter().flatten().map(|fed| &fed.lent).collect();
         let work = slices.iter_mut().map(|slice| &mut slice.work);
-        prepare(work, &lent, &self.core, Some(&self.catalog), &self.gone, &self.facts)?;
-        Ok(slices.into_iter().zip(all).collect())
+        let limits = prepare(work, &lent, &self.core, Some(&self.catalog), &self.gone, &self.facts)?;
+        Ok((slices.into_iter().zip(all).collect(), limits))
     }
 
     /// `client`, within `begin_work`, waits for the client to do something, or for other work.
@@ -187,11 +189,12 @@ impl Statement {
         self.transaction.open.ensure_not_rolled_back()?;
         let read_plan = memory::reservation();
         read_plan.try_grow(self.frame.plan.len().saturating_mul(PLAN_BYTES))?;
-        let slices = self.slices()?;
+        let (slices, limits) = self.slices()?;
+        query_time(&limits).inspect(|most| self.clock.limit_to(*most));
         // One that is all of its client's transaction, and only reads, needs no part in it.
         let writes = slices.iter().any(|(slice, _)| matches!(slice.work, Work::Write(_)));
         let alone = self.frame.ends_transaction && self.transaction.open.is_empty() && !writes;
-        let _places = self.clock.pause_for(self.transaction.open.places(&self.wants, !alone)).await?;
+        let _places = self.clock.pause_for(self.transaction.open.places(&self.wants.on(&limits), !alone)).await?;
         let ids: Vec<i64> = slices.iter().map(|(slice, _)| slice.id).collect();
         if ids != self.frame.slices {
             return Err(LinkError::invalid_input("a plan's relations are not the slices it names"));

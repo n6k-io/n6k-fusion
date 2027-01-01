@@ -63,6 +63,7 @@
       "then": {
         "properties": {
           "postgres": { "$ref": "#/$defs/postgres" },
+          "limits": { "$ref": "#/$defs/limits" },
           "schema_refresh": {
             "description": "How changes to the database's schema are noticed: listen (the default), hearing of them on channel n6k_schema from an event trigger the database's owner has made; off; or how often to check, such as 30s.",
             "type": ["string", "boolean"],
@@ -86,6 +87,7 @@
           "then": {
             "properties": {
               "n6k": { "$ref": "#/$defs/n6k" },
+              "limits": { "$ref": "#/$defs/limits" },
               "max_downtime": { "$ref": "#/$defs/max_downtime" }
             },
             "additionalProperties": false
@@ -94,7 +96,8 @@
             "if": { "required": ["duckdb"] },
             "then": {
               "properties": {
-                "duckdb": { "$ref": "#/$defs/duckdb" }
+                "duckdb": { "$ref": "#/$defs/duckdb" },
+                "limits": { "$ref": "#/$defs/limits" }
               },
               "additionalProperties": false
             },
@@ -102,7 +105,8 @@
               "if": { "required": ["mysql"] },
               "then": {
                 "properties": {
-                  "mysql": { "$ref": "#/$defs/mysql" }
+                  "mysql": { "$ref": "#/$defs/mysql" },
+                  "limits": { "$ref": "#/$defs/limits" }
                 },
                 "additionalProperties": false
               },
@@ -110,7 +114,8 @@
                 "if": { "required": ["databricks"] },
                 "then": {
                   "properties": {
-                    "databricks": { "$ref": "#/$defs/databricks" }
+                    "databricks": { "$ref": "#/$defs/databricks" },
+                    "limits": { "$ref": "#/$defs/limits" }
                   },
                   "additionalProperties": false
                 },
@@ -129,6 +134,20 @@
           }
         }
       }
+    },
+    "limits": {
+      "description": "What queries on it are held to, by this server. The catalogs of a source share them.",
+      "type": "object",
+      "properties": {
+        "parallel_queries": {
+          "description": "How many run at once, a transaction counting until it ends. Needs --idle-transaction-timeout.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "queue_time": { "description": "How long one waits for others to end, such as 10s (the default).", "type": "string" },
+        "query_time": { "description": "How long one is worked on before it is stopped, such as 30s.", "type": "string" }
+      },
+      "additionalProperties": false
     },
     "max_downtime": {
       "description": "How long the connection may be down before the server stops, such as 10m; at least 1s. Without it, the server waits for it forever. Not with files, or with schema_refresh: off.",

@@ -3,6 +3,7 @@
 pub mod error;
 pub mod event;
 pub mod idle;
+pub mod limited;
 pub mod places;
 pub mod run;
 pub mod served;
