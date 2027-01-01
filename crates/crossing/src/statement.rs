@@ -11,6 +11,7 @@ use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 use futures::future::{try_join, try_join_all};
 use futures::{FutureExt, StreamExt};
+use n6k_fusion_common::clock::{Change as Timed, Clock};
 use n6k_fusion_common::memory::{self, Reservation, RowReservation};
 use n6k_fusion_common::types::{Column, Columns, of_substrait};
 use n6k_fusion_common::wire::plan::{self, From, Slice, Work};
@@ -113,6 +114,7 @@ pub struct Statement {
     pub uncredited: Uncredited,
     pub transaction: Arc<ClientTransaction>,
     pub _busy: Busy,
+    pub clock: Arc<Clock>,
     pub facts: Arc<Facts>,
     /// The link has run another statement before this one.
     pub continues: bool,
@@ -164,7 +166,22 @@ impl Statement {
         Ok(slices.into_iter().zip(all).collect())
     }
 
+    /// `client`, within `begin_work`, waits for the client to do something, or for other work.
+    async fn pause_for<F: Future>(&self, client: F) -> F::Output {
+        self.clock.pause_for(self.transaction.pause_work_for(client)).await
+    }
+
+    fn begin_work(&self) -> Result<(Busy, Timed<'_>), LinkError> {
+        Ok((self.transaction.begin_work()?, self.clock.work()))
+    }
+
     async fn execute(mut self) -> Result<(), LinkError> {
+        let clock = Arc::clone(&self.clock);
+        clock.run(self.run_plan()).await??;
+        self.end_statement().await
+    }
+
+    async fn run_plan(&mut self) -> Result<(), LinkError> {
         self.transaction.open.ensure_not_rolled_back()?;
         let read_plan = memory::reservation();
         read_plan.try_grow(self.frame.plan.len().saturating_mul(PLAN_BYTES))?;
@@ -209,7 +226,7 @@ impl Statement {
             if writes.is_empty() && reads_fed.is_empty() {
                 return Ok(());
             }
-            let _busy = self.transaction.begin_work()?;
+            let _busy = self.begin_work()?;
             for (id, plan, fed) in reads_fed {
                 self.feed(&mut feed, id, &fed).await?;
                 self.read(id, plan, alone).await?;
@@ -237,7 +254,7 @@ impl Statement {
                 let fed = beside.is_some() || rows.is_some();
                 // A statement reads tables as they were before it.
                 if let Some(read) = read.take() {
-                    let _ = self.transaction.pause_work_for(read).await;
+                    let _ = self.pause_for(read).await;
                 }
                 self.write(id, change(written, rows, i > 0, i < last)?).await?;
                 if fed {
@@ -246,8 +263,8 @@ impl Statement {
             }
             Ok(())
         };
-        self.transaction.pause_work_for(try_join(reads, writes)).await?;
-        self.end_statement().await
+        self.pause_for(try_join(reads, writes)).await?;
+        Ok(())
     }
 
     async fn feed(&self, feed: &mut Feed, slice: i64, fed: &Fed) -> Result<(), LinkError> {
@@ -268,7 +285,7 @@ impl Statement {
         let columns = columns_of(seam)?;
         let streams: Vec<i64> = (0..self.frame.streams).map(|k| slice_stream(slice, true, k)).collect();
         while !streams.iter().all(|s| feed.ended.contains(s)) {
-            match self.transaction.pause_work_for(feed.incoming.recv()).await {
+            match self.pause_for(feed.incoming.recv()).await {
                 Some(Incoming::Data { stream, payload, held }) => {
                     feed.arrow.entry(stream).or_default().decode(payload, held)?;
                     if let Some(frames) = self.uncredited.lock().expect("uncredited lock poisoned").get_mut(&stream) {
@@ -311,7 +328,7 @@ impl Statement {
     }
 
     async fn read(&self, id: i64, plan: Plan, alone: bool) -> Result<(), LinkError> {
-        let _busy = self.transaction.begin_work()?;
+        let _busy = self.begin_work()?;
         if !alone {
             let rows = self.transaction.open.read(&self.core, plan).await?;
             return self.send_rows(id, rows, &self.facts.sent).await;
@@ -390,12 +407,7 @@ impl<'a> RowSender<'a> {
         for offset in (0..batch.num_rows()).step_by(most) {
             let credits = statement.credits.get(self.place);
             let credits = credits.ok_or_else(|| LinkError::invalid_input("a plan has no stream for its rows"))?;
-            statement
-                .transaction
-                .pause_work_for(credits.acquire())
-                .await
-                .map_err(|_| LinkError::invalid_input("link ended"))?
-                .forget();
+            statement.pause_for(credits.acquire()).await.map_err(|_| LinkError::invalid_input("link ended"))?.forget();
             let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
             let writer = match self.writer.as_mut() {
                 Some(writer) => writer,
@@ -410,7 +422,7 @@ impl<'a> RowSender<'a> {
             let header = format!("{sequence} {sequence} {sequence} {}", arrow.len());
             let payload = stream_payload(&header, &arrow);
             let frames = stream_data_frames(statement.ns, statement.link, self.stream, &payload);
-            let held = statement.transaction.pause_work_for(statement.outbound.reserve_room(&frames)).await?;
+            let held = statement.pause_for(statement.outbound.reserve_room(&frames)).await?;
             statement.outbound.send_rows(frames, &held)?;
             self.sequence += 1;
         }

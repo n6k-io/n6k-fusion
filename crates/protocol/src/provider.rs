@@ -36,7 +36,7 @@ pub enum ErrorKind {
     Invalid,
     /// More memory than its client may use.
     Exhausted,
-    /// A limit that servers share leaves no room for it now.
+    /// A limit of the host's: those that share it leave no room now, or it ran for too long.
     Limited,
     /// A value that is not one of the type it is cast to.
     Conversion,

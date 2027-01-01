@@ -89,7 +89,9 @@ impl Asked {
         entry.note(|event| event.catalog = self.catalog.clone());
         let mut told = Told { entry, facts: Facts::default(), log: TransactionLog::default() };
         told.log.start(&self.served.events, &self.scope.context);
-        let done = AssertUnwindSafe(self.answer(&mut told)).catch_unwind().await.unwrap_or_else(|panic| {
+        let clock = context::clock();
+        let done = async { clock.run(self.answer(&mut told)).await? };
+        let done = AssertUnwindSafe(done).catch_unwind().await.unwrap_or_else(|panic| {
             log_panic("a statement", &*panic);
             Err(LinkError::bug("n6k-fusion failed on this statement"))
         });

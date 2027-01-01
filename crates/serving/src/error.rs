@@ -9,7 +9,7 @@ pub struct LinkError {
     pub exception_type: &'static str,
     pub message: String,
     pub is_bug: bool,
-    /// One that servers share, which leaves no room now.
+    /// As `ErrorKind::Limited`.
     pub is_limit: bool,
     /// The server waited for the client for too long.
     pub is_idle: bool,

@@ -16,6 +16,7 @@ use tokio::time::timeout;
 use crate::connection::NO_SESSION;
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
+use n6k_fusion_common::context;
 use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_protocol::provider::{Error, ErrorKind, Provider, RpcSignature};
 use n6k_fusion_serving::error::{LinkError, log_panic};
@@ -109,6 +110,8 @@ impl Answering {
     }
 
     async fn wait_for_client<T>(&self, client: impl Future<Output = T>) -> Result<T, LinkError> {
+        let clock = context::clock();
+        let client = clock.pause_for(client);
         match self.idle_timeout {
             Some(most) => timeout(most, client).await.map_err(|_| LinkError::unread(most)),
             None => Ok(client.await),
@@ -167,7 +170,9 @@ pub struct Call {
 impl Call {
     pub async fn run(self, mut entry: PendingEvent) {
         let answering = self.answering.clone();
-        let done = AssertUnwindSafe(self.respond(&mut entry)).catch_unwind().await;
+        let clock = context::clock();
+        let done = async { clock.run(self.respond(&mut entry)).await.map_err(LinkError::from)? };
+        let done = AssertUnwindSafe(done).catch_unwind().await;
         let done = done.unwrap_or_else(|panic| {
             log_panic("an RPC", &*panic);
             Err(RpcError::invalid_input("n6k-fusion failed on this call"))

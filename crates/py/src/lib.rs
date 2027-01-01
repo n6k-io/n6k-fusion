@@ -586,15 +586,21 @@ struct PyEntry(Arc<ServedDatabase>);
 struct PyLimiter {
     memory: Arc<ServerMemory>,
     query_cores: Option<NonZeroUsize>,
+    query_time: Option<Duration>,
 }
 
 #[pymethods]
 impl PyLimiter {
     #[new]
-    #[pyo3(signature = (memory, client_memory, query_cores))]
-    fn new(memory: Option<usize>, client_memory: Option<usize>, query_cores: Option<NonZeroUsize>) -> Self {
+    #[pyo3(signature = (memory, client_memory, query_cores, query_time))]
+    fn new(
+        memory: Option<usize>,
+        client_memory: Option<usize>,
+        query_cores: Option<NonZeroUsize>,
+        query_time: Option<f64>,
+    ) -> Self {
         let memory = ServerMemory::new(memory.unwrap_or(usize::MAX), client_memory.unwrap_or(usize::MAX));
-        Self { memory: Arc::new(memory), query_cores }
+        Self { memory: Arc::new(memory), query_cores, query_time: query_time.map(Duration::from_secs_f64) }
     }
 
     #[getter]
@@ -623,9 +629,9 @@ impl PyServer {
         limiter: Option<PyRef<'_, PyLimiter>>,
     ) -> Self {
         let memory = ServerMemory::new(memory_limit.unwrap_or(usize::MAX), client_memory_limit.unwrap_or(usize::MAX));
-        let (memory, query_cores) = match limiter {
-            Some(limiter) => (memory.sharing(Arc::clone(&limiter.memory)), limiter.query_cores),
-            None => (memory, None),
+        let (memory, query_cores, query_time) = match limiter {
+            Some(of) => (memory.sharing(Arc::clone(&of.memory)), of.query_cores, of.query_time),
+            None => (memory, None, None),
         };
         let (events, receiver) = if events {
             let (events, receiver) = Events::new();
@@ -635,7 +641,9 @@ impl PyServer {
         };
         Self {
             served: Arc::new(
-                Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events).with_query_cores(query_cores),
+                Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events)
+                    .with_query_cores(query_cores)
+                    .with_query_time(query_time),
             ),
             events: receiver,
         }

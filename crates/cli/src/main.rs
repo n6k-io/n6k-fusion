@@ -110,6 +110,10 @@ struct Flags {
     #[arg(long, value_name = "N")]
     query_cores: Option<NonZeroUsize>,
 
+    /// Stop a query this has worked on for this long, such as 1m, not counting waits for its client [default: never]
+    #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
+    query_time: Option<Duration>,
+
     /// Open everything as it would be to start, say what is wrong with it, and exit
     #[arg(long)]
     check: bool,
@@ -503,7 +507,7 @@ async fn run(flags: Flags) -> Result<(), String> {
 
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
     let served = Served::within(memory, flags.idle_transaction_timeout, Events::default());
-    let served = Arc::new(served.with_query_cores(flags.query_cores));
+    let served = Arc::new(served.with_query_cores(flags.query_cores).with_query_time(flags.query_time));
     let (catalogs, mut failures) = Catalogs::start(Arc::clone(&served), opened)?;
     if matches!(auth, Auth::None) {
         warn!("--no-auth: anyone who can reach {at} is served");

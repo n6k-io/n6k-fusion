@@ -28,6 +28,7 @@ use crate::stream::{
     Uncredited, carries_rows_to_far, control_error, link_end, parse_plan_frame, slice_stream, split_payload,
     stream_data_frames, stream_end, stream_payload,
 };
+use n6k_fusion_common::clock::Clock;
 use n6k_fusion_common::context::{self, Context, Scope};
 use n6k_fusion_common::memory::{ClientMemory, Reservation};
 use n6k_fusion_core::Core;
@@ -252,11 +253,13 @@ impl Connection {
         if self.greeted { &self.text } else { &[] }
     }
 
+    /// For one statement.
     fn scope(&self) -> Scope {
         Scope {
             context: Arc::clone(&self.context),
             memory: Arc::clone(&self.memory),
             query_cores: self.served.query_cores,
+            clock: Arc::new(Clock::new(self.served.query_time)),
             kept: self.kept.clone(),
         }
     }

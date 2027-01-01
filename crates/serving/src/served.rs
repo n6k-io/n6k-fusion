@@ -78,6 +78,8 @@ pub struct Served {
     pub memory: Arc<ServerMemory>,
     /// As in `Scope`, for each client.
     pub query_cores: Option<NonZeroUsize>,
+    /// How long each statement may be worked on.
+    pub query_time: Option<Duration>,
     /// How long a transaction may wait for its client.
     pub idle_timeout: Option<Duration>,
     pub events: Events,
@@ -96,6 +98,10 @@ impl Served {
 
     pub fn with_query_cores(self, query_cores: Option<NonZeroUsize>) -> Self {
         Self { query_cores, ..self }
+    }
+
+    pub fn with_query_time(self, query_time: Option<Duration>) -> Self {
+        Self { query_time, ..self }
     }
 
     /// Those that are there for a client.

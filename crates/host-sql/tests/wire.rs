@@ -942,3 +942,34 @@ fn write_whose_answer_is_not_sent_is_said_to_be_saved() {
         assert!(message.contains("is saved") && message.contains("all servers"), "{message}");
     });
 }
+
+/// `main.items`, whose rows never come.
+struct NeverComes;
+
+#[async_trait]
+impl Source for NeverComes {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![info("items", &items(), &["select"])]
+    }
+
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr], _: Option<&Expr>) -> Result<ScannedRows, Error> {
+        std::future::pending().await
+    }
+}
+
+#[test]
+fn query_that_takes_too_long_is_stopped() {
+    run_paused(async {
+        let served = Served::default().with_query_time(Some(TIMEOUT));
+        let database = open_to_all(RowByRow(2 * DEFAULT_BATCH_CREDITS));
+        let served = serving_by(served, [("db", database), ("never", open_to_all(NeverComes))]);
+        let mut client = joined(&served, &["db", "never"]).await;
+        let (kind, message) = refused(&mut client, OP_QUERY, "SELECT id FROM never.main.items").await;
+        assert!(kind == "IOException" && message.contains("longer than the 10s"), "{kind}: {message}");
+        // One whose client is slow is not.
+        ask(&mut client, (1, 1), OP_QUERY, "SELECT id FROM items");
+        tokio::time::sleep(TIMEOUT * 3).await;
+        answer(&mut client, (1, 1)).await.unwrap();
+        assert_memory_released(&served).await;
+    });
+}

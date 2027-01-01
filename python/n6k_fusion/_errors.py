@@ -7,7 +7,8 @@ class Unavailable(ValueError):
 
 
 class LimitReached(Unavailable):
-    """A limit that servers share, of a ``Limiter``, leaves no room for it now. It may run once others need less."""
+    """A limit of a ``Limiter``: the servers that share it leave no memory for this now, and it may run once others need
+    less; or it ran for longer than ``query_time``."""
 
 
 class InternalError(ValueError):

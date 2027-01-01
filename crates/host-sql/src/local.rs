@@ -11,6 +11,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::parser::Statement;
 use futures::{FutureExt, TryStreamExt};
 use log::warn;
+use n6k_fusion_common::clock::Clock;
 use n6k_fusion_common::context::{self, Context, Scope};
 use n6k_fusion_common::memory::{self, ClientMemory, Reservation, RowReservation};
 use n6k_fusion_common::wire::plan::{From, Slice, Work, said};
@@ -109,11 +110,13 @@ impl Local {
         self
     }
 
+    /// For one statement.
     fn scope(&self) -> Scope {
         Scope {
             context: Arc::clone(&self.context),
             memory: Arc::clone(&self.memory),
             query_cores: self.served.query_cores,
+            clock: Arc::new(Clock::new(self.served.query_time)),
             kept: self.kept.clone(),
         }
     }
@@ -327,8 +330,11 @@ impl Local {
         let mut stopped = Stopped(Some(Arc::clone(&transaction)));
         let work = async {
             let reading = memory::reservation();
-            let planned = self.prepare(asked, &reading, &transaction, &facts).await.map_err(|e| (e, false))?;
-            self.perform(planned, &transaction, &facts).await.map_err(|e| (e, true))
+            let clock = context::clock();
+            let planned = clock.run(self.prepare(asked, &reading, &transaction, &facts)).await;
+            let planned = planned.map_err(LinkError::from).flatten().map_err(|e| (e, false))?;
+            let ran = clock.run(self.perform(planned, &transaction, &facts)).await;
+            ran.map_err(LinkError::from).flatten().map_err(|e| (e, true))
         };
         let ran = AssertUnwindSafe(context::scope(self.scope(), work)).catch_unwind().await.unwrap_or_else(|panic| {
             log_panic("a statement", &*panic);
