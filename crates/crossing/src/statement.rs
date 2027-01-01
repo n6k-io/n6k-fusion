@@ -85,6 +85,8 @@ struct Fed {
     lent: Lent,
 }
 
+type MaybeFed = (Slice, Option<Fed>);
+
 struct Received {
     columns: Columns,
     batches: Vec<(RecordBatch, RowReservation)>,
@@ -156,7 +158,7 @@ impl Statement {
 
     /// The plan's slices, none of which has run, and the rows each is sent to read among others; and the limits of the
     /// databases they are on.
-    fn slices(&self) -> Result<(Vec<(Slice, Option<Fed>)>, Vec<Arc<DatabaseLimits>>), LinkError> {
+    fn slices(&self) -> Result<(Vec<MaybeFed>, Vec<Arc<DatabaseLimits>>), LinkError> {
         let mut slices = plan::parse(&self.frame.plan)?;
         let mut all = Vec::new();
         for slice in &mut slices {

@@ -133,8 +133,9 @@ def test_a_provider_takes_only_limits_of_databases(limiter: Limiter) -> None:
             make()
 
 
-async def test_idle_timeout_is_needed_for_a_database() -> None:
-    limited = DuckDB(limiter=Limiter(limits=ONE)).provider(grants={"*": {"select": True}})
+async def test_idle_timeout_is_needed_for_a_database(tmp_path: Path) -> None:
+    (tmp_path / "make.sql").write_text("CREATE TABLE t AS SELECT 1 AS id")
+    limited = DuckDB(sql=tmp_path / "make.sql", limiter=Limiter(limits=ONE)).provider(grants={"*": {"select": True}})
     with pytest.raises(ValueError, match="idle_timeout"):
         Server().add("d", limited)
     first = Server(idle_timeout=60)

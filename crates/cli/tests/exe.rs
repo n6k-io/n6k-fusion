@@ -370,7 +370,7 @@ fn checks_every_problem_of_both_files() {
     assert!(!fine);
     for why in [
         "connections.yml: catalogs.lake.files.items.path is missing",
-        "connections.yml: catalogs.more: \"nope\" is not one of n6k, max_downtime",
+        "connections.yml: catalogs.more: \"nope\" is not one of n6k, limits, max_downtime",
         "perms.yml: catalogs.lake.tables.items: \"selct\" is not one of",
     ] {
         assert!(said.contains(why), "{why}\n{said}");
