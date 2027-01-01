@@ -976,32 +976,36 @@ fn query_that_takes_too_long_is_stopped() {
     });
 }
 
-/// Each of them lets go of its place before its client is told that it is over.
+/// A client that may run one at a time, and waits for none.
+async fn one_at_a_time() -> Client {
+    let parallel = Parallel { of_client: Some(NonZeroUsize::MIN), queue_time: Duration::ZERO, ..Parallel::default() };
+    let served = Served::default().with_parallel(parallel);
+    let served = serving_by(served, [("db", holding(&three())), ("never", open_to_all(NeverComes))]);
+    joined(&served, &["db", "never"]).await
+}
+
 #[test]
-fn sql_takes_places() {
+fn sql_lets_go_of_its_place_before_its_client_is_told() {
     run(async {
-        let parallel =
-            Parallel { of_client: Some(NonZeroUsize::MIN), queue_time: Duration::ZERO, ..Parallel::default() };
-        let served = Served::default().with_parallel(parallel);
-        let served = serving_by(served, [("db", holding(&three())), ("never", open_to_all(NeverComes))]);
-        let mut client = joined(&served, &["db", "never"]).await;
-        for _ in 0..20 {
+        let mut client = one_at_a_time().await;
+        for _ in 0..50 {
             query(&mut client, "SELECT id FROM items").await;
             query(&mut client, "INSERT INTO items VALUES (4, 'd', 1.0, 'x')").await;
             query(&mut client, "DELETE FROM items WHERE id = 4").await;
-            refused(&mut client, OP_QUERY, "SELECT 1 // 0 FROM nope").await;
+            let (_, message) = refused(&mut client, OP_QUERY, "SELECT 1 // 0 FROM items").await;
+            assert!(!message.contains("at once"), "{message}");
         }
+    });
+}
+
+#[test]
+fn sql_takes_a_place() {
+    run_paused(async {
+        let mut client = one_at_a_time().await;
         ask(&mut client, (1, 2), OP_QUERY, "SELECT id FROM never.main.items");
-        ask(&mut client, (1, 1), OP_QUERY, "SELECT id FROM items");
-        // Whichever is second.
-        let refused = loop {
-            let (header, _) = client.recv().await;
-            if header.frame_type() == FT_ERR {
-                break header;
-            }
-        };
-        let message = refused.str("exception_message").unwrap();
-        assert_eq!(refused.str("exception_type"), Some("IOException"), "{message}");
-        assert!(message.contains("one connection may run 1"), "{message}");
+        let (begun, _) = client.recv().await;
+        assert_eq!((begun.frame_type(), begun.int("id")), (FT_RESP_SCHEMA, Some(2)));
+        let (kind, message) = refused(&mut client, OP_QUERY, "SELECT id FROM items").await;
+        assert!(kind == "IOException" && message.contains("one connection may run 1"), "{kind}: {message}");
     });
 }
