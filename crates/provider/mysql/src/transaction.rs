@@ -3,27 +3,34 @@
 
 use std::borrow::Cow;
 use std::num::NonZeroU32;
+use std::ops::{Deref, DerefMut};
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arrow::array::{ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch, RecordBatchOptions, StringArray};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use futures::StreamExt;
+use futures::future::{Either, select};
 use futures::stream::BoxStream;
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Cursor, Pool, Row, Value};
+use mysql_async::{Conn, Cursor, Opts, Pool, Row, Value};
 use n6k_fusion_common::memory::{self, Reservation};
 use n6k_fusion_common::types::Columns;
 use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use tokio::sync::mpsc::{self, Sender};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, OnceCell, watch};
 
 const BATCH_ROWS: usize = 2048;
 /// Before it is known how wide the rows are.
 const FIRST_ROWS: usize = 64;
 /// What is read at once, unless one row is larger.
 const READ_BYTES: usize = 2 << 20;
+/// How long MySQL may take to stop a read.
+const KILLS: Duration = Duration::from_secs(10);
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -53,11 +60,87 @@ pub struct Transaction {
     pool: Pool,
     /// `None` for one read, which runs on a pooled connection.
     begun: Option<OnceCell<AsyncMutex<Conn>>>,
+    /// MySQL was sent a statement whose end has not been seen.
+    working: AtomicBool,
+    abandoned: watch::Sender<bool>,
+}
+
+/// The transaction's connection while MySQL works on it, until it is `done`.
+struct Working<'a> {
+    conn: MutexGuard<'a, Conn>,
+    working: &'a AtomicBool,
+}
+
+impl Deref for Working<'_> {
+    type Target = Conn;
+
+    fn deref(&self) -> &Conn {
+        &self.conn
+    }
+}
+
+impl DerefMut for Working<'_> {
+    fn deref_mut(&mut self) -> &mut Conn {
+        &mut self.conn
+    }
+}
+
+impl Working<'_> {
+    fn done(self) {
+        self.working.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Has MySQL stop what the connection `id` runs, and close it. The caller holds that one meanwhile: no other has its id.
+async fn kill(opts: Opts, id: u32) {
+    let killing = async {
+        let mut conn = Conn::new(opts).await?;
+        conn.query_drop(format!("KILL {id}")).await?;
+        conn.disconnect().await
+    };
+    let why = match tokio::time::timeout(KILLS, killing).await {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => format!("no answer in {KILLS:?}"),
+    };
+    log::warn!(target: "n6k_fusion", "a read that was abandoned may go on in MySQL: {why}");
 }
 
 impl Transaction {
     pub fn new(pool: &Pool, single_read: bool) -> Self {
-        Self { pool: pool.clone(), begun: (!single_read).then(OnceCell::new) }
+        Self {
+            pool: pool.clone(),
+            begun: (!single_read).then(OnceCell::new),
+            working: AtomicBool::new(false),
+            abandoned: watch::Sender::new(false),
+        }
+    }
+
+    /// It is rolled back: its reads stop.
+    pub fn abandon(&self) {
+        self.abandoned.send_replace(true);
+    }
+
+    async fn work(&self) -> Result<Working<'_>> {
+        let conn = self.begun().await?.lock().await;
+        self.working.store(true, Ordering::SeqCst);
+        Ok(Working { conn, working: &self.working })
+    }
+
+    /// `read`, in this transaction, until that is abandoned.
+    async fn unless_abandoned(&self, read: impl Future<Output = Result<()>>) -> Result<()> {
+        let mut abandoned = self.abandoned.subscribe();
+        // `read` ends with this, and lets go of the connection.
+        if let Either::Right((read, _)) = select(pin!(abandoned.wait_for(|is| *is)), pin!(read)).await {
+            return read;
+        }
+        if self.working.swap(false, Ordering::SeqCst)
+            && let Some(conn) = self.begun.as_ref().and_then(OnceCell::get)
+        {
+            let conn = conn.lock().await;
+            kill(conn.opts().clone(), conn.id()).await;
+        }
+        Ok(())
     }
 
     /// Its connection, once its transaction has begun. Returned to the pool without a `COMMIT`, it is reset, which rolls
@@ -100,7 +183,7 @@ pub fn stream(
     let mut reading = Reading { schema, held: memory::reservation(), rows: Vec::new(), send };
     tokio::spawn(async move {
         let read = match &transaction.begun {
-            Some(_) => read_in(&transaction, &sql, &values, &mut reading).await,
+            Some(_) => transaction.unless_abandoned(read_in(&transaction, &sql, &values, &mut reading)).await,
             None => read_alone(&transaction.pool, &sql, &values, &mut reading).await,
         };
         if let Err(error) = read {
@@ -163,9 +246,22 @@ async fn set(conn: &mut Conn, values: &[Value]) -> Result<()> {
     conn.exec_drop(format!("SET {}", each.join(", ")), values.to_vec()).await.map_err(my_error)
 }
 
+/// Until no one reads it.
 async fn read_alone(pool: &Pool, sql: &str, values: &[Value], reading: &mut Reading) -> Result<()> {
-    let mut conn = pool.get_conn().await.map_err(my_error)?;
-    set(&mut conn, values).await?;
+    let to = reading.send.clone();
+    let mut conn = match select(pin!(to.closed()), pin!(pool.get_conn())).await {
+        Either::Left(_) => return Ok(()),
+        Either::Right((conn, _)) => conn.map_err(my_error)?,
+    };
+    if let Either::Right((read, _)) = select(pin!(to.closed()), pin!(read_on(&mut conn, sql, values, reading))).await {
+        return read;
+    }
+    kill(conn.opts().clone(), conn.id()).await;
+    Ok(())
+}
+
+async fn read_on(conn: &mut Conn, sql: &str, values: &[Value], reading: &mut Reading) -> Result<()> {
+    set(conn, values).await?;
     let mut result = conn.query_iter(sql).await.map_err(my_error)?;
     while let Some(row) = result.next().await.map_err(my_error)? {
         reading.add(row)?;
@@ -178,18 +274,21 @@ async fn read_alone(pool: &Pool, sql: &str, values: &[Value], reading: &mut Read
 
 /// Holds the connection only while it opens the cursor, for each fetch, and to close it.
 async fn read_in(transaction: &Transaction, sql: &str, values: &[Value], reading: &mut Reading) -> Result<()> {
-    let conn = transaction.begun().await?;
     let mut cursor = {
-        let mut conn = conn.lock().await;
+        let mut conn = transaction.work().await?;
         set(&mut conn, values).await?;
-        conn.open_cursor(sql, ()).await.map_err(my_error)?
+        let cursor = conn.open_cursor(sql, ()).await.map_err(my_error)?;
+        conn.done();
+        cursor
     };
-    let read = fetched(conn, &mut cursor, reading).await;
-    let closed = conn.lock().await.close_cursor(cursor).await.map_err(my_error);
+    let read = fetched(transaction, &mut cursor, reading).await;
+    let mut conn = transaction.work().await?;
+    let closed = conn.close_cursor(cursor).await.map_err(my_error);
+    conn.done();
     read.and(closed)
 }
 
-async fn fetched(conn: &AsyncMutex<Conn>, cursor: &mut Cursor, reading: &mut Reading) -> Result<()> {
+async fn fetched(transaction: &Transaction, cursor: &mut Cursor, reading: &mut Reading) -> Result<()> {
     let mut count = FIRST_ROWS;
     loop {
         // Read only once there is room for it.
@@ -197,12 +296,14 @@ async fn fetched(conn: &AsyncMutex<Conn>, cursor: &mut Cursor, reading: &mut Rea
             return Ok(());
         }
         {
-            let mut conn = conn.lock().await;
+            let mut conn = transaction.work().await?;
             let asked = NonZeroU32::new(count as u32).expect("it is at least one");
             let mut result = conn.fetch_cursor(cursor, asked).await.map_err(my_error)?;
             while let Some(row) = result.next().await.map_err(my_error)? {
                 reading.add(row)?;
             }
+            drop(result);
+            conn.done();
         }
         let is_last = reading.rows.len() < count;
         let next = (READ_BYTES / (reading.held.size() / count).max(1)).clamp(1, BATCH_ROWS);

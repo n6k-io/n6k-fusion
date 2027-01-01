@@ -2,6 +2,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arrow::datatypes::Schema;
 use arrow::error::ArrowError;
@@ -10,6 +11,7 @@ use arrow::record_batch::RecordBatch;
 use futures::{FutureExt, Stream, StreamExt};
 use rmpv::Value;
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 use crate::connection::NO_SESSION;
 use crate::frame::*;
@@ -22,11 +24,12 @@ use n6k_fusion_serving::event::{Outcome, PendingEvent};
 pub struct RpcError {
     pub exception_type: &'static str,
     pub message: String,
+    pub is_idle: bool,
 }
 
 impl RpcError {
     fn invalid_input(message: impl Into<String>) -> Self {
-        Self { exception_type: "InvalidInputException", message: message.into() }
+        Self { exception_type: "InvalidInputException", message: message.into(), is_idle: false }
     }
 }
 
@@ -86,6 +89,8 @@ pub struct Answering {
     pub id: i64,
     pub credits: Arc<Semaphore>,
     pub outbound: Outbound,
+    /// How long it may wait for its client to take rows.
+    pub idle_timeout: Option<Duration>,
     /// Set before the client can read the last frame: it may use the id again at once.
     pub ended: Arc<AtomicBool>,
 }
@@ -101,6 +106,13 @@ impl Answering {
 
     fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {
         self.outbound.send(frame).map_err(|_| LinkError::invalid_input("socket closed"))
+    }
+
+    async fn wait_for_client<T>(&self, client: impl Future<Output = T>) -> Result<T, LinkError> {
+        match self.idle_timeout {
+            Some(most) => timeout(most, client).await.map_err(|_| LinkError::unread(most)),
+            None => Ok(client.await),
+        }
     }
 
     /// All but `RESP_END`. A chunk takes a credit, but the last, which has no rows. `sent` is told how many rows each
@@ -120,10 +132,12 @@ impl Answering {
             let _kept = RowReservation::of([&batch])?;
             let most = frame_rows(&batch);
             for offset in (0..batch.num_rows()).step_by(most) {
-                self.credits.acquire().await.map_err(|_| LinkError::invalid_input("request ended"))?.forget();
+                let credit = self.wait_for_client(self.credits.acquire()).await?;
+                credit.map_err(|_| LinkError::invalid_input("request ended"))?.forget();
                 let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
                 writer.write(&rows).map_err(unsent)?;
-                self.outbound.send_rows(vec![chunk(&std::mem::take(writer.get_mut()))]).await?;
+                let frames = vec![chunk(&std::mem::take(writer.get_mut()))];
+                self.wait_for_client(self.outbound.send_rows(frames)).await??;
                 sent(rows.num_rows() as u64);
             }
         }
@@ -160,7 +174,10 @@ impl Call {
         });
         match &done {
             Ok(()) => entry.end(Outcome::Ok, None),
-            Err(error) => entry.end(Outcome::Error, Some(error.message.clone())),
+            Err(error) => {
+                let outcome = if error.is_idle { Outcome::Idle } else { Outcome::Error };
+                entry.end(outcome, Some(error.message.clone()));
+            }
         }
         if let Err(error) = done {
             answering.fail(&error);
@@ -171,7 +188,10 @@ impl Call {
     async fn respond(self, entry: &mut PendingEvent) -> Result<(), RpcError> {
         let named = |Error { kind, message }: Error| Error::new(kind, format!("{}: {message}", self.function_name));
         // Every error of a call is of one kind, but that of a limit.
-        let failed = |e: LinkError| if e.is_limit { e.into() } else { RpcError::invalid_input(e.message) };
+        let failed = |e: LinkError| match e.is_limit {
+            true => e.into(),
+            false => RpcError { is_idle: e.is_idle, ..RpcError::invalid_input(e.message) },
+        };
         let raised = |e: Error| match e.kind {
             ErrorKind::Limited => LinkError::from(named(e)),
             _ => LinkError::invalid_input(named(e).message),

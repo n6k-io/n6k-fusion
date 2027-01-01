@@ -100,7 +100,8 @@ impl Asked {
             }
             Ok(Some(written)) => self.commit(told, written).await,
             Err(error) => {
-                told.end(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
+                let outcome = if error.is_idle { Outcome::Idle } else { Outcome::Error };
+                told.end(Ending::rolled_back(outcome, Some(error.message.clone())));
                 self.answering.fail(&error.into());
             }
         }
@@ -186,7 +187,8 @@ impl Asked {
             }
             told.end(Ending::committed());
             if let Err(error) = self.answer_written(count).await {
-                self.answering.fail(&error.into());
+                let message = format!("what it wrote is saved, but not all of its answer was sent: {}", error.message);
+                self.answering.fail(&LinkError { message, ..error }.into());
             }
         };
         let _ = tokio::spawn(context::scope(scope, committing)).await;
@@ -206,7 +208,7 @@ impl Asked {
 
 impl From<LinkError> for RpcError {
     /// By the name of the exception's class, as a request's errors go.
-    fn from(LinkError { exception_type, message, .. }: LinkError) -> Self {
+    fn from(LinkError { exception_type, message, is_idle, .. }: LinkError) -> Self {
         let exception_type = match exception_type {
             "Permission" => "PermissionException",
             "Not implemented" => "NotImplementedException",
@@ -219,6 +221,6 @@ impl From<LinkError> for RpcError {
             "IO" | "Executor" => "IOException",
             _ => "InvalidInputException",
         };
-        Self { exception_type, message }
+        Self { exception_type, message, is_idle }
     }
 }

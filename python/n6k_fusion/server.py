@@ -111,7 +111,8 @@ class Server:
     256 MB if not given, or with a ``limiter``, only its own: servers given the same one share its limits.
 
     ``idle_timeout`` is how many seconds a transaction may wait for its client: for the next statement, for rows, or
-    for it to take those it is sent. Then it is rolled back, and the client told; its connection goes on. Without one,
+    for it to take those it is sent. Then it is rolled back, and the client told; its connection goes on. So too a
+    statement the client sends as SQL, or a function it calls, whose rows it does not take. Without one,
     an idle client keeps what it holds: memory, and in Postgres a connection and its locks.
 
     ``on_event`` is called with an ``Event`` as each connection, transaction, statement and request ends. It may be

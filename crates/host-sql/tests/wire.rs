@@ -2,28 +2,30 @@
 
 mod asking;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use datafusion::arrow::array::{Array, Int64Array};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::context::Context;
-use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_common::memory::{ClientMemory, Reservation, ServerMemory};
 use n6k_fusion_common::wire;
 use n6k_fusion_common::wire::plan::{Slice, Work};
 use n6k_fusion_core::Core;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_host_sql::Planner;
 use n6k_fusion_protocol::plan;
-use n6k_fusion_protocol::provider::{GrantSpec, Provider};
-use n6k_fusion_scan::Scanned;
+use n6k_fusion_protocol::provider::{Error, GrantSpec, Provider};
+use n6k_fusion_scan::{Expr, Inserter, Scanned, ScannedRows, Source, SourceTable};
 use n6k_fusion_serving::event::{Events, Kind, Outcome};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect};
 use n6k_fusion_testing::client::Client;
-use n6k_fusion_testing::memory::{Memory, Row, everything, holding, open_to_all, row};
+use n6k_fusion_testing::memory::{Memory, Row, batch, everything, holding, info, items, open_to_all, row};
 use n6k_fusion_testing::{assert_memory_released, run, run_paused, serving, serving_by, serving_within};
 use rmpv::Value;
 use serde_json::{Value as Json, json};
@@ -834,5 +836,109 @@ fn without_a_planner_neither_is_served() {
         for op in [OP_QUERY, OP_EXEC] {
             assert_eq!(refused(&mut client, op, "SELECT 1").await.0, "NotImplementedException");
         }
+    });
+}
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `main.items`, a row at a time.
+struct RowByRow(i64);
+
+#[async_trait]
+impl Source for RowByRow {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![info("items", &items(), &["select"])]
+    }
+
+    async fn scan(
+        &self,
+        _: &str,
+        _: &str,
+        columns: &[String],
+        _: &[Expr],
+        _: Option<&Expr>,
+    ) -> Result<ScannedRows, Error> {
+        let wanted: Vec<usize> = columns.iter().map(|c| items().index_of(c).unwrap()).collect();
+        let one = move |id| Ok(batch(&[row(id, "a", 1.0, "x")]).project(&wanted).unwrap());
+        Ok(ScannedRows::Stream(futures::stream::iter((0..self.0).map(one)).boxed()))
+    }
+}
+
+#[test]
+fn query_whose_client_takes_no_rows_is_ended() {
+    run_paused(async {
+        let (events, mut told) = Events::new();
+        let database = open_to_all(RowByRow(2 * DEFAULT_BATCH_CREDITS));
+        let served = serving_by(Served::within(ServerMemory::default(), Some(TIMEOUT), events), [("db", database)]);
+        let mut client = joined(&served, &["db"]).await;
+        let sql = "SELECT id FROM items";
+
+        ask(&mut client, (1, 1), OP_QUERY, sql);
+        take_chunks(&mut client, DEFAULT_BATCH_CREDITS as usize).await;
+        for _ in 0..DEFAULT_BATCH_CREDITS {
+            tokio::time::sleep(TIMEOUT * 9 / 10).await;
+            control(&mut client, 1, FT_CREDIT, vec![("n", 1.into())]);
+            take_chunks(&mut client, 1).await;
+        }
+        let last = loop {
+            let (header, _) = client.recv().await;
+            if header.frame_type() != FT_RESP_CHUNK {
+                break header;
+            }
+        };
+        assert_eq!(last.frame_type(), FT_RESP_END, "{:?}", last.str("exception_message"));
+
+        ask(&mut client, (1, 2), OP_QUERY, sql);
+        take_chunks(&mut client, DEFAULT_BATCH_CREDITS as usize).await;
+        let (kind, message) = answer(&mut client, (1, 2)).await.map(drop).unwrap_err();
+        assert_eq!(kind, "TransactionException");
+        assert!(message.contains("took no rows for 10s"), "{message}");
+        assert_memory_released(&served).await;
+
+        let mut outcomes = Vec::new();
+        while outcomes.len() < 2 {
+            let event = told.recv().await.unwrap();
+            outcomes.extend((event.kind == Kind::Statement).then_some(event.outcome));
+        }
+        assert_eq!(outcomes, [Outcome::Ok, Outcome::Idle]);
+    });
+}
+
+/// At its COMMIT, takes all the memory there is.
+struct TakesAll(Arc<ServerMemory>, Arc<Mutex<Vec<Reservation>>>);
+
+impl Inserter for TakesAll {
+    fn insert(&self, _: SchemaRef, _: Vec<RecordBatch>) -> Result<(), String> {
+        let held = Reservation::new(Arc::new(ClientMemory::new(Arc::clone(&self.0))));
+        held.grow(1 << 30);
+        self.1.lock().unwrap().push(held);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Source for TakesAll {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![info("items", &items(), &["select", "insert"])]
+    }
+
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr], _: Option<&Expr>) -> Result<ScannedRows, Error> {
+        Ok(Vec::new().into())
+    }
+
+    fn inserter(&self, _: &str, _: &str) -> Option<Arc<dyn Inserter>> {
+        Some(Arc::new(Self(Arc::clone(&self.0), Arc::clone(&self.1))))
+    }
+}
+
+#[test]
+fn write_whose_answer_is_not_sent_is_said_to_be_saved() {
+    run(async {
+        let shared = Arc::new(ServerMemory::new(1 << 30, 1 << 30));
+        let memory = ServerMemory::new(1 << 30, 1 << 30).sharing(Arc::clone(&shared));
+        let served = serving_within(memory, [("db", open_to_all(TakesAll(shared, Arc::default())))]);
+        let mut client = joined(&served, &["db"]).await;
+        let (_, message) = refused(&mut client, OP_QUERY, "INSERT INTO items VALUES (1, 'a', 1.0, 'x')").await;
+        assert!(message.contains("is saved") && message.contains("all servers"), "{message}");
     });
 }

@@ -1,18 +1,22 @@
 //! The frames of a connection, one at a time.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::convert::try_schema_from_ipc_buffer;
 use async_trait::async_trait;
+use futures::StreamExt;
 use n6k_fusion_common::context::Context;
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_protocol::provider::{Error, RpcSignature};
 use n6k_fusion_scan::{Answer, Expr, Rpc, RpcFunction, ScannedRows, Source, SourceTable};
+use n6k_fusion_serving::event::{Events, Kind, Outcome};
+use n6k_fusion_serving::served::Served;
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, payload};
 use n6k_fusion_testing::memory::{Memory, answer, batch, holding, info, items, open_to_all, row};
-use n6k_fusion_testing::{HANGS, plans, run, serving, serving_within};
+use n6k_fusion_testing::{HANGS, plans, run, run_paused, serving, serving_by, serving_within};
 use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -489,6 +493,59 @@ fn rpc_over_a_limit_is_told_which() {
             assert_eq!(answer.str("exception_type"), Some(exception), "{message}");
             assert!(message.contains(whose), "{message}");
         }
+    });
+}
+
+/// One row at a time.
+struct GivesMany;
+
+#[async_trait]
+impl RpcFunction for GivesMany {
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        let many = (0..2 * DEFAULT_BATCH_CREDITS).map(|id| Ok(vec![batch(&[row(id, "a", 1.0, "x")])]));
+        Ok((items(), futures::stream::iter(many).boxed()))
+    }
+}
+
+#[test]
+fn rpc_whose_client_takes_no_rows_is_ended() {
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    run_paused(async {
+        let (events, mut told) = Events::new();
+        let database = open_to_all(Memory::new(&[]).with_rpc("f", Arc::new(GivesMany)));
+        let served = serving_by(Served::within(ServerMemory::default(), Some(TIMEOUT), events), [("db", database)]);
+        let mut client = Client::new(&served, &["db"]).await;
+        for takes in [true, false] {
+            client.send([request(5, OP_RPC_SCALAR), vec![("function", "f".into())]].concat(), &[]);
+            let mut chunks = 0;
+            let last = loop {
+                let (answer, _) = client.recv().await;
+                match answer.frame_type() {
+                    FT_RESP_SCHEMA => {}
+                    FT_RESP_CHUNK => {
+                        chunks += 1;
+                        if takes && chunks <= DEFAULT_BATCH_CREDITS {
+                            tokio::time::sleep(TIMEOUT * 9 / 10).await;
+                            let credit = [("t", FT_CREDIT.into()), ("id", 5.into()), ("n", 1.into()), ("ns", 1.into())];
+                            client.send(credit.to_vec(), &[]);
+                        }
+                    }
+                    _ => break answer,
+                }
+            };
+            if takes {
+                assert_eq!(last.frame_type(), FT_RESP_END, "{:?}", last.str("exception_message"));
+                continue;
+            }
+            assert_eq!((last.frame_type(), chunks), (FT_ERR, DEFAULT_BATCH_CREDITS));
+            assert!(last.str("exception_message").unwrap().contains("took no rows for 10s"));
+        }
+        let mut outcomes = Vec::new();
+        while outcomes.len() < 2 {
+            let event = told.recv().await.unwrap();
+            outcomes.extend((event.kind == Kind::Request && event.verb == Some("call")).then_some(event.outcome));
+        }
+        assert_eq!(outcomes, [Outcome::Ok, Outcome::Idle]);
     });
 }
 

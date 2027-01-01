@@ -254,6 +254,7 @@ impl Provider for MySqlProvider {
     async fn begin(&self, single_read: bool) -> Result<Box<dyn provider::Transaction>, Error> {
         Ok(Box::new(Begun {
             on: Arc::new(Transaction::new(&self.pool, single_read)),
+            is_committed: false,
             described: Arc::clone(&self.listed.described),
             given: Arc::clone(&self.given),
             context: Arc::clone(&self.context),
@@ -263,9 +264,19 @@ impl Provider for MySqlProvider {
 
 struct Begun {
     on: Arc<Transaction>,
+    is_committed: bool,
     described: Arc<Tables>,
     given: Arc<RwLock<Arc<Grants>>>,
     context: Arc<Context>,
+}
+
+impl Drop for Begun {
+    /// What others still read of one that is committed goes on.
+    fn drop(&mut self) {
+        if !self.is_committed {
+            self.on.abandon();
+        }
+    }
 }
 
 #[async_trait]
@@ -290,8 +301,10 @@ impl provider::Transaction for Begun {
         Err(Error::refused(format!("the function {schema}.{name}")))
     }
 
-    async fn commit(self: Box<Self>) -> Result<(), Error> {
-        self.on.commit().await
+    async fn commit(mut self: Box<Self>) -> Result<(), Error> {
+        self.on.commit().await?;
+        self.is_committed = true;
+        Ok(())
     }
 
     async fn rollback(self: Box<Self>) {}
