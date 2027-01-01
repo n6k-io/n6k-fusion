@@ -992,15 +992,16 @@ fn sql_takes_places() {
             refused(&mut client, OP_QUERY, "SELECT 1 // 0 FROM nope").await;
         }
         ask(&mut client, (1, 2), OP_QUERY, "SELECT id FROM never.main.items");
-        let refusal = async {
-            loop {
-                ask(&mut client, (1, 1), OP_QUERY, "SELECT id FROM items");
-                if let Err(refusal) = answer(&mut client, (1, 1)).await {
-                    return refusal;
-                }
+        ask(&mut client, (1, 1), OP_QUERY, "SELECT id FROM items");
+        // Whichever is second.
+        let refused = loop {
+            let (header, _) = client.recv().await;
+            if header.frame_type() == FT_ERR {
+                break header;
             }
         };
-        let (kind, message) = refusal.await;
-        assert!(kind == "IOException" && message.contains("one connection may run 1"), "{kind}: {message}");
+        let message = refused.str("exception_message").unwrap();
+        assert_eq!(refused.str("exception_type"), Some("IOException"), "{message}");
+        assert!(message.contains("one connection may run 1"), "{message}");
     });
 }

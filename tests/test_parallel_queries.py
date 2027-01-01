@@ -5,7 +5,7 @@ import threading
 from typing import Any
 
 import pytest
-from helpers import EVERYTHING, HANGS_S
+from helpers import HANGS_S
 from n6k_fusion import Limiter, LimitReached, Limits, PythonDatabase, Server
 
 ONE = Limits(parallel_queries=1)
@@ -17,7 +17,7 @@ class Gated:
     def __init__(self) -> None:
         self.runs, self.may_end = threading.Event(), threading.Event()
         self.database = PythonDatabase()
-        self.database.table("main.t", self.read, returns={"id": int}, cache=False, grants=EVERYTHING["*"])
+        self.database.table("main.t", self.read, returns={"id": int}, cache=False, grants={"select": True})
 
     def read(self) -> dict[str, list[int]]:
         self.runs.set()
