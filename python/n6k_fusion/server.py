@@ -22,6 +22,7 @@ from n6k_fusion._event import OnEvent, event_of
 from n6k_fusion._host_sql import HostSession
 from n6k_fusion._text import TEXT_CAPABILITIES, Methods, OnSession, OnText
 from n6k_fusion.grants import Grants
+from n6k_fusion.limiter import Limiter
 from n6k_fusion.provider import Provider
 
 _log = logging.getLogger(__name__)
@@ -106,7 +107,8 @@ class Server:
 
     ``memory_limit`` is what the server may hold for all its clients, in bytes, and ``client_memory_limit`` for each
     connection: a statement that needs more fails, and its transaction rolls back. An INSERT into Postgres holds its
-    rows about three times over while it is sent. The host limits how many connections a client opens.
+    rows about three times over while it is sent. The host limits how many connections a client opens. They are 1 GB and
+    256 MB if not given, or with a ``limiter``, only its own: servers given the same one share its limits.
 
     ``idle_timeout`` is how many seconds a transaction may wait for its client: for the next statement, for rows, or
     for it to take those it is sent. Then it is rolled back, and the client told; its connection goes on. Without one,
@@ -128,17 +130,22 @@ class Server:
     def __init__(
         self,
         *,
-        memory_limit: int = 1 << 30,
-        client_memory_limit: int = 256 << 20,
+        memory_limit: int | None = None,
+        client_memory_limit: int | None = None,
         idle_timeout: float | None = None,
+        limiter: Limiter | None = None,
         on_event: OnEvent | None = None,
         on_change: OnChange | None = None,
     ) -> None:
-        if memory_limit <= 0 or client_memory_limit <= 0:
+        if any(limit is not None and limit <= 0 for limit in (memory_limit, client_memory_limit)):
             raise ValueError("a memory limit is a positive number of bytes")
+        if limiter is None:
+            memory_limit = 1 << 30 if memory_limit is None else memory_limit
+            client_memory_limit = 256 << 20 if client_memory_limit is None else client_memory_limit
         if idle_timeout is not None and not 0 < idle_timeout < float("inf"):
             raise ValueError("idle_timeout is a positive number of seconds, or None")
-        self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout, on_event is not None)
+        shared = None if limiter is None else limiter._core
+        self._core = _core.Server(memory_limit, client_memory_limit, idle_timeout, on_event is not None, shared)
         self._id = self._core.id
         _servers[self._id] = self
         weakref.finalize(self, _log.debug, "server %d: collected", self._id).atexit = False

@@ -1,6 +1,6 @@
 from n6k_fusion._change import Change
 from n6k_fusion._context import context, session
-from n6k_fusion._errors import InternalError, OutOfMemory, Unavailable
+from n6k_fusion._errors import InternalError, LimitReached, OutOfMemory, Unavailable
 from n6k_fusion._event import Event
 from n6k_fusion._host_sql import HostSession
 from n6k_fusion._members import Rpc, Table, catalogs
@@ -10,6 +10,7 @@ from n6k_fusion.custom import CustomProvider, Filter
 from n6k_fusion.databricks import Databricks
 from n6k_fusion.duckdb import DuckDB
 from n6k_fusion.files import Files
+from n6k_fusion.limiter import Limiter, Limits
 from n6k_fusion.mysql import MySQL
 from n6k_fusion.n6k import N6kRemote
 from n6k_fusion.postgres import Postgres
@@ -29,6 +30,9 @@ __all__ = [
     "Found",
     "HostSession",
     "InternalError",
+    "LimitReached",
+    "Limiter",
+    "Limits",
     "MySQL",
     "N6kRemote",
     "OutOfMemory",

@@ -1,13 +1,23 @@
 """What a client can make the server hold. Where rows are counted is tested in Rust."""
 
+import gc
 from collections.abc import Iterator
 from typing import Any
 
 import duckdb
 import pyarrow as pa
 import pytest
-from helpers import EVERYTHING, run_within
-from n6k_fusion import CustomProvider, PythonDatabase, Rows, Server, context
+from helpers import EVERYTHING, Web, run_within
+from n6k_fusion import (
+    CustomProvider,
+    Limiter,
+    LimitReached,
+    Limits,
+    PythonDatabase,
+    Rows,
+    Server,
+    context,
+)
 from n6k_fusion.custom import Filter
 
 MB = 1 << 20
@@ -94,3 +104,65 @@ def test_insert_over_the_limit_saves_nothing(
 def test_limit_that_is_not_positive_is_refused(limits: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="positive"):
         Server(**limits)
+
+
+async def test_servers_share_a_limiter() -> None:
+    limiter = Limiter(limits=Limits(memory=16 * MB), per_connection=Limits(memory=64 * MB))
+    servers = [Server(limiter=limiter), Server(limiter=limiter)]
+    for server in servers:
+        server.add("small", Computed(Batches(4)))
+        server.add("large", Computed(Batches(14)))
+        await server.wait_until_open()
+    small, large = (f"SELECT id, name FROM {name}.main.t" for name in ("small", "large"))
+    async with servers[0].session() as one, servers[1].session(autocommit=True) as two:
+        held = await one.query(small)
+        with pytest.raises(LimitReached, match="16 MB"):
+            await two.query(large)
+        assert len(held) == 4 * 1024
+        del held
+        await one.rollback()
+        assert len(await two.query(small)) == 4 * 1024
+    gc.collect()
+    assert limiter._core.memory_used == 0
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_function_is_stopped_by_a_limiter(web: Web, client: duckdb.DuckDBPyConnection, is_async: bool) -> None:
+    database = PythonDatabase()
+
+    def blocking() -> pa.Table:
+        return pa.table({"id": range(16_384), "name": ["n" * 1024] * 16_384}, schema=SCHEMA)
+
+    async def on_loop() -> pa.Table:
+        return blocking()
+
+    database.rpc("main.f", on_loop if is_async else blocking, returns=SCHEMA)
+    server = Server(limiter=Limiter(limits=Limits(memory=8 * MB)))
+    server.add("db", database)
+    web.servers[n := next(web.numbers)] = server
+    client.execute(f"ATTACH 'n6k://127.0.0.1:{web.port}/{n}' AS db (TYPE n6k)")
+    with pytest.raises(duckdb.IOException, match="8 MB of memory all servers"):
+        run_within(client, "SELECT count(*) FROM db.main.f()")
+    del web.servers[n]
+
+
+@pytest.mark.parametrize("own", [{}, {"client_memory_limit": 64 * MB}, {"client_memory_limit": 4 * MB}], ids=str)
+async def test_smallest_limit_of_a_connection_holds(own: dict[str, int]) -> None:
+    server = Server(limiter=Limiter(per_connection=Limits(memory=8 * MB)), **own)  # type: ignore[arg-type]
+    server.add("db", Computed(Batches(100)))
+    await server.wait_until_open()
+    async with server.session() as session:
+        with pytest.raises(ValueError, match=f"{min(8, own.get('client_memory_limit', 8 * MB) // MB)} MB"):
+            await session.query("SELECT id, name FROM db.main.t")
+
+
+@pytest.mark.parametrize("limits", [{"memory": 0}, {"query_cores": 0}, {"memory": -1}], ids=str)
+def test_limits_are_positive(limits: dict[str, int]) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        Limits(**limits)
+
+
+def test_query_cores_are_of_a_connection() -> None:
+    Limiter(per_connection=Limits(query_cores=1))
+    with pytest.raises(ValueError, match="per_connection"):
+        Limiter(limits=Limits(query_cores=1))

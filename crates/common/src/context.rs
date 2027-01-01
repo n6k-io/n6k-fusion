@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use n6k_fusion_protocol::provider;
@@ -22,13 +23,15 @@ pub trait Include: Send + Sync {
 pub struct Scope {
     pub context: Context,
     pub memory: Arc<ClientMemory>,
+    /// How many parts a query is split into to run side by side; `None` for one a core.
+    pub query_cores: Option<NonZeroUsize>,
     /// What the host keeps for the connection.
     pub kept: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl Default for Scope {
     fn default() -> Self {
-        Self { context: Context::default(), memory: Arc::new(ClientMemory::unlimited()), kept: None }
+        Self { context: Context::default(), memory: Arc::new(ClientMemory::unlimited()), query_cores: None, kept: None }
     }
 }
 

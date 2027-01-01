@@ -8,6 +8,7 @@ use arrow::record_batch::{RecordBatch, RecordBatchReader};
 use n6k_fusion_common::context::{self, outside_limits};
 use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_common::types::{ColumnError, Columns};
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use pyo3::BoundObject;
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -37,6 +38,16 @@ fn in_context<T>(py: Python<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult
     let done = work();
     host.call_method1("leave", (token,))?;
     done
+}
+
+pyo3::import_exception!(n6k_fusion._errors, LimitReached);
+
+/// As `logged`, of `kind`, unless a limit of ours refused the host's rows.
+pub fn failed(kind: ErrorKind, error: &PyErr) -> Error {
+    match Python::attach(|py| error.is_instance_of::<LimitReached>(py).then(|| error.value(py).to_string())) {
+        Some(said) => Error::new(ErrorKind::Limited, said),
+        None => Error::new(kind, logged(error)),
+    }
 }
 
 /// What a client is told of an error in the host's code, which is logged with its traceback.
@@ -123,7 +134,10 @@ impl Expected {
         let mut kept = RowReservation::default();
         let mut batches = Vec::new();
         let mut keep = |batch: RecordBatch| {
-            kept.add(&batch).map_err(|e| PyMemoryError::new_err(e.to_string()))?;
+            kept.add(&batch).map_err(|e| match Error::from(e) {
+                Error { kind: ErrorKind::Limited, message } => LimitReached::new_err(message),
+                Error { message, .. } => PyMemoryError::new_err(message),
+            })?;
             batches.push(batch);
             Ok::<_, PyErr>(())
         };

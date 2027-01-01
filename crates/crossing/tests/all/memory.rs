@@ -246,6 +246,73 @@ fn clients_do_not_use_each_others_memory_but_share_the_servers() {
     });
 }
 
+/// Keeps how many cores each scan may use.
+#[derive(Default)]
+struct Cores(Arc<std::sync::Mutex<Vec<Option<usize>>>>);
+
+#[async_trait]
+impl Source for Cores {
+    fn tables(&self) -> Vec<SourceTable> {
+        vec![info("items", &items(), &["select"])]
+    }
+
+    async fn scan(&self, _: &str, _: &str, _: &[String], _: &[Expr], _: Option<&Expr>) -> Result<ScannedRows, Error> {
+        let cores = n6k_fusion_common::context::current().unwrap().query_cores;
+        self.0.lock().unwrap().push(cores.map(|cores| cores.get()));
+        Ok(vec![batch(&[])].into())
+    }
+}
+
+#[test]
+fn each_server_gives_its_clients_their_cores() {
+    run_paused(async {
+        let cores = Cores::default();
+        let seen = Arc::clone(&cores.0);
+        let provider = open_to_all(cores);
+        for query_cores in [Some(1), Some(3), None] {
+            let served = Served::default().with_query_cores(query_cores.map(|cores: usize| cores.try_into().unwrap()));
+            let served = n6k_fusion_testing::serving_by(served, [("db", Arc::clone(&provider))]);
+            let mut client = Client::new(&served, &["db"]).await;
+            client.alone(1, &plans::all_of(ITEMS)).await.unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), [Some(1), Some(3), None]);
+    });
+}
+
+/// Two servers, whose clients may each use 64 MB, share 24.
+#[test]
+fn servers_share_a_limit() {
+    let mut functions = Functions::default();
+    let mut grouped = plans::aggregate(plans::table(ITEMS), functions.declare("count"), "i64", field(0));
+    grouped["aggregate"]["groupingExpressions"] = json!([field(1)]);
+    grouped["aggregate"]["groupings"] = json!([{ "expressionReferences": [0], "groupingExpressions": [field(1)] }]);
+    let sorts = json!([{ "expr": field(1), "direction": "SORT_DIRECTION_DESC_NULLS_LAST" }]);
+    let sorted = plans::query(json!({ "sort": { "input": plans::table(ITEMS), "sorts": sorts } }), WIDTH);
+    let grouped = functions.declared_in(plans::query(grouped, 2));
+    run_paused(async move {
+        let shared = Arc::new(ServerMemory::new(24 * MB, 64 * MB));
+        let serving = |provider| {
+            let memory = ServerMemory::new(usize::MAX, usize::MAX).sharing(Arc::clone(&shared));
+            serving_within(memory, [("db", provider)])
+        };
+        let (holds, reads) = (serving(open_to_all(Memory::new(&[]))), serving(open_to_all(Large::default())));
+        let (mut ann, mut bob) = (Client::new(&holds, &["db"]).await, Client::new(&reads, &["db"]).await);
+        let link = ann.link(1, None);
+        ann.insert(link, "", &batch(&rows(5, 0))).await.unwrap();
+        let held = shared.used();
+        assert!(held >= 5 * MB, "{held} bytes");
+        for plan in [&grouped, &sorted] {
+            let error = bob.alone(1, plan).await.map(drop).unwrap_err();
+            assert!(error.contains("all servers may use together"), "{error}");
+            assert_memory_released(&reads).await;
+            assert_eq!(shared.used(), held);
+        }
+        ann.end(link, "ROLLBACK").await.unwrap();
+        assert_memory_released(&holds).await;
+        assert_eq!(shared.used(), 0);
+    });
+}
+
 /// Takes a write's rows without holding them, and writes none.
 struct Uncounted(Box<dyn n6k_fusion_protocol::provider::Transaction>);
 

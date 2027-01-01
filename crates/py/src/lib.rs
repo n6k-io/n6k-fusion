@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -580,6 +581,28 @@ fn conditions(name: &str, include: &[String]) -> PyResult<Vec<Box<dyn Include>>>
 #[pyclass(name = "Entry", frozen)]
 struct PyEntry(Arc<ServedDatabase>);
 
+/// What servers share, in bytes, and what each connection of theirs may use.
+#[pyclass(name = "Limiter", frozen)]
+struct PyLimiter {
+    memory: Arc<ServerMemory>,
+    query_cores: Option<NonZeroUsize>,
+}
+
+#[pymethods]
+impl PyLimiter {
+    #[new]
+    #[pyo3(signature = (memory, client_memory, query_cores))]
+    fn new(memory: Option<usize>, client_memory: Option<usize>, query_cores: Option<NonZeroUsize>) -> Self {
+        let memory = ServerMemory::new(memory.unwrap_or(usize::MAX), client_memory.unwrap_or(usize::MAX));
+        Self { memory: Arc::new(memory), query_cores }
+    }
+
+    #[getter]
+    fn memory_used(&self) -> usize {
+        self.memory.used()
+    }
+}
+
 #[pyclass(name = "Server", weakref)]
 struct PyServer {
     served: Arc<Served>,
@@ -591,8 +614,19 @@ impl PyServer {
     /// The limits are in bytes: for all clients together, and for each. `idle_timeout` is in seconds. With `events`,
     /// `next_event` is to be awaited over and over.
     #[new]
-    fn new(memory_limit: usize, client_memory_limit: usize, idle_timeout: Option<f64>, events: bool) -> Self {
-        let memory = ServerMemory::new(memory_limit, client_memory_limit);
+    #[pyo3(signature = (memory_limit, client_memory_limit, idle_timeout, events, limiter))]
+    fn new(
+        memory_limit: Option<usize>,
+        client_memory_limit: Option<usize>,
+        idle_timeout: Option<f64>,
+        events: bool,
+        limiter: Option<PyRef<'_, PyLimiter>>,
+    ) -> Self {
+        let memory = ServerMemory::new(memory_limit.unwrap_or(usize::MAX), client_memory_limit.unwrap_or(usize::MAX));
+        let (memory, query_cores) = match limiter {
+            Some(limiter) => (memory.sharing(Arc::clone(&limiter.memory)), limiter.query_cores),
+            None => (memory, None),
+        };
         let (events, receiver) = if events {
             let (events, receiver) = Events::new();
             (events, Some(Arc::new(Mutex::new(receiver))))
@@ -600,7 +634,9 @@ impl PyServer {
             (Events::default(), None)
         };
         Self {
-            served: Arc::new(Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events)),
+            served: Arc::new(
+                Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events).with_query_cores(query_cores),
+            ),
             events: receiver,
         }
     }
@@ -750,12 +786,14 @@ fn py_ran(py: Python<'_>, ran: Ran) -> PyResult<Py<PyAny>> {
 }
 
 pyo3::import_exception!(n6k_fusion._errors, InternalError);
+pyo3::import_exception!(n6k_fusion._errors, LimitReached);
 pyo3::import_exception!(n6k_fusion._errors, OutOfMemory);
 pyo3::import_exception!(n6k_fusion._errors, Unavailable);
 
 fn raised(error: LinkError) -> PyErr {
     match error.exception_type {
         _ if error.is_bug => InternalError::new_err(error.message),
+        _ if error.is_limit => LimitReached::new_err(error.message),
         "IO" => Unavailable::new_err(error.message),
         "Out of Memory" => OutOfMemory::new_err(error.message),
         "Permission" => PyPermissionError::new_err(error.message),
@@ -875,6 +913,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime.enable_all().thread_stack_size(WORKER_STACK);
     pyo3_async_runtimes::tokio::init(runtime);
     m.add_class::<PyServer>()?;
+    m.add_class::<PyLimiter>()?;
     m.add_class::<PyEntry>()?;
     m.add_class::<PyProvider>()?;
     m.add_class::<PyServedAgain>()?;

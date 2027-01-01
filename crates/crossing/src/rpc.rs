@@ -15,7 +15,7 @@ use crate::connection::NO_SESSION;
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
 use n6k_fusion_common::memory::RowReservation;
-use n6k_fusion_protocol::provider::{Error, Provider, RpcSignature};
+use n6k_fusion_protocol::provider::{Error, ErrorKind, Provider, RpcSignature};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Outcome, PendingEvent};
 
@@ -169,13 +169,18 @@ impl Call {
 
     /// Notes the rows as it sends them.
     async fn respond(self, entry: &mut PendingEvent) -> Result<(), RpcError> {
-        let raised = |e: Error| RpcError::invalid_input(format!("{}: {e}", self.function_name));
-        // Every error of a call is of one kind.
-        let failed = |e: LinkError| RpcError::invalid_input(e.message);
+        let named = |Error { kind, message }: Error| Error::new(kind, format!("{}: {message}", self.function_name));
+        // Every error of a call is of one kind, but that of a limit.
+        let failed = |e: LinkError| if e.is_limit { e.into() } else { RpcError::invalid_input(e.message) };
+        let raised = |e: Error| match e.kind {
+            ErrorKind::Limited => LinkError::from(named(e)),
+            _ => LinkError::invalid_input(named(e).message),
+        };
         // Not a client transaction's: it is one of its own.
-        let mut transaction = self.provider.begin(true).await.map_err(raised)?;
-        let answer = transaction.call(&self.schema, &self.function_name, self.args).await.map_err(raised)?;
-        let batches = answer.batches.map(|batch| batch.map_err(|e| LinkError::invalid_input(raised(e).message)));
+        let mut transaction = self.provider.begin(true).await.map_err(raised).map_err(failed)?;
+        let answer = transaction.call(&self.schema, &self.function_name, self.args).await;
+        let answer = answer.map_err(raised).map_err(failed)?;
+        let batches = answer.batches.map(|batch| batch.map_err(raised));
         let mut sent = 0;
         let note = |rows| {
             sent += rows;

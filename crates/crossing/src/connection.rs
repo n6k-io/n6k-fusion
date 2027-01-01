@@ -253,7 +253,12 @@ impl Connection {
     }
 
     fn scope(&self) -> Scope {
-        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory), kept: self.kept.clone() }
+        Scope {
+            context: Arc::clone(&self.context),
+            memory: Arc::clone(&self.memory),
+            query_cores: self.served.query_cores,
+            kept: self.kept.clone(),
+        }
     }
 
     /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.

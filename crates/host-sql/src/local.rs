@@ -110,7 +110,12 @@ impl Local {
     }
 
     fn scope(&self) -> Scope {
-        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory) as _, kept: self.kept.clone() }
+        Scope {
+            context: Arc::clone(&self.context),
+            memory: Arc::clone(&self.memory),
+            query_cores: self.served.query_cores,
+            kept: self.kept.clone(),
+        }
     }
 
     fn fresh(&self) -> Current {

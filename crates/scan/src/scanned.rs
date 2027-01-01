@@ -28,6 +28,7 @@ use crate::checked::{Checked, quotient};
 use crate::error::said;
 use crate::fence;
 use crate::grants::Grants;
+use crate::memory::{Refused, runtime_noting};
 use crate::pause::Pauses;
 use crate::reader::{self, Reader};
 use crate::table::{RowIds, Tables};
@@ -128,7 +129,7 @@ pub trait Merger: Send + Sync {
 }
 
 /// An RPC's rows, some at a time, as they are asked for. Dropped, it stops the function.
-pub type Answer = BoxStream<'static, Result<Vec<RecordBatch>, String>>;
+pub type Answer = BoxStream<'static, Result<Vec<RecordBatch>, Error>>;
 
 /// Called with the arguments a client passed, by parameter name. Those left out are absent, so the function's own
 /// defaults apply. Its rows are of the schema it gives.
@@ -313,7 +314,7 @@ impl Transaction for Held {
         let rpc = rpc.ok_or_else(|| Error::refused(format!("the function {schema}.{name}")))?;
         let (schema, answer) = rpc.function.call(args).await.map_err(Error::invalid)?;
         let batches = answer.map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)));
-        Ok(provider::Rows { schema, batches: batches.map_err(Error::invalid).try_flatten().boxed() })
+        Ok(provider::Rows { schema, batches: batches.try_flatten().boxed() })
     }
 
     async fn commit(self: Box<Self>) -> Result<(), Error> {
@@ -354,15 +355,23 @@ pub async fn run(
 }
 
 pub(crate) async fn rows(plan: proto::Plan, tables: &Tables) -> DataFusionResult<provider::Rows> {
-    let state = state()?;
+    let refused = Refused::default();
+    let rows = rows_noting(plan, tables, &refused).await;
+    rows.map_err(|error| refused.explain(error))
+}
+
+async fn rows_noting(plan: proto::Plan, tables: &Tables, refused: &Refused) -> DataFusionResult<provider::Rows> {
+    let state = state_noting(refused)?;
     let extensions = reader::extensions(&plan.extensions)?;
     let root = reader::root(plan)?;
     let logical = Reader::new(&extensions, &state, tables).relation(&root).await?;
     let context = SessionContext::new_with_state(state.clone());
     let rows = context.execute_logical_plan(logical).await?.execute_stream().await?;
+    let refused = refused.clone();
+    let told = move |error| said(refused.explain(error));
     let schema = rows.schema();
     if root.names.is_empty() || schema.fields().iter().map(|field| field.name()).eq(&root.names) {
-        return Ok(provider::Rows { schema, batches: rows.map_err(said).boxed() });
+        return Ok(provider::Rows { schema, batches: rows.map_err(told).boxed() });
     }
     let fields = schema.fields().iter().zip(root.names);
     let fields: Vec<Field> = fields.map(|(field, name)| field.as_ref().clone().with_name(name)).collect();
@@ -373,12 +382,25 @@ pub(crate) async fn rows(plan: proto::Plan, tables: &Tables) -> DataFusionResult
         let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
         Ok(RecordBatch::try_new_with_options(Arc::clone(&given), batch.columns().to_vec(), &options)?)
     });
-    Ok(provider::Rows { schema, batches: batches.map_err(said).boxed() })
+    Ok(provider::Rows { schema, batches: batches.map_err(told).boxed() })
+}
+
+/// As many as the client whose work runs here may have side by side.
+pub(crate) fn in_parts(config: SessionConfig) -> SessionConfig {
+    match context::current().and_then(|scope| scope.query_cores) {
+        Some(parts) => config.with_target_partitions(parts.get()),
+        None => config,
+    }
 }
 
 /// DataFusion, made to mean what a plan does.
 pub fn state() -> DataFusionResult<SessionState> {
+    state_noting(&Refused::default())
+}
+
+fn state_noting(refused: &Refused) -> DataFusionResult<SessionState> {
     let config = SessionConfig::new().with_batch_size(BATCH_ROWS).with_round_robin_repartition(false);
+    let config = in_parts(config);
     let mut rules = Optimizer::new().rules;
     rules.push(Arc::new(Checked));
     let mut state = SessionStateBuilder::new()
@@ -386,7 +408,7 @@ pub fn state() -> DataFusionResult<SessionState> {
         .with_optimizer_rules(rules)
         .with_query_planner(Arc::new(fence::Planner))
         .with_default_features()
-        .with_runtime_env(crate::memory::runtime()?)
+        .with_runtime_env(runtime_noting(refused)?)
         .with_physical_optimizer_rule(Arc::new(CountWindows(context::memory())))
         .with_physical_optimizer_rule(Arc::new(Pauses::default()))
         .build();
@@ -396,4 +418,41 @@ pub fn state() -> DataFusionResult<SessionState> {
         state.register_udf(Arc::new(function))?;
     }
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::physical_plan::displayable;
+    use n6k_fusion_common::context::Scope;
+
+    use super::*;
+
+    #[test]
+    fn query_is_split_into_as_many_parts_as_its_client_may_have() {
+        let joined = async |query_cores: Option<usize>| {
+            let query_cores = query_cores.map(|cores| cores.try_into().unwrap());
+            let of_client = Scope { query_cores, ..Scope::default() };
+            let plan = context::scope(of_client, async {
+                let on = SessionContext::new_with_state(state().unwrap());
+                let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..3));
+                let rows = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+                on.register_batch("a", rows.clone()).unwrap();
+                on.register_batch("b", rows).unwrap();
+                on.sql("SELECT id, count(*) FROM (SELECT id FROM a UNION ALL SELECT id FROM b) GROUP BY id")
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap()
+            });
+            displayable(plan.await.as_ref()).indent(false).to_string()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            assert!(joined(Some(3)).await.contains("Hash([id@0], 3)"), "{}", joined(Some(3)).await);
+            assert!(!joined(Some(1)).await.contains("Hash("), "{}", joined(Some(1)).await);
+            assert_eq!(state().unwrap().config().target_partitions(), SessionConfig::new().target_partitions());
+        });
+    }
 }

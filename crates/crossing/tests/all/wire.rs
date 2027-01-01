@@ -6,12 +6,13 @@ use arrow::datatypes::SchemaRef;
 use arrow::ipc::convert::try_schema_from_ipc_buffer;
 use async_trait::async_trait;
 use n6k_fusion_common::context::Context;
+use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_crossing::frame::*;
 use n6k_fusion_protocol::provider::{Error, RpcSignature};
 use n6k_fusion_scan::{Answer, Expr, Rpc, RpcFunction, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::client::{CONTROL, Client, ROWS, payload};
-use n6k_fusion_testing::memory::{Memory, holding, info, items, open_to_all};
-use n6k_fusion_testing::{HANGS, plans, run, serving};
+use n6k_fusion_testing::memory::{Memory, answer, batch, holding, info, items, open_to_all, row};
+use n6k_fusion_testing::{HANGS, plans, run, serving, serving_within};
 use rmpv::Value;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -454,6 +455,40 @@ fn rpc_that_panics_is_an_error() {
         let (answer, _) = client.recv().await;
         assert_eq!((answer.frame_type(), answer.int("id")), (FT_ERR, Some(5)));
         assert!(answer.str("exception_message").unwrap().contains("failed on this call"));
+    });
+}
+
+struct GivesRows;
+
+#[async_trait]
+impl RpcFunction for GivesRows {
+    async fn call(&self, _: Vec<(String, Value)>) -> Result<(SchemaRef, Answer), String> {
+        answer(vec![batch(&[row(1, "a", 1.0, "x")])])
+    }
+}
+
+#[test]
+fn rpc_over_a_limit_is_told_which() {
+    run(async {
+        for (shared, exception, whose) in
+            [(1, "IOException", "all servers"), (1 << 20, "InvalidInputException", "one client")]
+        {
+            let shared = Arc::new(ServerMemory::new(shared, 1 << 20));
+            let of_client = if whose == "one client" { 1 } else { 1 << 20 };
+            let memory = ServerMemory::new(usize::MAX, of_client).sharing(shared);
+            let database = open_to_all(Memory::new(&[]).with_rpc("f", Arc::new(GivesRows)));
+            let mut client = Client::new(&serving_within(memory, [("db", database)]), &["db"]).await;
+            client.send([request(5, OP_RPC_SCALAR), vec![("function", "f".into())]].concat(), &[]);
+            let answer = loop {
+                let (answer, _) = client.recv().await;
+                if answer.frame_type() != FT_RESP_SCHEMA {
+                    break answer;
+                }
+            };
+            let message = answer.str("exception_message").unwrap();
+            assert_eq!(answer.str("exception_type"), Some(exception), "{message}");
+            assert!(message.contains(whose), "{message}");
+        }
     });
 }
 

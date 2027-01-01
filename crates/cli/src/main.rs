@@ -13,6 +13,7 @@ mod whats_next;
 
 use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -104,6 +105,10 @@ struct Flags {
     /// MiB held for each client
     #[arg(long, value_name = "MIB", default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
     client_memory_limit: u32,
+
+    /// Parts each query is split into to run side by side [default: one for each core]
+    #[arg(long, value_name = "N")]
+    query_cores: Option<NonZeroUsize>,
 
     /// Open everything as it would be to start, say what is wrong with it, and exit
     #[arg(long)]
@@ -497,7 +502,8 @@ async fn run(flags: Flags) -> Result<(), String> {
     let pg_at = pg_listener.as_ref().map(TcpListener::local_addr).transpose().map_err(|e| e.to_string())?;
 
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
-    let served = Arc::new(Served::within(memory, flags.idle_transaction_timeout, Events::default()));
+    let served = Served::within(memory, flags.idle_transaction_timeout, Events::default());
+    let served = Arc::new(served.with_query_cores(flags.query_cores));
     let (catalogs, mut failures) = Catalogs::start(Arc::clone(&served), opened)?;
     if matches!(auth, Auth::None) {
         warn!("--no-auth: anyone who can reach {at} is served");

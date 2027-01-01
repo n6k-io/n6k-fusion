@@ -22,7 +22,7 @@ pub trait Scanner: Send + Sync {
         table: &str,
         columns: Vec<String>,
         filters: Vec<FilterHint>,
-    ) -> Result<Vec<RecordBatch>, String>;
+    ) -> Result<Vec<RecordBatch>, Error>;
 
     /// Writes, called at COMMIT; each is called only if `Writes` says the scanner takes it.
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String>;
@@ -132,8 +132,7 @@ impl Source for ScanDatabase {
             (Arc::clone(&self.scanner), schema.to_owned(), table.to_owned(), columns.to_vec());
         let batches = blocking(move || scanner.scan(&schema, &table, columns, hints))
             .await
-            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
-            .map_err(|e| Error::new(ErrorKind::Upstream, e))?;
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))??;
         Ok(batches.into())
     }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use n6k_fusion_protocol::provider;
+use n6k_fusion_protocol::provider::{self, Error};
 use n6k_fusion_scan::hint::FilterHint;
 use n6k_fusion_scan::{Rows, ScannedRows, Source, SourceTable};
 use n6k_fusion_testing::contract::Provider;
@@ -22,16 +22,16 @@ fn hidden() -> RecordBatch {
 struct Held(Arc<Memory>);
 
 impl TableFunction for Held {
-    fn batches(&self, columns: &[String], _: Vec<FilterHint>) -> Result<ScannedRows, String> {
-        Ok(select(vec![batch(&self.0.stored())], columns)?.into())
+    fn batches(&self, columns: &[String], _: Vec<FilterHint>) -> Result<ScannedRows, Error> {
+        Ok(select(vec![batch(&self.0.stored())], columns).map_err(Error::invalid)?.into())
     }
 }
 
 struct Hidden;
 
 impl TableFunction for Hidden {
-    fn batches(&self, columns: &[String], _: Vec<FilterHint>) -> Result<ScannedRows, String> {
-        Ok(select(vec![hidden()], columns)?.into())
+    fn batches(&self, columns: &[String], _: Vec<FilterHint>) -> Result<ScannedRows, Error> {
+        Ok(select(vec![hidden()], columns).map_err(Error::invalid)?.into())
     }
 }
 
@@ -72,7 +72,7 @@ impl Provider for Functions {
 
 impl Scanner for Held {
     /// Ignores the filters, as it may.
-    fn scan(&self, _: &str, table: &str, columns: Vec<String>, _: Vec<FilterHint>) -> Result<Vec<RecordBatch>, String> {
+    fn scan(&self, _: &str, table: &str, columns: Vec<String>, _: Vec<FilterHint>) -> Result<Vec<RecordBatch>, Error> {
         let all = if table == "items" { batch(&self.0.stored()) } else { hidden() };
         let wanted: Vec<usize> = columns.iter().map(|c| all.schema().index_of(c).unwrap()).collect();
         Ok(vec![all.project(&wanted).unwrap()])
