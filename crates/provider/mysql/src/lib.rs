@@ -15,6 +15,7 @@ use mysql_async::{Opts, OptsBuilder, Pool, Value};
 use n6k_fusion_common::grants::{self, VERBS};
 use n6k_fusion_common::net::BlockNetworks;
 use n6k_fusion_common::types::{Type, UNSUPPORTED_NAME};
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::plan::RELATIONS;
 use n6k_fusion_protocol::provider::{
     self, Change, Commits, Context, Error, GrantSpec, Problems, Provider, Rows, RpcSignature, Supported, Supports,
@@ -234,6 +235,10 @@ impl Provider for MySqlProvider {
         Commits::Transactions
     }
 
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        Vec::new()
+    }
+
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
         ensure_bound(&self.grants(), context)?;
         Ok(Some(Arc::new(self.with(Arc::clone(&self.listed), Arc::new(context.clone())))))
@@ -254,6 +259,7 @@ impl Provider for MySqlProvider {
     async fn begin(&self, single_read: bool) -> Result<Box<dyn provider::Transaction>, Error> {
         Ok(Box::new(Begun {
             on: Arc::new(Transaction::new(&self.pool, single_read)),
+            is_committed: false,
             described: Arc::clone(&self.listed.described),
             given: Arc::clone(&self.given),
             context: Arc::clone(&self.context),
@@ -263,9 +269,19 @@ impl Provider for MySqlProvider {
 
 struct Begun {
     on: Arc<Transaction>,
+    is_committed: bool,
     described: Arc<Tables>,
     given: Arc<RwLock<Arc<Grants>>>,
     context: Arc<Context>,
+}
+
+impl Drop for Begun {
+    /// What others still read of one that is committed goes on.
+    fn drop(&mut self) {
+        if !self.is_committed {
+            self.on.abandon();
+        }
+    }
 }
 
 #[async_trait]
@@ -290,8 +306,10 @@ impl provider::Transaction for Begun {
         Err(Error::refused(format!("the function {schema}.{name}")))
     }
 
-    async fn commit(self: Box<Self>) -> Result<(), Error> {
-        self.on.commit().await
+    async fn commit(mut self: Box<Self>) -> Result<(), Error> {
+        self.on.commit().await?;
+        self.is_committed = true;
+        Ok(())
     }
 
     async fn rollback(self: Box<Self>) {}

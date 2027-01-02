@@ -11,6 +11,7 @@ use futures::{StreamExt, TryStreamExt};
 use n6k_fusion_common::types::of_substrait;
 use n6k_fusion_common::typing;
 use n6k_fusion_protocol::extension::{ClauseThen, Granted, Relation as _, Verb};
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::plan::{self, Uses};
 use n6k_fusion_protocol::provider::{
     Change, Commits, Context, Declared, Error, ErrorKind, GrantSpec, Problems, Provider, ROW_ID, Rows, RpcSignature,
@@ -97,6 +98,10 @@ impl Provider for Narrowed {
 
     fn commits(&self) -> Commits {
         self.beneath().commits()
+    }
+
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        self.beneath().limits()
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {

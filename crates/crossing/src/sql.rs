@@ -19,6 +19,7 @@ use n6k_fusion_protocol::substrait::proto::Plan;
 use crate::rpc::{Answering, RpcError};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Ending, Facts, Kind, Outcome, PendingEvent, TransactionLog};
+use n6k_fusion_serving::places::{Places, Wants, query_time};
 use n6k_fusion_serving::served::Served;
 use n6k_fusion_serving::sql::{Planned, Sql, SqlDialect, called, names_of};
 use n6k_fusion_serving::work::{change, prepare};
@@ -42,6 +43,7 @@ pub struct Asked {
     pub gives_rows: bool,
     pub served: Arc<Served>,
     pub scope: Scope,
+    pub wants: Wants,
     pub planner: Arc<dyn Sql>,
     pub answering: Answering,
     pub decided: Arc<OnceLock<Decided>>,
@@ -52,10 +54,13 @@ struct Told {
     entry: PendingEvent,
     facts: Facts,
     log: TransactionLog,
+    places: Places,
 }
 
 impl Told {
+    /// Before its client is told: it may ask for the next at once.
     fn end(&mut self, ending: Ending) {
+        self.places = Places::default();
         let (outcome, error) = (ending.outcome, ending.error.clone());
         self.log.end(ending);
         self.note();
@@ -87,9 +92,12 @@ impl Asked {
     pub async fn run(self) {
         let mut entry = self.served.events.start(Kind::Statement, &self.scope.context);
         entry.note(|event| event.catalog = self.catalog.clone());
-        let mut told = Told { entry, facts: Facts::default(), log: TransactionLog::default() };
+        let mut told =
+            Told { entry, facts: Facts::default(), log: TransactionLog::default(), places: Places::default() };
         told.log.start(&self.served.events, &self.scope.context);
-        let done = AssertUnwindSafe(self.answer(&mut told)).catch_unwind().await.unwrap_or_else(|panic| {
+        let clock = context::clock();
+        let done = async { clock.run(self.answer(&mut told)).await? };
+        let done = AssertUnwindSafe(done).catch_unwind().await.unwrap_or_else(|panic| {
             log_panic("a statement", &*panic);
             Err(LinkError::bug("n6k-fusion failed on this statement"))
         });
@@ -100,7 +108,8 @@ impl Asked {
             }
             Ok(Some(written)) => self.commit(told, written).await,
             Err(error) => {
-                told.end(Ending::rolled_back(Outcome::Error, Some(error.message.clone())));
+                let outcome = if error.is_idle { Outcome::Idle } else { Outcome::Error };
+                told.end(Ending::rolled_back(outcome, Some(error.message.clone())));
                 self.answering.fail(&error.into());
             }
         }
@@ -114,9 +123,15 @@ impl Asked {
         let core = Core::new(open);
         let Planned { mut work, lent } =
             self.planner.plan(&self.sql, self.dialect, &core, &gone, self.catalog.as_deref()).await?;
-        prepare([&mut work], &lent.iter().collect::<Vec<_>>(), &core, self.catalog.as_deref(), &gone, &told.facts)?;
+        let lent: Vec<_> = lent.iter().collect();
+        let limits = prepare([&mut work], &lent, &core, self.catalog.as_deref(), &gone, &told.facts)?;
+        if matches!(work, Work::Read(_)) && !self.gives_rows {
+            return Err(wrong("EXEC is for a statement that writes: use QUERY"));
+        }
+        let clock = context::clock();
+        query_time(&limits).inspect(|most| clock.limit_to(*most));
+        told.places = clock.pause_for(self.wants.on(&limits).places()).await?;
         match work {
-            Work::Read(_) if !self.gives_rows => Err(wrong("EXEC is for a statement that writes: use QUERY")),
             Work::Read(plan) => {
                 let mut transaction = core.begin(true).await?;
                 let sent = self.send_read(&mut *transaction, *plan, &told.facts).await;
@@ -186,7 +201,8 @@ impl Asked {
             }
             told.end(Ending::committed());
             if let Err(error) = self.answer_written(count).await {
-                self.answering.fail(&error.into());
+                let message = format!("what it wrote is saved, but not all of its answer was sent: {}", error.message);
+                self.answering.fail(&LinkError { message, ..error }.into());
             }
         };
         let _ = tokio::spawn(context::scope(scope, committing)).await;
@@ -206,7 +222,7 @@ impl Asked {
 
 impl From<LinkError> for RpcError {
     /// By the name of the exception's class, as a request's errors go.
-    fn from(LinkError { exception_type, message, .. }: LinkError) -> Self {
+    fn from(LinkError { exception_type, message, is_idle, .. }: LinkError) -> Self {
         let exception_type = match exception_type {
             "Permission" => "PermissionException",
             "Not implemented" => "NotImplementedException",
@@ -219,6 +235,6 @@ impl From<LinkError> for RpcError {
             "IO" | "Executor" => "IOException",
             _ => "InvalidInputException",
         };
-        Self { exception_type, message }
+        Self { exception_type, message, is_idle }
     }
 }

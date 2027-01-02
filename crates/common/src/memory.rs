@@ -20,6 +20,8 @@ pub struct ServerMemory {
     limit: usize,
     client_limit: usize,
     used: AtomicUsize,
+    /// What this server shares with others, whose limits hold too.
+    shared: Option<Arc<ServerMemory>>,
 }
 
 impl Default for ServerMemory {
@@ -31,7 +33,11 @@ impl Default for ServerMemory {
 impl ServerMemory {
     /// In bytes: for all clients together, and for each.
     pub fn new(limit: usize, client_limit: usize) -> Self {
-        Self { limit, client_limit, used: AtomicUsize::new(0) }
+        Self { limit, client_limit, used: AtomicUsize::new(0), shared: None }
+    }
+
+    pub fn sharing(self, shared: Arc<ServerMemory>) -> Self {
+        Self { client_limit: self.client_limit.min(shared.client_limit), shared: Some(shared), ..self }
     }
 
     pub fn used(&self) -> usize {
@@ -51,8 +57,15 @@ impl ClientMemory {
         Self { server, used: AtomicUsize::new(0) }
     }
 
+    /// The most it could ever use.
     pub fn client_limit(&self) -> usize {
-        self.server.client_limit
+        let shared = self.server.shared.as_ref().map_or(usize::MAX, |shared| shared.limit);
+        self.server.client_limit.min(shared)
+    }
+
+    fn all_used(&self) -> impl Iterator<Item = &AtomicUsize> {
+        let shared = self.server.shared.as_ref().map(|shared| &shared.used);
+        [&self.used, &self.server.used].into_iter().chain(shared)
     }
 }
 
@@ -68,21 +81,28 @@ fn take(used: &AtomicUsize, limit: usize, bytes: usize) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("this needs more than the {limit} of memory {whose}: read or write fewer rows at a time")]
+#[error("this needs more than the {limit} of memory {whose}: {advice}")]
 pub struct Exhausted {
     limit: String,
     whose: &'static str,
+    advice: &'static str,
+    kind: ErrorKind,
 }
 
 impl From<Exhausted> for Error {
     fn from(error: Exhausted) -> Self {
-        Self::new(ErrorKind::Exhausted, error.to_string())
+        Self::new(error.kind, error.to_string())
     }
 }
 
 fn exhausted(limit: usize, whose: &'static str) -> Exhausted {
     let limit = if limit < MB { format!("{limit} bytes") } else { format!("{} MB", limit / MB) };
-    Exhausted { limit, whose }
+    Exhausted { limit, whose, advice: "read or write fewer rows at a time", kind: ErrorKind::Exhausted }
+}
+
+fn limited(limit: usize) -> Exhausted {
+    let advice = "try again once others need less";
+    Exhausted { advice, kind: ErrorKind::Limited, ..exhausted(limit, "all servers may use together") }
 }
 
 impl ClientMemory {
@@ -92,22 +112,31 @@ impl ClientMemory {
 
     /// Whatever the limit is.
     pub fn grow(&self, bytes: usize) {
-        self.used.fetch_add(bytes, Ordering::Relaxed);
-        self.server.used.fetch_add(bytes, Ordering::Relaxed);
+        for used in self.all_used() {
+            used.fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub fn shrink(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
-        self.server.used.fetch_sub(bytes, Ordering::Relaxed);
+        for used in self.all_used() {
+            used.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 
     pub fn try_grow(&self, bytes: usize) -> Result<(), Exhausted> {
-        if !take(&self.used, self.client_limit(), bytes) {
-            return Err(exhausted(self.client_limit(), "one client may use"));
+        if !take(&self.used, self.server.client_limit, bytes) {
+            return Err(exhausted(self.server.client_limit, "one client may use"));
         }
         if !take(&self.server.used, self.server.limit, bytes) {
             self.used.fetch_sub(bytes, Ordering::Relaxed);
             return Err(exhausted(self.server.limit, "all clients may use together"));
+        }
+        if let Some(shared) = &self.server.shared
+            && !take(&shared.used, shared.limit, bytes)
+        {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            self.server.used.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(limited(shared.limit));
         }
         Ok(())
     }
@@ -277,6 +306,28 @@ mod tests {
         bob.try_grow(20).unwrap();
         drop(bob);
         assert_eq!(server.used(), 0);
+    }
+
+    #[test]
+    fn servers_share_a_limit() {
+        let shared = Arc::new(ServerMemory::new(100, 60));
+        let server = |limit, of_client| Arc::new(ServerMemory::new(limit, of_client).sharing(Arc::clone(&shared)));
+        let (one, two) = (server(usize::MAX, usize::MAX), server(50, 20));
+        let (ann, bob, cat) = (client(&one), client(&one), client(&two));
+        let refused = |by: &Reservation, bytes| Error::from(by.try_grow(bytes).unwrap_err());
+        assert_eq!((ann.of.client_limit(), cat.of.client_limit()), (60, 20));
+        ann.try_grow(60).unwrap();
+        assert_eq!(refused(&ann, 1).kind, ErrorKind::Exhausted);
+        assert_eq!(refused(&cat, 21).kind, ErrorKind::Exhausted);
+        cat.try_grow(20).unwrap();
+        let error = refused(&bob, 21);
+        assert_eq!(error.kind, ErrorKind::Limited);
+        assert!(error.message.contains("all servers"), "{error}");
+        assert_eq!((bob.of.used(), one.used(), two.used(), shared.used()), (0, 60, 20, 80));
+        bob.grow(30);
+        assert_eq!(shared.used(), 110);
+        drop((ann, bob, cat));
+        assert_eq!((one.used(), two.used(), shared.used()), (0, 0, 0));
     }
 
     fn numbers() -> RecordBatch {

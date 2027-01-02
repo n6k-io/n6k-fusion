@@ -259,9 +259,9 @@ catalogs:
                 "\"nope\" is not one of auth, sources, catalogs",
                 "catalogs.a.files.t.path is missing",
                 "catalogs.b.postgres.user is missing",
-                "catalogs.b: \"files\" is not one of postgres, schema_refresh, max_downtime",
+                "catalogs.b: \"files\" is not one of postgres, limits, schema_refresh, max_downtime",
                 "catalogs.c must have one of postgres, files, n6k, duckdb, mysql or databricks",
-                "catalogs.d: \"schema_refresh\" is not one of n6k, max_downtime",
+                "catalogs.d: \"schema_refresh\" is not one of n6k, limits, max_downtime",
                 "catalogs.e must be a mapping",
             ]
         );

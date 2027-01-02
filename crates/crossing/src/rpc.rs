@@ -2,6 +2,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arrow::datatypes::Schema;
 use arrow::error::ArrowError;
@@ -10,23 +11,27 @@ use arrow::record_batch::RecordBatch;
 use futures::{FutureExt, Stream, StreamExt};
 use rmpv::Value;
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 use crate::connection::NO_SESSION;
 use crate::frame::*;
 use crate::stream::{Outbound, frame_rows};
+use n6k_fusion_common::context;
 use n6k_fusion_common::memory::RowReservation;
-use n6k_fusion_protocol::provider::{Error, Provider, RpcSignature};
+use n6k_fusion_protocol::provider::{Error, ErrorKind, Provider, RpcSignature};
 use n6k_fusion_serving::error::{LinkError, log_panic};
 use n6k_fusion_serving::event::{Outcome, PendingEvent};
+use n6k_fusion_serving::places::{Wants, query_time};
 
 pub struct RpcError {
     pub exception_type: &'static str,
     pub message: String,
+    pub is_idle: bool,
 }
 
 impl RpcError {
     fn invalid_input(message: impl Into<String>) -> Self {
-        Self { exception_type: "InvalidInputException", message: message.into() }
+        Self { exception_type: "InvalidInputException", message: message.into(), is_idle: false }
     }
 }
 
@@ -86,6 +91,8 @@ pub struct Answering {
     pub id: i64,
     pub credits: Arc<Semaphore>,
     pub outbound: Outbound,
+    /// How long it may wait for its client to take rows.
+    pub idle_timeout: Option<Duration>,
     /// Set before the client can read the last frame: it may use the id again at once.
     pub ended: Arc<AtomicBool>,
 }
@@ -101,6 +108,15 @@ impl Answering {
 
     fn send(&self, frame: Vec<u8>) -> Result<(), LinkError> {
         self.outbound.send(frame).map_err(|_| LinkError::invalid_input("socket closed"))
+    }
+
+    async fn wait_for_client<T>(&self, client: impl Future<Output = T>) -> Result<T, LinkError> {
+        let clock = context::clock();
+        let client = clock.pause_for(client);
+        match self.idle_timeout {
+            Some(most) => timeout(most, client).await.map_err(|_| LinkError::unread(most)),
+            None => Ok(client.await),
+        }
     }
 
     /// All but `RESP_END`. A chunk takes a credit, but the last, which has no rows. `sent` is told how many rows each
@@ -120,10 +136,12 @@ impl Answering {
             let _kept = RowReservation::of([&batch])?;
             let most = frame_rows(&batch);
             for offset in (0..batch.num_rows()).step_by(most) {
-                self.credits.acquire().await.map_err(|_| LinkError::invalid_input("request ended"))?.forget();
+                let credit = self.wait_for_client(self.credits.acquire()).await?;
+                credit.map_err(|_| LinkError::invalid_input("request ended"))?.forget();
                 let rows = batch.slice(offset, most.min(batch.num_rows() - offset));
                 writer.write(&rows).map_err(unsent)?;
-                self.outbound.send_rows(vec![chunk(&std::mem::take(writer.get_mut()))]).await?;
+                let frames = vec![chunk(&std::mem::take(writer.get_mut()))];
+                self.wait_for_client(self.outbound.send_rows(frames)).await??;
                 sent(rows.num_rows() as u64);
             }
         }
@@ -147,20 +165,26 @@ pub struct Call {
     pub schema: String,
     pub provider: Arc<dyn Provider>,
     pub args: Vec<(String, Value)>,
+    pub wants: Wants,
     pub answering: Answering,
 }
 
 impl Call {
     pub async fn run(self, mut entry: PendingEvent) {
         let answering = self.answering.clone();
-        let done = AssertUnwindSafe(self.respond(&mut entry)).catch_unwind().await;
+        let clock = context::clock();
+        let done = async { clock.run(self.respond(&mut entry)).await.map_err(LinkError::from)? };
+        let done = AssertUnwindSafe(done).catch_unwind().await;
         let done = done.unwrap_or_else(|panic| {
             log_panic("an RPC", &*panic);
             Err(RpcError::invalid_input("n6k-fusion failed on this call"))
         });
         match &done {
             Ok(()) => entry.end(Outcome::Ok, None),
-            Err(error) => entry.end(Outcome::Error, Some(error.message.clone())),
+            Err(error) => {
+                let outcome = if error.is_idle { Outcome::Idle } else { Outcome::Error };
+                entry.end(outcome, Some(error.message.clone()));
+            }
         }
         if let Err(error) = done {
             answering.fail(&error);
@@ -169,13 +193,24 @@ impl Call {
 
     /// Notes the rows as it sends them.
     async fn respond(self, entry: &mut PendingEvent) -> Result<(), RpcError> {
-        let raised = |e: Error| RpcError::invalid_input(format!("{}: {e}", self.function_name));
-        // Every error of a call is of one kind.
-        let failed = |e: LinkError| RpcError::invalid_input(e.message);
+        let named = |Error { kind, message }: Error| Error::new(kind, format!("{}: {message}", self.function_name));
+        // Every error of a call is of one kind, but that of a limit.
+        let failed = |e: LinkError| match e.is_limit {
+            true => e.into(),
+            false => RpcError { is_idle: e.is_idle, ..RpcError::invalid_input(e.message) },
+        };
+        let raised = |e: Error| match e.kind {
+            ErrorKind::Limited => LinkError::from(named(e)),
+            _ => LinkError::invalid_input(named(e).message),
+        };
+        let (clock, limits) = (context::clock(), self.provider.limits());
+        query_time(&limits).inspect(|most| clock.limit_to(*most));
+        let places = clock.pause_for(self.wants.on(&limits).places()).await.map_err(raised).map_err(failed)?;
         // Not a client transaction's: it is one of its own.
-        let mut transaction = self.provider.begin(true).await.map_err(raised)?;
-        let answer = transaction.call(&self.schema, &self.function_name, self.args).await.map_err(raised)?;
-        let batches = answer.batches.map(|batch| batch.map_err(|e| LinkError::invalid_input(raised(e).message)));
+        let mut transaction = self.provider.begin(true).await.map_err(raised).map_err(failed)?;
+        let answer = transaction.call(&self.schema, &self.function_name, self.args).await;
+        let answer = answer.map_err(raised).map_err(failed)?;
+        let batches = answer.batches.map(|batch| batch.map_err(raised));
         let mut sent = 0;
         let note = |rows| {
             sent += rows;
@@ -183,6 +218,8 @@ impl Call {
         };
         self.answering.rows(&answer.schema, batches, note).await.map_err(failed)?;
         entry.note(|event| event.rows = Some(sent));
+        // The client may ask for the next as soon as it has the end.
+        drop(places);
         self.answering.end(vec![("rowcount", Value::Nil)]).map_err(failed)?;
         transaction.rollback().await;
         Ok(())

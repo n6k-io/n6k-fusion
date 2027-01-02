@@ -183,6 +183,11 @@ impl Connector {
     }
 
     pub async fn connect_pooled(&self) -> Result<Pooled> {
+        self.connect_in(self.place().await?).await
+    }
+
+    /// One of the pool's, which others may all have.
+    pub async fn place(&self) -> Result<OwnedSemaphorePermit> {
         if self.outage.down().is_some() {
             self.probe().await?;
         }
@@ -196,7 +201,10 @@ impl Connector {
                 waited.map_err(|_| ProviderError::new(ErrorKind::Other, said))?
             }
         };
-        let place = place.expect("it is never closed");
+        Ok(place.expect("it is never closed"))
+    }
+
+    pub async fn connect_in(&self, place: OwnedSemaphorePermit) -> Result<Pooled> {
         let idle = || self.idle.lock().expect("idle lock poisoned").pop();
         while let Some(client) = idle() {
             if !client.is_closed() {

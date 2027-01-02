@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use n6k_fusion_common::grants::{self, VERBS};
 use n6k_fusion_common::types::{Type, UNSUPPORTED_NAME};
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::plan::RELATIONS;
 use n6k_fusion_protocol::provider::{
     self, Change, Commits, Context, Error, ErrorKind, GrantSpec, Problems, Provider, ROW_ID, Rows, RpcSignature,
@@ -162,6 +163,10 @@ impl Provider for DuckDbProvider {
 
     fn commits(&self) -> Commits {
         Commits::Transactions
+    }
+
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        Vec::new()
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {

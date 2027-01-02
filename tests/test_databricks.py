@@ -119,6 +119,6 @@ def test_host_is_a_hostname_alone(host: str) -> None:
 @pytest.mark.parametrize(
     "login", [{}, {"client_id": "app"}, {"refresh_token": "r"}, {"token": TOKEN, "client_id": "app"}]
 )
-def test_login_is_one_or_the_other(login: dict[str, str]) -> None:
+def test_login_is_one_or_the_other(login: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="either token, or client_id and refresh_token"):
         Databricks(host="h.example", warehouse="w", **login)

@@ -27,7 +27,8 @@ class HostSession:
     ``COMMIT``, ``ROLLBACK``, ``commit`` or ``rollback`` ends.
 
     ``PermissionError`` refuses what the context may not reach, ``NotImplementedError`` what is not served, and
-    ``ValueError`` the rest, of which ``OutOfMemory``, ``Unavailable`` and ``InternalError`` are kinds."""
+    ``ValueError`` the rest, of which ``OutOfMemory``, ``Unavailable`` and ``InternalError`` are kinds; ``LimitReached``
+    is one of ``Unavailable``."""
 
     def __init__(self, server: Server, context: dict[str, object], autocommit: bool) -> None:
         self._server = server

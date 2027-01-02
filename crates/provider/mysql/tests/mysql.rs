@@ -20,7 +20,7 @@ use n6k_fusion_provider_mysql::MySqlProvider;
 use n6k_fusion_serving::sql::{Sql as _, SqlDialect};
 use n6k_fusion_testing::contract::Provider;
 use n6k_fusion_testing::memory::{Row, SECRET, everything, row};
-use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, select, table};
+use n6k_fusion_testing::plans::{Functions, WIDTH, field, filter, literal, nullable_type, select, table};
 use n6k_fusion_testing::run;
 use n6k_fusion_testing::suite::{Makes, plan, read};
 use serde_json::json;
@@ -272,6 +272,94 @@ fn a_transaction_reads_one_snapshot() {
         transaction.commit().await.unwrap();
         admin.query_drop(format!("SET GLOBAL transaction_isolation = '{before}'")).await.unwrap();
         assert_eq!(counts, [1, 1]);
+    });
+}
+
+/// `main.t`, and `main.slow`, which MySQL reads for as long as `seconds`.
+async fn slow(seconds: f64) -> (Conn, Arc<MySqlProvider>, MutexGuard<'static, ()>) {
+    let sql = format!(
+        "CREATE TABLE main.t (id BIGINT PRIMARY KEY); INSERT INTO main.t VALUES (1), (2);
+         CREATE VIEW main.slow AS SELECT id FROM main.t WHERE SLEEP({seconds}) = 0"
+    );
+    made(&sql, &["t", "slow"]).await
+}
+
+fn ids_of(name: &str) -> Plan {
+    let schema = json!({ "names": ["id"], "struct": { "types": [nullable_type("i64")] } });
+    let read = json!({ "read": { "baseSchema": schema, "namedTable": { "names": ["main", name] } } });
+    plan(read, 1, &Functions::default())
+}
+
+/// Once MySQL runs `count` reads of `main.slow`.
+async fn until_running(admin: &mut Conn, count: u64) {
+    let running = "SELECT count(*) FROM information_schema.PROCESSLIST
+                   WHERE INFO LIKE '%slow%' AND INFO NOT LIKE '%PROCESSLIST%'";
+    let reached = async {
+        while admin.query_first::<u64, _>(running).await.unwrap() != Some(count) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(20), reached).await;
+    waited.unwrap_or_else(|_| panic!("MySQL does not run {count} reads"));
+}
+
+#[test]
+fn abandoned_reads_are_stopped() {
+    run(async {
+        let (mut admin, provider, _alone) = slow(300.0).await;
+        for _ in 0..3 {
+            let rows = provider.begin(true).await.unwrap().read(ids_of("slow")).await.unwrap();
+            until_running(&mut admin, 1).await;
+            drop(rows);
+            until_running(&mut admin, 0).await;
+        }
+        for is_dropped in [false, true] {
+            let mut transaction = provider.begin(false).await.unwrap();
+            let before: Vec<_> = transaction.read(ids_of("t")).await.unwrap().batches.try_collect().await.unwrap();
+            assert_eq!(texts(&before).len(), 2);
+            let _rows = transaction.read(ids_of("slow")).await.unwrap();
+            let _waits_for_it = transaction.read(ids_of("t")).await.unwrap();
+            until_running(&mut admin, 1).await;
+            match is_dropped {
+                true => drop(transaction),
+                false => transaction.rollback().await,
+            }
+            until_running(&mut admin, 0).await;
+        }
+        // On connections of the pool, more than were stopped.
+        for single_read in [true, false].repeat(10) {
+            let mut transaction = provider.begin(single_read).await.unwrap();
+            let read: Vec<_> = transaction.read(ids_of("t")).await.unwrap().batches.try_collect().await.unwrap();
+            assert_eq!(texts(&read).len(), 2);
+            transaction.commit().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn reader_that_stops_early_leaves_its_transaction() {
+    run(async {
+        let (mut admin, provider, _alone) = slow(0.5).await;
+        let mut transaction = provider.begin(false).await.unwrap();
+        let rows = transaction.read(ids_of("slow")).await.unwrap();
+        until_running(&mut admin, 1).await;
+        drop(rows);
+        let read: Vec<_> = transaction.read(ids_of("t")).await.unwrap().batches.try_collect().await.unwrap();
+        assert_eq!(texts(&read).len(), 2);
+        transaction.commit().await.unwrap();
+    });
+}
+
+#[test]
+fn commit_does_not_stop_what_is_read() {
+    run(async {
+        let (mut admin, provider, _alone) = slow(0.5).await;
+        let mut transaction = provider.begin(false).await.unwrap();
+        let rows = transaction.read(ids_of("slow")).await.unwrap();
+        until_running(&mut admin, 1).await;
+        transaction.commit().await.unwrap();
+        let read: Vec<_> = rows.batches.try_collect().await.unwrap();
+        assert_eq!(texts(&read).len(), 2);
     });
 }
 

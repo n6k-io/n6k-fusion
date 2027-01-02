@@ -14,6 +14,7 @@ use tokio::time::Instant;
 
 use crate::error::LinkError;
 use crate::event::{Ending, Outcome, TransactionLog};
+use crate::places::{Places, Shared, Wants};
 
 /// What a client transaction is run on.
 pub trait OpenLink: Send {
@@ -37,12 +38,14 @@ pub struct Open {
     begun: Arc<tokio::sync::Mutex<Option<Box<dyn Transaction>>>>,
     is_begun: AtomicBool,
     rolled_back: AtomicBool,
+    places: Shared,
     runtime: Handle,
 }
 
 impl Open {
     fn new(runtime: Handle) -> Self {
-        Self { begun: Arc::default(), is_begun: AtomicBool::new(false), rolled_back: AtomicBool::new(false), runtime }
+        let (is_begun, rolled_back) = (AtomicBool::new(false), AtomicBool::new(false));
+        Self { begun: Arc::default(), is_begun, rolled_back, places: Shared::default(), runtime }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -55,6 +58,16 @@ impl Open {
             true => Err(Error::invalid("the transaction was rolled back")),
             false => Ok(()),
         }
+    }
+
+    /// For one statement; with `keeps`, until the transaction ends, whose other statements then run on the same.
+    pub async fn places(&self, wants: &Wants, keeps: bool) -> Result<Vec<Arc<Places>>, Error> {
+        let places = self.places.places(wants, keeps).await?;
+        if let Err(error) = self.ensure_not_rolled_back() {
+            self.places.end();
+            return Err(error);
+        }
+        Ok(places)
     }
 
     /// The transaction, begun if it is not yet.
@@ -83,11 +96,11 @@ impl Open {
     }
 
     pub async fn commit(&self) -> Result<(), Error> {
-        let begun = {
+        let (begun, _places) = {
             let mut begun = self.begun.lock().await;
             self.ensure_not_rolled_back()?;
             self.is_begun.store(false, Ordering::SeqCst);
-            begun.take()
+            (begun.take(), self.places.end())
         };
         // Its other links may read meanwhile.
         match begun {
@@ -99,12 +112,14 @@ impl Open {
     /// Soon: once nothing of it starts to read.
     pub fn roll_back(&self) {
         self.rolled_back.store(true, Ordering::SeqCst);
+        let places = self.places.end();
         if self.is_begun.swap(false, Ordering::SeqCst) {
             let begun = Arc::clone(&self.begun);
             self.runtime.spawn(async move {
                 if let Some(transaction) = begun.lock().await.take() {
                     transaction.rollback().await;
                 }
+                drop(places);
             });
         }
     }

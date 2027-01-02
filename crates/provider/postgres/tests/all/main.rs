@@ -11,6 +11,7 @@ mod intervals;
 mod kinds;
 mod merges;
 mod opening;
+mod query_time;
 mod several;
 mod shared;
 mod split;

@@ -8,6 +8,8 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
+use n6k_fusion_common::clock::Clock;
+use n6k_fusion_common::context;
 use n6k_fusion_common::grants;
 use n6k_fusion_common::memory::{self, Exhausted, Reservation};
 use n6k_fusion_protocol::provider::{Context, Error, ErrorKind};
@@ -250,10 +252,10 @@ type Batches = BoxStream<'static, Result<RecordBatch, Error>>;
 
 /// The rows of `sql`. Those last read are counted in the memory of the client this is called for.
 pub fn stream(transaction: Arc<Transaction>, sql: Sql, shape: Shape) -> Batches {
-    let held = memory::reservation();
+    let (held, clock) = (memory::reservation(), context::clock());
     match transaction.begun {
         Some(_) => stream_in(transaction, sql, shape, held).boxed(),
-        None => stream_alone(Arc::clone(&transaction.connector), sql, shape, held).boxed(),
+        None => stream_alone(Arc::clone(&transaction.connector), sql, shape, held, clock).boxed(),
     }
 }
 
@@ -339,9 +341,11 @@ fn stream_alone(
     sql: Sql,
     shape: Shape,
     held: Reservation,
+    clock: Arc<Clock>,
 ) -> impl Stream<Item = Result<RecordBatch, Error>> + Send {
     futures::stream::once(async move {
-        let client = connector.connect_pooled().await?;
+        let place = clock.queue_for(connector.place()).await?;
+        let client = connector.connect_in(place).await?;
         let running = Running { connector, client, finished: false };
         let rows = sql.query(&running.client).await.map_err(postgres_error)?;
         let state = (running, Box::pin(rows), held);

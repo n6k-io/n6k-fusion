@@ -9,6 +9,10 @@ pub struct LinkError {
     pub exception_type: &'static str,
     pub message: String,
     pub is_bug: bool,
+    /// As `ErrorKind::Limited`.
+    pub is_limit: bool,
+    /// The server waited for the client for too long.
+    pub is_idle: bool,
 }
 
 /// Logs what a task panicked with, which is for the host alone.
@@ -24,12 +28,16 @@ pub fn warn_aside(said: String) {
 }
 
 impl LinkError {
+    fn new(exception_type: &'static str, message: impl Into<String>) -> Self {
+        Self { exception_type, message: message.into(), is_bug: false, is_limit: false, is_idle: false }
+    }
+
     pub fn not_implemented(message: impl Into<String>) -> Self {
-        Self { exception_type: "Not implemented", message: message.into(), is_bug: false }
+        Self::new("Not implemented", message)
     }
 
     pub fn permission(message: impl Into<String>) -> Self {
-        Self { exception_type: "Permission", message: message.into(), is_bug: false }
+        Self::new("Permission", message)
     }
 
     pub fn refused(what: impl std::fmt::Display) -> Self {
@@ -37,19 +45,22 @@ impl LinkError {
     }
 
     pub fn interrupted(message: impl Into<String>) -> Self {
-        Self { exception_type: "INTERRUPT", message: message.into(), is_bug: false }
+        Self::new("INTERRUPT", message)
     }
 
     pub fn idle(timeout: std::time::Duration) -> Self {
-        Self {
-            exception_type: "TransactionContext",
-            message: format!("the transaction waited {timeout:?} for its client, so it was rolled back"),
-            is_bug: false,
-        }
+        let message = format!("the transaction waited {timeout:?} for its client, so it was rolled back");
+        Self { is_idle: true, ..Self::new("TransactionContext", message) }
+    }
+
+    /// Of a request, whose client is to take its rows.
+    pub fn unread(timeout: std::time::Duration) -> Self {
+        let message = format!("its client took no rows for {timeout:?}, so n6k-fusion stopped sending them");
+        Self { message, ..Self::idle(timeout) }
     }
 
     pub fn invalid_input(message: impl Into<String>) -> Self {
-        Self { exception_type: "Invalid Input", message: message.into(), is_bug: false }
+        Self::new("Invalid Input", message)
     }
 
     pub fn bug(message: impl Into<String>) -> Self {
@@ -64,7 +75,7 @@ impl From<Error> for LinkError {
             ErrorKind::Transaction => "TransactionContext",
             ErrorKind::Permission => "Permission",
             ErrorKind::NotImplemented => "Not implemented",
-            ErrorKind::Down | ErrorKind::Unavailable | ErrorKind::Internal => "IO",
+            ErrorKind::Down | ErrorKind::Unavailable | ErrorKind::Limited | ErrorKind::Internal => "IO",
             ErrorKind::Upstream => "Executor",
             ErrorKind::Conversion => "Conversion",
             ErrorKind::OutOfRange => "Out of Range",
@@ -75,7 +86,8 @@ impl From<Error> for LinkError {
             ErrorKind::Exhausted => format!("n6k-fusion is out of memory: {message}"),
             _ => message,
         };
-        Self { exception_type, message, is_bug: kind == ErrorKind::Internal }
+        let (is_bug, is_limit) = (kind == ErrorKind::Internal, kind == ErrorKind::Limited);
+        Self { is_bug, is_limit, ..Self::new(exception_type, message) }
     }
 }
 
@@ -97,6 +109,7 @@ mod tests {
             (ErrorKind::Permission, "Permission"),
             (ErrorKind::NotImplemented, "Not implemented"),
             (ErrorKind::Unavailable, "IO"),
+            (ErrorKind::Limited, "IO"),
             (ErrorKind::Internal, "IO"),
             (ErrorKind::Upstream, "Executor"),
             (ErrorKind::Conversion, "Conversion"),
@@ -106,6 +119,7 @@ mod tests {
             let error = LinkError::from(Error::new(kind, "said"));
             assert_eq!((error.exception_type, error.message.as_str()), (exception_type, "said"));
             assert_eq!(error.is_bug, kind == ErrorKind::Internal);
+            assert_eq!(error.is_limit, kind == ErrorKind::Limited);
         }
     }
 }

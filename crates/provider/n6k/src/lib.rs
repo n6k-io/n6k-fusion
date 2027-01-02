@@ -26,6 +26,7 @@ use n6k_fusion_common::typing;
 use n6k_fusion_common::wire::types::off_wire_batch;
 use n6k_fusion_protocol::extension::{COMPAT_ESCAPE, COMPAT_SINGLE_ROWS};
 use n6k_fusion_protocol::frame::*;
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::plan::{self, RELATIONS, Uses};
 use n6k_fusion_protocol::provider::Declared;
 use n6k_fusion_protocol::provider::{
@@ -331,6 +332,10 @@ impl Provider for N6kProvider {
     /// One that has none refuses what would need them itself: the protocol does not say which do.
     fn commits(&self) -> Commits {
         Commits::Transactions
+    }
+
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        Vec::new()
     }
 
     /// An error too where the remote does not serve it: that may be for a while.

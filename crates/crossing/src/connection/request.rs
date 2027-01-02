@@ -151,7 +151,8 @@ impl Connection {
 
     fn answering(&self, id: i64, ns: i64) -> Answering {
         let credits = Arc::new(Semaphore::new(DEFAULT_BATCH_CREDITS as usize));
-        Answering { ns, id, credits, outbound: self.outbound.clone(), ended: Arc::default() }
+        let (outbound, idle_timeout) = (self.outbound.clone(), self.served.idle_timeout);
+        Answering { ns, id, credits, outbound, idle_timeout, ended: Arc::default() }
     }
 
     fn run_sql(&mut self, header: &Header, id: i64, ns: i64, planner: Arc<dyn Sql>) -> Vec<Vec<u8>> {
@@ -182,6 +183,7 @@ impl Connection {
             gives_rows,
             served: Arc::clone(&self.served),
             scope: self.scope(),
+            wants: self.wants.clone(),
             planner,
             answering,
             decided: Arc::clone(&decided),
@@ -232,6 +234,7 @@ impl Connection {
                     schema: schema.to_owned(),
                     provider: Arc::clone(&session.database),
                     args: bound,
+                    wants: self.wants.clone(),
                     answering: self.answering(id, ns),
                 },
                 Err(error) => return vec![err(id, ns, error.exception_type, &error.message)],

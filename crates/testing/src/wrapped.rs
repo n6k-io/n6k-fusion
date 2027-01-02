@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use n6k_fusion_protocol::limits::DatabaseLimits;
 use n6k_fusion_protocol::provider::{
     Commits, Context, Error, GrantSpec, Problems, Provider, RpcSignature, Supported, Supports, Table, Transaction,
     Unbound, Unservable,
@@ -63,6 +64,10 @@ impl<F: Fn(Box<dyn Transaction>) -> Box<dyn Transaction> + Send + Sync + 'static
 
     fn commits(&self) -> Commits {
         self.commits
+    }
+
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        self.inner.limits()
     }
 
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {

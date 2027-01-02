@@ -7,6 +7,7 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use n6k_fusion_common::context::blocking;
+use n6k_fusion_protocol::provider::{Error, ErrorKind};
 use n6k_fusion_scan::{Answer, RpcFunction};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -14,7 +15,7 @@ use rmpv::Value;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use crate::convert::{Expected, call, logged, to_python};
+use crate::convert::{Expected, call, failed, logged, to_python};
 
 /// `function(kwargs: dict)` gives the call's `Steps` or `AsyncSteps`.
 pub struct PyRpc {
@@ -53,26 +54,27 @@ struct Steps {
 }
 
 impl Steps {
-    async fn next(&mut self) -> Result<Option<Vec<RecordBatch>>, String> {
+    async fn next(&mut self) -> Result<Option<Vec<RecordBatch>>, Error> {
         let batches = if self.is_async { self.next_on_loop().await? } else { self.next_blocking().await? };
         self.over = batches.is_none();
         Ok(batches)
     }
 
-    async fn next_blocking(&self) -> Result<Option<Vec<RecordBatch>>, String> {
+    async fn next_blocking(&self) -> Result<Option<Vec<RecordBatch>>, Error> {
         let steps = Arc::clone(&self.steps);
         let returns = Arc::clone(&self.returns);
         let step = move || Python::attach(|py| read(&returns, steps.bind(py).call_method0("next")?));
-        blocking(step).await.map_err(|e| e.to_string())?.map_err(|e| logged(&e))
+        blocking(step).await.map_err(|e| Error::invalid(e.to_string()))?.map_err(|e| failed(ErrorKind::Invalid, &e))
     }
 
     /// Holds no thread while the step runs on the event loop.
-    async fn next_on_loop(&self) -> Result<Option<Vec<RecordBatch>>, String> {
+    async fn next_on_loop(&self) -> Result<Option<Vec<RecordBatch>>, Error> {
         let (sender, receiver) = oneshot::channel();
         let answered = Answered(Mutex::new(Some(sender)));
-        Python::attach(|py| self.steps.call_method1(py, "ask", (answered,))).map_err(|e| e.to_string())?;
-        let rows = receiver.await.map_err(|_| "its event loop has stopped")?;
-        Python::attach(|py| read(&self.returns, rows?.into_bound(py))).map_err(|e| logged(&e))
+        Python::attach(|py| self.steps.call_method1(py, "ask", (answered,)))
+            .map_err(|e| Error::invalid(e.to_string()))?;
+        let rows = receiver.await.map_err(|_| Error::invalid("its event loop has stopped"))?;
+        Python::attach(|py| read(&self.returns, rows?.into_bound(py))).map_err(|e| failed(ErrorKind::Invalid, &e))
     }
 }
 

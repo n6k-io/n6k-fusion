@@ -12,6 +12,7 @@ use n6k_fusion_common::grants::{Given, Grants, VERBS};
 use n6k_fusion_common::types::Columns;
 use n6k_fusion_protocol::provider::{Context, GrantSpec, Problems, Provider, Table};
 use n6k_fusion_serving::error::log_panic;
+use n6k_fusion_serving::limited::Limited;
 use n6k_fusion_serving::served::Served;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -237,7 +238,11 @@ async fn open_governed(
     shared: Option<Shared>,
     knows_clients: bool,
 ) -> Result<Opened, String> {
-    let kinds::Opened { database, watch, outage } = open(name, &*catalog.connection, shared).await?;
+    let kinds::Opened { database: of, watch, outage } = open(name, &*catalog.connection, shared).await?;
+    let database = match &catalog.limits {
+        Some(limits) => Arc::new(Limited { of, limits: Arc::clone(limits) }),
+        None => of,
+    };
     govern(&database, &catalog.grants, knows_clients).await?;
     documented(&database, &catalog.docs)?;
     Ok(Opened { database, watch, outage })
@@ -509,6 +514,10 @@ mod tests {
             self.inner.commits()
         }
 
+        fn limits(&self) -> Vec<Arc<n6k_fusion_protocol::limits::DatabaseLimits>> {
+            Vec::new()
+        }
+
         fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound> {
             self.inner.bind(context)
         }
@@ -531,6 +540,7 @@ mod tests {
             perms::parse("catalogs: { shop: { tables: { '*': { select: true } } } }").unwrap().remove("shop").unwrap();
         Catalog {
             connection: Arc::new(Files { tables: Vec::new(), settings: Default::default() }),
+            limits: None,
             max_downtime: None,
             source: None,
             grants,

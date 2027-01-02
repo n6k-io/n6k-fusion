@@ -4,14 +4,14 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use n6k_fusion_common::types::Columns;
-use n6k_fusion_protocol::provider::{Param, RpcSignature};
+use n6k_fusion_protocol::provider::{Error, ErrorKind, Param, RpcSignature};
 use n6k_fusion_scan::hint::{FilterHint, HintValue};
 use n6k_fusion_scan::{Deleter, Inserter, Merger, Rows, Rpc, ScannedRows, Updater};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
 
-use crate::convert::{Expected, call, call_for_batches, call_for_scan, logged};
+use crate::convert::{Expected, call, call_for_batches, call_for_scan, failed, logged};
 use crate::function::{FunctionDatabase, FunctionTable, TableFunction, select};
 use crate::rows::PyRows;
 use crate::rpc::PyRpc;
@@ -26,19 +26,21 @@ struct PyTableFunction {
 }
 
 impl TableFunction for PyTableFunction {
-    fn batches(&self, columns: &[String], filters: Vec<FilterHint>) -> Result<ScannedRows, String> {
+    fn batches(&self, columns: &[String], filters: Vec<FilterHint>) -> Result<ScannedRows, Error> {
+        let upstream = |why: String| Error::new(ErrorKind::Upstream, why);
+        let told = |e: PyErr| failed(ErrorKind::Upstream, &e);
         if !self.scans {
             let (batches, shared) =
-                Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(|e| logged(&e))?;
-            return Ok(ScannedRows::Held { batches: select(batches, columns)?, shared });
+                Python::attach(|py| call_for_scan(py, &self.function, &self.returns)).map_err(told)?;
+            return Ok(ScannedRows::Held { batches: select(batches, columns).map_err(upstream)?, shared });
         }
-        let expected = self.returns.of(columns)?;
+        let expected = self.returns.of(columns).map_err(upstream)?;
         Python::attach(|py| {
             let filters = filters_for_python(py, filters)?;
             call_for_batches(py, &self.function, (columns.to_vec(), filters), &expected)
         })
         .map(ScannedRows::from)
-        .map_err(|e| logged(&e))
+        .map_err(told)
     }
 }
 
@@ -137,14 +139,17 @@ impl Scanner for PyScanner {
         table: &str,
         columns: Vec<String>,
         filters: Vec<FilterHint>,
-    ) -> Result<Vec<RecordBatch>, String> {
-        let all = self.tables.get(&(schema.to_owned(), table.to_owned())).ok_or("no such table")?;
-        let expected = Expected { what: format!("{schema}.{table}: scan"), columns: all.clone() }.of(&columns)?;
+    ) -> Result<Vec<RecordBatch>, Error> {
+        let upstream = |why: String| Error::new(ErrorKind::Upstream, why);
+        let all = self.tables.get(&(schema.to_owned(), table.to_owned()));
+        let all = all.ok_or_else(|| upstream("no such table".to_owned()))?;
+        let expected = Expected { what: format!("{schema}.{table}: scan"), columns: all.clone() }.of(&columns);
+        let expected = expected.map_err(upstream)?;
         Python::attach(|py| -> PyResult<Vec<RecordBatch>> {
             let hints = filters_for_python(py, filters)?;
             call_for_batches(py, &self.scan, (schema, table, columns, hints), &expected)
         })
-        .map_err(|e| logged(&e))
+        .map_err(|e| failed(ErrorKind::Upstream, &e))
     }
 
     fn insert(&self, schema: &str, table: &str, rows: SchemaRef, batches: Vec<RecordBatch>) -> Result<(), String> {

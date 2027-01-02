@@ -1,6 +1,7 @@
 //! What every crate shares and DataFusion has no part in: the types, the functions served, and what a connection's
 //! work runs with.
 
+pub mod clock;
 pub mod context;
 pub mod functions;
 pub mod grants;

@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from n6k_fusion import _context, _core
 from n6k_fusion.grants import _VERBS, Grants, Specs, specs_of
+from n6k_fusion.limiter import Limiter
 
 log = logging.getLogger(__name__)
 
@@ -363,6 +364,7 @@ class Backend:
         # Of each server it is being added to (``Served.opening``).
         self.openings: list[Future[str | None]] = []
         self.opener: int | None = None
+        self.limiter: Limiter | None = None
 
     def current_lock(self) -> threading.RLock:
         """Held while it is opened or changed, which may call the host's functions. Use ``locked``: what another server
@@ -375,6 +377,12 @@ class Backend:
     def open(self) -> _core.Provider:
         """Nothing of it granted."""
         raise NotImplementedError
+
+    def limited(self, provider: _core.Provider) -> _core.Provider:
+        return provider if self.limiter is None else provider.limited(self.limiter._core)
+
+    def counts_queries(self) -> bool:
+        return self.limiter is not None and self.limiter._counts_queries
 
     def reopen(self, database: _core.Provider) -> tuple[_core.Provider, Problems]:
         reopened: tuple[_core.Provider, Problems] = database.reopened()

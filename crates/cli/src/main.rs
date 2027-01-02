@@ -13,6 +13,7 @@ mod whats_next;
 
 use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -21,7 +22,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use n6k_fusion_common::memory::ServerMemory;
+use n6k_fusion_protocol::limits::Limit;
 use n6k_fusion_serving::event::Events;
+use n6k_fusion_serving::places::Parallel;
 use n6k_fusion_serving::served::Served;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -104,6 +107,26 @@ struct Flags {
     /// MiB held for each client
     #[arg(long, value_name = "MIB", default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
     client_memory_limit: u32,
+
+    /// Parts each query is split into to run side by side [default: one for each core]
+    #[arg(long, value_name = "N")]
+    query_cores: Option<NonZeroUsize>,
+
+    /// Stop a query this has worked on for this long, such as 1m, not counting waits for its client [default: never]
+    #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
+    query_time: Option<Duration>,
+
+    /// Queries run at once, a transaction counting until it ends [default: no limit]
+    #[arg(long, value_name = "N", requires = "idle_transaction_timeout")]
+    parallel_queries: Option<NonZeroUsize>,
+
+    /// Queries run at once for each client [default: no limit]
+    #[arg(long, value_name = "N", requires = "idle_transaction_timeout")]
+    client_parallel_queries: Option<NonZeroUsize>,
+
+    /// How long a query waits for others to end, where too many run
+    #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = humantime::parse_duration)]
+    queue_time: Duration,
 
     /// Open everything as it would be to start, say what is wrong with it, and exit
     #[arg(long)]
@@ -476,6 +499,10 @@ async fn run(flags: Flags) -> Result<(), String> {
         unreachable!("clap requires them without a command");
     };
     let config = config::load(connections, perms, flags.sandbox)?;
+    let limited = config.iter().find(|(_, of)| of.limits.as_ref().is_some_and(|limits| limits.places.is_some()));
+    if let (Some((name, _)), None) = (limited, flags.idle_transaction_timeout) {
+        return Err(format!("{name} has parallel_queries, which needs --idle-transaction-timeout"));
+    }
     let names: Vec<String> = config.keys().cloned().collect();
     let (ready, opened) = tokio::join!(auth.ready(), catalogs::open_all(config, knows_clients));
     let opened = match (ready, opened) {
@@ -497,7 +524,14 @@ async fn run(flags: Flags) -> Result<(), String> {
     let pg_at = pg_listener.as_ref().map(TcpListener::local_addr).transpose().map_err(|e| e.to_string())?;
 
     let memory = ServerMemory::new((flags.memory_limit as usize) << 20, (flags.client_memory_limit as usize) << 20);
-    let served = Arc::new(Served::within(memory, flags.idle_transaction_timeout, Events::default()));
+    let served = Served::within(memory, flags.idle_transaction_timeout, Events::default());
+    let parallel = Parallel {
+        of_servers: flags.parallel_queries.map(Limit::new),
+        of_client: flags.client_parallel_queries,
+        queue_time: flags.queue_time,
+    };
+    let served = served.with_query_cores(flags.query_cores).with_query_time(flags.query_time).with_parallel(parallel);
+    let served = Arc::new(served);
     let (catalogs, mut failures) = Catalogs::start(Arc::clone(&served), opened)?;
     if matches!(auth, Auth::None) {
         warn!("--no-auth: anyone who can reach {at} is served");

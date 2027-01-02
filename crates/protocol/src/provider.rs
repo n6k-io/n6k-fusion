@@ -11,6 +11,7 @@ use futures_core::Stream;
 use substrait::proto;
 
 use crate::extension;
+use crate::limits::DatabaseLimits;
 
 /// The named values a host gives a connection at login. No message carries them.
 pub type Context = BTreeMap<String, rmpv::Value>;
@@ -36,6 +37,8 @@ pub enum ErrorKind {
     Invalid,
     /// More memory than its client may use.
     Exhausted,
+    /// A limit of the host's: those that share it leave no room now, or it ran for too long.
+    Limited,
     /// A value that is not one of the type it is cast to.
     Conversion,
     OutOfRange,
@@ -252,6 +255,9 @@ pub trait Provider: Send + Sync {
     async fn supports(&self, asked: &Supports) -> Supported;
 
     fn commits(&self) -> Commits;
+
+    /// What statements on it are held to, by whoever runs them. One that is over others has theirs.
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>>;
 
     /// This provider for one connection, its grants' `$name`s from `context`; `None` where it changes nothing.
     fn bind(&self, context: &Context) -> Result<Option<Arc<dyn Provider>>, Unbound>;

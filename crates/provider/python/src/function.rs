@@ -16,7 +16,7 @@ use n6k_fusion_scan::{
 /// Called for each scan of the table, so more than once by a query that joins it to itself; blocking. Returns `columns`
 /// only, in that order; `filters` may be used to read less, and the rows are filtered again.
 pub trait TableFunction: Send + Sync {
-    fn batches(&self, columns: &[String], filters: Vec<FilterHint>) -> Result<ScannedRows, String>;
+    fn batches(&self, columns: &[String], filters: Vec<FilterHint>) -> Result<ScannedRows, Error>;
 }
 
 /// `columns` of rows that have more.
@@ -143,8 +143,7 @@ impl Source for FunctionDatabase {
         let wanted = columns.to_vec();
         let scanned = blocking(move || function.batches(&wanted, hints))
             .await
-            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?
-            .map_err(|e| Error::new(ErrorKind::Upstream, e))?;
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))??;
         let ScannedRows::Held { batches, shared } = scanned else {
             return Err(Error::new(ErrorKind::Internal, "a table function's rows are held"));
         };

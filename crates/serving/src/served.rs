@@ -1,6 +1,7 @@
 //! What a server serves, and to whom.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -9,6 +10,7 @@ use tokio::sync::watch;
 
 use crate::error::warn_aside;
 use crate::event::Events;
+use crate::places::Parallel;
 use n6k_fusion_common::context::{Context, Include};
 use n6k_fusion_common::memory::ServerMemory;
 use n6k_fusion_protocol::provider::Provider;
@@ -75,6 +77,11 @@ pub struct Served {
     /// No other in this process has it.
     pub id: u64,
     pub memory: Arc<ServerMemory>,
+    /// As in `Scope`, for each client.
+    pub query_cores: Option<NonZeroUsize>,
+    /// How long each statement may be worked on.
+    pub query_time: Option<Duration>,
+    pub parallel: Parallel,
     /// How long a transaction may wait for its client.
     pub idle_timeout: Option<Duration>,
     pub events: Events,
@@ -89,6 +96,19 @@ impl Served {
         static SERVERS: AtomicU64 = AtomicU64::new(1);
         let id = SERVERS.fetch_add(1, Ordering::Relaxed);
         Self { id, memory: Arc::new(memory), idle_timeout, events, ..Self::default() }
+    }
+
+    pub fn with_query_cores(self, query_cores: Option<NonZeroUsize>) -> Self {
+        Self { query_cores, ..self }
+    }
+
+    pub fn with_query_time(self, query_time: Option<Duration>) -> Self {
+        Self { query_time, ..self }
+    }
+
+    /// With `idle_timeout`: else an idle transaction may keep its place forever.
+    pub fn with_parallel(self, parallel: Parallel) -> Self {
+        Self { parallel, ..self }
     }
 
     /// Those that are there for a client.

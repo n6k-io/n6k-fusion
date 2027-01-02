@@ -9,6 +9,7 @@ mod transaction;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
+use n6k_fusion_protocol::limits::{DatabaseLimits, distinct};
 use n6k_fusion_protocol::provider::{
     Commits, Context, Error, ErrorKind, GrantSpec, Problems, Provider, RpcSignature, Supported, Supports, Table,
     Transaction, Unbound, Unservable,
@@ -39,6 +40,11 @@ impl Core {
 
     fn providers(&self) -> Arc<[Named]> {
         Arc::clone(&self.providers.read().expect("providers lock poisoned"))
+    }
+
+    /// Of those served as `catalogs`.
+    pub fn limits_of<'a>(&self, catalogs: impl Iterator<Item = &'a str>) -> Vec<Arc<DatabaseLimits>> {
+        distinct(catalogs.filter_map(|catalog| self.named(catalog)).flat_map(|provider| provider.limits()))
     }
 
     /// The provider served as `catalog`.
@@ -75,6 +81,10 @@ impl Provider for Core {
     /// Each as its own: one that has none refuses what would need them.
     fn commits(&self) -> Commits {
         Commits::Transactions
+    }
+
+    fn limits(&self) -> Vec<Arc<DatabaseLimits>> {
+        distinct(self.providers().iter().flat_map(|(_, provider)| provider.limits()))
     }
 
     fn rpcs(&self) -> Vec<RpcSignature> {

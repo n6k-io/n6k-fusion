@@ -14,14 +14,15 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::{Expr, ExprSchemable, lit};
 use datafusion::optimizer::Optimizer;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use n6k_fusion_common::memory::RowReservation;
 use n6k_fusion_protocol::provider::MERGE_ACTION;
 
 use crate::checked::{Checked, with_overflow_errors};
 use crate::error::{self, ErrorKind, external};
-use crate::memory::{self, exhausted};
+use crate::memory::{Refused, exhausted, runtime_noting};
+use crate::scanned::in_parts;
 use crate::table::typed;
 use crate::types::{ColumnError, Type};
 use crate::write::{Matched, Rows, SOURCE, TARGET, Then, When};
@@ -66,7 +67,10 @@ impl Changes {
         merges: bool,
         grants: (Option<&Expr>, Option<&Expr>),
     ) -> Result<Self> {
-        Pairs::find(rows, source, condition, whens).await?.changes(rows, whens, merges, grants)
+        let refused = Refused::default();
+        let found =
+            async { Pairs::find(rows, source, condition, whens, &refused).await?.changes(rows, whens, merges, grants) };
+        found.await.map_err(|error| refused.explain(error))
     }
 
     /// Without any column but the first so many.
@@ -156,12 +160,19 @@ fn numbered(rows: &RecordBatch, number: &str) -> Result<RecordBatch> {
 }
 
 impl Pairs {
-    async fn find(old: &RecordBatch, source: Option<&Rows>, on: Option<Expr>, whens: &[When]) -> Result<Self> {
+    async fn find(
+        old: &RecordBatch,
+        source: Option<&Rows>,
+        on: Option<Expr>,
+        whens: &[When],
+        refused: &Refused,
+    ) -> Result<Self> {
         let rules = Optimizer::new().rules.into_iter().chain([Arc::new(Checked) as _]).collect();
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_optimizer_rules(rules)
-            .with_runtime_env(memory::runtime()?)
+            .with_config(in_parts(SessionConfig::new()))
+            .with_runtime_env(runtime_noting(refused)?)
             .build();
         let context = SessionContext::new_with_state(state);
         let of = |batch: RecordBatch, name: &str| -> Result<_> {

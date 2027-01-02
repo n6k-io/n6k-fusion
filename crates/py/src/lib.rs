@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -12,6 +13,7 @@ use n6k_fusion_crossing::QueuedFrame;
 use n6k_fusion_crossing::connection::{self, Connection};
 use n6k_fusion_crossing::frame::{FRAME_TYPES, HELLO_TIMEOUT_MS, OPS, PENDING_INTERVAL_MS, PROTOCOL_VERSION};
 use n6k_fusion_host_sql::{Local, Planner, Ran, Rows};
+use n6k_fusion_protocol::limits::{DatabaseLimits, Limit};
 use n6k_fusion_protocol::provider::{GrantSpec, Problems, Provider, VerbSpec};
 use n6k_fusion_provider_databricks::probe as databricks_probe;
 use n6k_fusion_provider_databricks::{Auth, DatabricksProvider, Settings as DatabricksSettings, Workspace};
@@ -30,6 +32,8 @@ use n6k_fusion_scan::Scanned;
 use n6k_fusion_scan::grants::Include as Condition;
 use n6k_fusion_serving::error::LinkError;
 use n6k_fusion_serving::event::{Event, Events, Kind, Outcome};
+use n6k_fusion_serving::limited::Limited;
+use n6k_fusion_serving::places::Parallel;
 use n6k_fusion_serving::served::{Served, ServedDatabase};
 use n6k_fusion_serving::sql::SqlDialect;
 use pyo3::exceptions::{PyNotImplementedError, PyPermissionError, PyValueError};
@@ -192,6 +196,12 @@ impl PyProvider {
         }
         let inner = Arc::clone(&self.inner);
         block_on_open(py, async move { inner.set_grants(grants).await.map_err(|e| e.message) })
+    }
+
+    /// It, its statements held to what `limiter` is for databases.
+    fn limited(&self, limiter: &PyLimiter) -> Self {
+        let (of, limits) = (Arc::clone(&self.inner), Arc::clone(&limiter.database));
+        Self { inner: Arc::new(Limited { of, limits }), files: None, scanned: None }
     }
 
     /// What is granted of it that cannot be served, as `schema.name`.
@@ -580,6 +590,43 @@ fn conditions(name: &str, include: &[String]) -> PyResult<Vec<Box<dyn Include>>>
 #[pyclass(name = "Entry", frozen)]
 struct PyEntry(Arc<ServedDatabase>);
 
+/// What servers share, in bytes, and what each connection of theirs may use.
+#[pyclass(name = "Limiter", frozen)]
+struct PyLimiter {
+    memory: Arc<ServerMemory>,
+    query_cores: Option<NonZeroUsize>,
+    query_time: Option<Duration>,
+    /// Of the servers given it, and of the databases, together.
+    database: Arc<DatabaseLimits>,
+    client_parallel: Option<NonZeroUsize>,
+}
+
+#[pymethods]
+impl PyLimiter {
+    #[new]
+    #[pyo3(signature = (memory, client_memory, query_cores, query_time, parallel, client_parallel, queue_time))]
+    fn new(
+        memory: Option<usize>,
+        client_memory: Option<usize>,
+        query_cores: Option<NonZeroUsize>,
+        query_time: Option<f64>,
+        parallel: Option<NonZeroUsize>,
+        client_parallel: Option<NonZeroUsize>,
+        queue_time: f64,
+    ) -> Self {
+        let memory = ServerMemory::new(memory.unwrap_or(usize::MAX), client_memory.unwrap_or(usize::MAX));
+        let query_time = query_time.map(Duration::from_secs_f64);
+        let (places, queue_time) = (parallel.map(Limit::new), Duration::from_secs_f64(queue_time));
+        let database = Arc::new(DatabaseLimits { places, queue_time, query_time });
+        Self { memory: Arc::new(memory), query_cores, query_time, database, client_parallel }
+    }
+
+    #[getter]
+    fn memory_used(&self) -> usize {
+        self.memory.used()
+    }
+}
+
 #[pyclass(name = "Server", weakref)]
 struct PyServer {
     served: Arc<Served>,
@@ -591,18 +638,35 @@ impl PyServer {
     /// The limits are in bytes: for all clients together, and for each. `idle_timeout` is in seconds. With `events`,
     /// `next_event` is to be awaited over and over.
     #[new]
-    fn new(memory_limit: usize, client_memory_limit: usize, idle_timeout: Option<f64>, events: bool) -> Self {
-        let memory = ServerMemory::new(memory_limit, client_memory_limit);
+    #[pyo3(signature = (memory_limit, client_memory_limit, idle_timeout, events, limiter))]
+    fn new(
+        memory_limit: Option<usize>,
+        client_memory_limit: Option<usize>,
+        idle_timeout: Option<f64>,
+        events: bool,
+        limiter: Option<PyRef<'_, PyLimiter>>,
+    ) -> Self {
+        let memory = ServerMemory::new(memory_limit.unwrap_or(usize::MAX), client_memory_limit.unwrap_or(usize::MAX));
+        let memory = match &limiter {
+            Some(of) => memory.sharing(Arc::clone(&of.memory)),
+            None => memory,
+        };
         let (events, receiver) = if events {
             let (events, receiver) = Events::new();
             (events, Some(Arc::new(Mutex::new(receiver))))
         } else {
             (Events::default(), None)
         };
-        Self {
-            served: Arc::new(Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events)),
-            events: receiver,
+        let mut served = Served::within(memory, idle_timeout.map(Duration::from_secs_f64), events);
+        if let Some(of) = limiter {
+            let parallel = Parallel {
+                of_servers: of.database.places.clone(),
+                of_client: of.client_parallel,
+                queue_time: of.database.queue_time,
+            };
+            served = served.with_query_cores(of.query_cores).with_query_time(of.query_time).with_parallel(parallel);
         }
+        Self { served: Arc::new(served), events: receiver }
     }
 
     #[getter]
@@ -750,12 +814,14 @@ fn py_ran(py: Python<'_>, ran: Ran) -> PyResult<Py<PyAny>> {
 }
 
 pyo3::import_exception!(n6k_fusion._errors, InternalError);
+pyo3::import_exception!(n6k_fusion._errors, LimitReached);
 pyo3::import_exception!(n6k_fusion._errors, OutOfMemory);
 pyo3::import_exception!(n6k_fusion._errors, Unavailable);
 
 fn raised(error: LinkError) -> PyErr {
     match error.exception_type {
         _ if error.is_bug => InternalError::new_err(error.message),
+        _ if error.is_limit => LimitReached::new_err(error.message),
         "IO" => Unavailable::new_err(error.message),
         "Out of Memory" => OutOfMemory::new_err(error.message),
         "Permission" => PyPermissionError::new_err(error.message),
@@ -875,6 +941,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime.enable_all().thread_stack_size(WORKER_STACK);
     pyo3_async_runtimes::tokio::init(runtime);
     m.add_class::<PyServer>()?;
+    m.add_class::<PyLimiter>()?;
     m.add_class::<PyEntry>()?;
     m.add_class::<PyProvider>()?;
     m.add_class::<PyServedAgain>()?;

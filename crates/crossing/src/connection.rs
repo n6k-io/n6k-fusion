@@ -28,6 +28,7 @@ use crate::stream::{
     Uncredited, carries_rows_to_far, control_error, link_end, parse_plan_frame, slice_stream, split_payload,
     stream_data_frames, stream_end, stream_payload,
 };
+use n6k_fusion_common::clock::Clock;
 use n6k_fusion_common::context::{self, Context, Scope};
 use n6k_fusion_common::memory::{ClientMemory, Reservation};
 use n6k_fusion_core::Core;
@@ -35,6 +36,7 @@ use n6k_fusion_protocol::provider::Provider;
 use n6k_fusion_serving::error::{LinkError, warn_aside};
 use n6k_fusion_serving::event::{self, Ending, Facts, Kind, Outcome};
 use n6k_fusion_serving::idle::{Busy, ClientTransaction, IdleWatcher};
+use n6k_fusion_serving::places::Wants;
 use n6k_fusion_serving::run::{Logged, commit};
 use n6k_fusion_serving::served::{Served, ServedDatabase, State, Watcher};
 use n6k_fusion_serving::sql::Sql;
@@ -97,6 +99,7 @@ pub struct Connection {
     /// What the host keeps for it.
     kept: Option<Arc<dyn Any + Send + Sync>>,
     memory: Arc<ClientMemory>,
+    wants: Wants,
     runtime: Handle,
     outbound: Outbound,
     greeted: bool,
@@ -207,6 +210,7 @@ impl Connection {
         let log = served.events.start(Kind::Connection, &context);
         let watched = IdleWatcher::new(served.idle_timeout, &runtime);
         Self {
+            wants: served.parallel.wants(),
             served,
             attached,
             watching: None,
@@ -252,8 +256,15 @@ impl Connection {
         if self.greeted { &self.text } else { &[] }
     }
 
+    /// For one statement.
     fn scope(&self) -> Scope {
-        Scope { context: Arc::clone(&self.context), memory: Arc::clone(&self.memory), kept: self.kept.clone() }
+        Scope {
+            context: Arc::clone(&self.context),
+            memory: Arc::clone(&self.memory),
+            query_cores: self.served.query_cores,
+            clock: Arc::new(Clock::new(self.served.query_time)),
+            kept: self.kept.clone(),
+        }
     }
 
     /// `CANCEL {ns, id: 0}`: the session ends without a reply, and with it everything it runs.

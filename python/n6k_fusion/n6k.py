@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from n6k_fusion import _core
 from n6k_fusion._backend import Backend, Checked, why_of
 from n6k_fusion.grants import _VERBS, Grants, specs_of
+from n6k_fusion.limiter import Limiter
 from n6k_fusion.provider import Provider
 
 _log = logging.getLogger(__name__)
@@ -24,9 +25,14 @@ class N6kRemote:
 
     ``block_networks`` are CIDRs not to connect to, checked on each address the host resolves to.
 
+    ``limiter`` is for the queries on all its catalogs, and on every other provider given it: see ``Limiter``.
+
     ``close`` lets go of its connections. Otherwise that is once it is collected."""
 
-    def __init__(self, url: str, *, token: str = "", block_networks: Sequence[str] = ()) -> None:
+    def __init__(
+        self, url: str, *, token: str = "", block_networks: Sequence[str] = (), limiter: Limiter | None = None
+    ) -> None:
+        self._limiter = limiter and limiter._of_databases()
         self._core = _core.Remote(url, token, list(block_networks))
         _log.debug("remote %d: %s", self._core.id, url)
         self._backends: weakref.WeakSet[_N6kBackend] = weakref.WeakSet()
@@ -47,6 +53,7 @@ class N6kRemote:
         what reads it fails with that. While the remote cannot be reached, or does not serve the catalog, its tables
         stay too, what reads them fails, and it is tried again."""
         backend = _N6kBackend(self, catalog, grants)
+        backend.limiter = self._limiter
         with self._lock:
             self._backends.add(backend)
         return N6k(backend)
@@ -114,8 +121,7 @@ class _N6kBackend(Backend):
         # The remote takes no row filters: its grants are applied here.
         if problems := remote.set_grants(specs_of({"*": dict.fromkeys(_VERBS, True)})):
             raise ValueError("\n".join(f"{of}: {why}" for of, why in problems))
-        provider: _core.Provider = _core.Served(remote).provider()
-        return provider
+        return self.limited(_core.Served(remote).provider())
 
     def check(self) -> Checked:
         checked: Checked = self.remote._core.check(self.catalog)

@@ -4,11 +4,13 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use n6k_fusion_protocol::provider;
 use tokio::task::JoinError;
 
+use crate::clock::Clock;
 use crate::memory::ClientMemory;
 
 pub type Context = Arc<provider::Context>;
@@ -22,13 +24,18 @@ pub trait Include: Send + Sync {
 pub struct Scope {
     pub context: Context,
     pub memory: Arc<ClientMemory>,
+    /// How many parts a query is split into to run side by side; `None` for one a core.
+    pub query_cores: Option<NonZeroUsize>,
+    /// Of the one statement this is for.
+    pub clock: Arc<Clock>,
     /// What the host keeps for the connection.
     pub kept: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl Default for Scope {
     fn default() -> Self {
-        Self { context: Context::default(), memory: Arc::new(ClientMemory::unlimited()), kept: None }
+        let memory = Arc::new(ClientMemory::unlimited());
+        Self { context: Context::default(), memory, query_cores: None, clock: Arc::default(), kept: None }
     }
 }
 
@@ -48,6 +55,11 @@ pub fn current() -> Option<Scope> {
 /// Without a limit where no connection's work runs.
 pub fn memory() -> Arc<ClientMemory> {
     current().unwrap_or_default().memory
+}
+
+/// Without a limit where no statement runs.
+pub fn clock() -> Arc<Clock> {
+    current().unwrap_or_default().clock
 }
 
 /// Runs `work` (a connection's statement, commit or request) with `scope` current.
